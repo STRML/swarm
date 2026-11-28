@@ -28,7 +28,7 @@ from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
-from textual.screen import ModalScreen
+from textual.screen import ModalScreen, Screen
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
 from swarm import store
@@ -1336,24 +1336,24 @@ class HelpModal(ModalScreen):
 
 class Pane(Static, can_focus=True):
     def on_resize(self, event):
-        self.app.render_all()
+        self.screen.render_all()
 
     def on_click(self, event):
-        self.app.click_pane(self.id, event.get_content_offset(self))
+        self.screen.click_pane(self.id, event.get_content_offset(self))
 
     def on_mouse_scroll_up(self, event):
         event.stop()
-        self.app.wheel_pane(self.id, -1)
+        self.screen.wheel_pane(self.id, -1)
 
     def on_mouse_scroll_down(self, event):
         event.stop()
-        self.app.wheel_pane(self.id, 1)
+        self.screen.wheel_pane(self.id, 1)
 
 
-class SwarmBoard(App):
-    CSS = """
-    Screen { background: #0b0e14; color: #c9d1d9; }
-    Rule { margin: 0; color: #21262d; }
+class BoardScreen(Screen):
+    DEFAULT_CSS = """
+    BoardScreen { background: #0b0e14; color: #c9d1d9; }
+    BoardScreen Rule { margin: 0; color: #21262d; }
     #top { height: auto; }
     #roster, #detail { height: auto; }
     #detail { padding-top: 1; padding-left: 1; }
@@ -1435,6 +1435,8 @@ class SwarmBoard(App):
         self.poll()
 
     def tick_animation(self):
+        if not self.is_current:
+            return
         if not any(self.state.status(n) in ("working", "waiting") for n in self.state.active()):
             return
         self.state.frame = (self.state.frame + 1) % 8
@@ -1448,7 +1450,7 @@ class SwarmBoard(App):
         self.render_all()
 
     def poll(self):
-        if self.polling:
+        if self.polling or not self.is_current:
             return
         self.polling = True
         self.run_worker(self.poll_worker, thread=True, group="poll")
@@ -1463,9 +1465,9 @@ class SwarmBoard(App):
                 archive_id=self.state.archive_id,
             )
         except redis.RedisError as exc:
-            self.call_from_thread(self.apply_error, f"redis: {exc}")
+            self.app.call_from_thread(self.apply_error, f"redis: {exc}")
         else:
-            self.call_from_thread(self.apply, snap)
+            self.app.call_from_thread(self.apply, snap)
 
     def apply(self, snap):
         self.polling = False
@@ -1489,16 +1491,17 @@ class SwarmBoard(App):
 
     def render_panes(self):
         st, now = self.state, time.time()
-        self.apply_layout()
-        self.query_one("#header", Static).update(header_text(st))
-        self.query_one("#roster-label", Static).update(roster_label(st))
-        self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
-        self.query_one("#detail", Static).update(detail_view(st, self.pane_size("detail")[0], now))
-        width, height = self.pane_size("posts")
-        self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
-        self.query_one("#posts-label", Static).update(posts_label(st))
-        self.render_message(now)
-        self.query_one("#status", Static).update(footer_status(st, now))
+        with self.app.batch_update():
+            self.apply_layout()
+            self.query_one("#header", Static).update(header_text(st))
+            self.query_one("#roster-label", Static).update(roster_label(st))
+            self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
+            self.query_one("#detail", Static).update(detail_view(st, self.pane_size("detail")[0], now))
+            width, height = self.pane_size("posts")
+            self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
+            self.query_one("#posts-label", Static).update(posts_label(st))
+            self.render_message(now)
+            self.query_one("#status", Static).update(footer_status(st, now))
 
     def render_message(self, now):
         width, height = self.pane_size("message")
@@ -1524,14 +1527,14 @@ class SwarmBoard(App):
         self.render_all()
         self.call_after_refresh(self.render_all)
 
-    async def on_event(self, event):
+    def handle_pending_key(self, event):
         """A key answers a pending finish before any binding, priority ones included, can act on it."""
         if isinstance(event, events.Key) and not event.is_forwarded:
             if self.state.pending_finish:
                 self.answer_finish(event.key == "y")
-                return
+                return True
             self.state.notice = None
-        await super().on_event(event)
+        return False
 
     def on_mouse_down(self, event):
         if self.state.pending_finish:
@@ -1585,7 +1588,7 @@ class SwarmBoard(App):
 
     def action_compose(self):
         if self.state.archived:
-            self.say("archived room is read-only; press b then u to restore", GOLD)
+            self.say("archived room is read-only; press esc then u to restore", GOLD)
             return
         self.state.open_compose()
         self.render_all()
@@ -1631,7 +1634,7 @@ class SwarmBoard(App):
 
     def action_finish(self):
         if self.state.archived:
-            self.say("archived room is read-only; press b then u to restore", GOLD)
+            self.say("archived room is read-only; press esc then u to restore", GOLD)
             return
         self.state.pending_finish = True
         self.render_all()
@@ -1651,7 +1654,7 @@ class SwarmBoard(App):
         self.refresh_board()
 
     def action_leave(self):
-        self.exit()
+        self.app.exit()
 
     def action_next_pane(self):
         if self.state.composing:
@@ -1710,20 +1713,55 @@ class SwarmBoard(App):
         self.refresh_board()
 
     def action_picker(self):
-        self.exit(PICKER_ARCHIVED if self.state.archived else PICKER)
+        if hasattr(self.app, "show_picker"):
+            self.app.show_picker(archived=self.state.archived)
+        else:
+            self.app.exit(PICKER_ARCHIVED if self.state.archived else PICKER)
 
     def action_help(self):
         title = "Swarm archive · help" if self.state.archived else "Swarm board · help"
         sections = ARCHIVE_BOARD_HELP if self.state.archived else BOARD_HELP
-        self.push_screen(HelpModal(title, sections), lambda _: self.render_all())
+        self.app.push_screen(HelpModal(title, sections), lambda _: self.render_all())
 
     def action_open_workspace(self):
         info = self.state.info(self.state.member_name() or "")
         path = workspace_path(info.get("workspace"))
         if path is None:
-            self.notify("no workspace directory to open", severity="warning")
+            self.app.notify("no workspace directory to open", severity="warning")
             return
         self.opener(path)
+
+
+APP_CSS = "Screen { background: #0b0e14; color: #c9d1d9; } Rule { margin: 0; color: #21262d; }"
+
+
+class SwarmBoard(App):
+    CSS = APP_CSS
+
+    def __init__(self, r, room, interval=1.0, opener=None, archive_id=None):
+        super().__init__()
+        self.board = BoardScreen(r, room, interval=interval, opener=opener, archive_id=archive_id)
+
+    def get_default_screen(self):
+        return self.board
+
+    @property
+    def state(self):
+        return self.board.state
+
+    def apply(self, snap):
+        self.board.apply(snap)
+
+    def render_all(self):
+        self.board.render_all()
+
+    def poll(self):
+        self.board.poll()
+
+    async def on_event(self, event):
+        if isinstance(event, events.Key) and self.screen_stack and self.screen is self.board and self.board.handle_pending_key(event):
+            return
+        await super().on_event(event)
 
 
 def workspace_path(value):
@@ -1788,12 +1826,12 @@ def picker_header(live_count, archived_count, notes, loaded=True):
     return text
 
 
-class RoomPicker(App):
+class PickerScreen(Screen):
     """Tabbed room picker (Live / Archived). Archive, restore, delete, clear and sweep are the only writes."""
 
-    CSS = """
-    Screen { background: #0b0e14; color: #c9d1d9; }
-    Rule { margin: 0; color: #21262d; }
+    DEFAULT_CSS = """
+    PickerScreen { background: #0b0e14; color: #c9d1d9; }
+    PickerScreen Rule { margin: 0; color: #21262d; }
     TabbedContent { height: 1fr; background: #0b0e14; }
     TabbedContent ContentSwitcher { height: 1fr; }
     TabPane { padding: 0; height: 1fr; }
@@ -1839,16 +1877,13 @@ class RoomPicker(App):
         self.polling = False
         self.loaded = False
         self._tab_touched = False
-
-    @property
-    def main(self):
-        return self.screen_stack[0]
+        self._rendered = {"live": None, "archived": None}
 
     @property
     def active_tab(self):
         try:
-            return self.main.query_one("#tabs", TabbedContent).active or self._initial_tab
-        except (IndexError, NoMatches):
+            return self.query_one("#tabs", TabbedContent).active or self._initial_tab
+        except NoMatches:
             return self._initial_tab
 
     @property
@@ -1856,7 +1891,7 @@ class RoomPicker(App):
         return self.active_tab == "archived"
 
     def table_for(self, tab):
-        return self.main.query_one(PICKER_TABLES[tab], DataTable)
+        return self.query_one(PICKER_TABLES[tab], DataTable)
 
     def active_table(self):
         return self.table_for(self.active_tab)
@@ -1881,7 +1916,12 @@ class RoomPicker(App):
         self.render_status()
         if self.interval:
             self.set_interval(self.interval, self.poll)
-        self.poll()
+        getattr(self.app, "poll", self.poll)()
+
+    def on_screen_resume(self):
+        self.active_table().focus()
+        if self.loaded:
+            self.poll()
 
     def active_rows(self):
         return self.archived if self.show_archived else self.rooms
@@ -1891,7 +1931,7 @@ class RoomPicker(App):
         return row["archive_id"] if is_arch else row["room"]
 
     def poll(self):
-        if self.polling:
+        if self.polling or not self.is_current:
             return
         self.polling = True
         self.run_worker(self.poll_worker, thread=True, group="poll")
@@ -1903,9 +1943,9 @@ class RoomPicker(App):
             rows = store.list_rooms(self.r)
             archived = store.list_archived(self.r)
         except redis.RedisError as exc:
-            self.call_from_thread(self.apply_error, f"redis: {exc}", swept)
+            self.app.call_from_thread(self.apply_error, f"redis: {exc}", swept)
         else:
-            self.call_from_thread(self.apply, rows, swept, archived)
+            self.app.call_from_thread(self.apply, rows, swept, archived)
 
     def sweep(self, swept):
         if self.sweep_due:
@@ -1931,8 +1971,8 @@ class RoomPicker(App):
         self.render_rooms(keep_live, keep_arch)
         if first and not self._tab_touched and self._initial_tab == "live" and not self.rooms and self.archived:
             try:
-                self.main.query_one("#tabs", TabbedContent).active = "archived"
-            except (IndexError, NoMatches):
+                self.query_one("#tabs", TabbedContent).active = "archived"
+            except NoMatches:
                 pass
 
     def apply_error(self, message, swept=()):
@@ -1946,46 +1986,54 @@ class RoomPicker(App):
     def _fill_table(self, tab, rows, keep, now):
         table = self.table_for(tab)
         is_arch = tab == "archived"
+        built = [
+            (self.row_id(row, archived=is_arch), archived_cells(row, now) if is_arch else room_cells(row, now))
+            for row in rows
+        ]
+        fingerprint = [(key, *(cell.plain for cell in cells)) for key, cells in built]
+        if fingerprint == self._rendered[tab]:
+            return
+        self._rendered[tab] = fingerprint
         table.clear()
-        for row in rows:
-            cells = archived_cells(row, now) if is_arch else room_cells(row, now)
-            table.add_row(*cells, key=self.row_id(row, archived=is_arch))
-        names = [self.row_id(row, archived=is_arch) for row in rows]
+        for key, cells in built:
+            table.add_row(*cells, key=key)
+        names = [key for key, _ in built]
         if keep in names:
             table.move_cursor(row=names.index(keep))
 
     def render_rooms(self, keep_live=None, keep_arch=None):
         try:
             now = time.time()
-            self._fill_table("live", self.rooms, keep_live, now)
-            self._fill_table("archived", self.archived, keep_arch, now)
-            tabs = self.main.query_one("#tabs", TabbedContent)
-            tabs.get_tab("live").label = f"Live ({len(self.rooms)})"
-            tabs.get_tab("archived").label = f"Archived ({len(self.archived)})"
-        except (IndexError, NoMatches):
+            with self.app.batch_update():
+                self._fill_table("live", self.rooms, keep_live, now)
+                self._fill_table("archived", self.archived, keep_arch, now)
+                tabs = self.query_one("#tabs", TabbedContent)
+                tabs.get_tab("live").label = f"Live ({len(self.rooms)})"
+                tabs.get_tab("archived").label = f"Archived ({len(self.archived)})"
+                self.render_header()
+                self.render_hints()
+                self.render_status()
+        except NoMatches:
             return
-        self.render_header()
-        self.render_hints()
-        self.render_status()
 
     def render_header(self):
         try:
-            header = self.main.query_one("#header", Static)
-        except (IndexError, NoMatches):
+            header = self.query_one("#header", Static)
+        except NoMatches:
             return
         header.update(picker_header(len(self.rooms), len(self.archived), self.notes, loaded=self.loaded))
 
     def render_hints(self):
         try:
-            hints = self.main.query_one("#hints", Static)
-        except (IndexError, NoMatches):
+            hints = self.query_one("#hints", Static)
+        except NoMatches:
             return
         hints.update(Text(ARCHIVE_PICKER_HINTS if self.show_archived else PICKER_HINTS, style=DIM))
 
     def render_status(self):
         try:
-            status = self.main.query_one("#status", Static)
-        except (IndexError, NoMatches):
+            status = self.query_one("#status", Static)
+        except NoMatches:
             return
         if self.pending:
             row = next((r for r in self.active_rows() if self.row_id(r) == self.pending), None)
@@ -2014,7 +2062,7 @@ class RoomPicker(App):
     def selected_in(self, tab):
         try:
             table = self.table_for(tab)
-        except (IndexError, NoMatches):
+        except NoMatches:
             return None
         rows = self.archived if tab == "archived" else self.rooms
         if not rows or not 0 <= table.cursor_row < len(rows):
@@ -2030,23 +2078,30 @@ class RoomPicker(App):
         self.render_status()
 
     def on_tabbed_content_tab_activated(self, event):
-        if self.pending is not None:
-            self.pending = None
-            self.message = "cancelled"
-        else:
-            self.message = ""
-        table = self.active_table()
-        table.focus()
-        table.refresh(layout=True)
-        self.render_header()
-        self.render_hints()
-        self.render_status()
+        with self.app.batch_update():
+            if self.pending is not None:
+                self.pending = None
+                self.message = "cancelled"
+            else:
+                self.message = ""
+            table = self.active_table()
+            table.focus()
+            table.refresh(layout=True)
+            self.render_header()
+            self.render_hints()
+            self.render_status()
 
     def on_data_table_row_selected(self, event):
         if self.drop_prompt():
             return
         value = event.row_key.value
-        self.exit(("archive", value) if self.show_archived else value)
+        if hasattr(self.app, "open_room"):
+            if self.show_archived:
+                self.app.open_room(archive_id=value)
+            else:
+                self.app.open_room(room=value)
+        else:
+            self.app.exit(("archive", value) if self.show_archived else value)
 
     def on_key(self, event):
         if self.pending and event.key not in PICKER_KEYS:
@@ -2056,7 +2111,7 @@ class RoomPicker(App):
         if self.drop_prompt():
             return
         self._tab_touched = True
-        self.main.query_one("#tabs", TabbedContent).active = tab
+        self.query_one("#tabs", TabbedContent).active = tab
 
     def action_toggle_archived(self):
         self.action_tab("live" if self.show_archived else "archived")
@@ -2070,7 +2125,10 @@ class RoomPicker(App):
     def action_help(self):
         if self.drop_prompt():
             return
-        self.push_screen(HelpModal("Swarm rooms · help", PICKER_HELP))
+        self.app.push_screen(HelpModal("Swarm rooms · help", PICKER_HELP))
+
+    def action_quit(self):
+        self.app.exit()
 
     def action_refresh_rooms(self):
         if self.drop_prompt():
@@ -2154,31 +2212,120 @@ class RoomPicker(App):
         self.poll()
 
 
-def browse(r, room, url=None, archive_id=None, start_archived=False):
-    """Picker and boards take turns: picker exits with a room or ('archive', aid), board exits with PICKER* on `b`."""
-    url = url or store.default_url()
-    while True:
-        if room is None and archive_id is None:
-            picker = (
-                RoomPicker(r, store.archive_idle_hours(), store.archive_retain_seconds(), url=url, show_archived=True)
-                if start_archived
-                else RoomPicker(r, store.archive_idle_hours(), store.archive_retain_seconds(), url=url)
-            )
-            choice = picker.run()
-            if choice is None:
-                return
-            if isinstance(choice, tuple) and choice[0] == "archive":
-                archive_id = choice[1]
-            else:
-                room = choice
-        if archive_id is not None:
-            result = SwarmBoard(r, store.archive_room_name(archive_id), archive_id=archive_id).run()
-        else:
-            result = SwarmBoard(r, room).run()
-        if result not in (PICKER, PICKER_ARCHIVED):
+class RoomPicker(App):
+    CSS = APP_CSS
+
+    def __init__(self, r, idle_hours=0, retain_seconds=7 * 86400, interval=2.0, url=None, show_archived=False):
+        super().__init__()
+        self.picker = PickerScreen(
+            r, idle_hours=idle_hours, retain_seconds=retain_seconds,
+            interval=interval, url=url, show_archived=show_archived,
+        )
+
+    def get_default_screen(self):
+        return self.picker
+
+    @property
+    def rooms(self):
+        return self.picker.rooms
+
+    @property
+    def archived(self):
+        return self.picker.archived
+
+    @property
+    def pending(self):
+        return self.picker.pending
+
+    @property
+    def notes(self):
+        return self.picker.notes
+
+    @property
+    def show_archived(self):
+        return self.picker.show_archived
+
+    def apply(self, rows, swept=(), archived=None):
+        self.picker.apply(rows, swept=swept, archived=archived)
+
+    def finish(self, name, result, verb):
+        self.picker.finish(name, result, verb)
+
+    def active_table(self):
+        return self.picker.active_table()
+
+    def selected_name(self):
+        return self.picker.selected_name()
+
+    def poll(self):
+        self.picker.poll()
+
+
+class SwarmApp(App):
+    """Single-App host for PickerScreen and BoardScreen so transitions stay in one alternate screen."""
+
+    CSS = APP_CSS
+
+    def __init__(
+        self, r, room=None, url=None, archive_id=None, start_archived=False,
+        idle_hours=0, retain_seconds=7 * 86400, picker_interval=2.0, board_interval=1.0, opener=None,
+    ):
+        super().__init__()
+        self.r = r
+        self.url = url or store.default_url()
+        self.idle_hours = idle_hours
+        self.retain_seconds = retain_seconds
+        self.picker_interval = picker_interval
+        self.board_interval = board_interval
+        self.opener = opener
+        self._init_room = room
+        self._init_archive_id = archive_id
+        self._init_archived = start_archived
+
+    def get_default_screen(self):
+        return self._make_picker(show_archived=self._init_archived or self._init_archive_id is not None)
+
+    def on_mount(self):
+        if self._init_archive_id is not None:
+            self.push_screen(self._make_board(None, archive_id=self._init_archive_id))
+        elif self._init_room is not None:
+            self.push_screen(self._make_board(self._init_room))
+
+    def _make_picker(self, show_archived=False):
+        return PickerScreen(
+            self.r, self.idle_hours, self.retain_seconds,
+            interval=self.picker_interval, url=self.url, show_archived=show_archived,
+        )
+
+    def _make_board(self, room, archive_id=None):
+        return BoardScreen(
+            self.r, room, interval=self.board_interval, opener=self.opener, archive_id=archive_id,
+        )
+
+    def open_room(self, room=None, archive_id=None):
+        self.push_screen(self._make_board(room, archive_id=archive_id))
+
+    def show_picker(self, archived=False):
+        if len(self.screen_stack) > 1:
+            self.pop_screen()
+
+    async def on_event(self, event):
+        if isinstance(event, events.Key) and self.screen_stack and isinstance(self.screen, BoardScreen) and self.screen.handle_pending_key(event):
             return
-        start_archived = result == PICKER_ARCHIVED
-        room, archive_id = None, None
+        await super().on_event(event)
+
+
+def browse(r, room, url=None, archive_id=None, start_archived=False):
+    """Run the picker and boards inside a single Textual App with no alternate-screen teardown between views."""
+    SwarmApp(
+        r,
+        room=room,
+        url=url or store.default_url(),
+        archive_id=archive_id,
+        start_archived=start_archived,
+        idle_hours=store.archive_idle_hours(),
+        retain_seconds=store.archive_retain_seconds(),
+    ).run()
 
 
 def run_board(args):

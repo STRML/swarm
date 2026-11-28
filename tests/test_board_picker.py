@@ -95,13 +95,35 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("b")
         self.assertEqual(app.return_value, board.PICKER)
 
-    def test_browse_alternates_picker_and_board(self):
-        picker, boards = mock.Mock(), mock.Mock()
-        picker.return_value.run.side_effect = ["a", "b", None]
-        boards.return_value.run.side_effect = [board.PICKER, board.PICKER]
-        with mock.patch.object(board, "RoomPicker", picker), mock.patch.object(board, "SwarmBoard", boards):
-            board.browse(self.r, None)
-        self.assertEqual([c.args[1] for c in boards.call_args_list], ["a", "b"])
+    async def test_swarm_app_navigates_picker_and_board_without_restarting_app(self):
+        aid = self.seed_archived()
+        app = board.SwarmApp(self.r, picker_interval=0, board_interval=0)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, lambda: isinstance(app.screen, board.PickerScreen) and len(app.screen.rooms) == 2)
+            picker = app.screen
+            await pilot.press("enter")
+            await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and len(app.screen.state.posts) == 3)
+            self.assertEqual(app.screen.state.room, "swarm-new")
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertIs(app.screen, picker)
+            await pilot.press("2")
+            await pilot.pause()
+            await pilot.press("enter")
+            await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.archived)
+            self.assertEqual(app.screen.state.archive_id, aid)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertIs(app.screen, picker)
+            self.assertTrue(picker.show_archived)
+
+    async def test_swarm_app_started_on_room_switches_to_picker_on_escape(self):
+        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0, board_interval=0)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and len(app.screen.state.posts) == 3)
+            await pilot.press("escape")
+            await settle(pilot, lambda: isinstance(app.screen, board.PickerScreen) and len(app.screen.rooms) == 2)
+            self.assertTrue(app.is_running)
 
     async def test_force_hint_uses_swarm_cli(self):
         app = board.RoomPicker(self.r, idle_hours=0, interval=0, url="redis://h:6379/3")
@@ -192,15 +214,6 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("1 archived", header)
                 self.assertTrue(app.show_archived)
                 self.assertEqual(app.selected_name(), aid)
-
-    def test_browse_roundtrips_archived_board_back_to_archived_picker(self):
-        picker, boards = mock.Mock(), mock.Mock()
-        picker.return_value.run.side_effect = [("archive", "old:12345"), None]
-        boards.return_value.run.side_effect = [board.PICKER_ARCHIVED]
-        with mock.patch.object(board, "RoomPicker", picker), mock.patch.object(board, "SwarmBoard", boards):
-            board.browse(self.r, None)
-        self.assertEqual(boards.call_args.kwargs["archive_id"], "old:12345")
-        self.assertTrue(picker.call_args_list[1].kwargs["show_archived"])
 
 
 @unittest.skipUnless(fakeredis is not None and redis_up(), "needs textual and a local Redis")
