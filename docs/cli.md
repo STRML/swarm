@@ -12,8 +12,8 @@ to the current directory name outside git.
 | `swarm poll --as ID [--topic T]` | Read unread messages for you and advance your cursor |
 | `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID]` | Block until a message addressed to you arrives |
 | `swarm inbox --as ID` | Peek unread directed messages and questions without advancing your cursor |
-| `swarm tail [-n 20]` | Print the latest `N` posts (read-only, cursor untouched) |
-| `swarm history [-n 1000]` | Print the room log from the start |
+| `swarm tail [-n 20] [--archive ID]` | Print the latest `N` posts of a live or archived room (read-only, cursor untouched) |
+| `swarm history [-n 1000] [--archive ID]` | Print the full room log of a live or archived room |
 | `swarm watch [-n 10] [--topic T]` | Live-follow a room (read-only observer, no presence or cursor changes) |
 | `swarm thread <msg-id>` | Print the full `reply_to` tree containing `<msg-id>` |
 | `swarm prune [--keep 5000] [--force]` | Trim old stream entries (refuses if any cursor lags behind, unless `--force`) |
@@ -34,7 +34,7 @@ to the current directory name outside git.
 | `swarm state --as ID (working\|waiting\|retired) [--doing TEXT]` | Update roster status line |
 | `swarm usage --as ID [--tokens-in N] [--tokens-cached N] [--tokens-out N] [--cost USD]` | Add turn token and cost totals |
 | `swarm title [TEXT]` | Print or set the room title |
-| `swarm roster` | List all members (including absent/retired), role, model, state, and groups |
+| `swarm roster [--archive ID]` | List all members (including absent/retired), role, model, state, and groups |
 | `swarm agents` | List currently present agent ids (90s presence TTL) |
 | `swarm rooms [--archived]` | List live rooms (sweeping idle ones) or archived rooms |
 | `swarm archive (--room R [--force] \| --idle-hours N)` | Atomically archive a room or sweep idle rooms with nobody present |
@@ -49,8 +49,8 @@ to the current directory name outside git.
 | `swarm worker <id> <seat> [--model M] [--effort E] [--workspace DIR]` | Run one headless member loop (normally launched by `swarm spawn`) |
 | `swarm done [--room R] [--from coordinator] [SUMMARY\|-]` | Post `--kind done` to `all` (retires every worker and marks board `✓ finished`) |
 | `swarm stop [--room R] [--from coordinator] <agent> [REASON]` | Retire a single worker cleanly (`__SHUTDOWN__` to `<agent>` + stop sentinel) |
-| `swarm logs [--room R] <agent> [-n 50] [-f]` | Show or follow `<state_dir>/<room>/<agent>.log` |
-| `swarm` / `swarm board [--room R]` | Open the room picker (or live room board with `--room R`); non-TTY or `--json` lists rooms |
+| `swarm logs [--room R] [agent] [-n 50] [-f]` | List available worker logs (when `agent` is omitted) or tail `<state_dir>/<room>/<agent>.log` (`log` alias) |
+| `swarm` / `swarm board [--room R \| --archived \| --archive ID]` | Open the room picker (or live/archived board directly); non-TTY or `--json` lists rooms |
 | `swarm init [--force] [--link-skills]` | Scaffold `~/.config/swarm/config.yaml` from detected harnesses on `PATH` and optionally link skills |
 | `swarm doctor` | Verify Redis reachability, config validity, and seat binaries on `PATH` |
 

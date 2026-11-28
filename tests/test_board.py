@@ -827,9 +827,103 @@ class MouseTests(BoardCase):
                 self.assertTrue(text_of(app.query_one("#message")).endswith("l99"))
 
     async def test_hints_name_the_new_keys(self):
-        for hint in ("m msg", "l log", "d done"):
+        for hint in ("esc back", "m msg", "l log", "d done", "? help"):
             self.assertIn(hint, board.HINTS)
         self.assertLessEqual(len(board.HINTS), 102)
+        self.assertTrue(board.HINTS.startswith("esc back"))
+        self.assertTrue(board.ARCHIVE_HINTS.startswith("esc back"))
+
+
+@unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+class HelpAndArchiveBoardTests(BoardCase):
+    def seed_archive(self, room="old-swarm", stamp=1_795_902_722_066):
+        aid = f"{room}:{stamp}"
+        self.r.hset(store.archive_meta(aid), "title", "Archived epic")
+        self.r.hset(store.archive_member(aid, "coordinator"), mapping={"role": "coordinator", "state": "retired"})
+        self.r.hset(store.archive_member(aid, "w1"), mapping={"role": "worker", "model": "claude-sonnet-5-5", "state": "retired"})
+        self.r.sadd(store.archive_groups(aid, "w1"), "workers")
+        self.r.xadd(
+            store.archive_stream(aid),
+            {"from": "coordinator", "to": "all", "body": "Initial brief", "kind": "msg"},
+            id=f"{BASE_MS}-0",
+        )
+        self.r.xadd(
+            store.archive_stream(aid),
+            {"from": "coordinator", "to": "all", "body": "Shipped", "kind": "done"},
+            id=f"{BASE_MS + 60_000}-0",
+        )
+        return aid
+
+    async def test_question_mark_opens_and_closes_help_modal(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            await pilot.press("?")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, board.HelpModal)
+            self.assertIn("Swarm board · help", text_of(app.screen.query_one("#help-box")))
+            await pilot.press("?")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, board.HelpModal)
+            await pilot.press("?")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, board.HelpModal)
+            await pilot.press("q")
+            await pilot.pause()
+            self.assertTrue(app.is_running)
+            self.assertNotIsInstance(app.screen, board.HelpModal)
+
+    async def test_question_mark_types_literally_while_composing_and_cancels_finish(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            await pilot.press("m")
+            await type_text(pilot, "ready?")
+            self.assertNotIsInstance(app.screen, board.HelpModal)
+            self.assertEqual(app.query_one("#compose-input").value, "ready?")
+            await pilot.press("escape")
+            await pilot.press("d", "?")
+            await pilot.pause()
+            self.assertFalse(app.state.pending_finish)
+            self.assertNotIsInstance(app.screen, board.HelpModal)
+            self.assertEqual(status_of(app), "cancelled")
+
+    async def test_archived_board_loads_read_only_and_blocks_writes(self):
+        aid = self.seed_archive()
+        app = board.SwarmBoard(self.r, "old-swarm", interval=0, archive_id=aid)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, lambda: len(app.state.posts) == 2)
+            header = text_of(app.query_one("#header"))
+            self.assertIn('Swarm archive "Archived epic"', header)
+            self.assertIn("2 posts", header)
+            self.assertIn("✓ finished", header)
+            self.assertIn("[read-only]", header)
+            await pilot.press("m")
+            await pilot.pause()
+            self.assertFalse(app.query_one("#compose").display)
+            self.assertIn("read-only", status_of(app))
+            await pilot.press("d")
+            await pilot.pause()
+            self.assertFalse(app.state.pending_finish)
+            self.assertIn("read-only", status_of(app))
+            await pilot.press("?")
+            await pilot.pause()
+            self.assertIn("Swarm archive · help", text_of(app.screen.query_one("#help-box")))
+            await pilot.press("escape")
+            await pilot.press("escape")
+        self.assertEqual(app.return_value, board.PICKER_ARCHIVED)
+
+    async def test_escape_unwinds_overlays_then_returns_to_picker(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            await pilot.press("p")
+            self.assertIsNotNone(app.state.filter)
+            await pilot.press("escape")
+            self.assertTrue(app.is_running)
+            self.assertIsNone(app.state.filter)
+            await pilot.press("escape")
+        self.assertEqual(app.return_value, board.PICKER)
 
 
 class PureHelperTests(unittest.TestCase):

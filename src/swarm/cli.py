@@ -141,12 +141,26 @@ def cmd_wait(r, args):
 
 
 def cmd_tail(r, args):
-    store.emit_recent(r, room=args.room, n=args.n, as_json=args.json)
+    stream_key = None
+    archive = getattr(args, "archive", None)
+    if archive:
+        stream_key = store.archive_stream(archive)
+        if not r.exists(stream_key):
+            sys.stderr.write(f"swarm tail: no archive {store.terminal_line(archive)}\n")
+            return 1
+    store.emit_recent(r, room=args.room, n=args.n, as_json=args.json, stream_key=stream_key)
     return 0
 
 
 def cmd_history(r, args):
-    stream_key = store.k_stream(args.room)
+    archive = getattr(args, "archive", None)
+    if archive:
+        stream_key = store.archive_stream(archive)
+        if not r.exists(stream_key):
+            sys.stderr.write(f"swarm history: no archive {store.terminal_line(archive)}\n")
+            return 1
+    else:
+        stream_key = store.k_stream(args.room)
     for entry in r.xrange(stream_key, count=args.n):
         store.emit(store.fields_to_msg(*entry), args.json)
     return 0
@@ -235,7 +249,7 @@ def cmd_inbox(r, args):
 
 
 def _lagging_readers(r, room, stream, boundary):
-    for cursor_key in r.scan_iter(match=store.k_cursor(room, "*")):
+    for cursor_key in r.scan_iter(match=store.k_cursor(room, "*"), count=store.SCAN_COUNT):
         offset = r.get(cursor_key)
         if offset and store.cursor_has_unread_before(r, stream, offset, boundary):
             agent = cursor_key.rsplit(":", 1)[-1]
@@ -313,7 +327,14 @@ def cmd_title(r, args):
 
 
 def cmd_roster(r, args):
-    roster = store.list_roster(r, args.room)
+    archive = getattr(args, "archive", None)
+    if archive:
+        if not r.exists(store.archive_stream(archive)):
+            sys.stderr.write(f"swarm roster: no archive {store.terminal_line(archive)}\n")
+            return 1
+        roster = store.list_archived_roster(r, archive)
+    else:
+        roster = store.list_roster(r, args.room)
     if args.json:
         print(json.dumps(roster))
         return 0
@@ -328,7 +349,7 @@ def cmd_roster(r, args):
 
 
 def cmd_agents(r, args):
-    presence_keys = list(r.scan_iter(match=store.k_presence(args.room, "*")))
+    presence_keys = list(r.scan_iter(match=store.k_presence(args.room, "*"), count=store.SCAN_COUNT))
     timestamps = r.mget(presence_keys) if presence_keys else ()
     agents = [(key.rsplit(":", 1)[-1], stamp) for key, stamp in zip(presence_keys, timestamps)]
     agents.sort(key=lambda entry: entry[0])
@@ -447,6 +468,142 @@ def cmd_clear(r, args):
 
 # ---- worker logs -----------------------------------------------------------
 
+def _fmt_size(num_bytes):
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    for unit, scale in (("MB", 1024 * 1024), ("KB", 1024)):
+        if num_bytes >= scale:
+            return f"{num_bytes / scale:.1f} {unit}"
+    return f"{num_bytes} B"
+
+
+def _fmt_age(mtime, now):
+    secs = max(int(now - mtime), 0)
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if secs >= size:
+            return f"{secs // size}{unit} ago"
+    return f"{secs}s ago"
+
+
+def _list_room_logs(room):
+    if room in (".", "..") or not store._ID_RE.fullmatch(room):
+        return []
+    directory = os.path.join(store.state_root(), room)
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return []
+    logs = []
+    for entry in entries:
+        if not entry.name.endswith(".log"):
+            continue
+        agent = entry.name[:-4]
+        if not agent or agent in (".", "..") or not store._ID_RE.fullmatch(agent):
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            stat = entry.stat()
+        except OSError:
+            continue
+        logs.append({
+            "room": room,
+            "agent": agent,
+            "path": entry.path,
+            "bytes": stat.st_size,
+            "mtime": stat.st_mtime,
+        })
+    return sorted(logs, key=lambda item: (-item["mtime"], item["agent"]))
+
+
+def _list_all_logs():
+    root = store.state_root()
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return []
+    rooms = []
+    for entry in entries:
+        if entry.name in (".", "..") or not store._ID_RE.fullmatch(entry.name) or not entry.is_dir():
+            continue
+        logs = _list_room_logs(entry.name)
+        if logs:
+            rooms.append((entry.name, logs))
+    return sorted(rooms, key=lambda pair: (-pair[1][0]["mtime"], pair[0]))
+
+
+def _print_room_log_list(room, logs):
+    now = time.time()
+    directory = os.path.join(store.state_root(), room)
+    print(f"Worker logs in room={store.terminal_line(room)} ({directory}):")
+    width = max(len(item["agent"]) for item in logs)
+    for item in logs:
+        size = _fmt_size(item["bytes"])
+        age = _fmt_age(item["mtime"], now)
+        print(f"  {store.terminal_line(item['agent']):<{width}}  {size:>8}  {age}")
+    print(f"\nRun: swarm logs --room {room} <agent> [-f]")
+    print(f"For room chat messages, run: swarm tail --room {room}")
+
+
+def _print_other_rooms_with_logs(rooms_with_logs):
+    if not rooms_with_logs:
+        return
+    print(f"\nRooms with worker logs ({store.state_root()}):")
+    width = max(len(name) for name, _ in rooms_with_logs)
+    for name, logs in rooms_with_logs:
+        agents = ", ".join(store.terminal_line(item["agent"]) for item in logs)
+        print(f"  {store.terminal_line(name):<{width}}  {agents}")
+    print("\nRun: swarm logs --room <room> <agent> [-f]")
+
+
+def _cmd_logs_list(args):
+    if args.follow:
+        print("swarm logs: -f/--follow needs an agent id; run `swarm logs` to list available worker logs", file=sys.stderr)
+        return 2
+    explicit = args.room_given or bool(os.environ.get("SWARM_ROOM"))
+    if explicit:
+        logs = _list_room_logs(args.room)
+        if args.json:
+            print(json.dumps(logs))
+            return 0
+        if logs:
+            _print_room_log_list(args.room, logs)
+            return 0
+        print(
+            f"No worker logs in room={store.terminal_line(args.room)} "
+            f"(worker logs are written for headless workers launched by `swarm spawn`)."
+        )
+        print(f"For room chat messages, run: swarm tail --room {args.room}  (or `swarm` for the TUI)")
+        _print_other_rooms_with_logs(_list_all_logs())
+        return 0
+
+    repo_room = store.resolve_room(store.REPO_ROOM)
+    repo_logs = _list_room_logs(repo_room)
+    if repo_logs:
+        if args.json:
+            print(json.dumps(repo_logs))
+            return 0
+        _print_room_log_list(repo_room, repo_logs)
+        return 0
+
+    all_rooms = _list_all_logs()
+    if args.json:
+        print(json.dumps([item for _, logs in all_rooms for item in logs]))
+        return 0
+    if all_rooms:
+        print(
+            f"No worker logs for room={store.terminal_line(repo_room)} "
+            f"(worker logs are written for headless workers launched by `swarm spawn`)."
+        )
+        print(f"For room chat messages, run: swarm tail --room {repo_room}  (or `swarm` for the TUI)")
+        _print_other_rooms_with_logs(all_rooms)
+        return 0
+    print(f"No worker logs found in {store.state_root()}.")
+    print("Worker logs are written for headless workers launched by `swarm spawn`.")
+    print("For room chat messages, run: swarm tail --room <room>  (or `swarm` for the TUI)")
+    return 0
+
+
 def _print_log(log, count, follow):
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     chunk = b"".join(deque(log, maxlen=count))
@@ -461,12 +618,39 @@ def _print_log(log, count, follow):
 
 
 def cmd_logs(args):
+    if args.agent is None:
+        return _cmd_logs_list(args)
+    if args.agent in (".", ".."):
+        print(f"swarm logs: '{args.agent}' is not a valid agent id", file=sys.stderr)
+        return 2
     path = store.room_file(args.room, f"{args.agent}.log")
     try:
         with open(path, "rb") as log:
             _print_log(log, args.n, args.follow)
     except FileNotFoundError:
         print(f"swarm logs: no log for '{args.agent}' in room={args.room}: {path}", file=sys.stderr)
+        room_logs = _list_room_logs(args.room)
+        if not args.room_given and _list_room_logs(args.agent):
+            agents = ", ".join(item["agent"] for item in _list_room_logs(args.agent))
+            print(
+                f"  hint: '{args.agent}' is a room with worker logs ({agents}); "
+                f"run: swarm logs --room {args.agent} <agent>",
+                file=sys.stderr,
+            )
+        elif room_logs:
+            agents = ", ".join(item["agent"] for item in room_logs)
+            print(f"  available in room={args.room}: {agents}", file=sys.stderr)
+        else:
+            other = _list_all_logs()
+            if other:
+                summary = ", ".join(f"{name} ({len(logs)})" for name, logs in other[:5])
+                print(f"  rooms with worker logs: {summary}", file=sys.stderr)
+            if not args.room_given:
+                print(
+                    "  tip: pass --room <room> (or --room . for this repo), "
+                    "or run `swarm tail` for room chat messages",
+                    file=sys.stderr,
+                )
         return 1
     except OSError as exc:
         print(f"swarm logs: cannot read {path}: {exc.strerror}", file=sys.stderr)
@@ -555,8 +739,8 @@ def build_parser():
     shared.add_argument("--json", action="store_true", help="machine-readable output")
     commands = parser.add_subparsers(dest="cmd")
 
-    def command(name, help_text, *, agent=False, topic=False):
-        options = commands.add_parser(name, parents=[shared], help=help_text)
+    def command(name, help_text, *, agent=False, topic=False, aliases=()):
+        options = commands.add_parser(name, aliases=aliases, parents=[shared], help=help_text)
         if agent:
             options.add_argument("--as", dest="as_agent", type=store.ident, required=True, help="your agent id")
         if topic:
@@ -587,8 +771,8 @@ def build_parser():
         "--from", dest="frm", type=store.ident, default="coordinator", help="sender id (default coordinator)"
     )
 
-    options = command("logs", "show a worker's log file (no Redis needed)")
-    options.add_argument("agent", type=store.ident, help="member id")
+    options = command("logs", "list or show worker stdout/stderr logs (no Redis needed)", aliases=("log",))
+    options.add_argument("agent", nargs="?", type=store.ident, help="worker id (omit to list available logs)")
     options.add_argument("-n", type=store.non_negative_int, default=50, help="last N lines (default 50)")
     options.add_argument("-f", "--follow", action="store_true", help="keep printing as the log grows")
 
@@ -597,8 +781,12 @@ def build_parser():
     options.add_argument("--timeout", type=float, default=30.0, help="seconds (default 30)")
     options.add_argument("--reply-to", type=store.ident, help="only wake on replies to this id")
 
-    command("tail", "show recent messages without moving your cursor").add_argument("-n", type=int, default=20)
-    command("history", "print the full room log").add_argument("-n", type=int, default=1000)
+    options = command("tail", "show recent messages without moving your cursor")
+    options.add_argument("-n", type=int, default=20)
+    options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
+    options = command("history", "print the full room log")
+    options.add_argument("-n", type=int, default=1000)
+    options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
     options = command("watch", "live-follow all messages in a room (read-only observer)", topic=True)
     options.add_argument("-n", type=int, default=10, help="show last N for context before following (default 10)")
 
@@ -639,7 +827,8 @@ def build_parser():
     options.add_argument("--tokens-out", type=int, default=0)
     options.add_argument("--cost", type=float, help="USD for this turn, when reported")
     command("title", "print or set the room title").add_argument("text", nargs="?")
-    command("roster", "list members with role, model, state, groups and presence")
+    options = command("roster", "list members with role, model, state, groups and presence")
+    options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
 
     options = command("spawn", "pick a seat, join a member, post its brief and start its worker")
     options.add_argument("--as", dest="agent", type=store.ident, required=True, help="member id")
@@ -660,7 +849,9 @@ def build_parser():
     options.add_argument("--effort")
     options.add_argument("--workspace")
 
-    command("board", "open the terminal TUI board (or room picker when --room is omitted)")
+    options = command("board", "open the terminal TUI board (or room picker when --room is omitted)")
+    options.add_argument("--archived", action="store_true", help="open the room picker on the archived rooms view")
+    options.add_argument("--archive", type=store.archive_id, help="open one archived room read-only (<room>:<epoch-ms>)")
     command("doctor", "check Redis connectivity, config file and seat binaries")
     options = command("init", "write a starter config for the harnesses found on PATH")
     options.add_argument("--force", action="store_true", help="overwrite an existing config")
@@ -709,7 +900,7 @@ def main(argv=None):
 
     if args.cmd == "doctor":
         return cmd_doctor(args)
-    if args.cmd == "logs":
+    if args.cmd in ("logs", "log"):
         return cmd_logs(args)
     if args.cmd == "init":
         from swarm import setup

@@ -18,34 +18,44 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   members render dim.
 - The focused pane gets a `#58a6ff` left accent bar. Click any pane or press `tab` to switch focus.
 
-## Room picker
+## Room picker & archive view
 
 ![Room picker](assets/picker.png)
 
 When opened with no `--room`, the picker sweeps rooms idle longer than `SWARM_ARCHIVE_IDLE_HOURS` (default `6`,
-set `0` to disable) that have zero present members, then lists live rooms newest-first. Archive (`a`) and clear
-(`x` then `y`) refuse when members are present and print the exact `swarm ... --force` command instead.
+set `0` to disable) that have zero present members, then opens a tabbed view with **Live** (`1`) and
+**Archived** (`2`) tabs (or start on Archived with `swarm board --archived`).
+
+- In **Live** (`1`): `a` archives and `x` then `y` clears (both refuse when members are present and print the
+  exact `swarm ... --force` command).
+- In **Archived** (`2`): `enter` opens the archived room on a read-only board (messages, roster, usage, and any
+  worker logs still on disk), `u` restores it to live, and `x` then `y` deletes the archive permanently.
+- Press `?` anywhere (picker or board) for the full keybinding and CLI quick-reference overlay.
 
 ## Keybindings & mouse
 
-Click any roster card or post row to select it directly, and use the mouse wheel to scroll roster, posts, or
-messages.
+Click any tab, roster card, or post row to select it directly, and use the mouse wheel to scroll roster, posts,
+or messages.
 
 | Key | In board | In room picker |
 |---|---|---|
-| `← → ↑ ↓` / `h j k` | 2D grid navigation in roster, move in posts, or scroll message | Move selection |
-| `tab` | Cycle pane (`roster` / `posts` / `message`) | - |
+| `1` / `2` | - | Switch directly to Live (`1`) or Archived (`2`) tab |
+| `← → ↑ ↓` / `h j k` | 2D grid navigation in roster, move in posts, or scroll message | Move selection (`↑↓` / `j k`) |
+| `tab` | Cycle pane (`roster` / `posts` / `message`) | Toggle Live / Archived tab (`v` also toggles) |
+| `esc` | Close compose / log / zoom / filter, or return to room picker | Cancel confirmation prompt |
 | `m` | Open inline compose bar (`tab` toggles `@selected`/`all`; `@who` or `/to` overrides recipient; `enter` posts as `operator`) | - |
 | `l` | Toggle live log peek for selected member (`esc` or `l` closes) | - |
 | `d` then `y` | Finish swarm (`--kind done` to `all`; any other key cancels) | - |
-| `enter` | Hide/show full message pane | Open board for selected room |
+| `enter` | Hide/show full message pane | Open board (read-only for archived rooms) |
 | `space` | Expand/collapse selected post inline | - |
 | `p` | Cycle sender filter (`esc` clears) | - |
 | `f` | Toggle live follow | - |
 | `z` | Zoom message pane full-screen (`esc` restores) | - |
 | `o` | Open selected member's `workspace` directory | - |
-| `b` | Return to room picker | - |
-| `a` | - | Archive selected room |
-| `x` then `y` | - | Permanently clear selected room (`esc` or any other key cancels) |
-| `r` | - | Refresh room list |
+| `b` | Return immediately to room picker (or Archived tab for archived rooms) | - |
+| `a` | - | Archive selected live room |
+| `u` | - | Restore (unarchive) selected archived room |
+| `x` then `y` | - | Permanently clear live room or delete archive (`esc` or any other key cancels) |
+| `r` | - | Refresh room lists |
+| `?` | Open/close help overlay | Open/close help overlay |
 | `q` | Quit | Quit |

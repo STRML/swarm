@@ -34,7 +34,7 @@ def seed(r, room, age_ms=0, count=2, title=None, present=0):
 
 
 def cell_text(app):
-    table = app.query_one(board.DataTable)
+    table = app.active_table()
     return [[cell.plain for cell in table.get_row_at(i)] for i in range(table.row_count)]
 
 
@@ -111,6 +111,97 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("swarm --url redis://h:6379/3 clear --room swarm-new --force",
                           app.query_one("#status").content.plain)
 
+    def seed_archived(self, room="swarm-past", title="Past run", messages=4):
+        stamp = int(time.time() * 1000) - 3600_000
+        aid = f"{room}:{stamp}"
+        for i in range(messages):
+            self.r.xadd(
+                store.archive_stream(aid),
+                {"from": "a", "to": "all", "body": f"m{i}", "kind": "msg"},
+                id=f"{stamp - 10_000 + i}-0",
+            )
+        self.r.hset(store.archive_meta(aid), "title", title)
+        self.r.expire(store.archive_stream(aid), 3 * 86400)
+        return aid
+
+    async def test_tabs_switch_between_live_and_archived_and_enter_opens_archive(self):
+        aid = self.seed_archived()
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, lambda: len(app.rooms) == 2 and len(app.archived) == 1)
+            tabs = app.query_one("#tabs", board.TabbedContent)
+            self.assertEqual(tabs.get_tab("live").label.plain, "Live (2)")
+            self.assertEqual(tabs.get_tab("archived").label.plain, "Archived (1)")
+            self.assertIn("1 archived", app.query_one("#header").content.plain)
+            # Keybind slots stay in the exact same predictable positions across tabs
+            live_parts = board.PICKER_HINTS.split(" · ")
+            arch_parts = board.ARCHIVE_PICKER_HINTS.split(" · ")
+            self.assertEqual(len(live_parts), len(arch_parts))
+            self.assertEqual(live_parts[:2], arch_parts[:2])
+            self.assertEqual(live_parts[-3:], arch_parts[-3:])
+            await pilot.press("2")
+            await pilot.pause()
+            self.assertTrue(app.show_archived)
+            self.assertEqual(app.focused.id, "rooms-archived")
+            self.assertIn("u restore", app.query_one("#hints").content.plain)
+            rows = cell_text(app)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][:3], ["swarm-past", "Past run", "4"])
+            await pilot.press("1")
+            await pilot.pause()
+            self.assertFalse(app.show_archived)
+            self.assertEqual(app.focused.id, "rooms-live")
+            await pilot.press("tab")
+            await pilot.pause()
+            self.assertTrue(app.show_archived)
+            await pilot.press("enter")
+        self.assertEqual(app.return_value, ("archive", aid))
+
+    async def test_question_mark_opens_help_and_survives_poll_and_cancels_clear(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            await pilot.press("x", "?")
+            await pilot.pause()
+            self.assertIsNone(app.pending)
+            self.assertNotIsInstance(app.screen, board.HelpModal)
+            await pilot.press("?")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, board.HelpModal)
+            self.assertIn("Swarm rooms · help", app.screen.query_one("#help-box").content.plain)
+            # Background poll arriving while HelpModal is open must not raise NoMatches
+            app.apply(store.list_rooms(self.r), archived=[])
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, board.HelpModal)
+
+    async def test_loading_indicator_zero_live_wording_and_auto_archive_tab(self):
+        self.r.flushall()
+        aid = self.seed_archived()
+        app = self.make_app()
+        with mock.patch.object(app, "poll"):
+            async with app.run_test(size=SIZE) as pilot:
+                await pilot.pause()
+                self.assertIn("loading...", app.query_one("#header").content.plain)
+                self.assertEqual(app.query_one("#status").content.plain, "Loading rooms...")
+                app.apply([], archived=store.list_archived(self.r))
+                await pilot.pause()
+                header = app.query_one("#header").content.plain
+                self.assertIn("0 live", header)
+                self.assertNotIn("0 lives", header)
+                self.assertIn("1 archived", header)
+                self.assertTrue(app.show_archived)
+                self.assertEqual(app.selected_name(), aid)
+
+    def test_browse_roundtrips_archived_board_back_to_archived_picker(self):
+        picker, boards = mock.Mock(), mock.Mock()
+        picker.return_value.run.side_effect = [("archive", "old:12345"), None]
+        boards.return_value.run.side_effect = [board.PICKER_ARCHIVED]
+        with mock.patch.object(board, "RoomPicker", picker), mock.patch.object(board, "SwarmBoard", boards):
+            board.browse(self.r, None)
+        self.assertEqual(boards.call_args.kwargs["archive_id"], "old:12345")
+        self.assertTrue(picker.call_args_list[1].kwargs["show_archived"])
+
 
 @unittest.skipUnless(fakeredis is not None and redis_up(), "needs textual and a local Redis")
 class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):
@@ -132,7 +223,7 @@ class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):
     async def select(self, app, pilot, room):
         app.apply(store.list_rooms(self.r))
         await pilot.pause()
-        app.query_one(board.DataTable).move_cursor(row=[row["room"] for row in app.rooms].index(room))
+        app.active_table().move_cursor(row=[row["room"] for row in app.rooms].index(room))
         await pilot.pause()
 
     async def test_a_archives_selected_room(self):
@@ -157,6 +248,27 @@ class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):
             await settle(pilot, lambda: room not in [row["room"] for row in app.rooms])
         prefix = store.key_prefix()
         self.assertEqual(list(self.r.scan_iter(match=f"{prefix}:*:{room}*")), [])
+
+    async def test_u_restores_and_x_y_deletes_archived_room(self):
+        room1, room2 = self.rooms["fresh"], self.rooms["idle"]
+        seed(self.r, room1, title="Restore me")
+        seed(self.r, room2, title="Delete me")
+        aid1 = store.archive_room(self.r, room1, 3600)["archive_id"]
+        aid2 = store.archive_room(self.r, room2, 3600)["archive_id"]
+        app = board.RoomPicker(self.r, idle_hours=0, interval=0, show_archived=True)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, lambda: {row["archive_id"] for row in app.archived} >= {aid1, aid2})
+            table = app.active_table()
+            table.move_cursor(row=[row["archive_id"] for row in app.archived].index(aid1))
+            await pilot.press("u")
+            await settle(pilot, lambda: aid1 not in [row["archive_id"] for row in app.archived])
+            self.assertEqual(self.r.exists(store.k_stream(room1)), 1)
+            self.assertIn("restored", app.query_one("#status").content.plain)
+            table.move_cursor(row=[row["archive_id"] for row in app.archived].index(aid2))
+            await pilot.press("x", "y")
+            await settle(pilot, lambda: aid2 not in [row["archive_id"] for row in app.archived])
+            self.assertEqual(self.r.exists(store.archive_stream(aid2)), 0)
+            self.assertEqual(self.r.exists(store.k_stream(room2)), 0)
 
     async def test_opening_picker_sweeps_idle_rooms_without_touching_present(self):
         if self.sweep_r.dbsize():

@@ -27,6 +27,8 @@ BLOCK_CHUNK_MS = 1000
 PRESENCE_TTL = 90
 # Number of newest entries searched for recent posts on one topic.
 TOPIC_SCAN_CAP = 1000
+# Batch hint for Redis SCAN; default (10) causes hundreds of round trips on a populated db.
+SCAN_COUNT = 5000
 
 # A post with this body tells its recipients to stop.
 SHUTDOWN = "__SHUTDOWN__"
@@ -149,6 +151,30 @@ def k_spawn_lock(room, prefix=None):
 def archive_prefix(prefix=None):
     """Leading text of every archived key; the archive id and the original key follow it."""
     return _key("archived", "", prefix=prefix)
+
+
+def archive_room_name(aid):
+    return aid.rsplit(":", 1)[0]
+
+
+def archive_key(aid, live_key, prefix=None):
+    return f"{archive_prefix(prefix)}{aid}:{live_key}"
+
+
+def archive_stream(aid, prefix=None):
+    return archive_key(aid, k_stream(archive_room_name(aid), prefix), prefix)
+
+
+def archive_meta(aid, prefix=None):
+    return archive_key(aid, k_meta(archive_room_name(aid), prefix), prefix)
+
+
+def archive_member(aid, agent, prefix=None):
+    return archive_key(aid, k_member(archive_room_name(aid), agent, prefix), prefix)
+
+
+def archive_groups(aid, agent, prefix=None):
+    return archive_key(aid, k_groups(archive_room_name(aid), agent, prefix), prefix)
 
 
 # ---- server and presence ---------------------------------------------------
@@ -416,13 +442,13 @@ def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply
     return delivered, last_seen
 
 
-def emit_recent(r, room, n, as_json, topic=None):
+def emit_recent(r, room, n, as_json, topic=None, *, stream_key=None):
     """Print the latest `n` posts oldest first, optionally only those on `topic`.
 
     Returns the newest stream id examined, matching or not, so a follower can resume after it; None when the room
     is empty. A topic search looks no further back than TOPIC_SCAN_CAP entries.
     """
-    window = r.xrevrange(k_stream(room), count=TOPIC_SCAN_CAP if topic else n)
+    window = r.xrevrange(stream_key or k_stream(room), count=TOPIC_SCAN_CAP if topic else n)
     chosen = window
     if topic:
         chosen = [(msg_id, fields) for msg_id, fields in window if fields.get("topic") == topic][:n]
@@ -435,9 +461,9 @@ def room_names(r, room):
     """Every agent id and group name the room knows about."""
     names = set()
     for pattern in (k_member(room, "*"), k_presence(room, "*"), k_groups(room, "*")):
-        for key in r.scan_iter(match=pattern):
+        for key in r.scan_iter(match=pattern, count=SCAN_COUNT):
             names.add(key.rsplit(":", 1)[-1])
-    for key in r.scan_iter(match=k_groups(room, "*")):
+    for key in r.scan_iter(match=k_groups(room, "*"), count=SCAN_COUNT):
         names |= r.smembers(key)
     return names
 
@@ -494,8 +520,23 @@ def roster_entry(r, room, agent):
 def list_roster(r, room):
     agents = set()
     for pattern in (k_member(room, "*"), k_presence(room, "*")):
-        agents |= {key.rsplit(":", 1)[-1] for key in r.scan_iter(match=pattern)}
+        agents |= {key.rsplit(":", 1)[-1] for key in r.scan_iter(match=pattern, count=SCAN_COUNT)}
     return [roster_entry(r, room, a) for a in sorted(agents)]
+
+
+def list_archived_roster(r, aid, prefix=None):
+    agents = sorted({key.rsplit(":", 1)[-1] for key in r.scan_iter(match=archive_member(aid, "*", prefix), count=SCAN_COUNT)})
+    entries = []
+    for agent in agents:
+        member = r.hgetall(archive_member(aid, agent, prefix))
+        member.pop("replay_floor", None)
+        entries.append({
+            "agent": agent,
+            **member,
+            "groups": sorted(r.smembers(archive_groups(aid, agent, prefix))),
+            "present": False,
+        })
+    return entries
 
 
 # ---- trimming --------------------------------------------------------------
@@ -596,6 +637,17 @@ end
 return {"ok", #keys}
 """
 
+# ARGV: prefix, archive id
+_LUA_DELETE_ARCHIVE = _LUA_COMMON + """
+local p, aid = ARGV[1], ARGV[2]
+local aprefix = p .. ":archived:" .. aid .. ":"
+local keys = scan(aprefix .. "*", function() return true end)
+if #keys == 0 then return {"absent"} end
+local removed = 0
+for _, key in ipairs(keys) do removed = removed + redis.call("UNLINK", key) end
+return {"ok", removed}
+"""
+
 # ARGV: prefix, room, force (0/1)
 _LUA_CLEAR = _LUA_COMMON + """
 local p, room, force = ARGV[1], ARGV[2], ARGV[3] == "1"
@@ -633,6 +685,12 @@ def unarchive_room(r, aid, prefix=None):
     return {"status": status}
 
 
+def delete_archive(r, aid, prefix=None):
+    p = prefix or key_prefix()
+    status, *rest = r.eval(_LUA_DELETE_ARCHIVE, 0, p, aid)
+    return {"status": status, "keys": rest[0] if rest else 0}
+
+
 def clear_room(r, room, force=False, prefix=None):
     p = prefix or key_prefix()
     status, *rest = r.eval(_LUA_CLEAR, 0, p, room, int(force))
@@ -644,7 +702,7 @@ def clear_room(r, room, force=False, prefix=None):
 def present_counts(r, prefix=None):
     p = prefix or key_prefix()
     counts = {}
-    for key in r.scan_iter(match=f"{p}:presence:*:*"):
+    for key in r.scan_iter(match=f"{p}:presence:*:*", count=SCAN_COUNT):
         room = key.split(":")[2]
         counts[room] = counts.get(room, 0) + 1
     return counts
@@ -664,10 +722,12 @@ def list_rooms(r, prefix=None):
     stream_prefix = k_stream("", p)
     present = present_counts(r, p)
     stream_names = {
-        n for n in (key[len(stream_prefix):] for key in r.scan_iter(match=k_stream("*", p)))
+        n for n in (key[len(stream_prefix):] for key in r.scan_iter(match=k_stream("*", p), count=SCAN_COUNT))
         if _ID_RE.match(n)
     }
     names = sorted(stream_names | {n for n in present if _ID_RE.match(n)})
+    if not names:
+        return []
     pipe = r.pipeline()
     for name in names:
         pipe.hget(k_meta(name, p), "title")
@@ -693,20 +753,33 @@ def list_archived(r, prefix=None):
     """Archived rooms, newest archive first, with remaining retention."""
     p = prefix or key_prefix()
     aprefix = archive_prefix(p)
-    rows = []
-    for key in r.scan_iter(match=f"{aprefix}*:{p}:stream:*"):
+    keys = list(r.scan_iter(match=f"{aprefix}*:{p}:stream:*", count=SCAN_COUNT))
+    if not keys:
+        return []
+    parsed = []
+    pipe = r.pipeline()
+    for key in keys:
         room, stamp, _ = key[len(aprefix):].split(":", 2)
         aid = f"{room}:{stamp}"
-        ttl = max(r.ttl(key), 0)
+        parsed.append((aid, room, int(stamp)))
+        pipe.ttl(key)
+        pipe.hget(f"{aprefix}{aid}:{k_meta(room, p)}", "title")
+        pipe.xlen(key)
+    results = pipe.execute()
+    now_ms = int(time.time() * 1000)
+    rows = []
+    for i, (aid, room, stamp_ms) in enumerate(parsed):
+        raw_ttl, title, length = results[3 * i:3 * i + 3]
+        ttl = max(raw_ttl, 0)
         rows.append({
             "archive_id": aid,
             "room": room,
-            "archived_ms": int(stamp),
-            "archived": iso_from_ms(int(stamp)),
-            "title": r.hget(f"{aprefix}{aid}:{k_meta(room, p)}", "title") or "",
-            "messages": r.xlen(key),
+            "archived_ms": stamp_ms,
+            "archived": iso_from_ms(stamp_ms),
+            "title": title or "",
+            "messages": length,
             "expires_in": ttl,
-            "expires": iso_from_ms(int(time.time() * 1000) + ttl * 1000),
+            "expires": iso_from_ms(now_ms + ttl * 1000),
         })
     return sorted(rows, key=lambda row: row["archived_ms"], reverse=True)
 

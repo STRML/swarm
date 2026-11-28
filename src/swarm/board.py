@@ -28,7 +28,8 @@ from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
-from textual.widgets import DataTable, Input, Rule, Static
+from textual.screen import ModalScreen
+from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
 from swarm import store
 
@@ -160,8 +161,11 @@ ROSTER_ROWS = 2
 EXPANDED_CAP = 20
 PAGE_FALLBACK = 10
 HINTS = (
-    "↑↓←→/tab · m msg · l log · d done · ⏎ hide · ␣ expand · "
-    "p filter · o dir · f follow · z zoom · b rooms"
+    "esc back · ↑↓←→/tab · m msg · l log · d done · ⏎ hide · ␣ exp · "
+    "p filt · f follow · z zoom · ? help"
+)
+ARCHIVE_HINTS = (
+    "esc back · ↑↓←→/tab · l log · ⏎ hide · ␣ exp · p filt · z zoom · ? help"
 )
 OPERATOR = "operator"
 COMPOSE_HINT = "message · tab: recipient · @name or /to a,b · enter sends · esc cancels"
@@ -171,11 +175,90 @@ LOG_TAIL_LINES = 200
 LOG_TAIL_BYTES = 128 * 1024
 WHEEL_STEP = 3
 BLOCKED_WHILE_COMPOSING = frozenset({
-    "compose", "expand", "filter", "finish", "leave", "log", "move", "move_horiz", "open_workspace", "page",
+    "compose", "expand", "filter", "finish", "help", "leave", "log", "move", "move_horiz", "open_workspace", "page",
     "picker", "toggle_follow", "toggle_message", "zoom",
 })
-PICKER_HINTS = "enter open board · a archive · x clear · r refresh · q quit"
+PICKER_HINTS = "1 live · 2 archived · enter open · a archive · x clear · r refresh · ? help · q quit"
+ARCHIVE_PICKER_HINTS = "1 live · 2 archived · enter view · u restore · x delete · r refresh · ? help · q quit"
 PICKER = "picker"
+PICKER_ARCHIVED = "picker-archived"
+
+PICKER_HELP = (
+    ("Navigation", (
+        ("1 / 2 / tab", "Switch between Live and Archived tabs (or click a tab)"),
+        ("↑ / ↓ / j / k", "Move selection"),
+        ("enter", "Open board (read-only for archived rooms)"),
+        ("r", "Refresh room lists"),
+    )),
+    ("Live tab", (
+        ("a", "Archive selected room (refuses if members are present)"),
+        ("x then y", "Permanently clear selected room"),
+    )),
+    ("Archived tab", (
+        ("enter", "Inspect archived room on read-only board"),
+        ("u", "Restore (unarchive) selected room back to live"),
+        ("x then y", "Permanently delete selected archive"),
+    )),
+    ("CLI quick tips", (
+        ("swarm tail --room R", "Read room chat messages (add --archive ID for archives)"),
+        ("swarm logs [--room R] [agent]", "List or tail headless worker stdout/stderr logs"),
+        ("swarm rooms --archived", "List archived rooms and their archive IDs"),
+    )),
+    ("General", (
+        ("?", "Toggle this help screen"),
+        ("q", "Quit"),
+    )),
+)
+
+BOARD_HELP = (
+    ("Navigation", (
+        ("esc / b", "Close overlay/filter, or return to room picker"),
+        ("↑↓←→ / h j k", "Move in roster grid, step posts, or scroll message/log"),
+        ("tab", "Cycle active pane (roster / posts / message)"),
+        ("pgup / pgdn", "Page message or worker log"),
+        ("mouse", "Click roster cards or posts to select; wheel to scroll"),
+    )),
+    ("Reading", (
+        ("enter", "Hide or show the full message pane"),
+        ("space", "Expand or collapse selected post inline"),
+        ("p", "Cycle sender filter (esc clears)"),
+        ("f", "Toggle live follow"),
+        ("z", "Zoom message pane full-screen (esc restores)"),
+    )),
+    ("Inspect & act", (
+        ("m", "Post message as operator (tab toggles @selected/all; @who or /to overrides)"),
+        ("l", "Toggle live worker log peek for selected member"),
+        ("o", "Open selected member's workspace directory"),
+        ("d then y", "Finish swarm (--kind done to all)"),
+    )),
+    ("General", (
+        ("?", "Toggle this help screen"),
+        ("q", "Quit"),
+    )),
+)
+
+ARCHIVE_BOARD_HELP = (
+    ("Navigation", (
+        ("esc / b", "Close overlay/filter, or return to Archived tab"),
+        ("↑↓←→ / h j k", "Move in roster grid, step posts, or scroll message/log"),
+        ("tab", "Cycle active pane (roster / posts / message)"),
+        ("pgup / pgdn", "Page message or worker log"),
+        ("mouse", "Click roster cards or posts to select; wheel to scroll"),
+    )),
+    ("Reading & inspecting", (
+        ("enter", "Hide or show the full message pane"),
+        ("space", "Expand or collapse selected post inline"),
+        ("p", "Cycle sender filter (esc clears)"),
+        ("z", "Zoom message pane full-screen (esc restores)"),
+        ("l", "Peek worker log on disk (if still present)"),
+        ("o", "Open selected member's workspace directory"),
+    )),
+    ("Read-only archive", (
+        ("esc / b", "Return to Archived tab (press u there to restore)"),
+        ("?", "Toggle this help screen"),
+        ("q", "Quit"),
+    )),
+)
 KIND_TAGS = {"done": ("✓ done", f"bold {GREEN}"), "system": ("⚙", DIM), "question": ("?", "bold #e3b341")}
 PANES = ("roster", "posts", "message")
 CONSOLE = Console(file=io.StringIO(), width=200)
@@ -367,37 +450,51 @@ class Snapshot:
     reset: bool = False
 
 
-def fetch_title(r, room):
-    return r.hget(store.k_meta(room), "title") or ""
+def fetch_title(r, room, archive_id=None):
+    key = store.archive_meta(archive_id) if archive_id else store.k_meta(room)
+    return r.hget(key, "title") or ""
 
 
-def fetch_member_names(r, room):
+def fetch_member_names(r, room, archive_id=None):
+    patterns = (
+        (store.archive_member(archive_id, "*"),)
+        if archive_id
+        else (store.k_member(room, "*"), store.k_presence(room, "*"))
+    )
     names = set()
-    for pattern in (store.k_member(room, "*"), store.k_presence(room, "*")):
-        names |= {key.rsplit(":", 1)[-1] for key in r.scan_iter(match=pattern)}
+    for pattern in patterns:
+        names |= {key.rsplit(":", 1)[-1] for key in r.scan_iter(match=pattern, count=store.SCAN_COUNT)}
     return sorted(names)
 
 
-def fetch_members(r, room):
-    names = fetch_member_names(r, room)
+def fetch_members(r, room, archive_id=None):
+    names = fetch_member_names(r, room, archive_id=archive_id)
     pipe = r.pipeline()
     for name in names:
-        pipe.hgetall(store.k_member(room, name))
-        pipe.smembers(store.k_groups(room, name))
-        pipe.exists(store.k_presence(room, name))
+        if archive_id:
+            pipe.hgetall(store.archive_member(archive_id, name))
+            pipe.smembers(store.archive_groups(archive_id, name))
+        else:
+            pipe.hgetall(store.k_member(room, name))
+            pipe.smembers(store.k_groups(room, name))
+            pipe.exists(store.k_presence(room, name))
     results = pipe.execute()
     members = {}
+    stride = 2 if archive_id else 3
     for i, name in enumerate(names):
-        info, groups, present = results[3 * i:3 * i + 3]
+        chunk = results[stride * i:stride * i + stride]
+        info, groups = chunk[0], chunk[1]
+        present = False if archive_id else bool(chunk[2])
         info.pop("replay_floor", None)
-        members[name] = {**info, "groups": sorted(groups), "present": bool(present)}
+        members[name] = {**info, "groups": sorted(groups), "present": present}
     return members
 
 
-def fetch_entries(r, room, last_id):
+def fetch_entries(r, room, last_id, archive_id=None):
+    stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room)
     entries = []
     while True:
-        batch = r.xrange(store.k_stream(room), min=last_id, max="+", count=500)
+        batch = r.xrange(stream, min=last_id, max="+", count=500)
         batch = [item for item in batch if item[0] != last_id]
         if not batch:
             return entries
@@ -405,22 +502,29 @@ def fetch_entries(r, room, last_id):
         last_id = batch[-1][0]
 
 
-def fetch(r, room, last_id, loaded):
-    reset = r.xlen(store.k_stream(room)) < loaded
+def fetch(r, room, last_id, loaded, archive_id=None):
+    stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room)
+    reset = r.xlen(stream) < loaded
     if reset:
         last_id = "-"
-    entries = fetch_entries(r, room, last_id)
-    return Snapshot(fetch_title(r, room), fetch_members(r, room), entries, reset)
+    entries = fetch_entries(r, room, last_id, archive_id=archive_id)
+    return Snapshot(
+        fetch_title(r, room, archive_id=archive_id),
+        fetch_members(r, room, archive_id=archive_id),
+        entries,
+        reset,
+    )
 
 
 class BoardState:
-    def __init__(self, room):
+    def __init__(self, room, archive_id=None):
         self.room = room
+        self.archive_id = archive_id
         self.title = ""
         self.members = {}
         self.posts = []
         self.last_id = "-"
-        self.follow = True
+        self.follow = archive_id is None
         self.filter = None
         self.sel = 0
         self.member = None
@@ -449,6 +553,11 @@ class BoardState:
         self.log_width = 0
         self.log_top = None
         self.log_max = 0
+        self.loaded = False
+
+    @property
+    def archived(self):
+        return self.archive_id is not None
 
     def ingest(self, snap):
         if snap.reset:
@@ -460,6 +569,7 @@ class BoardState:
         self.title = clean(snap.title)
         self.members = {clean(name): self.clean_info(info) for name, info in snap.members.items()}
         self.error = ""
+        self.loaded = True
         self.assign_colors()
         self.settle_selection()
 
@@ -711,12 +821,16 @@ class BoardState:
             self.show_message, self.focus = True, "message"
 
     def escape(self):
+        """Unwind one active mode (log, zoom, or filter). Return True when already at top level."""
         if self.show_log:
             self.close_log()
         elif self.zoom:
             self.zoom = False
-        else:
+        elif self.filter is not None:
             self.set_filter(None)
+        else:
+            return True
+        return False
 
 
 def token_text(match, state):
@@ -774,7 +888,7 @@ def body_lines(body, width, state):
 
 def header_text(state):
     text = Text()
-    text.append("Swarm board ", style="bold")
+    text.append("Swarm archive " if state.archived else "Swarm board ", style="bold")
     text.append(f'"{state.title or state.room}"', style="bold #c9d1d9")
     text.append(f" · {plural(len(state.posts), 'post')} · ", style=DIM)
     if state.finished():
@@ -783,8 +897,11 @@ def header_text(state):
     usage = usage_text(*state.total_usage())
     if usage:
         text.append(usage + " · ", style=DIM)
-    on = state.follow
-    text.append(f"[follow: {'on' if on else 'off'}]", style=GREEN if on else DIM)
+    if state.archived:
+        text.append("[read-only]", style=GOLD)
+    else:
+        on = state.follow
+        text.append(f"[follow: {'on' if on else 'off'}]", style=GREEN if on else DIM)
     return text
 
 
@@ -1085,7 +1202,7 @@ def log_rows(path, room, name, width):
     dot directory, never reaches the filesystem.
     """
     try:
-        if room in (".", ".."):
+        if room in (".", "..") or name in (".", ".."):
             raise FileNotFoundError(path)
         store.ident(room)
         store.ident(name)
@@ -1145,6 +1262,8 @@ def footer_status(state, now):
         return state.notice
     if state.error:
         return Text(state.error, style=ERROR_STYLE)
+    if not state.loaded:
+        return Text("Loading room...", style=BLUE)
     post = state.selected_post()
     if post is None:
         return Text("No posts", style=DIM)
@@ -1167,6 +1286,52 @@ def parse_compose(line, default):
         raise argparse.ArgumentTypeError("add a recipient and a message: @name message, or /to a,b message")
     names = ",".join("all" if name == "@all" else name for name in parts[0].split(","))
     return store.recipients(names), parts[1]
+
+
+def help_text(title, sections):
+    lines = [Text(title, style="bold #c9d1d9").append(" · press ? or esc to close", style=DIM)]
+    key_w = max((len(key) for _, rows in sections for key, _ in rows), default=12) + 2
+    for heading, rows in sections:
+        lines.append(Text(""))
+        lines.append(Text(heading, style=f"bold {BLUE}"))
+        for key, desc in rows:
+            line = Text("  ")
+            line.append(f"{key:<{key_w}}", style=f"bold {GOLD}")
+            line.append(desc, style="#c9d1d9")
+            lines.append(line)
+    return Text("\n").join(lines)
+
+
+class HelpModal(ModalScreen):
+    CSS = """
+    HelpModal { align: center middle; background: rgba(11, 14, 20, 0.85); }
+    #help-box {
+        width: auto;
+        max-width: 88;
+        max-height: 85%;
+        background: #0d1117;
+        border: round #58a6ff;
+        padding: 1 2;
+        overflow-y: auto;
+    }
+    """
+    BINDINGS = [
+        Binding("escape", "dismiss", "close", show=False),
+        Binding("question_mark", "dismiss", "close", show=False),
+        Binding("q", "dismiss", "close", show=False),
+        Binding("enter", "dismiss", "close", show=False),
+    ]
+
+    def __init__(self, title, sections):
+        super().__init__()
+        self.help_title = title
+        self.sections = sections
+
+    def compose(self):
+        yield Static(help_text(self.help_title, self.sections), id="help-box")
+
+    def on_click(self, event):
+        self.dismiss()
 
 
 class Pane(Static, can_focus=True):
@@ -1224,13 +1389,14 @@ class SwarmBoard(App):
         Binding("l", "log", "log"),
         Binding("d", "finish", "done"),
         Binding("b", "picker", "rooms"),
+        Binding("question_mark", "help", "help"),
         Binding("q", "leave", "quit"),
     ]
 
-    def __init__(self, r, room, interval=1.0, opener=None):
+    def __init__(self, r, room, interval=1.0, opener=None, archive_id=None):
         super().__init__()
         self.r = r
-        self.state = BoardState(room)
+        self.state = BoardState(room or (store.archive_room_name(archive_id) if archive_id else ""), archive_id=archive_id)
         self.interval = interval
         self.opener = opener or open_path
         self.polling = False
@@ -1257,12 +1423,13 @@ class SwarmBoard(App):
             with Vertical(id="foot"):
                 yield Rule()
                 yield Static(id="status")
-                yield Static(Text(HINTS, style=DIM), id="hints")
+                yield Static(Text(ARCHIVE_HINTS if self.state.archived else HINTS, style=DIM), id="hints")
 
     def on_mount(self):
         self.query_one("#compose").display = False
         self.query_one("#posts").focus()
-        if self.interval:
+        self.render_all()
+        if self.interval and not self.state.archived:
             self.set_interval(self.interval, self.poll)
             self.set_interval(ANIM_INTERVAL, self.tick_animation)
         self.poll()
@@ -1288,7 +1455,13 @@ class SwarmBoard(App):
 
     def poll_worker(self):
         try:
-            snap = fetch(self.r, self.state.room, self.state.last_id, len(self.state.posts))
+            snap = fetch(
+                self.r,
+                self.state.room,
+                self.state.last_id,
+                len(self.state.posts),
+                archive_id=self.state.archive_id,
+            )
         except redis.RedisError as exc:
             self.call_from_thread(self.apply_error, f"redis: {exc}")
         else:
@@ -1411,6 +1584,9 @@ class SwarmBoard(App):
         return True
 
     def action_compose(self):
+        if self.state.archived:
+            self.say("archived room is read-only; press b then u to restore", GOLD)
+            return
         self.state.open_compose()
         self.render_all()
         self.set_focus(self.query_one("#compose-input"))
@@ -1454,6 +1630,9 @@ class SwarmBoard(App):
         return note
 
     def action_finish(self):
+        if self.state.archived:
+            self.say("archived room is read-only; press b then u to restore", GOLD)
+            return
         self.state.pending_finish = True
         self.render_all()
 
@@ -1525,11 +1704,18 @@ class SwarmBoard(App):
         if self.state.composing:
             self.close_compose()
             return
-        self.state.escape()
+        if self.state.escape():
+            self.action_picker()
+            return
         self.refresh_board()
 
     def action_picker(self):
-        self.exit(PICKER)
+        self.exit(PICKER_ARCHIVED if self.state.archived else PICKER)
+
+    def action_help(self):
+        title = "Swarm archive · help" if self.state.archived else "Swarm board · help"
+        sections = ARCHIVE_BOARD_HELP if self.state.archived else BOARD_HELP
+        self.push_screen(HelpModal(title, sections), lambda _: self.render_all())
 
     def action_open_workspace(self):
         info = self.state.info(self.state.member_name() or "")
@@ -1551,9 +1737,13 @@ def open_path(path):
     subprocess.Popen([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-DONE = {"archive": "archived", "clear": "cleared"}
+DONE = {"archive": "archived", "clear": "cleared", "delete_archive": "deleted archive", "unarchive": "restored"}
 TITLE_WIDTH = 40
-PICKER_KEYS = {"a", "x", "y", "r", "q", "escape", "up", "down", "enter"}
+PICKER_TABS = ("live", "archived")
+PICKER_TABLES = {"live": "#rooms-live", "archived": "#rooms-archived"}
+PICKER_KEYS = {
+    "1", "2", "a", "x", "y", "r", "q", "escape", "up", "down", "j", "k", "enter", "tab", "v", "u", "question_mark",
+}
 
 
 def cli_command(url, *words):
@@ -1574,62 +1764,131 @@ def room_cells(row, now):
     )
 
 
-def picker_header(rows, notes):
+def archived_cells(row, now):
+    title = ellipsize(store.terminal_line(row["title"]), TITLE_WIDTH)
+    return (
+        Text(clean(row["room"]), style="bold"),
+        Text(title),
+        Text(str(row["messages"]), justify="right"),
+        Text(ago(row["archived_ms"], now)),
+        Text("in " + compact_age(row["expires_in"]), style=DIM, justify="right"),
+    )
+
+
+def picker_header(live_count, archived_count, notes, loaded=True):
     text = Text()
-    text.append("Swarm rooms ", style="bold").append(f"· {plural(len(rows), 'room')}", style=DIM)
+    text.append("Swarm rooms ", style="bold")
+    if not loaded:
+        text.append("· loading...", style=BLUE)
+    else:
+        text.append(f"· {live_count} live", style=DIM)
+        text.append(f" · {archived_count} archived", style=DIM)
     if notes:
         text.append(" · " + notes, style=GOLD)
     return text
 
 
 class RoomPicker(App):
-    """Live rooms, newest activity first. Archive, clear and the open-time sweep are the only writes."""
+    """Tabbed room picker (Live / Archived). Archive, restore, delete, clear and sweep are the only writes."""
 
     CSS = """
     Screen { background: #0b0e14; color: #c9d1d9; }
     Rule { margin: 0; color: #21262d; }
+    TabbedContent { height: 1fr; background: #0b0e14; }
+    TabbedContent ContentSwitcher { height: 1fr; }
+    TabPane { padding: 0; height: 1fr; }
+    Tabs { background: #0b0e14; }
+    Tab { color: #8b949e; background: #0b0e14; padding: 0 2; }
+    Tab.-active { color: #c9d1d9; text-style: bold; }
+    Underline > .underline--bar { color: #58a6ff; background: #21262d; }
     DataTable { height: 1fr; background: #0b0e14; }
     #foot { dock: bottom; height: 3; }
     """
     BINDINGS = [
+        Binding("1", "tab('live')", "live", show=False),
+        Binding("2", "tab('archived')", "archived", show=False),
+        Binding("tab", "toggle_archived", "switch tab", priority=True),
+        Binding("v", "toggle_archived", "switch tab", show=False),
+        Binding("j", "move(1)", "down", show=False),
+        Binding("k", "move(-1)", "up", show=False),
         Binding("a", "archive", "archive"),
+        Binding("u", "unarchive", "restore"),
         Binding("x", "clear", "clear"),
         Binding("y", "confirm", "confirm", show=False),
         Binding("r", "refresh_rooms", "refresh"),
+        Binding("question_mark", "help", "help"),
         Binding("escape", "cancel", "cancel", show=False),
         Binding("q", "quit", "quit"),
     ]
 
-    def __init__(self, r, idle_hours=0, retain_seconds=7 * 86400, interval=2.0, url=None):
+    def __init__(self, r, idle_hours=0, retain_seconds=7 * 86400, interval=2.0, url=None, show_archived=False):
         super().__init__()
         self.r = r
         self.idle_hours = idle_hours
         self.retain_seconds = retain_seconds
         self.interval = interval
         self.url = url or store.default_url()
+        self._initial_tab = "archived" if show_archived else "live"
         self.rooms = []
+        self.archived = []
         self.pending = None
         self.notes = ""
         self.message = ""
         self.error = ""
         self.sweep_due = bool(idle_hours)
         self.polling = False
+        self.loaded = False
+        self._tab_touched = False
+
+    @property
+    def main(self):
+        return self.screen_stack[0]
+
+    @property
+    def active_tab(self):
+        try:
+            return self.main.query_one("#tabs", TabbedContent).active or self._initial_tab
+        except (IndexError, NoMatches):
+            return self._initial_tab
+
+    @property
+    def show_archived(self):
+        return self.active_tab == "archived"
+
+    def table_for(self, tab):
+        return self.main.query_one(PICKER_TABLES[tab], DataTable)
+
+    def active_table(self):
+        return self.table_for(self.active_tab)
 
     def compose(self):
         yield Static(id="header")
-        yield DataTable(id="rooms", cursor_type="row", zebra_stripes=False)
+        with TabbedContent(id="tabs", initial=self._initial_tab):
+            with TabPane("Live", id="live"):
+                yield DataTable(id="rooms-live", cursor_type="row", zebra_stripes=False)
+            with TabPane("Archived", id="archived"):
+                yield DataTable(id="rooms-archived", cursor_type="row", zebra_stripes=False)
         with Vertical(id="foot"):
             yield Rule()
             yield Static(id="status")
-            yield Static(Text(PICKER_HINTS, style=DIM), id="hints")
+            yield Static(Text(ARCHIVE_PICKER_HINTS if self._initial_tab == "archived" else PICKER_HINTS, style=DIM), id="hints")
 
     def on_mount(self):
-        table = self.query_one(DataTable)
-        table.add_columns("Room", "Title", "Messages", "Last activity", "Present")
-        table.focus()
+        self.table_for("live").add_columns("Room", "Title", "Messages", "Last activity", "Present")
+        self.table_for("archived").add_columns("Room", "Title", "Messages", "Archived", "Expires")
+        self.active_table().focus()
+        self.render_header()
+        self.render_status()
         if self.interval:
             self.set_interval(self.interval, self.poll)
         self.poll()
+
+    def active_rows(self):
+        return self.archived if self.show_archived else self.rooms
+
+    def row_id(self, row, archived=None):
+        is_arch = self.show_archived if archived is None else archived
+        return row["archive_id"] if is_arch else row["room"]
 
     def poll(self):
         if self.polling:
@@ -1642,10 +1901,11 @@ class RoomPicker(App):
         try:
             self.sweep(swept)
             rows = store.list_rooms(self.r)
+            archived = store.list_archived(self.r)
         except redis.RedisError as exc:
             self.call_from_thread(self.apply_error, f"redis: {exc}", swept)
         else:
-            self.call_from_thread(self.apply, rows, swept)
+            self.call_from_thread(self.apply, rows, swept, archived)
 
     def sweep(self, swept):
         if self.sweep_due:
@@ -1657,69 +1917,160 @@ class RoomPicker(App):
             names = ", ".join(clean(s["room"]) for s in swept)
             self.notes = f"auto-archived {plural(len(swept), 'idle room')}: {names}"
 
-    def apply(self, rows, swept=()):
+    def apply(self, rows, swept=(), archived=None):
+        first = not self.loaded
         self.polling = False
+        self.loaded = True
         self.error = ""
         self.note_swept(swept)
-        keep = self.selected_name()
+        keep_live = self.selected_in("live")
+        keep_arch = self.selected_in("archived")
         self.rooms = rows
-        self.render_rooms(keep)
+        if archived is not None:
+            self.archived = archived
+        self.render_rooms(keep_live, keep_arch)
+        if first and not self._tab_touched and self._initial_tab == "live" and not self.rooms and self.archived:
+            try:
+                self.main.query_one("#tabs", TabbedContent).active = "archived"
+            except (IndexError, NoMatches):
+                pass
 
     def apply_error(self, message, swept=()):
         self.polling = False
+        self.loaded = True
         self.error = message
         self.note_swept(swept)
         self.render_header()
         self.render_status()
 
-    def render_rooms(self, keep):
-        table, now = self.query_one(DataTable), time.time()
+    def _fill_table(self, tab, rows, keep, now):
+        table = self.table_for(tab)
+        is_arch = tab == "archived"
         table.clear()
-        for row in self.rooms:
-            table.add_row(*room_cells(row, now), key=row["room"])
-        names = [row["room"] for row in self.rooms]
+        for row in rows:
+            cells = archived_cells(row, now) if is_arch else room_cells(row, now)
+            table.add_row(*cells, key=self.row_id(row, archived=is_arch))
+        names = [self.row_id(row, archived=is_arch) for row in rows]
         if keep in names:
             table.move_cursor(row=names.index(keep))
+
+    def render_rooms(self, keep_live=None, keep_arch=None):
+        try:
+            now = time.time()
+            self._fill_table("live", self.rooms, keep_live, now)
+            self._fill_table("archived", self.archived, keep_arch, now)
+            tabs = self.main.query_one("#tabs", TabbedContent)
+            tabs.get_tab("live").label = f"Live ({len(self.rooms)})"
+            tabs.get_tab("archived").label = f"Archived ({len(self.archived)})"
+        except (IndexError, NoMatches):
+            return
         self.render_header()
+        self.render_hints()
         self.render_status()
 
     def render_header(self):
-        self.query_one("#header", Static).update(picker_header(self.rooms, self.notes))
+        try:
+            header = self.main.query_one("#header", Static)
+        except (IndexError, NoMatches):
+            return
+        header.update(picker_header(len(self.rooms), len(self.archived), self.notes, loaded=self.loaded))
+
+    def render_hints(self):
+        try:
+            hints = self.main.query_one("#hints", Static)
+        except (IndexError, NoMatches):
+            return
+        hints.update(Text(ARCHIVE_PICKER_HINTS if self.show_archived else PICKER_HINTS, style=DIM))
 
     def render_status(self):
+        try:
+            status = self.main.query_one("#status", Static)
+        except (IndexError, NoMatches):
+            return
         if self.pending:
-            row = next((r for r in self.rooms if r["room"] == self.pending), None)
+            row = next((r for r in self.active_rows() if self.row_id(r) == self.pending), None)
             count = row["messages"] if row else 0
-            line = Text(
-                f'Clear "{clean(self.pending)}" and its {plural(count, "message")} for good? '
-                "press y to confirm, esc cancels",
-                style=f"bold {GOLD}",
-            )
+            if self.show_archived:
+                room = row["room"] if row else store.archive_room_name(self.pending)
+                line = Text(
+                    f'Delete archive "{clean(room)}" ({clean(self.pending)}, {plural(count, "message")}) for good? '
+                    "press y to confirm, esc cancels",
+                    style=f"bold {GOLD}",
+                )
+            else:
+                line = Text(
+                    f'Clear "{clean(self.pending)}" and its {plural(count, "message")} for good? '
+                    "press y to confirm, esc cancels",
+                    style=f"bold {GOLD}",
+                )
         elif self.error:
             line = Text(self.error, style="bold #ff7b72")
+        elif not self.loaded:
+            line = Text("Loading rooms...", style=BLUE)
         else:
             line = Text(self.message, style="#c9d1d9")
-        self.query_one("#status", Static).update(line)
+        status.update(line)
+
+    def selected_in(self, tab):
+        try:
+            table = self.table_for(tab)
+        except (IndexError, NoMatches):
+            return None
+        rows = self.archived if tab == "archived" else self.rooms
+        if not rows or not 0 <= table.cursor_row < len(rows):
+            return None
+        return self.row_id(rows[table.cursor_row], archived=tab == "archived")
 
     def selected_name(self):
-        table = self.query_one(DataTable)
-        if not self.rooms or not 0 <= table.cursor_row < len(self.rooms):
-            return None
-        return self.rooms[table.cursor_row]["room"]
+        return self.selected_in(self.active_tab)
 
     def say(self, message):
         self.pending, self.message, self.notes = None, message, ""
         self.render_header()
         self.render_status()
 
+    def on_tabbed_content_tab_activated(self, event):
+        if self.pending is not None:
+            self.pending = None
+            self.message = "cancelled"
+        else:
+            self.message = ""
+        table = self.active_table()
+        table.focus()
+        table.refresh(layout=True)
+        self.render_header()
+        self.render_hints()
+        self.render_status()
+
     def on_data_table_row_selected(self, event):
         if self.drop_prompt():
             return
-        self.exit(event.row_key.value)
+        value = event.row_key.value
+        self.exit(("archive", value) if self.show_archived else value)
 
     def on_key(self, event):
         if self.pending and event.key not in PICKER_KEYS:
             self.say("cancelled")
+
+    def action_tab(self, tab):
+        if self.drop_prompt():
+            return
+        self._tab_touched = True
+        self.main.query_one("#tabs", TabbedContent).active = tab
+
+    def action_toggle_archived(self):
+        self.action_tab("live" if self.show_archived else "archived")
+
+    def action_move(self, delta):
+        if self.drop_prompt():
+            return
+        table = self.active_table()
+        table.action_cursor_down() if delta > 0 else table.action_cursor_up()
+
+    def action_help(self):
+        if self.drop_prompt():
+            return
+        self.push_screen(HelpModal("Swarm rooms · help", PICKER_HELP))
 
     def action_refresh_rooms(self):
         if self.drop_prompt():
@@ -1737,10 +2088,29 @@ class RoomPicker(App):
         return was_pending
 
     def action_archive(self):
+        if self.drop_prompt():
+            return
+        if self.show_archived:
+            self.say("already archived; press u to restore or 1 for Live")
+            return
         name = self.selected_name()
-        if self.drop_prompt() or name is None:
+        if name is None:
+            if self.archived:
+                self.say(f"no live rooms; press 2 to view {plural(len(self.archived), 'archived room')}")
             return
         self.attempt(name, "archive", lambda: store.archive_room(self.r, name, self.retain_seconds))
+
+    def action_unarchive(self):
+        if self.drop_prompt():
+            return
+        if not self.show_archived:
+            if self.archived:
+                self.say("press 2 for Archived, then u to restore")
+            return
+        aid = self.selected_name()
+        if aid is None:
+            return
+        self.attempt(aid, "unarchive", lambda: store.unarchive_room(self.r, aid))
 
     def action_clear(self):
         name = self.selected_name()
@@ -1751,7 +2121,11 @@ class RoomPicker(App):
 
     def action_confirm(self):
         name, self.pending = self.pending, None
-        if name is not None:
+        if name is None:
+            return
+        if self.show_archived:
+            self.attempt(name, "delete_archive", lambda: store.delete_archive(self.r, name))
+        else:
             self.attempt(name, "clear", lambda: store.clear_room(self.r, name))
 
     def attempt(self, name, verb, call):
@@ -1765,8 +2139,13 @@ class RoomPicker(App):
     def finish(self, name, result, verb):
         shown = clean(name)
         if result["status"] == "ok":
-            undo = cli_command(self.url, "unarchive", result["archive_id"]) if verb == "archive" else ""
-            self.say(f"{DONE[verb]} {shown}" + (f" as {result['archive_id']}; `{undo}` brings it back" if undo else ""))
+            if verb == "unarchive":
+                self.say(f"restored {clean(result['room'])} ({result['keys']} keys)")
+            else:
+                undo = cli_command(self.url, "unarchive", result["archive_id"]) if verb == "archive" else ""
+                self.say(f"{DONE[verb]} {shown}" + (f" as {result['archive_id']}; `{undo}` brings it back" if undo else ""))
+        elif result["status"] == "taken":
+            self.say(f"live room already exists ({clean(result['key'])}); archive or clear it first")
         elif result["status"] == "present":
             force = cli_command(self.url, verb, "--room", name, "--force")
             self.say(f"{shown} has {result['present']} member(s) present; `{force}` does it anyway")
@@ -1775,17 +2154,31 @@ class RoomPicker(App):
         self.poll()
 
 
-def browse(r, room, url=None):
-    """Picker and boards take turns: picker exits with a room name, board exits with PICKER on `b`."""
+def browse(r, room, url=None, archive_id=None, start_archived=False):
+    """Picker and boards take turns: picker exits with a room or ('archive', aid), board exits with PICKER* on `b`."""
     url = url or store.default_url()
     while True:
-        if room is None:
-            room = RoomPicker(r, store.archive_idle_hours(), store.archive_retain_seconds(), url=url).run()
-            if room is None:
+        if room is None and archive_id is None:
+            picker = (
+                RoomPicker(r, store.archive_idle_hours(), store.archive_retain_seconds(), url=url, show_archived=True)
+                if start_archived
+                else RoomPicker(r, store.archive_idle_hours(), store.archive_retain_seconds(), url=url)
+            )
+            choice = picker.run()
+            if choice is None:
                 return
-        if SwarmBoard(r, room).run() != PICKER:
+            if isinstance(choice, tuple) and choice[0] == "archive":
+                archive_id = choice[1]
+            else:
+                room = choice
+        if archive_id is not None:
+            result = SwarmBoard(r, store.archive_room_name(archive_id), archive_id=archive_id).run()
+        else:
+            result = SwarmBoard(r, room).run()
+        if result not in (PICKER, PICKER_ARCHIVED):
             return
-        room = None
+        start_archived = result == PICKER_ARCHIVED
+        room, archive_id = None, None
 
 
 def run_board(args):
@@ -1794,6 +2187,8 @@ def run_board(args):
     except redis.RedisError as exc:
         sys.stderr.write(f"swarm board: cannot reach Redis at {args.url}: {exc}\n")
         return 1
-    room = args.room if getattr(args, "room_given", False) else None
-    browse(r, room, args.url)
+    archive_id = getattr(args, "archive", None)
+    start_archived = getattr(args, "archived", False)
+    room = args.room if (getattr(args, "room_given", False) and not archive_id) else None
+    browse(r, room, args.url, archive_id=archive_id, start_archived=start_archived)
     return 0

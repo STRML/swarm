@@ -346,6 +346,68 @@ class LogsE2E(CliE2E):
         self.assertEqual(proc.stderr.read(), "")
         proc.stderr.close()
 
+    def test_logs_without_agent_lists_available_logs_and_explains_tail(self):
+        self.write_log(b"hello\n", agent="w1")
+        self.write_log(b"world\n", agent="verifier")
+        res = self.logs()
+        self.assertIn("w1", res.stdout)
+        self.assertIn("verifier", res.stdout)
+        self.assertIn(f"swarm logs --room {self.room} <agent>", res.stdout)
+        self.assertIn(f"swarm tail --room {self.room}", res.stdout)
+        items = json.loads(self.logs("--json").stdout)
+        self.assertEqual({item["agent"] for item in items}, {"w1", "verifier"})
+
+    def test_log_alias_and_empty_room_shows_other_rooms_with_logs(self):
+        self.write_log(b"hello\n", agent="w1")
+        res = self.cli("--url", DEAD_URL, "--room", self.room, "log", "w1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, "hello\n")
+        empty = self.cli("--url", DEAD_URL, "--room", f"{self.room}-empty", "logs")
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertIn("No worker logs", empty.stdout)
+        self.assertIn("swarm tail --room", empty.stdout)
+        self.assertIn(self.room, empty.stdout)
+        self.assertIn("w1", empty.stdout)
+
+    def test_logs_follow_without_agent_and_room_name_hint(self):
+        self.write_log(b"hello\n", agent="w1")
+        res = self.logs("-f", rc=2)
+        self.assertIn("needs an agent id", res.stderr)
+        env = {k: v for k, v in self.env.items() if k != "SWARM_ROOM"}
+        hint = subprocess.run(
+            [sys.executable, "-m", "swarm", "--url", DEAD_URL, "logs", self.room],
+            input="", capture_output=True, text=True, env=env, timeout=DEADLINE,
+        )
+        self.assertEqual(hint.returncode, 1)
+        self.assertIn(f"swarm logs --room {self.room} <agent>", hint.stderr)
+        dotdot = self.logs("..", rc=2)
+        self.assertIn("not a valid agent id", dotdot.stderr)
+
+
+@unittest.skipUnless(redis_up(), "local Redis not reachable")
+class ArchiveInspectE2E(CliE2E):
+    def test_tail_history_and_roster_can_read_archived_rooms(self):
+        self.join("coord", "--role", "coordinator", "--model", "claude-opus-5-5")
+        self.join("w1", "--role", "worker", "--group", "dev")
+        self.run_swarm("send", "--from", "coord", "first")
+        self.run_swarm("send", "--from", "w1", "second")
+        self.r.delete(store.k_presence(self.room, "coord"), store.k_presence(self.room, "w1"))
+        aid = json.loads(self.run_swarm("archive", "--json").stdout)["archive_id"]
+
+        tail = self.run_swarm("tail", "--archive", aid, "-n", "1", "--json")
+        self.assertEqual(json.loads(tail.stdout)["body"], "second")
+
+        hist = self.run_swarm("history", "--archive", aid, "--json")
+        self.assertEqual([json.loads(line)["body"] for line in hist.stdout.splitlines()], ["first", "second"])
+
+        roster = json.loads(self.run_swarm("roster", "--archive", aid, "--json").stdout)
+        self.assertEqual([m["agent"] for m in roster], ["coord", "w1"])
+        self.assertTrue(all(not m["present"] for m in roster))
+        self.assertEqual(roster[1]["groups"], ["dev"])
+
+        missing = self.run_swarm("tail", "--archive", f"{self.room}:99999", rc=1)
+        self.assertIn("no archive", missing.stderr)
+
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class InitE2E(CliE2E):

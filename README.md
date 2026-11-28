@@ -59,14 +59,14 @@ swarm spawn --room "$R" --as lexer --role worker --group workers \
 swarm spawn --room "$R" --as verifier --role verifier \
   --workspace ../parser-wt/lexer --base main --brief briefs/verifier.md
 
-swarm --room "$R"            # live TUI board (m to post, l for logs, d to finish)
-swarm logs --room "$R" lexer # or tail a worker's log from the shell
+swarm --room "$R"            # live TUI board (m post, l logs, d finish, ? help)
+swarm logs --room "$R"       # list worker logs, or pass <agent> [-f] to tail one
 
 # Retire every worker and mark the board finished
 swarm done --room "$R" "Parser rewrite landed (commit a8f12c9)."
 ```
 
-Run bare `swarm` (or `swarm board`) in a terminal to browse, archive, or clear live rooms (non-TTY or `--json` prints the room table):
+Run bare `swarm` (or `swarm board`) in a terminal to browse the tabbed Live / Archived room picker (`1`/`2` or `tab` switches tabs, `?` opens help; non-TTY or `--json` prints the room table):
 
 ![Room picker](docs/assets/picker.png)
 
