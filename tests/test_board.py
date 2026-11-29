@@ -1036,6 +1036,35 @@ class HudAndControlsTests(BoardCase):
                     await self.load(app, pilot)
                     bell.assert_called_once()
 
+    async def test_comms_beam_spinner_and_tactical_comms_map_g(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            # Working card shows braille spinner alongside ● working
+            roster_text = text_of(app.query_one("#roster"))
+            self.assertIn("● working", roster_text)
+            self.assertTrue(any(ch in roster_text for ch in board.SPINNER_FRAMES))
+            # Incoming post triggers animated comms beam on #comms-bus
+            self.r.xadd(store.k_stream(ROOM), store.make_fields("w1", "@verifier", "check this fix"))
+            await self.load(app, pilot)
+            bus_text = text_of(app.query_one("#comms-bus"))
+            self.assertIn("w1 ▸ @verifier", bus_text)
+            self.assertIn("●", bus_text)
+            # Pressing `g` opens Tactical Comms Map in #message, `esc` closes it
+            await pilot.press("g")
+            await pilot.pause()
+            self.assertTrue(app.state.show_graph)
+            self.assertIn("Comms Map", text_of(app.query_one("#message-label")))
+            graph_body = text_of(app.query_one("#message"))
+            self.assertIn("Top routes", graph_body)
+            self.assertIn("Unit activity", graph_body)
+            self.assertIn("@verifier", graph_body)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertFalse(app.state.show_graph)
+            self.assertTrue(app.is_running)
+            self.assertTrue(text_of(app.query_one("#message-label")).startswith("Message · "))
+
 
 class PureHelperTests(unittest.TestCase):
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
@@ -1095,6 +1124,23 @@ class PureHelperTests(unittest.TestCase):
         self.assertIn(("@coordinator", st.color("coordinator")), spans)
         self.assertIn(("@verifier", st.color("verifier")), spans)
         self.assertIn(("@unknown", board.DIM), spans)
+
+    @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+    def test_rgb_easing_heat_sparkline_and_victory_shimmer(self):
+        self.assertEqual(board.lerp_hex("#000000", "#ffffff", 0.0), "#000000")
+        self.assertEqual(board.lerp_hex("#000000", "#ffffff", 1.0), "#ffffff")
+        self.assertGreater(board.ease_out(0.5), 0.5)
+        posts = [board.Post(i + 1, f"{1000 + i * 1000}-0", 1000 + i * 1000, "w1", "all", "x") for i in range(6)]
+        spark = board.sparkline_text(posts)
+        self.assertTrue(spark.plain.strip())
+        self.assertTrue(spark.spans)
+        st = board.BoardState("r")
+        st.members = {"coordinator": {"role": "coordinator"}}
+        st.posts = [board.Post(1, "1000-0", 1000, "coordinator", "all", "done", kind="done")]
+        st.finished_at = 100.0
+        banner = board.mission_banner(st, now=100.4)
+        self.assertIn("MISSION COMPLETE", banner.plain)
+        self.assertTrue(any(s.style and getattr(s.style, "bold", False) for s in banner.spans))
 
 
 if __name__ == "__main__":

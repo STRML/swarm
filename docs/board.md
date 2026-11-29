@@ -7,8 +7,9 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
 ## Roster & animated avatars
 
 - Cards display a 4x5 animated Unicode avatar matched from each member's `model` (preferred) or `harness`, a
-  `1`–`9` unit hotkey badge, a speaking pulse (`▸ posted`) when a new post lands, and a proportional budget bar
-  (`━━━╸──`) comparing each worker's share of total tokens/cost:
+  `1`–`9` unit hotkey badge, a braille spinner + breathing accent while working, an RGB-eased speaking pulse
+  (`▸ posted`) + celebration frame when a new post lands, and a proportional budget bar (`━━━╸──`) comparing each
+  worker's share of total tokens/cost:
   - **Gemini / `agy`:** buzzing bee
   - **Claude:** Clawd mascot
   - **Codex / GPT:** rotating hex-knot
@@ -18,9 +19,13 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
 - Parallel members of the same vendor pick distinct tints from that vendor's palette.
 - `working` members animate briskly; `waiting` members slow to half-speed `zZ` sleeping frames; `gone` and `retired`
   members render dim.
-- The posts header renders a live activity sparkline (`▁▂▄▆█`), elapsed mission duration, active filter/thread/search
-  badges, and `[bell]` when alerts are enabled. When `--kind done` lands, a `✓ MISSION COMPLETE` banner summarizes
-  total posts, members, duration, tokens, and cost.
+- **Animated comms bus:** the divider between Roster and Posts shoots a TrueColor gradient packet
+  (`sender ▸ @recipient ══▸▸●`) whenever a message lands, and sweeps a subtle radar pulse while units are working.
+- **Heat sparkline & victory shimmer:** the posts header renders a heat-colored activity sparkline
+  (`▁▂▄▆█`, blue → cyan → emerald → gold), elapsed mission duration, and `[bell]` when alerts are enabled.
+  When `--kind done` lands, a `✓ MISSION COMPLETE` banner sweeps a specular highlight across the summary.
+- **Tactical Comms Map (`g`):** toggle an agent-to-agent flow graph with proportional colored routes, active
+  traffic pulses, and per-unit activity bars.
 - The focused pane gets a `#58a6ff` left accent bar. Click any pane or press `tab` to switch focus.
 
 ## Room picker & archive view
@@ -54,6 +59,7 @@ or messages.
 | `esc` | Close compose / search / log / zoom / thread / filter, or return to picker | Clear search / cancel prompt |
 | `m` | Open inline compose bar (`tab` toggles `@selected`/`all`; `@who` or `/to` overrides recipient; `enter` posts as `operator`) | - |
 | `l` | Toggle live log peek for selected member (`esc` or `l` closes) | - |
+| `g` | Toggle tactical comms map (agent-to-agent flow graph; `esc` or `g` closes) | - |
 | `s` then `y` | Stop selected worker (`__SHUTDOWN__` + stop sentinel) | - |
 | `d` then `y` | Finish swarm (`--kind done` to `all`; any other key cancels) | - |
 | `c` | Copy selected post body (or selected member's workspace path) to clipboard | - |

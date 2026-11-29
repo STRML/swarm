@@ -8,6 +8,7 @@ returns to the picker.
 import argparse
 import contextlib
 import io
+import math
 import os
 import re
 import shlex
@@ -36,6 +37,7 @@ from swarm import store
 PALETTE = ["#ff7b72", "#7ee787", "#79c0ff", "#d2a8ff", "#56d4dd", "#ff9bce", "#f0883e", "#c9a27e", "#d8dee9"]
 GLYPHS = "◆▲■✦⬢◗"
 GREEN, DIM, BLUE, GOLD = "#3fb950", "#8b949e", "#79c0ff", "#f2cc60"
+BG_HEX, RAIL_HEX = "#0b0e14", "#21262d"
 SELECTED_BG = "on #1f334d"
 UNFOCUSED_BG = "on #11161d"
 CARD_COLUMNS = 3
@@ -43,6 +45,12 @@ CARD_LINES = 4
 AVATAR_WIDTH = 5
 AVATAR_MIN_COLW = 24
 ANIM_INTERVAL = 0.35
+FAST_ANIM_INTERVAL = 0.09
+BEAM_SECONDS = 1.4
+SHIMMER_SECONDS = 1.6
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+RADAR_GLYPHS = ("●", "◉")
+SPARK_HEAT = ("#388bfd", "#56d4dd", "#7ee787", "#f2cc60")
 DOING_STYLE = "italic #8b949e"
 
 # 4x5 single-width Unicode avatars per model/harness family:
@@ -183,9 +191,9 @@ LOG_TAIL_LINES = 200
 LOG_TAIL_BYTES = 128 * 1024
 WHEEL_STEP = 3
 BLOCKED_WHILE_COMPOSING = frozenset({
-    "compose", "copy", "expand", "filter", "finish", "help", "leave", "log", "move", "move_horiz", "open_workspace",
-    "page", "picker", "search", "search_next", "select_unit", "stop_worker", "thread", "toggle_bell",
-    "toggle_follow", "toggle_message", "zoom",
+    "compose", "copy", "expand", "filter", "finish", "graph", "help", "leave", "log", "move", "move_horiz",
+    "open_workspace", "page", "picker", "search", "search_next", "select_unit", "stop_worker", "thread",
+    "toggle_bell", "toggle_follow", "toggle_message", "zoom",
 })
 PICKER_HINTS = "1 live · 2 archived · / find · enter open · a archive · x clear · r refresh · ? help · q quit"
 ARCHIVE_PICKER_HINTS = "1 live · 2 archived · / find · enter view · u restore · x delete · r refresh · ? help · q quit"
@@ -241,6 +249,7 @@ BOARD_HELP = (
     ("Unit commands", (
         ("m", "Post message as operator (tab toggles @selected/all; @who or /to overrides)"),
         ("l", "Toggle live worker log peek for selected member"),
+        ("g", "Toggle tactical comms map (agent-to-agent flow graph)"),
         ("s then y", "Stop selected worker (__SHUTDOWN__ + stop sentinel)"),
         ("d then y", "Finish swarm (--kind done to all)"),
         ("c", "Copy selected post body (or member workspace path) to clipboard"),
@@ -271,6 +280,7 @@ ARCHIVE_BOARD_HELP = (
         ("p", "Cycle sender filter (esc clears)"),
         ("z", "Zoom message pane full-screen (esc restores)"),
         ("l", "Peek worker log on disk (if still present)"),
+        ("g", "Toggle tactical comms map (agent-to-agent flow graph)"),
         ("o", "Open selected member's workspace directory"),
     )),
     ("Read-only archive", (
@@ -321,7 +331,7 @@ def avatar_color(state, name, spec):
     return colors[slot % len(colors)]
 
 
-def avatar_lines(state, name, frame=0):
+def avatar_lines(state, name, frame=0, now=None):
     """Return 4 Rich Text lines (each 5 cells wide) for a member's animated avatar."""
     info = state.info(name)
     spec = AVATARS[vendor_of(info)]
@@ -329,13 +339,25 @@ def avatar_lines(state, name, frame=0):
     body_style = avatar_color(state, name, spec)
     accent_style = spec["accent"] or body_style
     phase = member_hash(name) % 4
+    just_posted = now is not None and (now - state.recent_speakers.get(name, 0)) < 0.7
+    if just_posted:
+        rows = spec["working"][(frame + phase) % len(spec["working"])]
+        burst = lerp_hex(GOLD, "#ffffff", 0.45)
+        return [
+            Text(rows[0], style=Style(color=burst, bold=True)),
+            Text(rows[1], style=Style(color=body_style, bold=True)),
+            Text(rows[2], style=Style(color=body_style, bold=True)),
+            Text(rows[3], style=Style(color=burst, bold=True)),
+        ]
     if status == "working":
         rows = spec["working"][(frame + phase) % len(spec["working"])]
+        breath = 0.5 + 0.5 * math.sin((frame + phase) * 0.85)
+        live_accent = lerp_hex(accent_style, "#ffffff", 0.28 * breath)
         return [
-            Text(rows[0], style=accent_style),
+            Text(rows[0], style=live_accent),
             Text(rows[1], style=Style(color=body_style, bold=True)),
             Text(rows[2], style=body_style),
-            Text(rows[3], style=accent_style),
+            Text(rows[3], style=live_accent),
         ]
     if status == "waiting":
         rows = spec["waiting"][((frame // 2) + phase) % len(spec["waiting"])]
@@ -537,25 +559,69 @@ def fetch(r, room, last_id, loaded, archive_id=None):
     )
 
 
-def sparkline(posts, buckets=SPARK_BUCKETS):
-    """Compact Unicode activity sparkline over post timestamps."""
+def hex_to_rgb(color):
+    color = color.lstrip("#")
+    return int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
+
+
+def rgb_to_hex(r, g, b):
+    return f"#{clamp(int(round(r)), 0, 255):02x}{clamp(int(round(g)), 0, 255):02x}{clamp(int(round(b)), 0, 255):02x}"
+
+
+def lerp_hex(c1, c2, t):
+    t = clamp(t, 0.0, 1.0)
+    r1, g1, b1 = hex_to_rgb(c1)
+    r2, g2, b2 = hex_to_rgb(c2)
+    return rgb_to_hex(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t)
+
+
+def ease_out(t):
+    t = clamp(t, 0.0, 1.0)
+    return 1.0 - (1.0 - t) ** 3
+
+
+def sparkline_counts(posts, buckets=SPARK_BUCKETS):
     if len(posts) < 2:
-        return ""
+        return []
     start, end = posts[0].ms, posts[-1].ms
     span = end - start
     if span <= 0:
-        return SPARK_CHARS[-1] * min(len(posts), buckets)
+        return [1] * min(len(posts), buckets)
     counts = [0] * buckets
     for post in posts:
         slot = min(int((post.ms - start) * buckets / span), buckets - 1)
         counts[slot] += 1
-    peak = max(counts)
+    return counts
+
+
+def sparkline(posts, buckets=SPARK_BUCKETS):
+    """Compact Unicode activity sparkline over post timestamps."""
+    counts = sparkline_counts(posts, buckets)
+    peak = max(counts, default=0)
     if not peak:
         return ""
     return "".join(
         SPARK_CHARS[min(int(c * (len(SPARK_CHARS) - 1) / peak), len(SPARK_CHARS) - 1)] if c else " "
         for c in counts
     )
+
+
+def sparkline_text(posts, buckets=SPARK_BUCKETS):
+    """Heat-colored Unicode sparkline (blue -> cyan -> emerald -> gold)."""
+    counts = sparkline_counts(posts, buckets)
+    peak = max(counts, default=0)
+    if not peak:
+        return Text("")
+    out = Text()
+    for c in counts:
+        if not c:
+            out.append(" ")
+            continue
+        ratio = c / peak
+        ch = SPARK_CHARS[min(int(ratio * (len(SPARK_CHARS) - 1)), len(SPARK_CHARS) - 1)]
+        heat = SPARK_HEAT[min(int(ratio * len(SPARK_HEAT)), len(SPARK_HEAT) - 1)]
+        out.append(ch, style=heat)
+    return out
 
 
 def mission_duration(posts):
@@ -671,7 +737,10 @@ def preview_view(preview, width, now):
     head = Text()
     head.append(clean(room), style="bold #c9d1d9")
     if title:
-        head.append(f"  {ellipsize(title, max(width - len(room) - 30, 12))}", style=DIM)
+        head.append(f"  {ellipsize(title, max(width - len(room) - 38, 12))}", style=DIM)
+    spark = sparkline_text(posts)
+    if spark.plain:
+        head.append("  ").append_text(spark)
     if preview["finished"]:
         head.append("  ✓ finished", style=f"bold {GREEN}")
     elif working:
@@ -757,7 +826,12 @@ class BoardState:
         self.notice_until = 0.0
         self.recent_posts = {}
         self.recent_speakers = {}
+        self.last_beam = None
+        self.finished_at = None
         self.show_log = False
+        self.show_graph = False
+        self.graph_return = "posts"
+        self.graph_top = 0
         self.log_return = "posts"
         self.log_name = None
         self.log_lines = []
@@ -776,25 +850,31 @@ class BoardState:
 
     def ingest(self, snap):
         was_loaded = self.loaded
+        was_finished = self.finished()
         if snap.reset:
             self.posts, self.last_id = [], "-"
             self.expanded.clear()
             self.thread_seqs = None
+            self.finished_at = None
         new_posts = []
         for msg_id, fields in self.unseen(snap.entries):
             post = self.make_post(len(self.posts) + 1, msg_id, fields)
             self.posts.append(post)
             self.last_id = msg_id
             new_posts.append(post)
+        now = time.time()
         if was_loaded and new_posts and not self.archived:
-            now = time.time()
             for post in new_posts:
                 self.recent_posts[post.seq] = now
                 self.recent_speakers[post.sender] = now
+            latest = new_posts[-1]
+            self.last_beam = (latest.sender, latest.to, now)
         self.title = clean(snap.title)
         self.members = {clean(name): self.clean_info(info) for name, info in snap.members.items()}
         self.error = ""
         self.loaded = True
+        if was_loaded and not was_finished and self.finished():
+            self.finished_at = now
         self.assign_colors()
         self.settle_selection()
         return new_posts
@@ -802,7 +882,12 @@ class BoardState:
     def has_active_pulse(self, now):
         self.recent_posts = {k: v for k, v in self.recent_posts.items() if now - v < PULSE_SECONDS}
         self.recent_speakers = {k: v for k, v in self.recent_speakers.items() if now - v < PULSE_SECONDS}
-        return bool(self.recent_posts or self.recent_speakers)
+        if self.last_beam and now - self.last_beam[2] >= BEAM_SECONDS:
+            self.last_beam = None
+        return bool(self.recent_posts or self.recent_speakers or self.last_beam)
+
+    def has_active_shimmer(self, now):
+        return self.finished_at is not None and (now - self.finished_at) < SHIMMER_SECONDS
 
     def unseen(self, entries):
         floor = stream_key(self.last_id)
@@ -1078,6 +1163,7 @@ class BoardState:
         if self.show_log:
             self.close_log()
         elif self.member_name() is not None:
+            self.show_graph = False
             self.show_log, self.log_name = True, None
             self.log_return, self.focus = self.focus, "message"
 
@@ -1089,7 +1175,26 @@ class BoardState:
         if self.focus == "message" and not self.show_message:
             self.focus = "posts"
 
+    def toggle_graph(self):
+        if self.show_graph:
+            self.close_graph()
+        else:
+            self.show_log = False
+            self.show_graph, self.graph_top = True, 0
+            self.graph_return, self.focus = self.focus, "message"
+
+    def close_graph(self):
+        self.show_graph = False
+        if self.zoom or self.focus != "message":
+            return
+        self.focus = self.graph_return
+        if self.focus == "message" and not self.show_message:
+            self.focus = "posts"
+
     def scroll_message(self, delta):
+        if self.show_graph:
+            self.graph_top = max(self.graph_top + delta, 0)
+            return
         if not self.show_log:
             self.msg_top = max(self.msg_top + delta, 0)
             return
@@ -1118,7 +1223,7 @@ class BoardState:
 
     @property
     def message_visible(self):
-        return self.show_message or self.zoom or self.show_log
+        return self.show_message or self.zoom or self.show_log or self.show_graph
 
     def cycle_focus(self):
         panes = [p for p in PANES if p != "message" or self.message_visible]
@@ -1128,6 +1233,9 @@ class BoardState:
     def toggle_message(self):
         if self.show_log:
             self.close_log()
+            return
+        if self.show_graph:
+            self.close_graph()
             return
         self.show_message = not self.show_message
         self.zoom = self.zoom and self.show_message
@@ -1140,9 +1248,11 @@ class BoardState:
             self.show_message, self.focus = True, "message"
 
     def escape(self):
-        """Unwind one active mode (log, zoom, search, thread, or filter). Return True when already at top level."""
+        """Unwind one active mode (log, graph, zoom, search, thread, or filter). Return True at top level."""
         if self.show_log:
             self.close_log()
+        elif self.show_graph:
+            self.close_graph()
         elif self.zoom:
             self.zoom = False
         elif self.search_query:
@@ -1228,16 +1338,166 @@ def header_text(state):
     return text
 
 
-def mission_banner(state):
-    text = Text("  ✓ MISSION COMPLETE", style=f"bold {GREEN}")
-    text.append(f" · {plural(len(state.posts), 'post')} · {plural(len(state.roster()), 'member')}", style="#c9d1d9")
+def mission_banner(state, now=None):
+    plain_parts = [
+        ("  ✓ MISSION COMPLETE", f"bold {GREEN}"),
+        (f" · {plural(len(state.posts), 'post')} · {plural(len(state.roster()), 'member')}", "#c9d1d9"),
+    ]
     dur = mission_duration(state.posts)
     if dur:
-        text.append(f" · {dur}", style=DIM)
+        plain_parts.append((f" · {dur}", DIM))
     usage = usage_text(*state.total_usage())
     if usage:
-        text.append(f" · {usage}", style=GOLD)
+        plain_parts.append((f" · {usage}", GOLD))
+    text = Text()
+    for part, style in plain_parts:
+        text.append(part, style=style)
+    if now is not None and state.finished_at is not None:
+        elapsed = now - state.finished_at
+        if 0 <= elapsed < SHIMMER_SECONDS:
+            length = len(text.plain)
+            center = ease_out(elapsed / SHIMMER_SECONDS) * (length + 8) - 4
+            for i in range(length):
+                dist = abs(i - center)
+                if dist < 4.5:
+                    intensity = 1.0 - dist / 4.5
+                    glow = lerp_hex(GOLD, "#ffffff", intensity)
+                    text.stylize(Style(color=glow, bold=True), i, i + 1)
     return text
+
+
+def comms_bus_view(state, width, now):
+    """1-line animated signal bus between Roster and Posts."""
+    width = max(width, 20)
+    if state.last_beam and (now - state.last_beam[2]) < BEAM_SECONDS:
+        sender, to, ts = state.last_beam
+        progress = ease_out((now - ts) / BEAM_SECONDS)
+        fade = 1.0 - clamp((now - ts) / BEAM_SECONDS, 0.0, 1.0) ** 2
+        s_color = state.color(sender)
+        first_to = to.split(",")[0]
+        r_name = first_to[1:] if first_to.startswith("@") else first_to
+        r_color = state.color(r_name) if state.knows(r_name) else BLUE
+
+        label = Text(" ")
+        label.append(ellipsize(sender, 14), style=Style(color=s_color, bold=True))
+        label.append(" ▸ ", style=lerp_hex(RAIL_HEX, GOLD, 0.5 + 0.5 * fade))
+        label.append_text(recipients_text(to, state.color, state.knows, max_width=18))
+        label.append(" ")
+        lbl_w = label.cell_len
+
+        rail_w = max(width - lbl_w, 8)
+        left_w = min(2, rail_w // 4)
+        right_w = max(rail_w - left_w, 4)
+
+        head_pos = int(progress * (right_w - 1))
+        tail_len = 8
+        right = Text()
+        for i in range(right_w):
+            d = head_pos - i
+            if d == 0:
+                right.append("●", style=Style(color=lerp_hex(r_color, "#ffffff", 0.55 * fade), bold=True))
+            elif 1 <= d <= tail_len:
+                t = 1.0 - d / (tail_len + 1)
+                ch = "▸" if d <= 2 else ("═" if d <= 5 else "─")
+                col = lerp_hex(RAIL_HEX, lerp_hex(s_color, r_color, t), t * fade)
+                right.append(ch, style=col)
+            else:
+                right.append("─", style=RAIL_HEX)
+        out = Text("─" * left_w, style=RAIL_HEX)
+        out.append_text(label)
+        out.append_text(right)
+        return fit(out, width)
+
+    if any(state.is_working(n) for n in state.active()):
+        pos = int((now * 14) % width)
+        out = Text()
+        for i in range(width):
+            dist = min(abs(i - pos), width - abs(i - pos))
+            if dist <= 3:
+                t = (1.0 - dist / 4.0) * 0.65
+                out.append("━" if dist == 0 else "─", style=lerp_hex(RAIL_HEX, BLUE, t))
+            else:
+                out.append("─", style=RAIL_HEX)
+        return out
+
+    return Text("─" * width, style=RAIL_HEX)
+
+
+def graph_view(state, width, height, now):
+    """Tactical Comms Map: directed agent-to-agent message flow + per-agent summary."""
+    edges = {}
+    recent_edges = set()
+    for post in state.posts:
+        is_recent = (now - state.recent_posts.get(post.seq, 0)) < PULSE_SECONDS
+        for raw_to in post.to.split(","):
+            key = (post.sender, raw_to)
+            edges[key] = edges.get(key, 0) + 1
+            if is_recent:
+                recent_edges.add(key)
+
+    total_edges = sum(edges.values())
+    label = label_text(
+        f"Comms Map · {plural(len(edges), 'route')} · {plural(len(state.posts), 'post')}",
+        state.focus == "message",
+    )
+    if not edges:
+        return label, Text("No traffic recorded yet.", style=DIM)
+
+    ranked = sorted(edges.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))
+    peak = ranked[0][1]
+    name_w = min(max((len(s) for (s, _), _ in ranked), default=8), 16)
+    to_w = min(max((len(t) for (_, t), _ in ranked), default=8), 16)
+    bar_w = clamp(width - name_w - to_w - 22, 8, 28)
+    anim_offset = state.frame % max(bar_w, 1)
+
+    lines = [Text("Top routes", style=f"bold {BLUE}")]
+    for (sender, target), count in ranked:
+        s_col = state.color(sender)
+        t_name = target[1:] if target.startswith("@") else target
+        t_col = state.color(t_name) if state.knows(t_name) else DIM
+        filled = max(int(round(count / peak * bar_w)), 2)
+        active = (sender, target) in recent_edges
+        row = Text("  ")
+        row.append(f"{ellipsize(sender, name_w):<{name_w}}  ", style=Style(color=s_col, bold=True))
+        for i in range(filled - 1):
+            is_pulse = active and (i == anim_offset % max(filled - 1, 1))
+            if is_pulse:
+                row.append("▸", style=Style(color=GOLD, bold=True))
+            else:
+                row.append("━", style=lerp_hex(s_col, t_col if t_col != DIM else s_col, i / max(filled - 1, 1)))
+        row.append("▸", style=Style(color=t_col if t_col != DIM else s_col, bold=True))
+        row.append(" " * max(bar_w - filled, 0))
+        pct = int(round(count * 100 / max(total_edges, 1)))
+        row.append(f"  {count:>3}  ", style="bold #c9d1d9")
+        row.append(f"{ellipsize(target, to_w):<{to_w}}", style=t_col)
+        row.append(f"  {pct:>2}%", style=DIM)
+        if active:
+            row.append("  ⚡", style=GOLD)
+        lines.append(fit(row, width))
+
+    lines.append(Text(""))
+    lines.append(Text("Unit activity", style=f"bold {BLUE}"))
+    post_counts = {}
+    for post in state.posts:
+        post_counts[post.sender] = post_counts.get(post.sender, 0) + 1
+    for name in state.roster():
+        sent = post_counts.get(name, 0)
+        tokens, cost, _ = state.member_usage(name)
+        usage = usage_text(tokens, cost)
+        share = state.member_budget_share(name)
+        row = Text("  ")
+        row.append(f"{ellipsize(name, name_w):<{name_w}}  ", style=Style(color=state.color(name), bold=True))
+        row.append(f"{plural(sent, 'post'):<10}", style="#c9d1d9")
+        if share is not None:
+            row.append_text(budget_bar(share, state.color(name), width=10))
+            row.append("  ")
+        if usage:
+            row.append(usage, style=DIM)
+        lines.append(fit(row, width))
+
+    state.graph_top = clamp(state.graph_top, 0, max(len(lines) - height, 0))
+    top = state.graph_top
+    return label, Text("\n").join(lines[top:top + height])
 
 
 def label_text(label, focused):
@@ -1253,14 +1513,18 @@ def roster_label(state):
 
 def status_text(state, name, now):
     if now - state.recent_speakers.get(name, 0) < PULSE_SECONDS:
-        return Text("▸ posted", style=f"bold {GREEN}")
+        p = ease_out((now - state.recent_speakers[name]) / PULSE_SECONDS)
+        return Text("▸ posted", style=Style(color=lerp_hex("#7ee787", state.color(name), p), bold=True))
     status = state.status(name)
     if status in ("gone", "retired"):
         return Text(f"○ {status}", style=DIM)
     age = since(state.info(name).get("state_at"), now)
     suffix = f" {age}" if age else ""
     if status == "working":
-        return Text("● working", style=GREEN).append(suffix, style=DIM)
+        breath = 0.5 + 0.5 * math.sin((state.frame + member_hash(name) % 4) * 0.7)
+        dot_color = lerp_hex(GREEN, "#7ee787", breath)
+        spinner = SPINNER_FRAMES[state.frame % len(SPINNER_FRAMES)]
+        return Text("● working", style=dot_color).append(suffix, style=DIM).append(f" {spinner}", style=dot_color)
     return Text("○ waiting" + suffix, style=DIM)
 
 
@@ -1310,18 +1574,21 @@ def card_lines(state, name, colw, selected, now, slot=None):
         for line in (name_line(state, name, text_w, show_glyph=not show_avatar, slot=slot), status, runtime, doing)
     ]
     if show_avatar:
-        sprite = avatar_lines(state, name, state.frame)
+        sprite = avatar_lines(state, name, state.frame, now=now)
         lines = [fit(Text().append_text(sprite[i]).append(" ").append_text(body[i]), colw) for i in range(CARD_LINES)]
     else:
         lines = body
-    pulsing = now - state.recent_speakers.get(name, 0) < PULSE_SECONDS
+    pulse_ts = state.recent_speakers.get(name, 0)
+    pulsing = (now - pulse_ts) < PULSE_SECONDS
     if selected:
         bg = SELECTED_BG if state.focus == "roster" else UNFOCUSED_BG
         for line in lines:
             line.stylize(bg)
     elif pulsing:
+        fade = 1.0 - ease_out((now - pulse_ts) / PULSE_SECONDS)
+        bg = f"on {lerp_hex(BG_HEX, state.color(name), 0.24 * fade)}"
         for line in lines:
-            line.stylize(PULSE_BG)
+            line.stylize(bg)
     return lines
 
 
@@ -1456,9 +1723,9 @@ def posts_label(state):
     if state.post_rows:
         label += " · rows {}-{} of {}".format(*state.post_rows)
     out = label_text(label, state.focus == "posts")
-    spark = sparkline(state.posts)
-    if spark:
-        out.append(" · ", style=DIM).append(spark, style=BLUE)
+    spark = sparkline_text(state.posts)
+    if spark.plain:
+        out.append(" · ", style=DIM).append_text(spark)
     dur = mission_duration(state.posts)
     if dur:
         out.append(f" · {dur}", style=DIM)
@@ -1469,15 +1736,18 @@ def posts_label(state):
 
 def post_row(post, state, widths, selected, focused):
     seq_w, cell_w, stamp_w, width, now = widths
-    pulsing = now - state.recent_posts.get(post.seq, 0) < PULSE_SECONDS
+    pulse_ts = state.recent_posts.get(post.seq, 0)
+    pulsing = (now - pulse_ts) < PULSE_SECONDS
+    fade = 1.0 - ease_out((now - pulse_ts) / PULSE_SECONDS) if pulsing else 0.0
     row = Text()
     if selected:
         row.append("> ", style=("bold " + GREEN) if focused else DIM)
     elif pulsing:
-        row.append("▸ ", style=f"bold {GOLD}")
+        row.append("▸ ", style=Style(color=lerp_hex(DIM, GOLD, fade), bold=True))
     else:
         row.append("  ", style=DIM)
-    row.append(f"#{post.seq:<{seq_w}}  ", style=f"bold {GOLD}" if pulsing else DIM)
+    seq_style = Style(color=lerp_hex(DIM, GOLD, fade), bold=fade > 0.35) if pulsing else DIM
+    row.append(f"#{post.seq:<{seq_w}}  ", style=seq_style)
     row.append(f"{fmt_when(post.ms, now):<{stamp_w}}  ", style=DIM)
     row.append_text(fit(sender_cell(post, state, cell_w), cell_w))
     row.append("  ")
@@ -1495,7 +1765,7 @@ def post_row(post, state, widths, selected, focused):
     if selected:
         row.stylize(SELECTED_BG if focused else UNFOCUSED_BG)
     elif pulsing:
-        row.stylize(PULSE_BG)
+        row.stylize(f"on {lerp_hex(BG_HEX, state.color(post.sender), 0.22 * fade)}")
     return row
 
 
@@ -1792,6 +2062,7 @@ class BoardScreen(Screen):
         Binding("escape", "back", "back"),
         Binding("m", "compose", "msg"),
         Binding("l", "log", "log"),
+        Binding("g", "graph", "comms map"),
         Binding("s", "stop_worker", "stop"),
         Binding("d", "finish", "done"),
         Binding("b", "picker", "rooms"),
@@ -1811,6 +2082,7 @@ class BoardScreen(Screen):
         self.opener = opener or open_path
         self.copier = copier or copy_to_clipboard
         self.polling = False
+        self._anim_ticks = 0
 
     def compose(self):
         with Vertical(id="top"):
@@ -1821,7 +2093,7 @@ class BoardScreen(Screen):
             yield Pane(id="roster")
             yield Static(id="detail")
         with Vertical(id="posts-sec"):
-            yield Rule()
+            yield Static(id="comms-bus")
             yield Static(id="posts-label")
             yield Pane(id="posts")
         with Vertical(id="msg-sec"):
@@ -1848,26 +2120,41 @@ class BoardScreen(Screen):
         self.render_all()
         if self.interval and not self.state.archived:
             self.set_interval(self.interval, self.poll)
-            self.set_interval(ANIM_INTERVAL, self.tick_animation)
+            self.set_interval(FAST_ANIM_INTERVAL, self.tick_animation)
         self.poll()
 
     def tick_animation(self):
         if not self.is_current:
             return
         now = time.time()
-        had_pulse = bool(self.state.recent_posts or self.state.recent_speakers)
+        self._anim_ticks += 1
+        had_pulse = bool(self.state.recent_posts or self.state.recent_speakers or self.state.last_beam)
         has_pulse = self.state.has_active_pulse(now)
-        active_anim = any(self.state.status(n) in ("working", "waiting") for n in self.state.active())
-        if not active_anim and not had_pulse:
+        has_shimmer = self.state.has_active_shimmer(now)
+        working = any(self.state.is_working(n) for n in self.state.active())
+        waiting = any(self.state.status(n) == "waiting" for n in self.state.active())
+        fast_frame = had_pulse or has_pulse or has_shimmer
+        if not fast_frame and not working and not waiting:
             return
-        self.state.frame = (self.state.frame + 1) % 8
+        step_avatar = (self._anim_ticks % 3 == 0)
+        if not fast_frame and not working and not step_avatar:
+            return
+        if step_avatar:
+            self.state.frame = (self.state.frame + 1) % 40
         try:
             st = self.state
             with self.app.batch_update():
-                self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
+                if step_avatar or fast_frame:
+                    self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
+                if fast_frame or working:
+                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
                 if had_pulse or has_pulse:
                     width, height = self.pane_size("posts")
                     self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
+                if st.finished() and (has_shimmer or (st.finished_at is not None and (now - st.finished_at) < SHIMMER_SECONDS + 0.25)):
+                    self.query_one("#banner", Static).update(mission_banner(st, now))
+                if st.show_graph and (step_avatar or fast_frame):
+                    self.render_message(now)
         except NoMatches:
             return
 
@@ -1923,10 +2210,11 @@ class BoardScreen(Screen):
             self.apply_layout()
             self.query_one("#header", Static).update(header_text(st))
             if st.finished():
-                self.query_one("#banner", Static).update(mission_banner(st))
+                self.query_one("#banner", Static).update(mission_banner(st, now))
             self.query_one("#roster-label", Static).update(roster_label(st))
             self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
             self.query_one("#detail", Static).update(detail_view(st, self.pane_size("detail")[0], now))
+            self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
             width, height = self.pane_size("posts")
             self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
             self.query_one("#posts-label", Static).update(posts_label(st))
@@ -1937,6 +2225,8 @@ class BoardScreen(Screen):
         width, height = self.pane_size("message")
         if self.state.show_log:
             label, body = log_view(self.state, width, height)
+        elif self.state.show_graph:
+            label, body = graph_view(self.state, width, height, now)
         else:
             label, body = message_view(self.state, width, height, now)
         self.query_one("#message-label", Static).update(label)
@@ -2223,6 +2513,10 @@ class BoardScreen(Screen):
         self.state.toggle_log()
         self.refresh_board()
 
+    def action_graph(self):
+        self.state.toggle_graph()
+        self.refresh_board()
+
     def action_leave(self):
         self.app.exit()
 
@@ -2401,10 +2695,12 @@ def cli_command(url, *words):
     return " ".join([prefix, *words])
 
 
-def room_cells(row, now, working=0, unread=0):
+def room_cells(row, now, working=0, unread=0, radar_frame=0):
     last = row["last_activity_ms"]
     if working > 0:
-        present = Text(f"● {working}/{row['present']}", style=f"bold {GREEN}", justify="right")
+        glyph = RADAR_GLYPHS[radar_frame % len(RADAR_GLYPHS)]
+        col = GREEN if radar_frame % 2 == 0 else "#7ee787"
+        present = Text(f"{glyph} {working}/{row['present']}", style=Style(color=col, bold=True), justify="right")
     else:
         present = Text(str(row["present"]), style=GREEN if row["present"] else DIM, justify="right")
     title = ellipsize(store.terminal_line(row["title"]), TITLE_WIDTH)
@@ -2450,18 +2746,21 @@ class PickerScreen(Screen):
     """Tabbed room picker (Live / Archived) with live preview pane, unread/active pills, and `/` filter."""
 
     DEFAULT_CSS = """
-    PickerScreen { background: #0b0e14; color: #c9d1d9; }
+    PickerScreen { background: #0b0e14; color: #c9d1d9; overflow: hidden; }
     PickerScreen Rule { margin: 0; color: #21262d; }
-    TabbedContent { height: 1fr; background: #0b0e14; }
-    TabbedContent ContentSwitcher { height: 1fr; }
-    TabPane { padding: 0; height: 1fr; }
-    Tabs { background: #0b0e14; }
-    Tab { color: #8b949e; background: #0b0e14; padding: 0 2; }
-    Tab.-active { color: #c9d1d9; text-style: bold; }
-    Underline > .underline--bar { color: #58a6ff; background: #21262d; }
-    DataTable { height: 1fr; background: #0b0e14; }
+    #tabs { height: 1fr; background: #0b0e14; }
+    #tabs ContentSwitcher { height: 1fr; }
+    #tabs TabPane { padding: 0; height: 1fr; }
+    #tabs Tabs { background: #0b0e14; }
+    #tabs Tab { color: #8b949e; background: #0b0e14; padding: 0 2; }
+    #tabs Tab.-active { color: #c9d1d9; text-style: bold; }
+    #tabs Underline > .underline--bar { color: #58a6ff; background: #21262d; }
+    PickerScreen DataTable { height: 1fr; background: #0b0e14; }
+    PickerScreen DataTable > .datatable--header { background: #11161d; color: #8b949e; text-style: bold; }
+    PickerScreen DataTable > .datatable--cursor { background: #1f334d; }
+    PickerScreen DataTable:focus > .datatable--cursor { background: #1f334d; }
     #preview-sec { height: 9; }
-    #preview { height: 1fr; padding: 0 1; border-left: outer #21262d; }
+    #preview { height: 1fr; padding: 0 1; border-left: outer #58a6ff; }
     #picker-search { height: 1; }
     #picker-search-label { width: auto; padding-left: 1; }
     #picker-search-input { width: 1fr; height: 1; border: none; padding: 0; }
@@ -2512,6 +2811,7 @@ class PickerScreen(Screen):
         self._rendered = {"live": None, "archived": None}
         self._preview_key = None
         self._preview_data = None
+        self.radar_frame = 0
 
     @property
     def active_tab(self):
@@ -2559,7 +2859,18 @@ class PickerScreen(Screen):
         self.render_status()
         if self.interval:
             self.set_interval(self.interval, self.poll)
+            self.set_interval(0.6, self.tick_radar)
         getattr(self.app, "poll", self.poll)()
+
+    def tick_radar(self):
+        if not self.is_current or self.show_archived or not any(self.working.values()):
+            return
+        self.radar_frame = (self.radar_frame + 1) % 2
+        try:
+            with self.app.batch_update():
+                self._fill_table("live", self.filtered_rows("live"), self.selected_in("live"), time.time())
+        except NoMatches:
+            return
 
     def on_resize(self, event):
         self._sync_preview_visibility()
@@ -2567,7 +2878,8 @@ class PickerScreen(Screen):
 
     def _sync_preview_visibility(self):
         try:
-            self.query_one("#preview-sec").display = self.size.height >= 22
+            h = self.size.height
+            self.query_one("#preview-sec").display = (h == 0 or h >= 22)
         except NoMatches:
             return
 
@@ -2665,7 +2977,9 @@ class PickerScreen(Screen):
                 cells = archived_cells(row, now)
             else:
                 unread = max(row["messages"] - self.seen_counts.get(row["room"], row["messages"]), 0)
-                cells = room_cells(row, now, working=self.working.get(row["room"], 0), unread=unread)
+                cells = room_cells(
+                    row, now, working=self.working.get(row["room"], 0), unread=unread, radar_frame=self.radar_frame,
+                )
             built.append((key, cells))
         fingerprint = [(key, *(cell.plain for cell in cells)) for key, cells in built]
         if fingerprint == self._rendered[tab]:

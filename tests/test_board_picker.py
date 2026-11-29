@@ -222,9 +222,10 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await settle(pilot, lambda: len(app.rooms) == 2)
             # Active working pill in Present column
             self.assertIn("● 1/2", cell_text(app)[0][4])
-            # Preview pane shows selected room's messages
+            # Preview pane shows selected room's messages and sits above the footer on screen
             await settle(pilot, lambda: "swarm-new" in app.query_one("#preview").content.plain)
             self.assertIn("m0", app.query_one("#preview").content.plain)
+            self.assertLessEqual(app.query_one("#preview-sec").region.bottom, app.query_one("#bottom").region.y)
             # Incoming post shows unread +1 badge
             self.r.xadd(store.k_stream("swarm-new"), {"from": "w0", "to": "all", "body": "fresh", "kind": "msg"})
             app.apply(store.list_rooms(self.r), archived=[], working=store.working_counts(self.r))
