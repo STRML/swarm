@@ -708,6 +708,26 @@ def present_counts(r, prefix=None):
     return counts
 
 
+def working_counts(r, prefix=None):
+    """Number of currently-present members with state=='working' per room."""
+    p = prefix or key_prefix()
+    pairs = []
+    for key in r.scan_iter(match=f"{p}:presence:*:*", count=SCAN_COUNT):
+        parts = key.split(":", 3)
+        if len(parts) == 4:
+            pairs.append((parts[2], parts[3]))
+    if not pairs:
+        return {}
+    pipe = r.pipeline()
+    for room, agent in pairs:
+        pipe.hget(k_member(room, agent, p), "state")
+    counts = {}
+    for (room, _), state in zip(pairs, pipe.execute()):
+        if state == "working":
+            counts[room] = counts.get(room, 0) + 1
+    return counts
+
+
 def ms_of(stream_id):
     return int(stream_id.split("-")[0])
 

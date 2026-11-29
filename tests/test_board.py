@@ -926,6 +926,117 @@ class HelpAndArchiveBoardTests(BoardCase):
         self.assertEqual(app.return_value, board.PICKER)
 
 
+@unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+class HudAndControlsTests(BoardCase):
+    async def test_unit_hotkeys_1_to_9_select_member_and_switch_log(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"SWARM_STATE_DIR": root}):
+            os.makedirs(os.path.join(root, ROOM))
+            for name in ("coordinator", "verifier", "w1"):
+                with open(os.path.join(root, ROOM, f"{name}.log"), "w", encoding="utf-8") as handle:
+                    handle.write(f"log-of-{name}\n")
+            app = self.make_app()
+            async with app.run_test(size=SIZE) as pilot:
+                await self.load(app, pilot)
+                self.assertEqual(app.state.active(), ["coordinator", "verifier", "w1"])
+                await pilot.press("3")
+                self.assertEqual((app.state.member_name(), app.state.focus), ("w1", "roster"))
+                await pilot.press("l")
+                self.assertIn("log-of-w1", text_of(app.query_one("#message")))
+                await pilot.press("2")
+                self.assertEqual(app.state.member_name(), "verifier")
+                self.assertIn("log-of-verifier", text_of(app.query_one("#message")))
+                await pilot.press("9")
+                self.assertEqual(app.state.member_name(), "verifier")
+
+    async def test_speaking_pulse_budget_bar_sparkline_and_victory_banner(self):
+        self.r.hset(store.k_member(ROOM, "w1"), mapping={"tokens_in": 800, "tokens_out": 200, "cost_usd": 0.80})
+        self.r.hset(store.k_member(ROOM, "verifier"), mapping={"tokens_in": 200, "tokens_out": 50, "cost_usd": 0.20})
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            self.assertFalse(app.query_one("#banner").display)
+            self.assertIn("━", text_of(app.query_one("#roster")))
+            self.assertIn("3m 00s", text_of(app.query_one("#posts-label")))
+            self.post(5, "verifier", "all", "Found one issue")
+            await self.load(app, pilot)
+            self.assertIn("▸ posted", text_of(app.query_one("#roster")))
+            self.post(6, "coordinator", "all", "All merged", kind="done")
+            await self.load(app, pilot)
+            self.assertTrue(app.query_one("#banner").display)
+            self.assertIn("MISSION COMPLETE", text_of(app.query_one("#banner")))
+
+    async def test_slash_search_highlights_and_jumps_with_n_and_N(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            await pilot.press("/")
+            await pilot.pause()
+            self.assertTrue(app.query_one("#search").display)
+            await type_text(pilot, "w1")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertFalse(app.query_one("#search").display)
+            self.assertEqual(app.state.search_query, "w1")
+            self.assertIn("/w1", text_of(app.query_one("#posts-label")))
+            first_sel = app.state.sel
+            await pilot.press("n")
+            self.assertNotEqual(app.state.sel, first_sel)
+            await pilot.press("N")
+            self.assertEqual(app.state.sel, first_sel)
+            await pilot.press("escape")
+            self.assertTrue(app.is_running)
+            self.assertEqual(app.state.search_query, "")
+
+    async def test_stop_worker_copy_thread_and_alert_bell(self):
+        copied = []
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"SWARM_STATE_DIR": root}):
+            first_id = self.r.xrange(store.k_stream(ROOM))[0][0]
+            self.r.xadd(
+                store.k_stream(ROOM),
+                {"from": "w1", "to": "coordinator", "body": "Replying to plan", "kind": "msg", "reply_to": first_id},
+                id=f"{BASE_MS + 300_000}-0",
+            )
+            app = board.SwarmBoard(self.r, ROOM, interval=0, copier=lambda text: (copied.append(text), (True, None))[1])
+            async with app.run_test(size=SIZE) as pilot:
+                await self.load(app, pilot)
+                # Copy post body
+                await pilot.press("c")
+                self.assertEqual(copied[-1], "Replying to plan")
+                self.assertIn("copied post #5", status_of(app))
+                # Thread isolation (`t`)
+                await pilot.press("t")
+                self.assertEqual(len(app.state.visible()), 2)
+                self.assertIn("thread (2)", text_of(app.query_one("#posts-label")))
+                await pilot.press("t")
+                self.assertEqual(len(app.state.visible()), 5)
+                # Copy workspace when focused on roster
+                await pilot.press("3", "c")
+                self.assertEqual(copied[-1], "/tmp/does-not-exist")
+                # Stop worker `s` then `y`
+                await pilot.press("s")
+                self.assertEqual(app.state.pending_stop, "w1")
+                await pilot.press("y")
+                await pilot.pause()
+                self.assertEqual(self.stream()[-1]["body"], store.SHUTDOWN)
+                self.assertEqual(self.stream()[-1]["to"], "w1")
+                self.assertTrue(os.path.exists(os.path.join(root, ROOM, "stop-w1")))
+                # Coordinator cannot be stopped with `s`
+                await pilot.press("1", "s")
+                self.assertIsNone(app.state.pending_stop)
+                self.assertIn("cannot stop coordinator", status_of(app))
+                # Alert bell (`a`) rings only on question/system/done
+                with mock.patch.object(app, "bell") as bell:
+                    await pilot.press("a")
+                    self.assertTrue(app.state.bell)
+                    self.assertIn("[bell]", text_of(app.query_one("#posts-label")))
+                    self.r.xadd(store.k_stream(ROOM), store.make_fields("verifier", "all", "normal update", kind="msg"))
+                    await self.load(app, pilot)
+                    bell.assert_not_called()
+                    self.r.xadd(store.k_stream(ROOM), store.make_fields("verifier", "all", "need input?", kind="question"))
+                    await self.load(app, pilot)
+                    bell.assert_called_once()
+
+
 class PureHelperTests(unittest.TestCase):
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
     def test_vendor_detection_and_avatar_cell_widths(self):

@@ -161,32 +161,42 @@ ROSTER_ROWS = 2
 EXPANDED_CAP = 20
 PAGE_FALLBACK = 10
 HINTS = (
-    "esc back · ↑↓←→/tab · m msg · l log · d done · ⏎ hide · ␣ exp · "
-    "p filt · f follow · z zoom · ? help"
+    "esc back · 1-9 unit · / find · m msg · l log · s stop · d done · c copy · t thread · ? help"
 )
 ARCHIVE_HINTS = (
-    "esc back · ↑↓←→/tab · l log · ⏎ hide · ␣ exp · p filt · z zoom · ? help"
+    "esc back · 1-9 unit · / find · l log · c copy · t thread · z zoom · ? help"
 )
 OPERATOR = "operator"
 COMPOSE_HINT = "message · tab: recipient · @name or /to a,b · enter sends · esc cancels"
+SEARCH_HINT = "search posts · enter locks · n/N next/prev · esc clears"
+PICKER_SEARCH_HINT = "filter rooms by name or title · enter locks · esc clears"
 NOTICE_SECONDS = 5
+PULSE_SECONDS = 2.0
+PULSE_BG = "on #102418"
+SPARK_CHARS = "▁▂▃▄▅▆▇█"
+SPARK_BUCKETS = 8
+BUDGET_BAR_WIDTH = 6
+PREVIEW_POSTS = 5
+ALERT_KINDS = frozenset({"question", "system", "done"})
 ERROR_STYLE = "bold #ff7b72"
 LOG_TAIL_LINES = 200
 LOG_TAIL_BYTES = 128 * 1024
 WHEEL_STEP = 3
 BLOCKED_WHILE_COMPOSING = frozenset({
-    "compose", "expand", "filter", "finish", "help", "leave", "log", "move", "move_horiz", "open_workspace", "page",
-    "picker", "toggle_follow", "toggle_message", "zoom",
+    "compose", "copy", "expand", "filter", "finish", "help", "leave", "log", "move", "move_horiz", "open_workspace",
+    "page", "picker", "search", "search_next", "select_unit", "stop_worker", "thread", "toggle_bell",
+    "toggle_follow", "toggle_message", "zoom",
 })
-PICKER_HINTS = "1 live · 2 archived · enter open · a archive · x clear · r refresh · ? help · q quit"
-ARCHIVE_PICKER_HINTS = "1 live · 2 archived · enter view · u restore · x delete · r refresh · ? help · q quit"
+PICKER_HINTS = "1 live · 2 archived · / find · enter open · a archive · x clear · r refresh · ? help · q quit"
+ARCHIVE_PICKER_HINTS = "1 live · 2 archived · / find · enter view · u restore · x delete · r refresh · ? help · q quit"
 PICKER = "picker"
 PICKER_ARCHIVED = "picker-archived"
 
 PICKER_HELP = (
     ("Navigation", (
         ("1 / 2 / tab", "Switch between Live and Archived tabs (or click a tab)"),
-        ("↑ / ↓ / j / k", "Move selection"),
+        ("↑ / ↓ / j / k", "Move selection (live preview updates below)"),
+        ("/", "Filter rooms by name or title (enter locks, esc clears)"),
         ("enter", "Open board (read-only for archived rooms)"),
         ("r", "Refresh room lists"),
     )),
@@ -202,7 +212,7 @@ PICKER_HELP = (
     ("CLI quick tips", (
         ("swarm tail --room R", "Read room chat messages (add --archive ID for archives)"),
         ("swarm logs [--room R] [agent]", "List or tail headless worker stdout/stderr logs"),
-        ("swarm rooms --archived", "List archived rooms and their archive IDs"),
+        ("swarm board --bell", "Open TUI with alerts enabled for questions/crashes/done"),
     )),
     ("General", (
         ("?", "Toggle this help screen"),
@@ -212,24 +222,30 @@ PICKER_HELP = (
 
 BOARD_HELP = (
     ("Navigation", (
-        ("esc / b", "Close overlay/filter, or return to room picker"),
+        ("esc / b", "Close overlay/search/filter, or return to room picker"),
+        ("1 - 9", "Jump directly to active roster unit #1-#9 (works with log peek)"),
         ("↑↓←→ / h j k", "Move in roster grid, step posts, or scroll message/log"),
         ("tab", "Cycle active pane (roster / posts / message)"),
         ("pgup / pgdn", "Page message or worker log"),
         ("mouse", "Click roster cards or posts to select; wheel to scroll"),
     )),
-    ("Reading", (
+    ("Search & reading", (
+        ("/  then n / N", "Search posts with inline highlights; n/N jumps matches"),
+        ("t", "Isolate reply_to thread for selected post (t or esc clears)"),
         ("enter", "Hide or show the full message pane"),
         ("space", "Expand or collapse selected post inline"),
         ("p", "Cycle sender filter (esc clears)"),
         ("f", "Toggle live follow"),
         ("z", "Zoom message pane full-screen (esc restores)"),
     )),
-    ("Inspect & act", (
+    ("Unit commands", (
         ("m", "Post message as operator (tab toggles @selected/all; @who or /to overrides)"),
         ("l", "Toggle live worker log peek for selected member"),
-        ("o", "Open selected member's workspace directory"),
+        ("s then y", "Stop selected worker (__SHUTDOWN__ + stop sentinel)"),
         ("d then y", "Finish swarm (--kind done to all)"),
+        ("c", "Copy selected post body (or member workspace path) to clipboard"),
+        ("o", "Open selected member's workspace directory"),
+        ("a", "Toggle alert bell (rings on questions, crashes, and done)"),
     )),
     ("General", (
         ("?", "Toggle this help screen"),
@@ -239,13 +255,17 @@ BOARD_HELP = (
 
 ARCHIVE_BOARD_HELP = (
     ("Navigation", (
-        ("esc / b", "Close overlay/filter, or return to Archived tab"),
+        ("esc / b", "Close overlay/search/filter, or return to Archived tab"),
+        ("1 - 9", "Jump directly to roster unit #1-#9"),
         ("↑↓←→ / h j k", "Move in roster grid, step posts, or scroll message/log"),
         ("tab", "Cycle active pane (roster / posts / message)"),
         ("pgup / pgdn", "Page message or worker log"),
         ("mouse", "Click roster cards or posts to select; wheel to scroll"),
     )),
-    ("Reading & inspecting", (
+    ("Search & inspecting", (
+        ("/  then n / N", "Search posts with inline highlights; n/N jumps matches"),
+        ("t", "Isolate reply_to thread for selected post"),
+        ("c", "Copy selected post body or workspace path to clipboard"),
         ("enter", "Hide or show the full message pane"),
         ("space", "Expand or collapse selected post inline"),
         ("p", "Cycle sender filter (esc clears)"),
@@ -440,6 +460,7 @@ class Post:
     to: str
     body: str
     kind: str = "msg"
+    reply_to: str = ""
 
 
 @dataclass
@@ -516,16 +537,176 @@ def fetch(r, room, last_id, loaded, archive_id=None):
     )
 
 
+def sparkline(posts, buckets=SPARK_BUCKETS):
+    """Compact Unicode activity sparkline over post timestamps."""
+    if len(posts) < 2:
+        return ""
+    start, end = posts[0].ms, posts[-1].ms
+    span = end - start
+    if span <= 0:
+        return SPARK_CHARS[-1] * min(len(posts), buckets)
+    counts = [0] * buckets
+    for post in posts:
+        slot = min(int((post.ms - start) * buckets / span), buckets - 1)
+        counts[slot] += 1
+    peak = max(counts)
+    if not peak:
+        return ""
+    return "".join(
+        SPARK_CHARS[min(int(c * (len(SPARK_CHARS) - 1) / peak), len(SPARK_CHARS) - 1)] if c else " "
+        for c in counts
+    )
+
+
+def mission_duration(posts):
+    """Elapsed time from first post to latest post, e.g. '14m 22s'."""
+    if len(posts) < 2:
+        return ""
+    secs = max((posts[-1].ms - posts[0].ms) // 1000, 0)
+    if secs >= 3600:
+        return f"{secs // 3600}h {(secs % 3600) // 60:02d}m"
+    if secs >= 60:
+        return f"{secs // 60}m {secs % 60:02d}s"
+    return f"{secs}s"
+
+
+def budget_bar(share, color, width=BUDGET_BAR_WIDTH):
+    """Proportional micro-meter bar showing a worker's share of total swarm usage."""
+    share = clamp(share, 0.0, 1.0)
+    units = share * width
+    full = int(units)
+    half = 1 if (units - full) >= 0.35 and full < width else 0
+    empty = max(width - full - half, 0)
+    bar = Text()
+    if full:
+        bar.append("━" * full, style=color)
+    if half:
+        bar.append("╸", style=color)
+    if empty:
+        bar.append("─" * empty, style="#30363d")
+    return bar
+
+
+def highlight_query(text, query):
+    """Highlight case-insensitive occurrences of `query` in a Rich Text object."""
+    if not query:
+        return text
+    haystack = text.plain.lower()
+    needle = query.lower()
+    pos, step = 0, len(needle)
+    while step:
+        idx = haystack.find(needle, pos)
+        if idx < 0:
+            break
+        text.stylize("bold #0b0e14 on #f2cc60", idx, idx + step)
+        pos = idx + step
+    return text
+
+
+def fetch_preview(r, room, archive_id=None, limit=PREVIEW_POSTS):
+    """Lightweight pipelined preview for the RoomPicker preview pane."""
+    stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room)
+    title = fetch_title(r, room, archive_id=archive_id)
+    members = fetch_members(r, room, archive_id=archive_id)
+    total = r.xlen(stream)
+    raw = list(reversed(r.xrevrange(stream, count=limit)))
+    start_seq = max(total - len(raw) + 1, 1)
+    posts = [BoardState.make_post(start_seq + i, mid, flds) for i, (mid, flds) in enumerate(raw)]
+    finished = False
+    if posts:
+        last = posts[-1]
+        to_all = "all" in last.to.split(",")
+        finished = to_all and store.ends_swarm({"body": last.body, "kind": last.kind}, members.get(last.sender, {}).get("role"))
+    return {
+        "room": room,
+        "archive_id": archive_id,
+        "title": clean(title),
+        "members": {clean(k): BoardState.clean_info(v) for k, v in members.items()},
+        "posts": posts,
+        "total": total,
+        "finished": finished,
+    }
+
+
+def preview_view(preview, width, now):
+    """Render compact mission brief + mini-roster + recent posts for RoomPicker."""
+    if not preview:
+        return Text("Select a room to preview its roster and recent posts.", style=DIM)
+    room = preview["room"]
+    title = preview["title"]
+    members = preview["members"]
+    posts = preview["posts"]
+    names = sorted(members, key=lambda n: (members[n].get("role") != "coordinator", n))
+    working = [n for n in names if members[n].get("state") == "working" and members[n].get("present")]
+    waiting = [n for n in names if members[n].get("state") != "retired" and n not in working]
+    retired = [n for n in names if members[n].get("state") == "retired"]
+
+    head = Text()
+    head.append(clean(room), style="bold #c9d1d9")
+    if title:
+        head.append(f"  {ellipsize(title, max(width - len(room) - 30, 12))}", style=DIM)
+    if preview["finished"]:
+        head.append("  ✓ finished", style=f"bold {GREEN}")
+    elif working:
+        head.append(f"  ● {len(working)} working", style=f"bold {GREEN}")
+    elif preview["archive_id"]:
+        head.append("  [archived]", style=GOLD)
+
+    roster_line = Text("Roster: ", style=DIM)
+    if not names:
+        roster_line.append("none", style=DIM)
+    else:
+        for i, name in enumerate(names[:8]):
+            if i:
+                roster_line.append("  ")
+            info = members[name]
+            color = GOLD if info.get("role") == "coordinator" else PALETTE[member_hash(name) % len(PALETTE)]
+            if info.get("role") == "coordinator":
+                roster_line.append("♛ ", style=GOLD)
+            elif name in working:
+                roster_line.append("● ", style=GREEN)
+            elif name in retired:
+                roster_line.append("○ ", style=DIM)
+            else:
+                roster_line.append("○ ", style=DIM)
+            roster_line.append(name, style=DIM if name in retired else Style(color=color, bold=name in working))
+        if len(names) > 8:
+            roster_line.append(f"  +{len(names) - 8} more", style=DIM)
+
+    lines = [fit(head, width), fit(roster_line, width)]
+    if not posts:
+        lines.append(Text("No posts yet.", style=DIM))
+    else:
+        for post in posts:
+            row = Text()
+            row.append(f"#{post.seq} ", style=DIM)
+            row.append(f"{fmt_when(post.ms, now)} ", style=DIM)
+            color = GOLD if members.get(post.sender, {}).get("role") == "coordinator" else PALETTE[member_hash(post.sender) % len(PALETTE)]
+            row.append(post.sender, style=Style(color=color, bold=True))
+            if post.to != "all":
+                row.append(f" → {post.to}", style=DIM)
+            row.append("  ")
+            tag = kind_tag(post.kind)
+            if tag:
+                row.append_text(tag).append(" ")
+            first = post.body.strip().split("\n", 1)[0]
+            row.append(first, style="#c9d1d9")
+            lines.append(fit(row, width))
+    return Text("\n").join(lines)
+
+
 class BoardState:
-    def __init__(self, room, archive_id=None):
+    def __init__(self, room, archive_id=None, bell=False):
         self.room = room
         self.archive_id = archive_id
+        self.bell = bell
         self.title = ""
         self.members = {}
         self.posts = []
         self.last_id = "-"
         self.follow = archive_id is None
         self.filter = None
+        self.thread_seqs = None
         self.sel = 0
         self.member = None
         self.expanded = set()
@@ -543,9 +724,14 @@ class BoardState:
         self.frame = 0
         self.compose_default = None
         self.compose_to = "all"
+        self.searching = False
+        self.search_query = ""
         self.pending_finish = False
+        self.pending_stop = None
         self.notice = None
         self.notice_until = 0.0
+        self.recent_posts = {}
+        self.recent_speakers = {}
         self.show_log = False
         self.log_return = "posts"
         self.log_name = None
@@ -559,19 +745,39 @@ class BoardState:
     def archived(self):
         return self.archive_id is not None
 
+    @property
+    def typing(self):
+        return self.composing or self.searching
+
     def ingest(self, snap):
+        was_loaded = self.loaded
         if snap.reset:
             self.posts, self.last_id = [], "-"
             self.expanded.clear()
+            self.thread_seqs = None
+        new_posts = []
         for msg_id, fields in self.unseen(snap.entries):
-            self.posts.append(self.make_post(len(self.posts) + 1, msg_id, fields))
+            post = self.make_post(len(self.posts) + 1, msg_id, fields)
+            self.posts.append(post)
             self.last_id = msg_id
+            new_posts.append(post)
+        if was_loaded and new_posts and not self.archived:
+            now = time.time()
+            for post in new_posts:
+                self.recent_posts[post.seq] = now
+                self.recent_speakers[post.sender] = now
         self.title = clean(snap.title)
         self.members = {clean(name): self.clean_info(info) for name, info in snap.members.items()}
         self.error = ""
         self.loaded = True
         self.assign_colors()
         self.settle_selection()
+        return new_posts
+
+    def has_active_pulse(self, now):
+        self.recent_posts = {k: v for k, v in self.recent_posts.items() if now - v < PULSE_SECONDS}
+        self.recent_speakers = {k: v for k, v in self.recent_speakers.items() if now - v < PULSE_SECONDS}
+        return bool(self.recent_posts or self.recent_speakers)
 
     def unseen(self, entries):
         floor = stream_key(self.last_id)
@@ -588,6 +794,7 @@ class BoardState:
             clean(msg["to"]),
             clean(msg["body"]),
             clean(msg["kind"]),
+            clean(msg.get("reply_to", "")),
         )
 
     @staticmethod
@@ -630,6 +837,15 @@ class BoardState:
         usages = [self.member_usage(n) for n in self.roster()]
         return tuple(sum(u[i] for u in usages) for i in range(3))
 
+    def member_budget_share(self, name):
+        total_tok, total_cost, _ = self.total_usage()
+        tok, cost, _ = self.member_usage(name)
+        if total_cost > 0:
+            return cost / total_cost
+        if total_tok > 0:
+            return tok / total_tok
+        return None
+
     def doing(self, name):
         doing = self.info(name).get("doing", "").strip()
         if doing:
@@ -644,9 +860,87 @@ class BoardState:
         self.sel = clamp(self.sel, 0, max(len(visible) - 1, 0))
 
     def visible(self):
-        if self.filter is None:
-            return self.posts
-        return [p for p in self.posts if p.sender == self.filter]
+        items = self.posts
+        if self.filter is not None:
+            items = [p for p in items if p.sender == self.filter]
+        if self.thread_seqs is not None:
+            items = [p for p in items if p.seq in self.thread_seqs]
+        return items
+
+    def select_unit(self, slot):
+        names = self.active()
+        if not 1 <= slot <= len(names):
+            return None
+        self.member = names[slot - 1]
+        if not self.show_log:
+            self.focus = "roster"
+        return self.member
+
+    def matching_indices(self):
+        if not self.search_query:
+            return []
+        needle = self.search_query.lower()
+        return [
+            i for i, post in enumerate(self.visible())
+            if needle in post.body.lower() or needle in post.sender.lower() or needle in post.to.lower()
+        ]
+
+    def jump_search(self, step=1, *, include_current=False):
+        matches = self.matching_indices()
+        if not matches:
+            return 0, 0
+        if include_current and self.sel in matches:
+            idx = matches.index(self.sel)
+        elif step >= 0:
+            idx = next((i for i, pos in enumerate(matches) if pos > self.sel), 0)
+        else:
+            idx = next((i for i in range(len(matches) - 1, -1, -1) if matches[i] < self.sel), len(matches) - 1)
+        self.follow = False
+        self.select_post(matches[idx])
+        return idx + 1, len(matches)
+
+    def toggle_thread(self):
+        if self.thread_seqs is not None:
+            current = self.selected_post()
+            self.thread_seqs = None
+            if current:
+                visible = self.visible()
+                for i, post in enumerate(visible):
+                    if post.seq == current.seq:
+                        self.sel = i
+                        break
+            else:
+                self.settle_selection()
+            self.post_top = 0
+            return "cleared", 0
+        post = self.selected_post()
+        if post is None:
+            return "none", 0
+        by_id = {p.id: p for p in self.posts}
+        links = {}
+        for p in self.posts:
+            if p.reply_to and p.reply_to in by_id:
+                links.setdefault(p.id, []).append(p.reply_to)
+                links.setdefault(p.reply_to, []).append(p.id)
+        seen = {post.id}
+        stack = [post.id]
+        while stack:
+            cur = stack.pop()
+            for nb in links.get(cur, ()):
+                if nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        if len(seen) <= 1:
+            return "none", 0
+        self.thread_seqs = {by_id[mid].seq for mid in seen}
+        self.follow = False
+        self.post_top = 0
+        visible = self.visible()
+        for i, item in enumerate(visible):
+            if item.seq == post.seq:
+                self.sel = i
+                break
+        return "isolated", len(visible)
 
     def selected_post(self):
         visible = self.visible()
@@ -821,11 +1115,15 @@ class BoardState:
             self.show_message, self.focus = True, "message"
 
     def escape(self):
-        """Unwind one active mode (log, zoom, or filter). Return True when already at top level."""
+        """Unwind one active mode (log, zoom, search, thread, or filter). Return True when already at top level."""
         if self.show_log:
             self.close_log()
         elif self.zoom:
             self.zoom = False
+        elif self.search_query:
+            self.search_query = ""
+        elif self.thread_seqs is not None:
+            self.toggle_thread()
         elif self.filter is not None:
             self.set_filter(None)
         else:
@@ -905,6 +1203,18 @@ def header_text(state):
     return text
 
 
+def mission_banner(state):
+    text = Text("  ✓ MISSION COMPLETE", style=f"bold {GREEN}")
+    text.append(f" · {plural(len(state.posts), 'post')} · {plural(len(state.roster()), 'member')}", style="#c9d1d9")
+    dur = mission_duration(state.posts)
+    if dur:
+        text.append(f" · {dur}", style=DIM)
+    usage = usage_text(*state.total_usage())
+    if usage:
+        text.append(f" · {usage}", style=GOLD)
+    return text
+
+
 def label_text(label, focused):
     return Text(label, style=f"bold {BLUE}" if focused else DIM)
 
@@ -917,6 +1227,8 @@ def roster_label(state):
 
 
 def status_text(state, name, now):
+    if now - state.recent_speakers.get(name, 0) < PULSE_SECONDS:
+        return Text("▸ posted", style=f"bold {GREEN}")
     status = state.status(name)
     if status in ("gone", "retired"):
         return Text(f"○ {status}", style=DIM)
@@ -927,14 +1239,17 @@ def status_text(state, name, now):
     return Text("○ waiting" + suffix, style=DIM)
 
 
-def name_line(state, name, colw, show_glyph=True):
+def name_line(state, name, colw, show_glyph=True, slot=None):
     color = state.color(name)
     tokens, cost, _ = state.member_usage(name)
     right = usage_text(tokens, cost)
     crown = " ♛" if state.is_coordinator(name) else ""
-    lead_w = 2 if show_glyph else 0
+    show_slot = slot is not None and 1 <= slot <= 9 and colw >= 16
+    lead_w = (2 if show_glyph else 0) + (2 if show_slot else 0)
     room = colw - lead_w - len(crown) - (len(right) + 1 if right else 0)
     head = Text()
+    if show_slot:
+        head.append(f"{slot} ", style=DIM)
     if show_glyph:
         head.append(state.glyph(name) + " ", style=color)
     head.append(ellipsize(name, max(room, 4)), style=Style(color=color, bold=True))
@@ -950,28 +1265,38 @@ def runtime_text(info):
     return " · ".join(parts) or "-"
 
 
-def card_lines(state, name, colw, selected, now):
+def card_lines(state, name, colw, selected, now, slot=None):
     info = state.info(name)
     show_avatar = colw >= AVATAR_MIN_COLW
     text_w = colw - AVATAR_WIDTH - 1 if show_avatar else colw
     pad = "" if show_avatar else "  "
     avail = text_w if show_avatar else max(text_w - 3, 4)
     status = Text(pad).append_text(status_text(state, name, now))
+    share = state.member_budget_share(name)
+    if share is not None and text_w >= 18:
+        bar = budget_bar(share, state.color(name))
+        gap = text_w - status.cell_len - BUDGET_BAR_WIDTH
+        if gap >= 1:
+            status.append(" " * gap).append_text(bar)
     runtime = Text(pad + ellipsize(runtime_text(info), avail), style=DIM)
     doing = Text(pad + ellipsize(state.doing(name), avail), style=DOING_STYLE)
     body = [
         fit(line, text_w)
-        for line in (name_line(state, name, text_w, show_glyph=not show_avatar), status, runtime, doing)
+        for line in (name_line(state, name, text_w, show_glyph=not show_avatar, slot=slot), status, runtime, doing)
     ]
     if show_avatar:
         sprite = avatar_lines(state, name, state.frame)
         lines = [fit(Text().append_text(sprite[i]).append(" ").append_text(body[i]), colw) for i in range(CARD_LINES)]
     else:
         lines = body
+    pulsing = now - state.recent_speakers.get(name, 0) < PULSE_SECONDS
     if selected:
         bg = SELECTED_BG if state.focus == "roster" else UNFOCUSED_BG
         for line in lines:
             line.stylize(bg)
+    elif pulsing:
+        for line in lines:
+            line.stylize(PULSE_BG)
     return lines
 
 
@@ -995,7 +1320,7 @@ def card_rows(state, width, now):
     names = state.active()
     colw = card_width(width)
     selected = state.member_name()
-    cells = [card_lines(state, n, colw, n == selected, now) for n in names]
+    cells = [card_lines(state, n, colw, n == selected, now, slot=i + 1) for i, n in enumerate(names)]
     blank = [Text(" " * colw)] * CARD_LINES
     return [cells[i:i + CARD_COLUMNS] for i in range(0, len(cells), CARD_COLUMNS)], blank, colw
 
@@ -1098,27 +1423,54 @@ def posts_label(state):
     label = f"Posts · {len(state.posts)} total"
     if state.filter is not None:
         label += f" · sender: {state.filter} ({len(state.visible())})"
+    if state.thread_seqs is not None:
+        label += f" · thread ({len(state.visible())})"
+    if state.search_query:
+        matches = state.matching_indices()
+        label += f" · /{state.search_query} ({len(matches)} match{'es' if len(matches) != 1 else ''})"
     if state.post_rows:
         label += " · rows {}-{} of {}".format(*state.post_rows)
-    return label_text(label, state.focus == "posts")
+    out = label_text(label, state.focus == "posts")
+    spark = sparkline(state.posts)
+    if spark:
+        out.append(" · ", style=DIM).append(spark, style=BLUE)
+    dur = mission_duration(state.posts)
+    if dur:
+        out.append(f" · {dur}", style=DIM)
+    if state.bell:
+        out.append(" · [bell]", style=GOLD)
+    return out
 
 
 def post_row(post, state, widths, selected, focused):
     seq_w, cell_w, stamp_w, width, now = widths
+    pulsing = now - state.recent_posts.get(post.seq, 0) < PULSE_SECONDS
     row = Text()
-    row.append("> " if selected else "  ", style=("bold " + GREEN) if focused else DIM)
-    row.append(f"#{post.seq:<{seq_w}}  ", style=DIM)
+    if selected:
+        row.append("> ", style=("bold " + GREEN) if focused else DIM)
+    elif pulsing:
+        row.append("▸ ", style=f"bold {GOLD}")
+    else:
+        row.append("  ", style=DIM)
+    row.append(f"#{post.seq:<{seq_w}}  ", style=f"bold {GOLD}" if pulsing else DIM)
     row.append(f"{fmt_when(post.ms, now):<{stamp_w}}  ", style=DIM)
     row.append_text(fit(sender_cell(post, state, cell_w), cell_w))
     row.append("  ")
+    if post.reply_to:
+        row.append("↳ ", style=DIM)
     tag = kind_tag(post.kind)
     if tag:
         row.append_text(tag).append(" ")
     first = post.body.strip().split("\n", 1)[0]
-    row.append_text(style_inline(first, state))
+    snippet = style_inline(first, state)
+    if state.search_query:
+        highlight_query(snippet, state.search_query)
+    row.append_text(snippet)
     fit(row, width)
     if selected:
         row.stylize(SELECTED_BG if focused else UNFOCUSED_BG)
+    elif pulsing:
+        row.stylize(PULSE_BG)
     return row
 
 
@@ -1241,6 +1593,9 @@ def message_view(state, width, height, now):
     if state.msg_seq != post.seq:
         state.msg_seq, state.msg_top = post.seq, 0
     lines = body_lines(post.body.strip(), width, state)
+    if state.search_query:
+        for line in lines:
+            highlight_query(line, state.search_query)
     state.msg_top = clamp(state.msg_top, 0, max(len(lines) - height, 0))
     top = state.msg_top
     span = f"{min(top + 1, len(lines))}-{min(top + height, len(lines))}"
@@ -1248,6 +1603,8 @@ def message_view(state, width, height, now):
     tag = kind_tag(post.kind)
     if tag:
         label.append(" ").append_text(tag)
+    if post.reply_to:
+        label.append(f" · ↳ {post.reply_to}", style=DIM)
     label.append(f" · {hhmmss(post.ms)} · lines {span} of {len(lines)}")
     return label, Text("\n").join(lines[top:top + height])
 
@@ -1256,6 +1613,11 @@ def footer_status(state, now):
     if state.pending_finish:
         return Text(
             f'Finish swarm "{clean(state.room)}" (--kind done to all)? press y to confirm, esc cancels',
+            style=f"bold {GOLD}",
+        )
+    if state.pending_stop:
+        return Text(
+            f'Stop worker "{clean(state.pending_stop)}" (__SHUTDOWN__ + stop file)? press y to confirm, esc cancels',
             style=f"bold {GOLD}",
         )
     if state.notice and now < state.notice_until:
@@ -1355,6 +1717,7 @@ class BoardScreen(Screen):
     BoardScreen { background: #0b0e14; color: #c9d1d9; }
     BoardScreen Rule { margin: 0; color: #21262d; }
     #top { height: auto; }
+    #banner { height: 1; background: #102418; color: #7ee787; }
     #roster, #detail { height: auto; }
     #detail { padding-top: 1; padding-left: 1; }
     #roster, #posts, #message { border-left: outer #21262d; }
@@ -1363,9 +1726,9 @@ class BoardScreen(Screen):
     #msg-sec { height: 3fr; }
     #posts, #message { height: 1fr; }
     #bottom { dock: bottom; height: auto; }
-    #compose { height: 1; }
-    #compose-to { width: auto; padding-left: 1; }
-    #compose-input { width: 1fr; height: 1; border: none; padding: 0; }
+    #compose, #search { height: 1; }
+    #compose-to, #search-label { width: auto; padding-left: 1; }
+    #compose-input, #search-input { width: 1fr; height: 1; border: none; padding: 0; }
     #foot { height: 3; }
     Pane:focus { background: #0b0e14; }
     """
@@ -1378,32 +1741,54 @@ class BoardScreen(Screen):
         Binding("down,j", "move(1)", "down", show=False),
         Binding("pageup", "page(-1)", "page up", show=False),
         Binding("pagedown", "page(1)", "page down", show=False),
+        Binding("1", "select_unit(1)", "unit 1", show=False),
+        Binding("2", "select_unit(2)", "unit 2", show=False),
+        Binding("3", "select_unit(3)", "unit 3", show=False),
+        Binding("4", "select_unit(4)", "unit 4", show=False),
+        Binding("5", "select_unit(5)", "unit 5", show=False),
+        Binding("6", "select_unit(6)", "unit 6", show=False),
+        Binding("7", "select_unit(7)", "unit 7", show=False),
+        Binding("8", "select_unit(8)", "unit 8", show=False),
+        Binding("9", "select_unit(9)", "unit 9", show=False),
+        Binding("slash", "search", "search"),
+        Binding("n", "search_next(1)", "next match", show=False),
+        Binding("N", "search_next(-1)", "prev match", show=False),
         Binding("enter", "toggle_message", "hide message"),
         Binding("space", "expand", "expand"),
         Binding("p", "filter", "filter"),
+        Binding("t", "thread", "thread"),
+        Binding("c", "copy", "copy"),
         Binding("o", "open_workspace", "open"),
         Binding("f", "toggle_follow", "follow"),
         Binding("z", "zoom", "zoom"),
+        Binding("a", "toggle_bell", "alerts"),
         Binding("escape", "back", "back"),
         Binding("m", "compose", "msg"),
         Binding("l", "log", "log"),
+        Binding("s", "stop_worker", "stop"),
         Binding("d", "finish", "done"),
         Binding("b", "picker", "rooms"),
         Binding("question_mark", "help", "help"),
         Binding("q", "leave", "quit"),
     ]
 
-    def __init__(self, r, room, interval=1.0, opener=None, archive_id=None):
+    def __init__(self, r, room, interval=1.0, opener=None, archive_id=None, bell=False, copier=None):
         super().__init__()
         self.r = r
-        self.state = BoardState(room or (store.archive_room_name(archive_id) if archive_id else ""), archive_id=archive_id)
+        self.state = BoardState(
+            room or (store.archive_room_name(archive_id) if archive_id else ""),
+            archive_id=archive_id,
+            bell=bell,
+        )
         self.interval = interval
         self.opener = opener or open_path
+        self.copier = copier or copy_to_clipboard
         self.polling = False
 
     def compose(self):
         with Vertical(id="top"):
             yield Static(id="header")
+            yield Static(id="banner")
             yield Rule()
             yield Static(id="roster-label")
             yield Pane(id="roster")
@@ -1420,13 +1805,18 @@ class BoardScreen(Screen):
             with Horizontal(id="compose"):
                 yield Static(id="compose-to")
                 yield Input(id="compose-input", placeholder=COMPOSE_HINT, select_on_focus=False)
+            with Horizontal(id="search"):
+                yield Static(Text("/ ", style=f"bold {GOLD}"), id="search-label")
+                yield Input(id="search-input", placeholder=SEARCH_HINT, select_on_focus=False)
             with Vertical(id="foot"):
                 yield Rule()
                 yield Static(id="status")
                 yield Static(Text(ARCHIVE_HINTS if self.state.archived else HINTS, style=DIM), id="hints")
 
     def on_mount(self):
+        self.query_one("#banner").display = False
         self.query_one("#compose").display = False
+        self.query_one("#search").display = False
         self.query_one("#posts").focus()
         self.render_all()
         if self.interval and not self.state.archived:
@@ -1437,12 +1827,20 @@ class BoardScreen(Screen):
     def tick_animation(self):
         if not self.is_current:
             return
-        if not any(self.state.status(n) in ("working", "waiting") for n in self.state.active()):
+        now = time.time()
+        had_pulse = bool(self.state.recent_posts or self.state.recent_speakers)
+        has_pulse = self.state.has_active_pulse(now)
+        active_anim = any(self.state.status(n) in ("working", "waiting") for n in self.state.active())
+        if not active_anim and not had_pulse:
             return
         self.state.frame = (self.state.frame + 1) % 8
         try:
-            st, now = self.state, time.time()
-            self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
+            st = self.state
+            with self.app.batch_update():
+                self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
+                if had_pulse or has_pulse:
+                    width, height = self.pane_size("posts")
+                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
         except NoMatches:
             return
 
@@ -1471,7 +1869,10 @@ class BoardScreen(Screen):
 
     def apply(self, snap):
         self.polling = False
-        self.state.ingest(snap)
+        was_loaded = self.state.loaded
+        new_posts = self.state.ingest(snap)
+        if was_loaded and self.state.bell and any(p.kind in ALERT_KINDS for p in new_posts):
+            self.app.bell()
         self.render_all()
 
     def apply_error(self, message):
@@ -1494,6 +1895,8 @@ class BoardScreen(Screen):
         with self.app.batch_update():
             self.apply_layout()
             self.query_one("#header", Static).update(header_text(st))
+            if st.finished():
+                self.query_one("#banner", Static).update(mission_banner(st))
             self.query_one("#roster-label", Static).update(roster_label(st))
             self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
             self.query_one("#detail", Static).update(detail_view(st, self.pane_size("detail")[0], now))
@@ -1515,23 +1918,33 @@ class BoardScreen(Screen):
     def apply_layout(self):
         st = self.state
         self.query_one("#top").display = not st.zoom
+        self.query_one("#banner").display = st.finished() and not st.zoom
         self.query_one("#posts-sec").display = not st.zoom
         self.query_one("#msg-sec").display = st.message_visible
         self.query_one("#compose").display = st.composing
+        self.query_one("#search").display = st.searching
         self.query_one("#compose-to", Static).update(Text(f"to {st.compose_to} › ", style=f"bold {BLUE}"))
         for pane_id in PANES:
             self.query_one(f"#{pane_id}").set_class(pane_id == st.focus, "active-pane")
-        self.query_one("#compose-input" if st.composing else f"#{st.focus}").focus()
+        if st.composing:
+            self.query_one("#compose-input").focus()
+        elif st.searching:
+            self.query_one("#search-input").focus()
+        else:
+            self.query_one(f"#{st.focus}").focus()
 
     def refresh_board(self):
         self.render_all()
         self.call_after_refresh(self.render_all)
 
     def handle_pending_key(self, event):
-        """A key answers a pending finish before any binding, priority ones included, can act on it."""
+        """A key answers a pending finish or stop before any binding, priority ones included, can act on it."""
         if isinstance(event, events.Key) and not event.is_forwarded:
             if self.state.pending_finish:
                 self.answer_finish(event.key == "y")
+                return True
+            if self.state.pending_stop:
+                self.answer_stop(event.key == "y")
                 return True
             self.state.notice = None
         return False
@@ -1539,15 +1952,19 @@ class BoardScreen(Screen):
     def on_mouse_down(self, event):
         if self.state.pending_finish:
             self.answer_finish(False)
+        elif self.state.pending_stop:
+            self.answer_stop(False)
 
     def on_click(self, event):
         if self.state.composing:
             self.set_focus(self.query_one("#compose-input"))
+        elif self.state.searching:
+            self.set_focus(self.query_one("#search-input"))
 
     def check_action(self, action, parameters):
         if action == "toggle_recipient":
             return self.state.composing
-        return not (self.state.composing and action in BLOCKED_WHILE_COMPOSING)
+        return not (self.state.typing and action in BLOCKED_WHILE_COMPOSING)
 
     def click_pane(self, pane, offset):
         if offset is not None:
@@ -1590,6 +2007,7 @@ class BoardScreen(Screen):
         if self.state.archived:
             self.say("archived room is read-only; press esc then u to restore", GOLD)
             return
+        self.state.searching = False
         self.state.open_compose()
         self.render_all()
         self.set_focus(self.query_one("#compose-input"))
@@ -1606,7 +2024,53 @@ class BoardScreen(Screen):
         self.set_focus(self.query_one(f"#{self.state.focus}"))
         self.call_after_refresh(self.render_all)
 
+    def action_search(self):
+        self.state.searching = True
+        inp = self.query_one("#search-input", Input)
+        inp.value = self.state.search_query
+        self.render_all()
+        self.set_focus(inp)
+        self.call_after_refresh(self.render_all)
+
+    def close_search(self, *, clear=False):
+        self.state.searching = False
+        if clear:
+            self.state.search_query = ""
+            self.query_one("#search-input", Input).value = ""
+        self.render_all()
+        self.set_focus(self.query_one(f"#{self.state.focus}"))
+        self.call_after_refresh(self.render_all)
+
+    def action_search_next(self, step):
+        if not self.state.search_query:
+            return
+        pos, total = self.state.jump_search(step)
+        if total:
+            self.say(f"match {pos}/{total} for /{self.state.search_query}")
+        else:
+            self.say(f"no matches for /{self.state.search_query}", GOLD)
+
+    def on_input_changed(self, event):
+        if event.input.id != "search-input" or not self.state.searching:
+            return
+        self.state.search_query = event.value.strip()
+        if self.state.search_query:
+            self.state.jump_search(1, include_current=True)
+        self.render_all()
+
     def on_input_submitted(self, event):
+        if event.input.id == "search-input":
+            self.state.search_query = event.value.strip()
+            if self.state.search_query:
+                pos, total = self.state.jump_search(1, include_current=True)
+                self.close_search(clear=False)
+                if total:
+                    self.say(f"match {pos}/{total} for /{self.state.search_query} (n/N to jump, esc clears)")
+                else:
+                    self.say(f"no matches for /{self.state.search_query}", GOLD)
+            else:
+                self.close_search(clear=True)
+            return
         if not event.value.strip():
             self.close_compose()
             return
@@ -1649,6 +2113,82 @@ class BoardScreen(Screen):
             self.say(f"posted --kind done to all as {sender}")
             self.poll()
 
+    def action_stop_worker(self):
+        if self.state.archived:
+            self.say("archived room is read-only; press esc then u to restore", GOLD)
+            return
+        name = self.state.member_name()
+        if name is None:
+            self.say("no member selected")
+            return
+        if self.state.is_coordinator(name):
+            self.say("cannot stop coordinator; press d to finish the swarm", GOLD)
+            return
+        if self.state.status(name) == "retired":
+            self.say(f"{name} is already retired")
+            return
+        self.state.pending_stop = name
+        self.render_all()
+
+    def answer_stop(self, confirmed):
+        target, self.state.pending_stop = self.state.pending_stop, None
+        if not confirmed or not target:
+            self.say("cancelled")
+            return
+        sender = self.state.coordinator_name()
+        if not self.publish(store.make_fields(sender, target, store.SHUTDOWN)):
+            return
+        try:
+            write_stop_file(self.state.room, target, "Stopped from board.")
+        except OSError as exc:
+            self.say(f"sent shutdown to {target}, but stop file failed: {exc}", ERROR_STYLE)
+            self.poll()
+            return
+        self.say(f"stopped {target}")
+        self.poll()
+
+    def action_select_unit(self, slot):
+        chosen = self.state.select_unit(slot)
+        if chosen is None:
+            return
+        self.refresh_board()
+
+    def action_copy(self):
+        if self.state.focus == "roster":
+            name = self.state.member_name()
+            if name is None:
+                self.say("nothing to copy")
+                return
+            ws = self.state.info(name).get("workspace")
+            text = ws or f"swarm logs --room {self.state.room} {name}"
+            what = f"{name} workspace" if ws else f"{name} log command"
+        else:
+            post = self.state.selected_post()
+            if post is None:
+                self.say("no post to copy")
+                return
+            text = post.body
+            what = f"post #{post.seq} ({len(text)} chars)"
+        ok, err = self.copier(text)
+        if ok:
+            self.say(f"copied {what}")
+        else:
+            self.say(f"copy failed: {err}", ERROR_STYLE)
+
+    def action_thread(self):
+        status, count = self.state.toggle_thread()
+        if status == "none":
+            self.say("selected post is not part of a reply thread")
+        elif status == "isolated":
+            self.say(f"showing thread ({plural(count, 'post')}); press t or esc to show all")
+        else:
+            self.say("showing all posts")
+        self.render_all()
+
+    def action_toggle_bell(self):
+        self.state.bell = not self.state.bell
+        self.say("alerts on (questions, crashes, done)" if self.state.bell else "alerts off")
+
     def action_log(self):
         self.state.toggle_log()
         self.refresh_board()
@@ -1659,6 +2199,9 @@ class BoardScreen(Screen):
     def action_next_pane(self):
         if self.state.composing:
             self.action_toggle_recipient()
+            return
+        if self.state.searching:
+            self.action_search_next(1)
             return
         self.state.cycle_focus()
         self.refresh_board()
@@ -1707,6 +2250,9 @@ class BoardScreen(Screen):
         if self.state.composing:
             self.close_compose()
             return
+        if self.state.searching:
+            self.close_search(clear=True)
+            return
         if self.state.escape():
             self.action_picker()
             return
@@ -1738,9 +2284,11 @@ APP_CSS = "Screen { background: #0b0e14; color: #c9d1d9; } Rule { margin: 0; col
 class SwarmBoard(App):
     CSS = APP_CSS
 
-    def __init__(self, r, room, interval=1.0, opener=None, archive_id=None):
+    def __init__(self, r, room, interval=1.0, opener=None, archive_id=None, bell=False, copier=None):
         super().__init__()
-        self.board = BoardScreen(r, room, interval=interval, opener=opener, archive_id=archive_id)
+        self.board = BoardScreen(
+            r, room, interval=interval, opener=opener, archive_id=archive_id, bell=bell, copier=copier,
+        )
 
     def get_default_screen(self):
         return self.board
@@ -1764,6 +2312,35 @@ class SwarmBoard(App):
         await super().on_event(event)
 
 
+def write_stop_file(room, agent, reason=""):
+    if room in (".", "..") or agent in (".", ".."):
+        raise OSError("invalid room or agent name")
+    store.ident(room)
+    store.ident(agent)
+    path = store.room_file(room, f"stop-{agent}")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(f"{reason}\n" if reason else "")
+
+
+def copy_to_clipboard(text):
+    commands = (["pbcopy"],) if sys.platform == "darwin" else (
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    )
+    last_err = "no clipboard tool found"
+    for cmd in commands:
+        try:
+            subprocess.run(cmd, input=text, text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            return True, None
+        except FileNotFoundError:
+            last_err = f"{cmd[0]} not found"
+        except subprocess.CalledProcessError as exc:
+            last_err = (exc.stderr or str(exc)).strip()
+    return False, last_err
+
+
 def workspace_path(value):
     if not value or not os.path.isabs(value) or not os.path.isdir(value):
         return None
@@ -1780,8 +2357,13 @@ TITLE_WIDTH = 40
 PICKER_TABS = ("live", "archived")
 PICKER_TABLES = {"live": "#rooms-live", "archived": "#rooms-archived"}
 PICKER_KEYS = {
-    "1", "2", "a", "x", "y", "r", "q", "escape", "up", "down", "j", "k", "enter", "tab", "v", "u", "question_mark",
+    "1", "2", "a", "x", "y", "r", "q", "escape", "up", "down", "j", "k", "enter", "tab", "v", "u", "slash",
+    "question_mark",
 }
+BLOCKED_WHILE_PICKER_SEARCHING = frozenset({
+    "tab", "toggle_archived", "move", "archive", "unarchive", "clear", "confirm", "refresh_rooms", "help", "quit",
+    "search",
+})
 
 
 def cli_command(url, *words):
@@ -1789,14 +2371,20 @@ def cli_command(url, *words):
     return " ".join([prefix, *words])
 
 
-def room_cells(row, now):
+def room_cells(row, now, working=0, unread=0):
     last = row["last_activity_ms"]
-    present = Text(str(row["present"]), style=GREEN if row["present"] else DIM, justify="right")
+    if working > 0:
+        present = Text(f"● {working}/{row['present']}", style=f"bold {GREEN}", justify="right")
+    else:
+        present = Text(str(row["present"]), style=GREEN if row["present"] else DIM, justify="right")
     title = ellipsize(store.terminal_line(row["title"]), TITLE_WIDTH)
+    msgs = Text(str(row["messages"]), justify="right")
+    if unread > 0:
+        msgs.append(f" +{unread}", style=f"bold {GOLD}")
     return (
         Text(clean(row["room"]), style="bold"),
         Text(title),
-        Text(str(row["messages"]), justify="right"),
+        msgs,
         Text(ago(last, now) if last else "-"),
         present,
     )
@@ -1813,7 +2401,7 @@ def archived_cells(row, now):
     )
 
 
-def picker_header(live_count, archived_count, notes, loaded=True):
+def picker_header(live_count, archived_count, notes, loaded=True, query=""):
     text = Text()
     text.append("Swarm rooms ", style="bold")
     if not loaded:
@@ -1821,13 +2409,15 @@ def picker_header(live_count, archived_count, notes, loaded=True):
     else:
         text.append(f"· {live_count} live", style=DIM)
         text.append(f" · {archived_count} archived", style=DIM)
+    if query:
+        text.append(f" · /{query}", style=GOLD)
     if notes:
         text.append(" · " + notes, style=GOLD)
     return text
 
 
 class PickerScreen(Screen):
-    """Tabbed room picker (Live / Archived). Archive, restore, delete, clear and sweep are the only writes."""
+    """Tabbed room picker (Live / Archived) with live preview pane, unread/active pills, and `/` filter."""
 
     DEFAULT_CSS = """
     PickerScreen { background: #0b0e14; color: #c9d1d9; }
@@ -1840,7 +2430,13 @@ class PickerScreen(Screen):
     Tab.-active { color: #c9d1d9; text-style: bold; }
     Underline > .underline--bar { color: #58a6ff; background: #21262d; }
     DataTable { height: 1fr; background: #0b0e14; }
-    #foot { dock: bottom; height: 3; }
+    #preview-sec { height: 9; }
+    #preview { height: 1fr; padding: 0 1; border-left: outer #21262d; }
+    #picker-search { height: 1; }
+    #picker-search-label { width: auto; padding-left: 1; }
+    #picker-search-input { width: 1fr; height: 1; border: none; padding: 0; }
+    #bottom { dock: bottom; height: auto; }
+    #foot { height: 3; }
     """
     BINDINGS = [
         Binding("1", "tab('live')", "live", show=False),
@@ -1849,6 +2445,7 @@ class PickerScreen(Screen):
         Binding("v", "toggle_archived", "switch tab", show=False),
         Binding("j", "move(1)", "down", show=False),
         Binding("k", "move(-1)", "up", show=False),
+        Binding("slash", "search", "find"),
         Binding("a", "archive", "archive"),
         Binding("u", "unarchive", "restore"),
         Binding("x", "clear", "clear"),
@@ -1869,6 +2466,9 @@ class PickerScreen(Screen):
         self._initial_tab = "archived" if show_archived else "live"
         self.rooms = []
         self.archived = []
+        self.working = {}
+        self.seen_counts = {}
+        self._last_opened = None
         self.pending = None
         self.notes = ""
         self.message = ""
@@ -1877,7 +2477,11 @@ class PickerScreen(Screen):
         self.polling = False
         self.loaded = False
         self._tab_touched = False
+        self.searching = False
+        self.filter_query = ""
         self._rendered = {"live": None, "archived": None}
+        self._preview_key = None
+        self._preview_data = None
 
     @property
     def active_tab(self):
@@ -1903,14 +2507,23 @@ class PickerScreen(Screen):
                 yield DataTable(id="rooms-live", cursor_type="row", zebra_stripes=False)
             with TabPane("Archived", id="archived"):
                 yield DataTable(id="rooms-archived", cursor_type="row", zebra_stripes=False)
-        with Vertical(id="foot"):
+        with Vertical(id="preview-sec"):
             yield Rule()
-            yield Static(id="status")
-            yield Static(Text(ARCHIVE_PICKER_HINTS if self._initial_tab == "archived" else PICKER_HINTS, style=DIM), id="hints")
+            yield Static(id="preview")
+        with Vertical(id="bottom"):
+            with Horizontal(id="picker-search"):
+                yield Static(Text("/ ", style=f"bold {GOLD}"), id="picker-search-label")
+                yield Input(id="picker-search-input", placeholder=PICKER_SEARCH_HINT, select_on_focus=False)
+            with Vertical(id="foot"):
+                yield Rule()
+                yield Static(id="status")
+                yield Static(Text(ARCHIVE_PICKER_HINTS if self._initial_tab == "archived" else PICKER_HINTS, style=DIM), id="hints")
 
     def on_mount(self):
         self.table_for("live").add_columns("Room", "Title", "Messages", "Last activity", "Present")
         self.table_for("archived").add_columns("Room", "Title", "Messages", "Archived", "Expires")
+        self.query_one("#picker-search").display = False
+        self._sync_preview_visibility()
         self.active_table().focus()
         self.render_header()
         self.render_status()
@@ -1918,13 +2531,30 @@ class PickerScreen(Screen):
             self.set_interval(self.interval, self.poll)
         getattr(self.app, "poll", self.poll)()
 
+    def on_resize(self, event):
+        self._sync_preview_visibility()
+        self.render_preview()
+
+    def _sync_preview_visibility(self):
+        try:
+            self.query_one("#preview-sec").display = self.size.height >= 22
+        except NoMatches:
+            return
+
     def on_screen_resume(self):
         self.active_table().focus()
         if self.loaded:
             self.poll()
 
+    def filtered_rows(self, tab):
+        rows = self.archived if tab == "archived" else self.rooms
+        if not self.filter_query:
+            return rows
+        needle = self.filter_query.lower()
+        return [r for r in rows if needle in r["room"].lower() or needle in (r.get("title") or "").lower()]
+
     def active_rows(self):
-        return self.archived if self.show_archived else self.rooms
+        return self.filtered_rows(self.active_tab)
 
     def row_id(self, row, archived=None):
         is_arch = self.show_archived if archived is None else archived
@@ -1942,10 +2572,11 @@ class PickerScreen(Screen):
             self.sweep(swept)
             rows = store.list_rooms(self.r)
             archived = store.list_archived(self.r)
+            working = store.working_counts(self.r)
         except redis.RedisError as exc:
             self.app.call_from_thread(self.apply_error, f"redis: {exc}", swept)
         else:
-            self.app.call_from_thread(self.apply, rows, swept, archived)
+            self.app.call_from_thread(self.apply, rows, swept, archived, working)
 
     def sweep(self, swept):
         if self.sweep_due:
@@ -1957,7 +2588,7 @@ class PickerScreen(Screen):
             names = ", ".join(clean(s["room"]) for s in swept)
             self.notes = f"auto-archived {plural(len(swept), 'idle room')}: {names}"
 
-    def apply(self, rows, swept=(), archived=None):
+    def apply(self, rows, swept=(), archived=None, working=None):
         first = not self.loaded
         self.polling = False
         self.loaded = True
@@ -1968,12 +2599,23 @@ class PickerScreen(Screen):
         self.rooms = rows
         if archived is not None:
             self.archived = archived
+        if working is not None:
+            self.working = working
+        if first:
+            for row in rows:
+                self.seen_counts.setdefault(row["room"], row["messages"])
+        elif self._last_opened:
+            for row in rows:
+                if row["room"] == self._last_opened:
+                    self.seen_counts[row["room"]] = row["messages"]
+            self._last_opened = None
         self.render_rooms(keep_live, keep_arch)
         if first and not self._tab_touched and self._initial_tab == "live" and not self.rooms and self.archived:
             try:
                 self.query_one("#tabs", TabbedContent).active = "archived"
             except NoMatches:
                 pass
+        self.request_preview(force=True)
 
     def apply_error(self, message, swept=()):
         self.polling = False
@@ -1986,10 +2628,15 @@ class PickerScreen(Screen):
     def _fill_table(self, tab, rows, keep, now):
         table = self.table_for(tab)
         is_arch = tab == "archived"
-        built = [
-            (self.row_id(row, archived=is_arch), archived_cells(row, now) if is_arch else room_cells(row, now))
-            for row in rows
-        ]
+        built = []
+        for row in rows:
+            key = self.row_id(row, archived=is_arch)
+            if is_arch:
+                cells = archived_cells(row, now)
+            else:
+                unread = max(row["messages"] - self.seen_counts.get(row["room"], row["messages"]), 0)
+                cells = room_cells(row, now, working=self.working.get(row["room"], 0), unread=unread)
+            built.append((key, cells))
         fingerprint = [(key, *(cell.plain for cell in cells)) for key, cells in built]
         if fingerprint == self._rendered[tab]:
             return
@@ -2004,12 +2651,14 @@ class PickerScreen(Screen):
     def render_rooms(self, keep_live=None, keep_arch=None):
         try:
             now = time.time()
+            live_rows = self.filtered_rows("live")
+            arch_rows = self.filtered_rows("archived")
             with self.app.batch_update():
-                self._fill_table("live", self.rooms, keep_live, now)
-                self._fill_table("archived", self.archived, keep_arch, now)
+                self._fill_table("live", live_rows, keep_live, now)
+                self._fill_table("archived", arch_rows, keep_arch, now)
                 tabs = self.query_one("#tabs", TabbedContent)
-                tabs.get_tab("live").label = f"Live ({len(self.rooms)})"
-                tabs.get_tab("archived").label = f"Archived ({len(self.archived)})"
+                tabs.get_tab("live").label = f"Live ({len(live_rows)})"
+                tabs.get_tab("archived").label = f"Archived ({len(arch_rows)})"
                 self.render_header()
                 self.render_hints()
                 self.render_status()
@@ -2021,7 +2670,9 @@ class PickerScreen(Screen):
             header = self.query_one("#header", Static)
         except NoMatches:
             return
-        header.update(picker_header(len(self.rooms), len(self.archived), self.notes, loaded=self.loaded))
+        header.update(
+            picker_header(len(self.rooms), len(self.archived), self.notes, loaded=self.loaded, query=self.filter_query)
+        )
 
     def render_hints(self):
         try:
@@ -2059,12 +2710,52 @@ class PickerScreen(Screen):
             line = Text(self.message, style="#c9d1d9")
         status.update(line)
 
+    def render_preview(self):
+        try:
+            widget = self.query_one("#preview", Static)
+        except NoMatches:
+            return
+        width = max((widget.size.width or self.size.width or 80) - 3, 20)
+        widget.update(preview_view(self._preview_data, width, time.time()))
+
+    def request_preview(self, *, force=False):
+        if not self.is_current:
+            return
+        sel = self.selected_name()
+        if sel is None:
+            self._preview_key = None
+            self._preview_data = None
+            self.render_preview()
+            return
+        key = ("archive", sel) if self.show_archived else ("live", sel)
+        if not force and key == self._preview_key:
+            return
+        self._preview_key = key
+        self.run_worker(lambda: self._load_preview(key), thread=True, exclusive=True, group="preview")
+
+    def _load_preview(self, key):
+        kind, ident_val = key
+        try:
+            if kind == "archive":
+                data = fetch_preview(self.r, store.archive_room_name(ident_val), archive_id=ident_val)
+            else:
+                data = fetch_preview(self.r, ident_val)
+        except redis.RedisError:
+            return
+        self.app.call_from_thread(self._apply_preview, key, data)
+
+    def _apply_preview(self, key, data):
+        if key != self._preview_key:
+            return
+        self._preview_data = data
+        self.render_preview()
+
     def selected_in(self, tab):
         try:
             table = self.table_for(tab)
         except NoMatches:
             return None
-        rows = self.archived if tab == "archived" else self.rooms
+        rows = self.filtered_rows(tab)
         if not rows or not 0 <= table.cursor_row < len(rows):
             return None
         return self.row_id(rows[table.cursor_row], archived=tab == "archived")
@@ -2077,6 +2768,9 @@ class PickerScreen(Screen):
         self.render_header()
         self.render_status()
 
+    def check_action(self, action, parameters):
+        return not (self.searching and action in BLOCKED_WHILE_PICKER_SEARCHING)
+
     def on_tabbed_content_tab_activated(self, event):
         with self.app.batch_update():
             if self.pending is not None:
@@ -2085,16 +2779,27 @@ class PickerScreen(Screen):
             else:
                 self.message = ""
             table = self.active_table()
-            table.focus()
+            if not self.searching:
+                table.focus()
             table.refresh(layout=True)
             self.render_header()
             self.render_hints()
             self.render_status()
+        self.request_preview(force=True)
+
+    def on_data_table_row_highlighted(self, event):
+        if event.data_table is self.active_table():
+            self.request_preview()
 
     def on_data_table_row_selected(self, event):
         if self.drop_prompt():
             return
         value = event.row_key.value
+        if not self.show_archived:
+            self._last_opened = value
+            for row in self.rooms:
+                if row["room"] == value:
+                    self.seen_counts[value] = row["messages"]
         if hasattr(self.app, "open_room"):
             if self.show_archived:
                 self.app.open_room(archive_id=value)
@@ -2106,6 +2811,37 @@ class PickerScreen(Screen):
     def on_key(self, event):
         if self.pending and event.key not in PICKER_KEYS:
             self.say("cancelled")
+
+    def action_search(self):
+        if self.drop_prompt():
+            return
+        self.searching = True
+        self.query_one("#picker-search").display = True
+        inp = self.query_one("#picker-search-input", Input)
+        inp.value = self.filter_query
+        inp.focus()
+
+    def close_search(self, *, clear=False):
+        self.searching = False
+        self.query_one("#picker-search").display = False
+        if clear:
+            self.filter_query = ""
+            self.query_one("#picker-search-input", Input).value = ""
+            self.render_rooms(self.selected_in("live"), self.selected_in("archived"))
+            self.request_preview(force=True)
+        self.active_table().focus()
+
+    def on_input_changed(self, event):
+        if event.input.id != "picker-search-input" or not self.searching:
+            return
+        self.filter_query = event.value.strip()
+        self.render_rooms(self.selected_in("live"), self.selected_in("archived"))
+        self.request_preview(force=True)
+
+    def on_input_submitted(self, event):
+        if event.input.id == "picker-search-input":
+            self.filter_query = event.value.strip()
+            self.close_search(clear=not self.filter_query)
 
     def action_tab(self, tab):
         if self.drop_prompt():
@@ -2137,7 +2873,19 @@ class PickerScreen(Screen):
         self.poll()
 
     def action_cancel(self):
-        self.say("cancelled" if self.pending else "")
+        if self.searching:
+            self.close_search(clear=True)
+            return
+        if self.pending:
+            self.say("cancelled")
+            return
+        if self.filter_query:
+            self.filter_query = ""
+            self.query_one("#picker-search-input", Input).value = ""
+            self.render_rooms(self.selected_in("live"), self.selected_in("archived"))
+            self.request_preview(force=True)
+            return
+        self.say("")
 
     def drop_prompt(self):
         was_pending = self.pending is not None
@@ -2245,8 +2993,8 @@ class RoomPicker(App):
     def show_archived(self):
         return self.picker.show_archived
 
-    def apply(self, rows, swept=(), archived=None):
-        self.picker.apply(rows, swept=swept, archived=archived)
+    def apply(self, rows, swept=(), archived=None, working=None):
+        self.picker.apply(rows, swept=swept, archived=archived, working=working)
 
     def finish(self, name, result, verb):
         self.picker.finish(name, result, verb)
@@ -2268,7 +3016,8 @@ class SwarmApp(App):
 
     def __init__(
         self, r, room=None, url=None, archive_id=None, start_archived=False,
-        idle_hours=0, retain_seconds=7 * 86400, picker_interval=2.0, board_interval=1.0, opener=None,
+        idle_hours=0, retain_seconds=7 * 86400, picker_interval=2.0, board_interval=1.0,
+        opener=None, bell=False, copier=None,
     ):
         super().__init__()
         self.r = r
@@ -2278,6 +3027,8 @@ class SwarmApp(App):
         self.picker_interval = picker_interval
         self.board_interval = board_interval
         self.opener = opener
+        self.bell_enabled = bell
+        self.copier = copier
         self._init_room = room
         self._init_archive_id = archive_id
         self._init_archived = start_archived
@@ -2299,7 +3050,8 @@ class SwarmApp(App):
 
     def _make_board(self, room, archive_id=None):
         return BoardScreen(
-            self.r, room, interval=self.board_interval, opener=self.opener, archive_id=archive_id,
+            self.r, room, interval=self.board_interval, opener=self.opener,
+            archive_id=archive_id, bell=self.bell_enabled, copier=self.copier,
         )
 
     def open_room(self, room=None, archive_id=None):
@@ -2315,7 +3067,7 @@ class SwarmApp(App):
         await super().on_event(event)
 
 
-def browse(r, room, url=None, archive_id=None, start_archived=False):
+def browse(r, room, url=None, archive_id=None, start_archived=False, bell=False):
     """Run the picker and boards inside a single Textual App with no alternate-screen teardown between views."""
     SwarmApp(
         r,
@@ -2325,6 +3077,7 @@ def browse(r, room, url=None, archive_id=None, start_archived=False):
         start_archived=start_archived,
         idle_hours=store.archive_idle_hours(),
         retain_seconds=store.archive_retain_seconds(),
+        bell=bell,
     ).run()
 
 
@@ -2336,6 +3089,7 @@ def run_board(args):
         return 1
     archive_id = getattr(args, "archive", None)
     start_archived = getattr(args, "archived", False)
+    bell = getattr(args, "bell", False)
     room = args.room if (getattr(args, "room_given", False) and not archive_id) else None
-    browse(r, room, args.url, archive_id=archive_id, start_archived=start_archived)
+    browse(r, room, args.url, archive_id=archive_id, start_archived=start_archived, bell=bell)
     return 0

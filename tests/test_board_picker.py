@@ -215,6 +215,35 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.show_archived)
                 self.assertEqual(app.selected_name(), aid)
 
+    async def test_picker_preview_slash_filter_unread_and_working_pill(self):
+        self.r.hset(store.k_member("swarm-new", "w0"), mapping={"role": "worker", "state": "working"})
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, lambda: len(app.rooms) == 2)
+            # Active working pill in Present column
+            self.assertIn("● 1/2", cell_text(app)[0][4])
+            # Preview pane shows selected room's messages
+            await settle(pilot, lambda: "swarm-new" in app.query_one("#preview").content.plain)
+            self.assertIn("m0", app.query_one("#preview").content.plain)
+            # Incoming post shows unread +1 badge
+            self.r.xadd(store.k_stream("swarm-new"), {"from": "w0", "to": "all", "body": "fresh", "kind": "msg"})
+            app.apply(store.list_rooms(self.r), archived=[], working=store.working_counts(self.r))
+            await pilot.pause()
+            self.assertIn("+1", cell_text(app)[0][2])
+            # `/` live filter narrows table
+            await pilot.press("/")
+            await pilot.pause()
+            await pilot.press("6", "1")
+            await pilot.pause()
+            self.assertEqual([row[0] for row in cell_text(app)], ["swarm-old"])
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertFalse(app.query_one("#picker-search").display)
+            self.assertEqual([row[0] for row in cell_text(app)], ["swarm-old"])
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertEqual(len(cell_text(app)), 2)
+
 
 @unittest.skipUnless(fakeredis is not None and redis_up(), "needs textual and a local Redis")
 class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):

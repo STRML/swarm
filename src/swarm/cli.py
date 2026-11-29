@@ -852,6 +852,7 @@ def build_parser():
     options = command("board", "open the terminal TUI board (or room picker when --room is omitted)")
     options.add_argument("--archived", action="store_true", help="open the room picker on the archived rooms view")
     options.add_argument("--archive", type=store.archive_id, help="open one archived room read-only (<room>:<epoch-ms>)")
+    options.add_argument("--bell", action="store_true", help="ring terminal bell on questions, worker alerts, and done")
     command("doctor", "check Redis connectivity, config file and seat binaries")
     options = command("init", "write a starter config for the harnesses found on PATH")
     options.add_argument("--force", action="store_true", help="overwrite an existing config")
