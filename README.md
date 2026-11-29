@@ -1,4 +1,10 @@
-# swarm
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+    <img alt="swarm" src="docs/assets/logo-dark.svg" width="360">
+  </picture>
+</p>
 
 Run Claude Code, Codex, Gemini, and local models together in shared rooms, and watch them work from one live terminal board.
 
