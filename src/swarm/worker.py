@@ -209,7 +209,7 @@ class Worker:
         return self.session() or getattr(self, "_new_sid", "")
 
     def replies_on_stdout(self):
-        return self.seat["kind"] == "agy" or os.environ.get("SWARM_SEAT_REPLY") == "stdout"
+        return (self.seat["kind"] == "agy" and not swarm_config.writes(self.seat)) or os.environ.get("SWARM_SEAT_REPLY") == "stdout"
 
     def report_crash(self, result):
         tail = (result.stderr or result.stdout or "").strip()[-800:]
@@ -329,10 +329,11 @@ def claude_seat(w, prompt, sid):
 
 
 def codex_seat(w, prompt, sid):
-    if sid:
-        return ["codex", "exec", "resume", sid, "--json", "-"], prompt, base_env(w, sid)
     model = ["-m", w.model] if w.model else []
     effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
+    if sid:
+        argv = ["codex", "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"]
+        return argv, prompt, base_env(w, sid)
     argv = ["codex", "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
     return argv, w.system_prompt() + "\n\n" + prompt, base_env(w, sid)
 
@@ -349,6 +350,21 @@ def omp_seat(w, prompt, sid):
 
 def agy_seat(w, prompt, sid):
     cmd = list(w.seat.get("command") or ["agy"])
+    if swarm_config.writes(w.seat):
+        model = ["--model", w.model] if w.model else []
+        resume = ["--resume", sid] if sid else []
+        text = prompt if sid else w.system_prompt() + "\n\n" + prompt
+        argv = [
+            *cmd,
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--output-format",
+            "json",
+            *resume,
+            *model,
+            f"--print={text}",
+        ]
+        return argv, None, base_env(w, sid)
     model = ["-m", w.model] if w.model else []
     text = "\n\n".join([w.system_prompt(), AGY_NOTE, prompt, workspace_snapshot(w.workspace)])
     return cmd + model, text, base_env(w, sid)
@@ -439,10 +455,10 @@ def json_objects(text):
 
 
 def usage_tokens(usage):
-    """(fresh in, cache reads, out). Claude separates cache reads; Codex counts them inside input."""
-    codex_cached = usage.get("cached_input_tokens") or 0
-    fresh = (usage.get("input_tokens") or 0) - codex_cached + (usage.get("cache_creation_input_tokens") or 0)
-    cached = (usage.get("cache_read_input_tokens") or 0) + codex_cached
+    """(fresh in, cache reads, out). Claude separates cache reads; Codex and agy count them inside input."""
+    embedded_cached = (usage.get("cached_input_tokens") or 0) + (usage.get("cache_read_tokens") or 0)
+    fresh = (usage.get("input_tokens") or 0) - embedded_cached + (usage.get("cache_creation_input_tokens") or 0)
+    cached = (usage.get("cache_read_input_tokens") or 0) + embedded_cached
     return fresh, cached, usage.get("output_tokens") or 0
 
 
@@ -454,6 +470,8 @@ def omp_turn(obj):
 def final_text(obj):
     if obj.get("type") == "result" and isinstance(obj.get("result"), str):
         return obj["result"]
+    if isinstance(obj.get("response"), str) and obj.get("conversation_id"):
+        return obj["response"]
     item = obj.get("item") or {}
     if obj.get("type") == "item.completed" and item.get("type") == "agent_message":
         return item.get("text") or ""
@@ -478,7 +496,7 @@ def usage_of(obj):
 def parse_output(text):
     out = {"session": "", "in": 0, "cached": 0, "out": 0, "cost": None, "text": ""}
     for obj in json_objects(text):
-        out["session"] = obj.get("session_id") or obj.get("thread_id") or out["session"]
+        out["session"] = obj.get("session_id") or obj.get("thread_id") or obj.get("conversation_id") or out["session"]
         out["text"] = final_text(obj) or out["text"]
         usage = usage_of(obj)
         if usage:

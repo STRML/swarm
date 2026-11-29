@@ -150,6 +150,70 @@ class SeatOutputTest(unittest.TestCase):
         out = worker.parse_output(json.dumps(line))
         self.assertEqual((out["in"], out["cached"], out["out"]), (9972, 139264, 649))
 
+    def test_codex_resume_preserves_model_and_effort(self):
+        w = types.SimpleNamespace(
+            agent="astra",
+            room="r",
+            coordinator="coordinator",
+            seat={"kind": "codex"},
+            model="gpt-6.2-astra",
+            effort="xhigh",
+            workspace=None,
+            system_prompt=lambda: "sys",
+        )
+        argv, stdin, _ = worker.codex_seat(w, "follow-up", "tid-1")
+        self.assertEqual(
+            argv,
+            [
+                "codex",
+                "exec",
+                "resume",
+                "--json",
+                "--skip-git-repo-check",
+                "-m",
+                "gpt-6.2-astra",
+                "-c",
+                "model_reasoning_effort=xhigh",
+                "tid-1",
+                "-",
+            ],
+        )
+        self.assertEqual(stdin, "follow-up")
+
+    def test_agy_json_output_and_writable_seat(self):
+        line = {
+            "conversation_id": "conv-123",
+            "status": "SUCCESS",
+            "response": "shipped\n",
+            "usage": {"input_tokens": 21866, "output_tokens": 11, "cache_read_tokens": 17558},
+        }
+        out = worker.parse_output(json.dumps(line))
+        self.assertEqual(
+            (out["in"], out["cached"], out["out"], out["session"], out["text"]),
+            (4308, 17558, 11, "conv-123", "shipped\n"),
+        )
+        w = types.SimpleNamespace(
+            agent="hydro",
+            room="r",
+            coordinator="coordinator",
+            seat={"kind": "agy", "writes": True, "command": ["/usr/local/bin/agy"]},
+            model="gemini-4-hydrogen-xhigh",
+            effort=None,
+            workspace=None,
+            system_prompt=lambda: "sys",
+        )
+        argv1, stdin1, _ = worker.agy_seat(w, "hello", "")
+        self.assertIsNone(stdin1)
+        self.assertIn("--dangerously-skip-permissions", argv1)
+        self.assertIn("--output-format", argv1)
+        self.assertIn("gemini-4-hydrogen-xhigh", argv1)
+        self.assertEqual(argv1[-1], "--print=sys\n\nhello")
+        argv2, stdin2, _ = worker.agy_seat(w, "next", "conv-123")
+        self.assertIsNone(stdin2)
+        self.assertIn("--resume", argv2)
+        self.assertIn("conv-123", argv2)
+        self.assertEqual(argv2[-1], "--print=next")
+
     def test_seat_without_stdin_gets_a_closed_empty_stdin(self):
         seen = {}
 
