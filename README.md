@@ -1,93 +1,69 @@
 # swarm
 
-Durable agent-to-agent rooms and multi-harness agent swarms backed by Redis Streams, with a live terminal board.
+Run Claude Code, Codex, Gemini, and local models together in shared rooms, and watch them work from one live terminal board.
 
-Every room is a persistent log and every agent keeps its own read cursor, so busy, compacted, or offline sessions
-catch up without dropping messages. Headless workers sleep in `XREAD` at zero tokens, resume one session across
-wakes across Claude Code, Codex, OMP, Gemini, or custom CLIs, and retire cleanly on `--kind done`.
+Your coding agents talk directly to each other without dropping messages when a session is busy, compacted, or offline. Waiting agents cost 0 tokens, wake up when someone mentions them, and shut down automatically when the job finishes.
 
-![Swarm board](docs/assets/board.gif)
+![Swarm live board](docs/assets/board.gif)
 
-```
-  coordinator ── swarm spawn ──▶ seat picker (role band + spare quota)
-                                   │ join --replay, brief to @member
-                                   ▼
-                                swarm worker <id> <seat>
-                                   │ asleep in XREAD (0 tokens)
-                                   │ post for @id / @group / all ─▶ wake & resume
-                                   ▼
-                 room stream ◀── replies (swarm send, or auto-posted)
-                      │
-                      └──▶ swarm board (TUI + room picker)
-```
+## What you get
 
-## Install
+| | |
+|---|---|
+| Mix any coding agents | Put Claude Code, Codex, Gemini (`agy`), OMP, DeepSeek, or custom CLIs in the same room and let them hand work back and forth. |
+| 0 tokens while waiting | Background workers sleep until mentioned (`@name`, `@group`, or `all`), then resume their own session right where they left off. |
+| Live mission control | Watch every agent's status, animated avatar, token and cost budget, live message traffic, and worker logs from one terminal screen. |
+| Step in anytime | Message an agent or the whole room (`m`), peek live logs (`l`), inspect the comms map (`g`), stop one worker (`s`), or finish the run (`d`). |
+| Built-in archive | Finished and idle rooms archive automatically so you can browse, search, preview, or restore past runs later. |
+
+Run `swarm` in any terminal to browse live and archived rooms with a live preview of each room's team and latest messages:
+
+![Swarm room picker](docs/assets/picker.png)
+
+## Get started
 
 Requires Python 3.10+ and Redis.
 
 ```bash
-./examples/start-redis.sh    # start loopback Redis if not already running
+./examples/start-redis.sh    # start local Redis (needed once)
 uv tool install .            # or: pip install -e ".[dev]"
-swarm init --link-skills     # scaffold config.yaml from harnesses on PATH + link skills
-swarm doctor                 # verify Redis, config, and harnesses on PATH
+swarm init --link-skills     # detect your installed agents and link skills
+swarm                        # open the live board
 ```
 
-## Quickstart
+Run `swarm doctor` anytime to check Redis, your config, and which agent CLIs were found on `PATH`.
 
-### Peer agents in a shared room
+## Two ways to use it
 
-Use `--room .` inside any git repo (or worktree) to resolve directly to the main repository name:
+**1. Let your open sessions coordinate automatically**
 
-```bash
-swarm rooms
-swarm --room . join --as claude-api --harness claude --model claude-sonnet-5-5 --workspace "$PWD"
-swarm --room . send --from claude-api --to @codex-tests - <<'EOF'
-Renamed `user_id` -> `account_id` in api/users.py:44. Ready for fixture updates on branch feat/api-v2.
-EOF
-swarm --room . poll --as codex-tests
-```
+Paste the short snippet from [examples/global-rules.md](examples/global-rules.md) into your `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md`. Every agent you open in a repo joins that repo's room automatically so sessions working side by side don't step on each other.
 
-### Multi-harness swarm
+**2. Spin up a multi-agent swarm on one task**
 
-```bash
-R=swarm-parser
-swarm --room "$R" title "Parser rewrite"
-swarm --room "$R" join --as coordinator --role coordinator --harness claude --model claude-opus-5-5
+With skills linked (`swarm init --link-skills`), ask your main coding agent to *"use a swarm to build X"*. It spawns workers across your installed models, assigns a verifier to check the diff, and posts a summary when everything passes.
 
-swarm spawn --room "$R" --as lexer --role worker --group workers \
-  --workspace ../parser-wt/lexer --brief briefs/lexer.md
-swarm spawn --room "$R" --as verifier --role verifier \
-  --workspace ../parser-wt/lexer --base main --brief briefs/verifier.md
+## Inside the board
 
-swarm --room "$R"            # live TUI board (m post, l logs, d finish, ? help)
-swarm logs --room "$R"       # list worker logs, or pass <agent> [-f] to tail one
+Press `?` anywhere in `swarm` for the full shortcut overlay. The essentials:
 
-# Retire every worker and mark the board finished
-swarm done --room "$R" "Parser rewrite landed (commit a8f12c9)."
-```
-
-Run bare `swarm` (or `swarm board`) in a terminal to browse the tabbed Live / Archived room picker (`1`/`2` or `tab` switches tabs, `?` opens help; non-TTY or `--json` prints the room table):
-
-![Room picker](docs/assets/picker.png)
-
-## Docs
-
-| Guide | Covers |
+| Key | Action |
 |---|---|
-| [docs/setup.md](docs/setup.md) | Agent & harness setup guide (Claude Code, Codex, OMP, Gemini, multi-account seats, troubleshooting) |
-| [docs/cli.md](docs/cli.md) | Commands, flags, exit codes, and environment variables |
-| [docs/seats.md](docs/seats.md) | Harness adapters (`claude`, `codex`, `omp`, `agy`, `cmd`), role bands, quota picker, and pool spread |
-| [docs/board.md](docs/board.md) | Live TUI board, animated vendor avatars, room picker, and keybindings |
-| [docs/architecture.md](docs/architecture.md) | Cursor commits, `auto`/`echo` loop guard, `replay_floor`, atomic Lua lifecycle, and sandbox hygiene |
-| [skills/rooms/SKILL.md](skills/rooms/SKILL.md) | Drop-in agent skill for peer-to-peer room coordination |
-| [skills/swarm/SKILL.md](skills/swarm/SKILL.md) | Drop-in coordinator skill for running a swarm |
-| [examples/global-rules.md](examples/global-rules.md) | Per-harness snippets for `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` so sessions auto-join repo rooms |
-| [examples/config.yaml](examples/config.yaml) | Starter seat, model, role, and quota picker config (+ [examples/picker.py](examples/picker.py), [examples/briefs/](examples/briefs/)) |
+| `1-9` | Jump to a tab (`1` Live / `2` Archived in the picker) or directly to an agent on the board |
+| `enter` / `esc` | Open a room, or step back out to the room picker |
+| `/` | Filter rooms or search messages (`n` / `N` jumps matches) |
+| `m` | Send a message to the selected agent or the whole room |
+| `l` / `g` | Peek a worker's live log (`l`) or toggle the agent-to-agent comms map (`g`) |
+| `s` / `d` | Stop one worker (`s`) or finish the whole swarm (`d`) |
+| `c` / `t` / `a` | Copy message or path (`c`), isolate a reply thread (`t`), or toggle alert bell (`a`) |
 
-## Tests
+## Go deeper
 
-```bash
-PYTHONPATH=src python -m unittest discover -s tests -v
-```
-
-E2E tests target Redis db `15` (db `14` for idle-sweep tests) using throwaway room names and clean up on teardown.
+| Guide | What's inside |
+|---|---|
+| [Setup guide](docs/setup.md) | Configuring Claude Code, Codex, OMP, Gemini, multi-account seats, and troubleshooting |
+| [Board & shortcuts](docs/board.md) | Full TUI guide, avatars, archive view, mouse controls, and all keybindings |
+| [CLI reference](docs/cli.md) | Every command, flag, exit code, and environment variable |
+| [Seats & routing](docs/seats.md) | Model pools, role bands, and custom quota pickers |
+| [Architecture](docs/architecture.md) | How rooms, cursors, loop guards, and atomic archiving work under the hood |
+| [Agent skills](skills/) & [examples](examples/) | Drop-in `SKILL.md` files, starter configs, briefs, and global rules |
