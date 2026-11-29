@@ -1080,6 +1080,22 @@ class PureHelperTests(unittest.TestCase):
             board.avatar_color(st, "clawd-2", board.AVATARS["claude"]),
         )
 
+    @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+    def test_destination_agents_are_colored_in_sender_cell(self):
+        st = board.BoardState("r")
+        st.members = {
+            "coordinator": {"role": "coordinator"},
+            "w1": {"role": "worker"},
+            "verifier": {"role": "verifier"},
+        }
+        st.assign_colors()
+        post = board.Post(1, "1-0", 1000, "w1", "@coordinator,@verifier,@unknown", "hi")
+        cell = board.sender_cell(post, st, 40)
+        spans = {(cell.plain[s.start:s.end], s.style) for s in cell.spans}
+        self.assertIn(("@coordinator", st.color("coordinator")), spans)
+        self.assertIn(("@verifier", st.color("verifier")), spans)
+        self.assertIn(("@unknown", board.DIM), spans)
+
 
 if __name__ == "__main__":
     unittest.main()

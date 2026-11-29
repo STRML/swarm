@@ -628,6 +628,20 @@ def fetch_preview(r, room, archive_id=None, limit=PREVIEW_POSTS):
     }
 
 
+def recipients_text(to, color_of, known, max_width=None):
+    """Render a comma-separated recipient list with each known member in its own color."""
+    out = Text()
+    for i, token in enumerate(to.split(",")):
+        if i:
+            out.append(",", style=DIM)
+        name = token[1:] if token.startswith("@") else token
+        style = color_of(name) if known(name) else DIM
+        out.append(token, style=style)
+    if max_width is not None:
+        out.truncate(max(max_width, 0), overflow="ellipsis")
+    return out
+
+
 def preview_view(preview, width, now):
     """Render compact mission brief + mini-roster + recent posts for RoomPicker."""
     if not preview:
@@ -636,10 +650,23 @@ def preview_view(preview, width, now):
     title = preview["title"]
     members = preview["members"]
     posts = preview["posts"]
-    names = sorted(members, key=lambda n: (members[n].get("role") != "coordinator", n))
-    working = [n for n in names if members[n].get("state") == "working" and members[n].get("present")]
-    waiting = [n for n in names if members[n].get("state") != "retired" and n not in working]
-    retired = [n for n in names if members[n].get("state") == "retired"]
+    names = sorted(set(members) | {p.sender for p in posts}, key=lambda n: (members.get(n, {}).get("role") != "coordinator", n))
+    slot_colors = {}
+    for name in names:
+        if members.get(name, {}).get("role") != "coordinator":
+            slot_colors[name] = len(slot_colors)
+
+    def color_of(name):
+        if members.get(name, {}).get("role") == "coordinator":
+            return GOLD
+        idx = slot_colors.get(name)
+        if idx is None or idx >= len(PALETTE):
+            return PALETTE[member_hash(name) % len(PALETTE)]
+        return PALETTE[idx]
+
+    known_set = set(names)
+    working = [n for n in names if members.get(n, {}).get("state") == "working" and members.get(n, {}).get("present")]
+    retired = [n for n in names if members.get(n, {}).get("state") == "retired"]
 
     head = Text()
     head.append(clean(room), style="bold #c9d1d9")
@@ -659,14 +686,12 @@ def preview_view(preview, width, now):
         for i, name in enumerate(names[:8]):
             if i:
                 roster_line.append("  ")
-            info = members[name]
-            color = GOLD if info.get("role") == "coordinator" else PALETTE[member_hash(name) % len(PALETTE)]
+            info = members.get(name, {})
+            color = color_of(name)
             if info.get("role") == "coordinator":
                 roster_line.append("♛ ", style=GOLD)
             elif name in working:
                 roster_line.append("● ", style=GREEN)
-            elif name in retired:
-                roster_line.append("○ ", style=DIM)
             else:
                 roster_line.append("○ ", style=DIM)
             roster_line.append(name, style=DIM if name in retired else Style(color=color, bold=name in working))
@@ -681,10 +706,10 @@ def preview_view(preview, width, now):
             row = Text()
             row.append(f"#{post.seq} ", style=DIM)
             row.append(f"{fmt_when(post.ms, now)} ", style=DIM)
-            color = GOLD if members.get(post.sender, {}).get("role") == "coordinator" else PALETTE[member_hash(post.sender) % len(PALETTE)]
-            row.append(post.sender, style=Style(color=color, bold=True))
+            row.append(post.sender, style=Style(color=color_of(post.sender), bold=True))
             if post.to != "all":
-                row.append(f" → {post.to}", style=DIM)
+                row.append(" → ", style=DIM)
+                row.append_text(recipients_text(post.to, color_of, known_set.__contains__))
             row.append("  ")
             tag = kind_tag(post.kind)
             if tag:
@@ -1488,7 +1513,9 @@ def sender_cell(post, state, cell_w):
         sender = ellipsize(sender, max(cell_w - 3 - MIN_RECIPIENT_WIDTH, 1))
         room = cell_w - 3 - len(sender)
     cell.append(sender, style=Style(color=state.color(post.sender), bold=True))
-    return cell.append(" → ", style=DIM).append(ellipsize(post.to, room), style=DIM)
+    cell.append(" → ", style=DIM)
+    cell.append_text(recipients_text(post.to, state.color, state.knows, max_width=room))
+    return cell
 
 
 def expanded_lines(post, state, width):
@@ -1923,7 +1950,10 @@ class BoardScreen(Screen):
         self.query_one("#msg-sec").display = st.message_visible
         self.query_one("#compose").display = st.composing
         self.query_one("#search").display = st.searching
-        self.query_one("#compose-to", Static).update(Text(f"to {st.compose_to} › ", style=f"bold {BLUE}"))
+        to_label = Text("to ", style=f"bold {BLUE}")
+        to_label.append_text(recipients_text(st.compose_to, st.color, st.knows) if st.compose_to != "all" else Text("all", style=f"bold {BLUE}"))
+        to_label.append(" › ", style=f"bold {BLUE}")
+        self.query_one("#compose-to", Static).update(to_label)
         for pane_id in PANES:
             self.query_one(f"#{pane_id}").set_class(pane_id == st.focus, "active-pane")
         if st.composing:
