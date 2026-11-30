@@ -33,6 +33,7 @@ AGY_NOTE = (
 )
 SNAPSHOT_LIMIT = 60_000
 MODEL_POLL_SECS = 1
+MODEL_RECHECK_SECS = 15
 BASE_CANDIDATES = ("@{upstream}", "origin/HEAD", "origin/main", "origin/master", "main", "master")
 
 
@@ -200,18 +201,20 @@ class Worker:
         return result
 
     def watch_model(self, out_path, done):
-        while not done.wait(MODEL_POLL_SECS):
-            try:
-                if self.record_model(read_text(out_path)):
-                    return
-            except redis.RedisError:
-                continue
+        delay = MODEL_POLL_SECS
+        while not done.wait(delay):
+            if self.record_model(read_text(out_path)):
+                delay = MODEL_RECHECK_SECS
 
     def record_model(self, text):
-        model = observed_model(text)
-        if model:
-            self.r.hset(store.k_member(self.room, self.agent), "model", model)
-        return model
+        """Label the card. A failure here must not cost the turn its result."""
+        try:
+            model = observed_model(text)
+            if model:
+                self.r.hset(store.k_member(self.room, self.agent), "model", model)
+            return model
+        except (redis.RedisError, OSError):
+            return ""
 
     def wake(self, msgs):
         self.set_state("working", doing="")
@@ -482,7 +485,7 @@ def file_block(workspace, name):
 # ---- JSON output & token usage parsing ---------------------------------------
 
 def json_objects(text):
-    for line in (text or "").splitlines():
+    for line in (text or "").split("\n"):
         line = line.strip()
         if line.startswith("{"):
             try:

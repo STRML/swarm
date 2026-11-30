@@ -178,11 +178,23 @@ class SwarmWorkerE2E(SwarmE2E):
         with open(os.path.join(day, "rollout-2026-11-30T11-54-54-t-1.jsonl"), "w") as f:
             for model in ("gpt-old", "gpt-6.1-terra"):
                 f.write(json.dumps({"type": "turn_context", "payload": {"model": model}}) + "\n")
-        with open(os.path.join(day, "rollout-2026-11-30T11-54-54-t-2.jsonl"), "w") as f:
-            f.write(json.dumps({"type": "turn_context", "payload": {"model": "other-session"}}) + "\n")
+        for other in ("t-0", "t-2", "a", "b", "x", "y", "z"):
+            for hour in ("01", "23"):
+                with open(os.path.join(day, f"rollout-2026-11-30T{hour}-54-54-{other}.jsonl"), "w") as f:
+                    f.write(json.dumps({"type": "turn_context", "payload": {"model": "other-session"}}) + "\n")
         self.start_worker(CODEX_HOME=os.path.join(self.tmp, "codex"))
         self.swarm("send", "--from", "coord", "--to", "w1", "THREAD then SLEEP")
-        self.wait_for(lambda: self.member().get("model") == "gpt-6.1-terra", timeout=10)
+        self.wait_for(lambda: self.member().get("model"), timeout=10)
+        self.assertEqual(self.member()["model"], "gpt-6.1-terra")
+
+    def test_unreadable_codex_session_file_does_not_cost_the_turn(self):
+        day = os.path.join(self.tmp, "codex", "sessions", "2026", "11", "30")
+        os.makedirs(os.path.join(day, "rollout-2026-11-30T11-54-54-t-1.jsonl"))
+        self.start_worker(CODEX_HOME=os.path.join(self.tmp, "codex"), SWARM_COORDINATOR="coord")
+        self.swarm("send", "--from", "coord", "--to", "w1", "THREAD")
+        m = self.wait_for(lambda: self.member().get("turns") == "1" and self.member())
+        self.assertEqual(m["tokens_in"], "100")
+        self.assertEqual([p for p in self.posts() if p.get("kind") == "system"], [])
 
     def test_event_stream_without_final_text_is_not_dumped_on_the_board(self):
         self.start_worker(FAKE_STREAM_ONLY="1")
