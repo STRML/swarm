@@ -86,7 +86,7 @@ class SwarmBoardTests(BoardCase):
             await self.load(app, pilot)
             self.assertEqual(
                 text_of(app.query_one("#header")),
-                'Swarm board "Epic 62" · 4 posts · 3 members · [follow: on]',
+                'Swarm board "Epic 62" · 4 posts · 3 members',
             )
             self.assertEqual(text_of(app.query_one("#roster-label")), "Roster · 3 members, 2 waiting")
             roster = text_of(app.query_one("#roster"))
@@ -111,7 +111,7 @@ class SwarmBoardTests(BoardCase):
             await self.load(app, pilot)
             self.assertEqual(
                 text_of(app.query_one("#header")),
-                'Swarm board "Epic 62" · 4 posts · 3 members · 1.4M tok · +9M cached · $1.92 · [follow: on]',
+                'Swarm board "Epic 62" · 4 posts · 3 members · 1.4M tok · +9M cached · $1.92',
             )
 
     async def test_retired_members_and_finished_header(self):
@@ -895,6 +895,59 @@ class MouseTests(BoardCase):
             self.assertTrue(text_of(app.query_one("#posts")).startswith("> "))
             await self.click(pilot, "#posts", 10, 2)
             self.assertEqual(app.state.sel, top + 2)
+
+    async def test_moving_down_past_the_last_post_follows_again(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            st = app.state
+            await pilot.press("k", "j")
+            self.assertEqual((st.sel, st.follow), (3, False))
+            self.assertIn("[follow: off]", text_of(app.query_one("#posts-label")))
+            await pilot.press("j")
+            self.assertEqual((st.sel, st.follow), (3, True))
+            self.assertIn("[follow: on]", text_of(app.query_one("#posts-label")))
+            self.post(9, "verifier", "all", "newer")
+            await self.load(app, pilot)
+            self.assertEqual(st.sel, 4)
+            await pilot.press("k")
+            self.assertFalse(st.follow)
+            await self.wheel(pilot, "#posts", 1)
+            await self.wheel(pilot, "#posts", 1)
+            self.assertTrue(st.follow)
+            self.post(10, "verifier", "all", "newest")
+            await self.load(app, pilot)
+            self.assertEqual(st.sel, 5)
+
+    async def test_moving_past_the_end_of_an_archived_or_empty_list_does_not_follow(self):
+        self.assertFalse(board.BoardState(ROOM, archive_id=f"{ROOM}:1").follow)
+        state = board.BoardState(ROOM, archive_id=f"{ROOM}:1")
+        state.ingest(board.fetch(self.r, ROOM, "-", 0))
+        state.move_post(99)
+        self.assertEqual((state.sel, state.follow), (3, False))
+        empty = board.BoardState(ROOM)
+        empty.follow = False
+        empty.move_post(1)
+        self.assertEqual((empty.sel, empty.follow), (0, False))
+
+    async def test_moving_past_the_end_of_an_isolated_thread_does_not_follow(self):
+        self.r.xadd(
+            store.k_stream(ROOM),
+            {"from": "w1", "to": "all", "body": "reply", "kind": "msg", "reply_to": f"{BASE_MS}-0"},
+            id=f"{BASE_MS + 9 * 60_000}-0",
+        )
+        self.post(10, "w1", "all", "outside the thread")
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            st = app.state
+            await pilot.press("k", "t")
+            self.assertEqual(len(st.visible()), 2)
+            await pilot.press(*"jjjj")
+            self.assertFalse(st.follow)
+            await pilot.press("t")
+            await self.load(app, pilot)
+            self.assertEqual(st.sel, 4)
 
     async def test_wheel_moves_posts_roster_and_message(self):
         self.add_workers("w2", "w3")
