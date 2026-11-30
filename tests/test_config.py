@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from swarm import config as swarm_config
-from swarm import worker
+from swarm import spawn, worker
 
 CFG = {
     "seats": {
@@ -88,16 +88,36 @@ class NewestModelTest(unittest.TestCase):
         self.assertEqual(self.resolve("gpt-*-sol"), "gpt-6.10-sol")
         self.assertEqual(self.resolve("gpt-*-terra"), "gpt-6.1-terra")
 
-    def test_choose_resolves_the_star(self):
-        cfg = dict(CFG, models=[{"model": "gpt-*-sol", "index": 57, "seats": ["codex"], "effort": "high"}])
-        self.assertEqual(swarm_config.choose(cfg, "worker", {})["model"], "gpt-6.10-sol")
+    def pick(self, harness=None, model=None):
+        cfg = dict(CFG, picker=None, models=[{"model": "gpt-*-sol", "index": 57, "seats": ["codex"], "effort": "high"}])
+        args = types.SimpleNamespace(harness=harness, model=model, effort=None, role="worker", room="r", agent="w")
+        with mock.patch.object(spawn, "room_load", return_value={}):
+            return spawn.pick_seat(cfg, args, None)["model"]
+
+    def test_spawn_resolves_the_star_from_config_and_from_model(self):
+        self.assertEqual(self.pick(), "gpt-6.10-sol")
+        self.assertEqual(self.pick("codex", "gpt-*-terra"), "gpt-6.1-terra")
+
+    def test_spawn_star_model_without_harness_is_refused_before_picking(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.pick(model="gpt-*-sol")
+        self.assertIn("needs --harness", str(caught.exception))
+
+    def test_explicit_model_needs_no_catalog(self):
+        os.remove(os.path.join(self.home, "models_cache.json"))
+        self.assertEqual(self.pick(model="gpt-6-sol"), "gpt-6-sol")
+
+    def test_odd_catalog_entries_are_skipped(self):
+        with open(os.path.join(self.home, "models_cache.json"), "w") as f:
+            json.dump({"models": ["x", {"slug": None}, {"slug": 5}, {"slug": "gpt-7-sol"}]}, f)
+        self.assertEqual(self.resolve("gpt-*-sol"), "gpt-7-sol")
 
     def test_plain_models_and_aliases_pass_through(self):
         for model in ("gpt-5-sol", "opus", None):
             self.assertEqual(self.resolve(model, "claude"), model)
 
     def test_star_errors_are_clear(self):
-        for model, seat, message in (("claude-*", "claude", "only codex"), ("gpt-*-luna", "codex", "no model matches")):
+        for model, seat, message in (("claude-*", "claude", "only codex"), ("gpt-*-luna", "codex", "no model matches"), ("gpt-*-*", "codex", "more than one")):
             with self.subTest(model=model), self.assertRaises(SystemExit) as caught:
                 self.resolve(model, seat)
             self.assertIn(message, str(caught.exception))

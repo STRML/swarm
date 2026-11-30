@@ -38,7 +38,8 @@ When `swarm spawn` runs without `--harness`:
 
 In a codex model, `*` stands for the version. `gpt-*-sol` runs the newest `gpt-<version>-sol` in the catalog that Codex
 keeps at `~/.codex/models_cache.json`. `swarm spawn` reads the catalog each time, so a new release needs no edit. The
-`*` also works in `spawn --model`. Claude seats accept the CLI's own aliases, such as `opus` and `sonnet`. Check a
+`*` also works in `spawn --harness <codex seat> --model`. A respawn resolves it again, so it can move to a newer version.
+Set `CODEX_HOME` in the environment that runs `swarm spawn` if Codex uses another home. Claude seats accept the CLI's own aliases, such as `opus` and `sonnet`. Check a
 model's `index` when its family gets a new version, because the score in the config doesn't change with it.
 
 If you pass `--harness` without `--model`, the harness uses its own default.
