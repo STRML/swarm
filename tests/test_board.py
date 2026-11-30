@@ -202,6 +202,8 @@ class RedrawTests(BoardCase):
             app.state.recent_posts.clear()
             app.state.recent_speakers.clear()
             app.state.last_beam = None
+            self.tick(app, 3)
+            await pilot.pause()
             frame = app.state.frame
             with self.redraws(app.query_one("#comms-bus")) as strip, self.redraws(app.query_one("#roster")) as roster:
                 for _ in range(6):
@@ -259,6 +261,33 @@ class RedrawTests(BoardCase):
                     widget.refresh(layout=True)
                 await pilot.pause()
                 self.assertEqual(shown, app.export_screenshot(), step)
+
+    async def shows_what_a_full_redraw_shows(self, app, pilot, label):
+        await pilot.pause()
+        shown = app.export_screenshot()
+        for widget in app.board.walk_children():
+            widget.refresh(layout=True)
+        await pilot.pause()
+        self.assertEqual(shown, app.export_screenshot(), label)
+
+    async def test_zoom_resize_and_rows_that_wrap_leave_nothing_stale(self):
+        self.member("漢字漢字漢字漢字漢字漢字漢字漢字", role="worker", state="retired")
+        for run, width in enumerate((120, 60, 24)):
+            app = self.make_app()
+            async with app.run_test(size=(width, 40)) as pilot:
+                await self.load(app, pilot)
+                for step, keys in enumerate((("z", "z"), ("z",), ("z", "k"), ("z", "z", "j"))):
+                    self.post(100 + run * 10 + step, "w1", "coordinator", f"post {step} " + "wide " * 40)
+                    await pilot.press(*keys)
+                    await self.load(app, pilot)
+                    for tick in range(3):
+                        self.tick(app, 3)
+                        await self.shows_what_a_full_redraw_shows(app, pilot, (width, keys, tick))
+                for new_width in (width + 9, width - 2, width):
+                    await pilot.resize_terminal(new_width, 36)
+                    await self.load(app, pilot)
+                    self.tick(app, 3)
+                    await self.shows_what_a_full_redraw_shows(app, pilot, (width, new_width))
 
     async def test_only_the_posts_on_screen_are_built(self):
         for i in range(10, 200):

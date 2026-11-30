@@ -2039,7 +2039,7 @@ class Panel(Static):
             return
         self.drawn = drawn
         before = self.rows
-        self.rows = row_keys(content) if drawn and self.rows_fit else []
+        self.rows = row_keys(content, self.size.width) if drawn and self.rows_fit else []
         if before and len(before) == len(self.rows):
             layout = False
             self.changed_rows = [y for y, pair in enumerate(zip(before, self.rows)) if pair[0] != pair[1]]
@@ -2054,8 +2054,12 @@ class Panel(Static):
         return super().refresh(*regions, repaint=repaint, layout=layout, recompose=recompose)
 
 
-def row_keys(text):
-    return [(row.plain, row.spans) for row in text.split("\n", allow_blank=True)]
+def row_keys(text, width):
+    """One key per row, or none when a row would wrap and no longer match its line number."""
+    rows = text.split("\n", allow_blank=True)
+    if any(row.cell_len > width for row in rows):
+        return []
+    return [(row.plain, row.spans) for row in rows]
 
 
 class Pane(Panel, can_focus=True):
