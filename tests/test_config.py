@@ -299,16 +299,26 @@ class SeatOutputTest(unittest.TestCase):
     def test_seat_without_stdin_gets_a_closed_empty_stdin(self):
         seen = {}
 
-        def fake_run(argv, **kwargs):
-            seen.update(kwargs)
-            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        class FakePopen:
+            returncode = 0
+
+            def __init__(self, argv, stdin, **kwargs):
+                seen["stdin"] = stdin.read()
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
 
         w = worker.Worker.__new__(worker.Worker)
         w.seat, w.workspace, w.seat_timeout = {"kind": "omp"}, None, 5
-        with mock.patch.object(worker.subprocess, "run", fake_run), \
+        w.watch_model = lambda *_: None
+        w.record_model = lambda *_: ""
+        with mock.patch.object(worker.subprocess, "Popen", FakePopen), \
                 mock.patch.dict(worker.SEATS, {"omp": lambda *_: (["omp"], None, {})}):
             worker.Worker.invoke(w, "prompt", "sid")
-        self.assertEqual(seen["input"], "")
+        self.assertEqual(seen["stdin"], "")
 
     def test_prompts_use_plain_swarm_matching_claude_allowlist(self):
         w = types.SimpleNamespace(agent="w1", room="r", coordinator="coordinator")
