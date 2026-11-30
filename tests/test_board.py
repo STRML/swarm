@@ -719,7 +719,7 @@ class MouseTests(BoardCase):
         self.add_workers("w2", "w3", "w4", "w5", "w6")
         self.member("zz", role="worker", state="retired")
         app = self.make_app()
-        async with app.run_test(size=SIZE) as pilot:
+        async with app.run_test(size=(120, 36)) as pilot:
             await self.load(app, pilot)
             await pilot.press("tab", "tab", "down", "down")
             self.assertEqual(app.state.roster_top, 1)
@@ -728,6 +728,52 @@ class MouseTests(BoardCase):
             retired_row = app.query_one("#roster").size.height - 1
             await self.click(pilot, "#roster", 0, retired_row)
             self.assertEqual(app.state.member_name(), app.state.active()[3])
+
+    async def settle(self, pilot):
+        for _ in range(4):
+            await pilot.pause()
+
+    async def test_tall_screen_shows_every_member_and_sizes_the_message_to_its_text(self):
+        self.add_workers("w2", "w3", "w4", "w5")
+        for i in range(10, 40):
+            self.post(i, "w1", "all", "short")
+        app = self.make_app()
+        async with app.run_test(size=(102, 64)) as pilot:
+            await self.load(app, pilot)
+            await self.settle(pilot)
+            roster = text_of(app.query_one("#roster"))
+            for name in app.state.active():
+                self.assertIn(name, roster)
+            self.assertEqual(app.query_one("#message").size.height, board.MIN_MESSAGE_ROWS)
+            self.assertGreater(app.query_one("#posts").size.height, 15)
+            self.post(50, "w1", "all", "\n".join(f"line {n}" for n in range(16)))
+            await self.load(app, pilot)
+            await self.settle(pilot)
+            self.assertEqual(app.query_one("#message").size.height, 16)
+            self.assertIn("line 15", text_of(app.query_one("#message")))
+
+    async def test_panes_never_run_under_the_footer(self):
+        for i in range(10, 20):
+            self.post(i, "w1", "all", "\n".join(f"line {n}" for n in range(20)))
+        for height in (26, 30, 36, 50):
+            with self.subTest(height=height):
+                app = self.make_app()
+                async with app.run_test(size=(80, height)) as pilot:
+                    await self.load(app, pilot)
+                    await self.settle(pilot)
+                    footer = app.query_one("#bottom").region.y
+                    self.assertLessEqual(app.query_one("#msg-sec").region.bottom, footer)
+
+    async def test_very_long_message_leaves_room_for_posts(self):
+        for i in range(10, 40):
+            self.post(i, "w1", "all", "short")
+        self.post(50, "w1", "all", "\n".join(f"line {n}" for n in range(200)))
+        app = self.make_app()
+        async with app.run_test(size=(102, 64)) as pilot:
+            await self.load(app, pilot)
+            await self.settle(pilot)
+            self.assertEqual(app.query_one("#posts").size.height, board.MIN_POST_ROWS)
+            self.assertEqual(app.query_one("#foot").region.bottom, 64)
 
     async def test_clicking_a_post_selects_it_and_stops_following(self):
         app = self.make_app()

@@ -19,6 +19,8 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
 - Cards lead with the model and add the harness when both fit. If you spawn a worker without `--model`, its card
   shows the harness until the seat reports its model. Claude, Codex and OMP seats report it within seconds. `agy` and
   `cmd` seats don't, so pass `--model`. The reported model replaces an alias such as `opus`.
+- The roster grows until every member shows, as long as the other panes keep a minimum height. The message pane fits its
+  text, and the posts list takes the rest.
 - Parallel members of the same vendor pick distinct tints from that vendor's palette.
 - `working` members animate briskly; `waiting` members slow to half-speed `zZ` sleeping frames; `gone` and `retired`
   members render dim.
