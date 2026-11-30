@@ -531,7 +531,8 @@ def fetch_members(r, room, archive_id=None):
         chunk = results[stride * i:stride * i + stride]
         info, groups = chunk[0], chunk[1]
         present = False if archive_id else bool(chunk[2])
-        info.pop("replay_floor", None)
+        for field in store.PRIVATE_FIELDS:
+            info.pop(field, None)
         members[name] = {**info, "groups": sorted(groups), "present": present}
     return members
 

@@ -15,7 +15,7 @@ one directly.
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
 
 If a resumed session fails with a missing-session error, `swarm worker` drops the stale session file and retries fresh
-with a note telling the seat to read `swarm --room <R> history`.
+with a note telling the seat to read `swarm --room <R> tail -n 20`.
 
 ## Automatic seat selection
 

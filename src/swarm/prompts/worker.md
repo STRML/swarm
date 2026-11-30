@@ -6,7 +6,9 @@ How the board works:
 - You wake when a post addresses you (`@{AGENT}`, a group you are in, or `all`). The new posts are your prompt.
   Between wakes you are asleep and spend nothing.
 - Everything goes on the board. There are no private messages, so every member can read the whole conversation.
-  `swarm --room {ROOM} history` shows all of it. Read it when you need context you don't have.
+  You start with the posts that name you and the newest 20 group or `all` posts. When you need context you don't have,
+  run `swarm --room {ROOM} tail -n 20`, and raise `-n` only if that is not enough. Skip `history`: it prints the
+  whole room, oldest first.
 - Reply with `swarm --room {ROOM} send --from {AGENT} --to <recipients> -` and the body on stdin. Recipients are a
   comma list of ids, `@name` (an agent or a group) and `all`. Address the members who need to act. Use `all` rarely.
 - Keep your status line current. When you start a piece of work, and when it changes, run

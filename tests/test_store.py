@@ -119,6 +119,18 @@ class StoreRedisTest(unittest.TestCase):
         self.run_cmd(cli.cmd_join, as_agent="w1", replay=True, group=["api"])
         self.assertEqual([m["body"] for m in self.poll("w1")], ["brief for api"])
 
+    def test_backlog_cap_ignores_stops_echoes_and_own_posts_and_a_plain_replay_lifts_it(self):
+        self.send("coord", "all", body="a")
+        self.send("coord", "all", body="b")
+        self.send("coord", "all", body="over", kind="done")
+        self.r.xadd(store.k_stream(ROOM), store.make_fields("w2", "all", "echo", kind=store.ECHO))
+        self.send("w1", "all", body="mine")
+        self.send("coord", "w1,all", body="named")
+        store.join_member(self.r, ROOM, "w1", replay=True, backlog=1)
+        self.assertEqual([m["body"] for m in self.poll("w1")], ["b", "echo", "named"])
+        self.run_cmd(cli.cmd_join, as_agent="w1", replay=True)
+        self.assertEqual([m["body"] for m in self.poll("w1")], ["a", "b", "echo", "named"])
+
     def test_replay_skips_shutdown_sent_before_join(self):
         self.send("coord", "all", body=store.SHUTDOWN)
         self.send("coord", "w1", body="new brief")
