@@ -26,6 +26,8 @@ from swarm import store
 AUTO = "auto"
 ECHO = "echo"
 SILENT_REPLY = "NO_REPLY"
+# Usage these seats report as a running total for the whole session, so a resumed turn repeats the earlier ones.
+SESSION_TOTALS = {"claude": ("cost",), "codex": ("in", "cached", "out")}
 RESUME_FAILED = ("no conversation found", "session not found", "could not resume", "no session")
 AGY_NOTE = (
     "You cannot run tools or read files in this seat: do not call any tool. Everything you can see is in "
@@ -102,6 +104,36 @@ class Worker:
             os.remove(self.path("session"))
         except FileNotFoundError:
             pass
+
+    def session_totals(self):
+        try:
+            saved = json.loads(read_text(self.path("usage")))
+            return saved["session"], {f: float(v) for f, v in saved["totals"].items()}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return "", {}
+
+    def turn_usage(self, parsed, resumed):
+        """`parsed` with session running totals cut down to this turn's share.
+
+        A session resumed with no saved baseline counts as zero once: its total includes turns already recorded."""
+        totals = SESSION_TOTALS.get(self.seat["kind"])
+        sid = parsed["session"]
+        if not totals or not sid:
+            return parsed
+        fields = [f for f in totals if parsed[f]]
+        saved_sid, known = self.session_totals()
+        if saved_sid != sid:
+            known = {}
+        default = None if sid == resumed != saved_sid else 0
+        if default is None and not fields:
+            return parsed
+        usage = dict(parsed)
+        for field in fields:
+            share = turn_share(parsed[field], known.get(field, default))
+            usage[field] = share if field == "cost" else int(share)
+        with open(self.path("usage"), "w") as f:
+            json.dump({"session": sid, "totals": {**known, **{f: parsed[f] for f in fields}}}, f)
+        return usage
 
     def should_stop(self):
         return any(os.path.exists(os.path.join(self.state_dir, n)) for n in ("stop-all", f"stop-{self.agent}"))
@@ -219,6 +251,7 @@ class Worker:
     def wake(self, msgs):
         self.set_state("working", doing="")
         head = self.stream_head()
+        resumed = self.session()
         stop = threading.Event()
         threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
         try:
@@ -227,7 +260,7 @@ class Worker:
             stop.set()
         parsed = parse_output(result.stdout)
         self.save_session(parsed["session"] or self.session_after_first_wake())
-        self.record_usage(parsed)
+        self.record_usage(self.turn_usage(parsed, resumed))
         if result.returncode:
             self.report_crash(result)
         elif self.replies_on_stdout() or not self.posted_since(head):
@@ -578,12 +611,19 @@ def parse_output(text):
         out["text"] = final_text(obj) or out["text"]
         usage = usage_of(obj)
         if usage:
-            out["in"] += usage[0]
-            out["cached"] += usage[1]
-            out["out"] += usage[2]
+            running = obj.get("type") == "turn.completed"
+            for field, value in zip(("in", "cached", "out"), usage):
+                out[field] = value if running else out[field] + value
             if usage[3] is not None:
-                out["cost"] = (out["cost"] or 0) + usage[3]
+                out["cost"] = usage[3] if "total_cost_usd" in obj else (out["cost"] or 0) + usage[3]
     return out
+
+
+def turn_share(total, before):
+    """This turn's part of a running total. A total below the baseline means the seat started counting again."""
+    if before is None:
+        return 0
+    return total - before if total >= before else total
 
 
 def failed(argv, code, message):

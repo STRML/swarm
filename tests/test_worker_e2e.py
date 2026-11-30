@@ -154,6 +154,103 @@ class SwarmE2E(unittest.TestCase):
             return [json.loads(line) for line in f]
 
 
+RUNNING_TOTAL_SEAT = textwrap.dedent("""\
+    import json, os, sys
+    sys.stdin.read()
+    count = os.environ["FAKE_LOG"] + ".count"
+    turn = int(open(count).read()) + 1 if os.path.exists(count) else 1
+    open(count, "w").write(str(turn))
+    if "codex" in sys.argv[0]:
+        print(json.dumps({"type": "thread.started", "thread_id": "sess-1"}))
+        print(json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 1000 * turn, "cached_input_tokens": 900 * turn, "output_tokens": 10 * turn}}))
+    else:
+        session = "sess-2" if turn == 4 else "sess-1"
+        if os.environ.get("FAKE_FREE_FIRST") and turn == 1:
+            print(json.dumps({"type": "result", "result": "done", "session_id": session, "usage": {"input_tokens": 50}}))
+            sys.exit(0)
+        for cost in (0.5 * turn, 1.0 * turn) if turn < 4 else (0.25, 0.25):
+            print(json.dumps({"type": "result", "result": "done", "session_id": session, "total_cost_usd": cost,
+                              "usage": {"input_tokens": 50, "output_tokens": 5, "cache_read_input_tokens": 450}}))
+""")
+
+
+@unittest.skipUnless(redis_up(), "local Redis not reachable")
+class RunningTotalUsageE2E(SwarmE2E):
+    def start(self, kind):
+        seat = os.path.join(self.tmp, "codex" if kind == "codex" else "fake_claude")
+        with open(seat, "w") as f:
+            f.write(f"#!{sys.executable}\n" + RUNNING_TOTAL_SEAT)
+        os.chmod(seat, 0o755)
+        with open(self.env["SWARM_CONFIG"], "w") as f:
+            json.dump({"seats": {"fake": {"kind": kind, "launcher": [seat], "models": {}}}}, f)
+        env = dict(self.env, PATH=self.tmp + os.pathsep + os.environ["PATH"])
+        self.join_coordinator()
+        self.swarm("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "fake")
+        self.procs.append(subprocess.Popen(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", "w1", "fake"],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+
+    def take_turn(self, number):
+        self.swarm("send", "--from", "coord", "--to", "w1", f"turn {number}")
+        return self.wait_for(lambda: self.member().get("turns") == str(number) and self.member())
+
+    def test_a_first_turn_without_cost_does_not_lose_the_second(self):
+        self.env["FAKE_FREE_FIRST"] = "1"
+        self.start("claude")
+        self.take_turn(1)
+        self.assertEqual(float(self.take_turn(2)["cost_usd"]), 2.0)
+
+    def test_a_resumed_session_whose_first_turn_has_no_cost_still_skips_the_old_total(self):
+        self.seed_session()
+        self.env["FAKE_FREE_FIRST"] = "1"
+        self.start("claude")
+        self.take_turn(1)
+        self.assertEqual(float(self.take_turn(2).get("cost_usd") or 0), 0.0)
+        self.assertEqual(float(self.take_turn(3)["cost_usd"]), 1.0)
+
+    def test_a_malformed_usage_file_costs_one_turn_not_the_worker(self):
+        for broken in ("null", "[]", '{"session": "sess-1", "totals": "x"}', "{"):
+            with self.subTest(broken=broken):
+                self.tearDown()
+                self.setUp()
+                self.seed_session()
+                with open(os.path.join(self.env["SWARM_STATE_DIR"], self.room, "w1.usage"), "w") as f:
+                    f.write(broken)
+                self.start("claude")
+                self.take_turn(1)
+                self.assertEqual(float(self.take_turn(2)["cost_usd"]), 1.0)
+
+    def seed_session(self):
+        folder = os.path.join(self.env["SWARM_STATE_DIR"], self.room)
+        os.makedirs(folder)
+        with open(os.path.join(folder, "w1.session"), "w") as f:
+            f.write("sess-1")
+
+    def test_claude_cost_is_the_session_total_and_a_new_session_adds_to_it(self):
+        self.start("claude")
+        costs = [float(self.take_turn(n)["cost_usd"]) for n in (1, 2, 3, 4)]
+        self.assertEqual(costs, [1.0, 2.0, 3.0, 3.25])
+        member = self.member()
+        self.assertEqual((member["tokens_in"], member["tokens_cached"], member["tokens_out"]), ("400", "3600", "40"))
+
+    def test_codex_tokens_are_the_thread_total(self):
+        self.start("codex")
+        for number in (1, 2, 3):
+            member = self.take_turn(number)
+            self.assertEqual(
+                (member["tokens_in"], member["tokens_cached"], member["tokens_out"]),
+                (str(100 * number), str(900 * number), str(10 * number)),
+            )
+
+    def test_a_session_resumed_without_a_baseline_adds_only_later_turns(self):
+        self.seed_session()
+        self.start("claude")
+        self.assertEqual(float(self.take_turn(1).get("cost_usd") or 0), 0.0)
+        self.assertEqual(float(self.take_turn(2)["cost_usd"]), 1.0)
+
+
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class SwarmWorkerE2E(SwarmE2E):
     def test_message_runs_seat_records_usage_and_returns_to_waiting(self):
