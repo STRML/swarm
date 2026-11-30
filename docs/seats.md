@@ -34,4 +34,13 @@ When `swarm spawn` runs without `--harness`:
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
    member does not count its own previous seat against itself.
 
+## Newest models
+
+In a codex model, `*` stands for the version. `gpt-*-sol` runs the newest `gpt-<version>-sol` in the catalog that Codex
+keeps at `~/.codex/models_cache.json`. `swarm spawn` reads the catalog each time, so a new release needs no edit. The
+`*` also works in `spawn --model`. Claude seats accept the CLI's own aliases, such as `opus` and `sonnet`. Check a
+model's `index` when its family gets a new version, because the score in the config doesn't change with it.
+
+If you pass `--harness` without `--model`, the harness uses its own default.
+
 Pass `--harness` (and optionally `--model` / `--effort`) to bypass the picker.

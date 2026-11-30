@@ -42,11 +42,12 @@ def room_load(r, cfg, room, agent):
 
 def pick_seat(cfg, args, r):
     if args.harness:
-        return {"harness": args.harness, "model": args.model, "effort": args.effort}
+        model = swarm_config.resolve_model(cfg, args.harness, args.model)
+        return {"harness": args.harness, "model": model, "effort": args.effort}
     chosen = swarm_config.choose(cfg, args.role, headroom(cfg), room_load(r, cfg, args.room, args.agent))
     return {
         "harness": chosen["harness"],
-        "model": args.model or chosen["model"],
+        "model": swarm_config.resolve_model(cfg, chosen["harness"], args.model) or chosen["model"],
         "effort": args.effort or chosen["effort"],
     }
 

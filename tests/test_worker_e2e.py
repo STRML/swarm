@@ -196,6 +196,16 @@ class SwarmWorkerE2E(SwarmE2E):
         self.assertEqual(m["tokens_in"], "100")
         self.assertEqual([p for p in self.posts() if p.get("kind") == "system"], [])
 
+    def test_malformed_codex_session_file_does_not_cost_the_turn(self):
+        day = os.path.join(self.tmp, "codex", "sessions", "2026", "11", "30")
+        os.makedirs(day)
+        with open(os.path.join(day, "rollout-2026-11-30T11-54-54-t-1.jsonl"), "w") as f:
+            f.write(json.dumps({"type": "turn_context", "payload": "oops"}) + "\n")
+        self.start_worker(CODEX_HOME=os.path.join(self.tmp, "codex"), SWARM_COORDINATOR="coord")
+        self.swarm("send", "--from", "coord", "--to", "w1", "THREAD")
+        self.wait_for(lambda: self.member().get("turns") == "1")
+        self.assertEqual([p for p in self.posts() if p.get("kind") == "system"], [])
+
     def test_event_stream_without_final_text_is_not_dumped_on_the_board(self):
         self.start_worker(FAKE_STREAM_ONLY="1")
         self.swarm("send", "--from", "coord", "--to", "w1", "INIT")
