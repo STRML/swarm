@@ -44,6 +44,5 @@ also works in `spawn --harness <codex seat> --model`.
 Claude seats accept the CLI's own aliases, such as `opus` and `sonnet`. When a family gets a new version, check its
 `index`, because the score in the config doesn't change with it.
 
-If you pass `--harness` without `--model`, the harness uses its own default.
-
-Pass `--harness` (and optionally `--model` / `--effort`) to bypass the picker.
+Pass `--harness` to bypass the picker. Without `--model`, swarm then runs the lowest-scored model in the role's band that
+the seat serves, with that entry's `effort`. If the band holds no model for the seat, the harness uses its own default.
