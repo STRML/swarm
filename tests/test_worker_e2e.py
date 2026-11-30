@@ -29,6 +29,10 @@ FAKE_SEAT = textwrap.dedent("""\
         cmux = sorted(k for k in os.environ if k.startswith("CMUX_"))
         f.write(json.dumps({"session": os.environ.get("SWARM_SESSION", ""), "prompt": prompt,
                             "cmux": cmux, "path": os.environ.get("PATH", "")}) + "\\n")
+    if "INIT" in prompt:
+        print(json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5", "session_id": "s"}), flush=True)
+    if "THREAD" in prompt:
+        print(json.dumps({"type": "thread.started", "thread_id": "t-1"}), flush=True)
     if "SLEEP" in prompt:
         import time
         time.sleep(30)
@@ -41,6 +45,8 @@ FAKE_SEAT = textwrap.dedent("""\
     if os.environ.get("FAKE_SILENT"):
         print(json.dumps({"type": "result", "result": "NO_REPLY", "session_id": "s",
                           "usage": {"input_tokens": 1, "output_tokens": 1}}))
+        sys.exit(0)
+    if os.environ.get("FAKE_STREAM_ONLY"):
         sys.exit(0)
     if os.environ.get("FAKE_NO_POST"):
         print(json.dumps({"type": "result", "result": "final answer from the seat", "session_id": "s",
@@ -159,6 +165,42 @@ class SwarmWorkerE2E(SwarmE2E):
         self.assertAlmostEqual(float(m["cost_usd"]), 0.25)
         self.wait_for(lambda: self.member().get("state") == "waiting")
         self.assertIn("do the thing", self.seat_calls()[0]["prompt"])
+
+    def test_model_the_seat_reports_is_recorded_while_it_works(self):
+        self.start_worker()
+        self.swarm("send", "--from", "coord", "--to", "w1", "INIT then SLEEP")
+        self.wait_for(lambda: self.member().get("model") == "claude-opus-5-5", timeout=10)
+        self.assertEqual(self.member()["state"], "working")
+
+    def test_codex_model_comes_from_the_last_turn_of_its_session_file(self):
+        day = os.path.join(self.tmp, "codex", "sessions", "2026", "11", "30")
+        os.makedirs(day)
+        with open(os.path.join(day, "rollout-2026-11-30T11-54-54-t-1.jsonl"), "w") as f:
+            for model in ("gpt-old", "gpt-6.1-terra"):
+                f.write(json.dumps({"type": "turn_context", "payload": {"model": model}}) + "\n")
+        for other in ("t-0", "t-2", "a", "b", "x", "y", "z"):
+            for hour in ("01", "23"):
+                with open(os.path.join(day, f"rollout-2026-11-30T{hour}-54-54-{other}.jsonl"), "w") as f:
+                    f.write(json.dumps({"type": "turn_context", "payload": {"model": "other-session"}}) + "\n")
+        self.start_worker(CODEX_HOME=os.path.join(self.tmp, "codex"))
+        self.swarm("send", "--from", "coord", "--to", "w1", "THREAD then SLEEP")
+        self.wait_for(lambda: self.member().get("model"), timeout=10)
+        self.assertEqual(self.member()["model"], "gpt-6.1-terra")
+
+    def test_unreadable_codex_session_file_does_not_cost_the_turn(self):
+        day = os.path.join(self.tmp, "codex", "sessions", "2026", "11", "30")
+        os.makedirs(os.path.join(day, "rollout-2026-11-30T11-54-54-t-1.jsonl"))
+        self.start_worker(CODEX_HOME=os.path.join(self.tmp, "codex"), SWARM_COORDINATOR="coord")
+        self.swarm("send", "--from", "coord", "--to", "w1", "THREAD")
+        m = self.wait_for(lambda: self.member().get("turns") == "1" and self.member())
+        self.assertEqual(m["tokens_in"], "100")
+        self.assertEqual([p for p in self.posts() if p.get("kind") == "system"], [])
+
+    def test_event_stream_without_final_text_is_not_dumped_on_the_board(self):
+        self.start_worker(FAKE_STREAM_ONLY="1")
+        self.swarm("send", "--from", "coord", "--to", "w1", "INIT")
+        post = self.wait_for(lambda: next((p for p in self.posts() if p["from"] == "w1"), None))
+        self.assertEqual(post["body"], "(no output)")
 
     def test_second_wake_resumes_the_session(self):
         self.start_worker()

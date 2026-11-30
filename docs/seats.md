@@ -8,7 +8,7 @@ one directly.
 
 | Seat `kind` | First wake | Subsequent wakes | Notes |
 |---|---|---|---|
-| `claude` | `<launcher> -p --output-format json --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
+| `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
 | `codex` | `codex exec --json -s workspace-write` | `codex exec resume <thread>` | Sandbox cannot reach Redis; worker auto-posts final answer |
 | `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost |
 | `agy` | Prompt + workspace diff and untracked files (60 KB cap) | Fresh snapshot each wake | Read-only (`writes: false` by default); worker posts stdout |

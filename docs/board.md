@@ -16,6 +16,9 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   - **DeepSeek:** spouting whale
   - **OMP / GLM / Kimi:** pulsing orbital node
   - **Other:** diamond
+- Cards lead with the model and add the harness when both fit. If you spawn a worker without `--model`, its card
+  shows the harness until the seat reports its model. Claude, Codex and OMP seats report it within seconds. `agy` and
+  `cmd` seats don't, so pass `--model`. The reported model replaces an alias such as `opus`.
 - Parallel members of the same vendor pick distinct tints from that vendor's palette.
 - `working` members animate briskly; `waiting` members slow to half-speed `zZ` sleeping frames; `gone` and `retired`
   members render dim.

@@ -1087,6 +1087,23 @@ class PureHelperTests(unittest.TestCase):
                 for row in frame:
                     self.assertEqual(cell_len(row), board.AVATAR_WIDTH, f"{vendor} row {row!r} width")
 
+    def test_card_shows_model_first_and_harness_only_when_it_fits(self):
+        codex = {"model": "gpt-6.2-terra", "harness": "codex"}
+        omp = {"model": "anthropic-sigint/claude-sonnet-5-5", "harness": "omp"}
+        cases = [
+            (codex, 40, "gpt-6.2-terra · codex"),
+            (codex, 21, "gpt-6.2-terra · codex"),
+            (codex, 20, "gpt-6.2-terra"),
+            (omp, 30, "claude-sonnet-5-5 · omp"),
+            (omp, 20, "claude-sonnet-5-5"),
+            ({"model": "gpt-6.2-terra"}, 40, "gpt-6.2-terra"),
+            ({"harness": "codex"}, 40, "codex"),
+            ({}, 40, "-"),
+        ]
+        for info, width, expected in cases:
+            with self.subTest(info=info, width=width):
+                self.assertEqual(board.runtime_text(info, width), expected)
+
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
     def test_avatar_animation_and_distinct_member_tints(self):
         st = board.BoardState("r")

@@ -2,7 +2,7 @@
 # Copy to ~/.config/swarm/config.yaml (or point SWARM_CONFIG at it) and edit.
 #
 # Each seat's `kind` picks the adapter in swarm.worker:
-#   claude  `<launcher> -p --output-format json`, one session resumed across wakes
+#   claude  `<launcher> -p --output-format stream-json --verbose`, one session resumed across wakes
 #   codex   `codex exec --json`, resumed with `codex exec resume <thread>`
 #   omp     `omp -p --mode json`, one --session-dir per worker
 #   agy     read-only reviewer; the worker posts its output to the board

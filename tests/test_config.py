@@ -221,7 +221,8 @@ class SeatOutputTest(unittest.TestCase):
             seen.update(kwargs)
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-        w = types.SimpleNamespace(seat={"kind": "omp"}, workspace=None, seat_timeout=5)
+        w = worker.Worker.__new__(worker.Worker)
+        w.seat, w.workspace, w.seat_timeout = {"kind": "omp"}, None, 5
         with mock.patch.object(worker.subprocess, "run", fake_run), \
                 mock.patch.dict(worker.SEATS, {"omp": lambda *_: (["omp"], None, {})}):
             worker.Worker.invoke(w, "prompt", "sid")

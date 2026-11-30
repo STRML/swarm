@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import redis
+from rich.cells import cell_len
 from rich.console import Console
 from rich.style import Style
 from rich.text import Text
@@ -1549,9 +1550,14 @@ def name_line(state, name, colw, show_glyph=True, slot=None):
     return head
 
 
-def runtime_text(info):
-    parts = [p for p in (info.get("harness"), info.get("model")) if p]
-    return " · ".join(parts) or "-"
+def runtime_text(info, width):
+    """The model, without its provider prefix when space is short, plus the harness when both fit."""
+    model, harness = info.get("model"), info.get("harness")
+    if not model:
+        return ellipsize(harness or "-", width)
+    short = model.rsplit("/", 1)[-1]
+    options = [f"{model} · {harness}", f"{short} · {harness}"] if harness else []
+    return next((o for o in [*options, model] if cell_len(o) <= width), ellipsize(short, width))
 
 
 def card_lines(state, name, colw, selected, now, slot=None):
@@ -1567,7 +1573,7 @@ def card_lines(state, name, colw, selected, now, slot=None):
         gap = text_w - status.cell_len - BUDGET_BAR_WIDTH
         if gap >= 1:
             status.append(" " * gap).append_text(bar)
-    runtime = Text(pad + ellipsize(runtime_text(info), avail), style=DIM)
+    runtime = Text(pad + runtime_text(info, avail), style=DIM)
     doing = Text(pad + ellipsize(state.doing(name), avail), style=DOING_STYLE)
     body = [
         fit(line, text_w)
@@ -1657,8 +1663,8 @@ def detail_view(state, width, now):
     lines = [
         head,
         detail_field("role", info.get("role")),
-        detail_field("harness", info.get("harness")),
         detail_field("model", info.get("model")),
+        detail_field("harness", info.get("harness")),
         detail_field("conversation", info.get("conversation")),
     ]
     lines.extend(wrapped_field("workspace", info.get("workspace"), width))

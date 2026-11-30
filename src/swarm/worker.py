@@ -6,15 +6,19 @@ so a brief posted before it started is still delivered. Each wake:
   record tokens/cost -> auto-post output if the seat didn't post -> state=waiting.
 Exit 0 on __SHUTDOWN__, coordinator `--kind done`, or stop file; exit 3 when this id is already running.
 """
+import glob
 import importlib.resources
 import json
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+
+import redis
 
 from swarm import config as swarm_config
 from swarm import store
@@ -28,6 +32,8 @@ AGY_NOTE = (
     "this prompt, including the workspace snapshot at the end. Your whole reply is posted to the board for you."
 )
 SNAPSHOT_LIMIT = 60_000
+MODEL_POLL_SECS = 1
+MODEL_RECHECK_SECS = 15
 BASE_CANDIDATES = ("@{upstream}", "origin/HEAD", "origin/main", "origin/master", "main", "master")
 
 
@@ -163,19 +169,52 @@ class Worker:
     def invoke(self, prompt, sid):
         argv, stdin, env = SEATS[self.seat["kind"]](self, prompt, sid)
         try:
-            return subprocess.run(
-                argv,
-                input=stdin or "",
-                capture_output=True,
-                text=True,
-                env=env,
-                cwd=self.workspace,
-                timeout=self.seat_timeout,
-            )
+            with tempfile.TemporaryDirectory(prefix="swarm-seat-") as folder:
+                return self.run_watched(argv, stdin, env, os.path.join(folder, "stdout"))
         except subprocess.TimeoutExpired:
             return failed(argv, 124, f"seat timed out after {self.seat_timeout:.0f}s (SWARM_SEAT_TIMEOUT)")
         except OSError as exc:
             return failed(argv, 127, f"could not start the seat: {type(exc).__name__}: {exc}")
+
+    def run_watched(self, argv, stdin, env, out_path):
+        """Run the seat with stdout in a file, so the model it reports reaches the board while it works."""
+        done = threading.Event()
+        with open(out_path, "w") as out:
+            watcher = threading.Thread(target=self.watch_model, args=(out_path, done), daemon=True)
+            watcher.start()
+            try:
+                result = subprocess.run(
+                    argv,
+                    input=stdin or "",
+                    stdout=out,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    cwd=self.workspace,
+                    timeout=self.seat_timeout,
+                )
+            finally:
+                done.set()
+                watcher.join()
+        result.stdout = read_text(out_path)
+        self.record_model(result.stdout)
+        return result
+
+    def watch_model(self, out_path, done):
+        delay = MODEL_POLL_SECS
+        while not done.wait(delay):
+            if self.record_model(read_text(out_path)):
+                delay = MODEL_RECHECK_SECS
+
+    def record_model(self, text):
+        """Label the card. A failure here must not cost the turn its result."""
+        try:
+            model = observed_model(text)
+            if model:
+                self.r.hset(store.k_member(self.room, self.agent), "model", model)
+            return model
+        except (redis.RedisError, OSError):
+            return ""
 
     def wake(self, msgs):
         self.set_state("working", doing="")
@@ -192,7 +231,8 @@ class Worker:
         if result.returncode:
             self.report_crash(result)
         elif self.replies_on_stdout() or not self.posted_since(head):
-            body = (parsed["text"] or result.stdout or "").strip()
+            raw = "" if parsed["session"] else result.stdout
+            body = (parsed["text"] or raw or "").strip()
             if not is_silent_reply(body):
                 self.post(senders(msgs), body or "(no output)", kind=auto_kind(msgs))
         self.set_state("waiting")
@@ -324,7 +364,7 @@ def claude_seat(w, prompt, sid):
         w._new_sid = str(uuid.uuid4())
         session = ["--session-id", w._new_sid, "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
-    argv = list(w.seat.get("launcher") or ["claude"]) + ["-p", "--output-format", "json", *session, *model, *flags]
+    argv = list(w.seat.get("launcher") or ["claude"]) + ["-p", "--output-format", "stream-json", "--verbose", *session, *model, *flags]
     return argv, prompt, base_env(w, sid)
 
 
@@ -445,7 +485,7 @@ def file_block(workspace, name):
 # ---- JSON output & token usage parsing ---------------------------------------
 
 def json_objects(text):
-    for line in (text or "").splitlines():
+    for line in (text or "").split("\n"):
         line = line.strip()
         if line.startswith("{"):
             try:
@@ -460,6 +500,45 @@ def usage_tokens(usage):
     fresh = (usage.get("input_tokens") or 0) - embedded_cached + (usage.get("cache_creation_input_tokens") or 0)
     cached = (usage.get("cache_read_input_tokens") or 0) + embedded_cached
     return fresh, cached, usage.get("output_tokens") or 0
+
+
+def read_text(path):
+    with open(path, errors="replace") as f:
+        return f.read()
+
+
+def observed_model(text):
+    """The model a seat reports running: Claude's init event, omp's assistant messages, or Codex's session file."""
+    model = ""
+    for obj in json_objects(text):
+        model = reported_model(obj) or model
+    return model
+
+
+def reported_model(obj):
+    kind = obj.get("type")
+    if kind == "system" and obj.get("subtype") == "init":
+        return obj.get("model")
+    if kind == "thread.started":
+        return codex_session_model(obj.get("thread_id"))
+    message = obj.get("message") or {}
+    if kind in ("message_start", "turn_end") and message.get("role") == "assistant":
+        return message.get("model")
+    return None
+
+
+def codex_session_model(thread_id):
+    """Codex's --json stream names no model; its session file records one per turn."""
+    if not thread_id:
+        return None
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    pattern = os.path.join(glob.escape(home), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(thread_id)}.jsonl")
+    model = None
+    for path in glob.glob(pattern):
+        for obj in json_objects(read_text(path)):
+            if obj.get("type") == "turn_context":
+                model = (obj.get("payload") or {}).get("model") or model
+    return model
 
 
 def omp_turn(obj):
