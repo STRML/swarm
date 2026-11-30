@@ -73,7 +73,7 @@ or messages.
 | `enter` | Hide/show full message pane | Open board (read-only for archived rooms) |
 | `space` | Expand/collapse selected post inline | - |
 | `p` | Cycle sender filter (`esc` clears) | - |
-| `f` | Toggle live follow | - |
+| `f` | Toggle live follow (moving down past the last post turns it back on) | - |
 | `z` | Zoom message pane full-screen (`esc` restores) | - |
 | `o` | Open selected member's `workspace` directory | - |
 | `b` | Return immediately to room picker (or Archived tab for archived rooms) | - |
