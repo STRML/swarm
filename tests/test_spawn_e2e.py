@@ -185,6 +185,14 @@ class SwarmSpawnE2E(SwarmE2E):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("no seat 'nope'", res.stderr)
 
+    def test_respawn_without_a_model_drops_the_old_one(self):
+        first = self.spawn("--as", "w1", "--harness", "cmd", "--model", "old-model")
+        self.wait_for(lambda: self.member("w1").get("state") == "waiting")
+        self.swarm("stop", "w1", "swap model")
+        self.wait_for(lambda: subprocess.run(["kill", "-0", str(first["pid"])], capture_output=True).returncode)
+        self.spawn("--as", "w1", "--harness", "cmd")
+        self.assertNotIn("model", self.member("w1"))
+
     def test_stop_retires_worker_and_respawn_recovers_cleanly(self):
         first = self.spawn("--as", "w1", "--harness", "cmd")
         self.wait_for(lambda: self.member("w1").get("state") == "waiting")

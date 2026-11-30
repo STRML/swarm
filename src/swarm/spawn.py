@@ -105,6 +105,8 @@ def join_or_rejoin(r, args, seat):
             "replay_floor": last[0][0] if last else "0-0",
         }
         r.hset(store.k_member(args.room, args.agent), mapping={k: v for k, v in fields.items() if v})
+        if not seat["model"]:
+            r.hdel(store.k_member(args.room, args.agent), "model")
         if args.group:
             r.sadd(store.k_groups(args.room, args.agent), *args.group)
         store.touch_presence(r, args.room, args.agent)
