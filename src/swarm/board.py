@@ -7,6 +7,7 @@ returns to the picker.
 """
 import argparse
 import contextlib
+import gc
 import io
 import math
 import os
@@ -30,6 +31,7 @@ from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
+from textual.geometry import Region
 from textual.screen import ModalScreen, Screen
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
@@ -820,6 +822,7 @@ class BoardState:
         self.error = ""
         self.colors = {}
         self.post_rows = None
+        self.roster_cache = (None, 0, [])
         self.line_seqs = []
         self.frame = 0
         self.compose_default = None
@@ -1063,8 +1066,12 @@ class BoardState:
         return visible[self.sel] if visible else None
 
     def roster(self):
-        names = set(self.members) | {p.sender for p in self.posts}
-        return sorted(names, key=lambda n: (self.info(n).get("role") != "coordinator", n))
+        members, count, names = self.roster_cache
+        if members is not self.members or count != len(self.posts):
+            found = set(self.members) | {p.sender for p in self.posts}
+            names = sorted(found, key=lambda n: (self.info(n).get("role") != "coordinator", n))
+            self.roster_cache = (self.members, len(self.posts), names)
+        return list(names)
 
     def info(self, name):
         return self.members.get(name, {})
@@ -1817,24 +1824,29 @@ def posts_view(state, width, height, now):
     state.post_rows, state.line_seqs = None, []
     if not visible:
         return Text("no posts yet", style=DIM)
-    stamp_w = max(len(fmt_when(p.ms, now)) for p in state.posts)
+    stamp_w = max(len(fmt_when(p.ms, now)) for p in (state.posts[0], state.posts[-1]))
     cell_w = min(max(natural_cell_width(p) for p in state.posts), SENDER_CELL_WIDTH)
     widths = (len(str(len(state.posts))), cell_w, stamp_w, width, now)
     focused = state.focus == "posts"
-    lines, starts = [], []
-    for index, post in enumerate(visible):
-        starts.append(len(lines))
-        lines.append(post_row(post, state, widths, index == state.sel, focused))
-        if post.seq in state.expanded:
-            lines.extend(expanded_lines(post, state, width))
-        state.line_seqs.extend([post.seq] * (len(lines) - starts[-1]))
-    first = starts[state.sel]
-    last = (starts[state.sel + 1] if state.sel + 1 < len(starts) else len(lines)) - 1
-    state.post_top = keep_visible(state.post_top, first, last, height)
-    shown = [i + 1 for i, start in enumerate(starts) if state.post_top <= start < state.post_top + height]
+    details = {p.seq: expanded_lines(p, state, width) for p in visible if p.seq in state.expanded}
+    starts = []
+    for post in visible:
+        starts.append(len(state.line_seqs))
+        state.line_seqs.extend([post.seq] * (1 + len(details.get(post.seq, ()))))
+    ends = [*starts[1:], len(state.line_seqs)]
+    state.post_top = keep_visible(state.post_top, starts[state.sel], ends[state.sel] - 1, height)
+    top, bottom = state.post_top, state.post_top + height
+    shown = [i + 1 for i, start in enumerate(starts) if top <= start < bottom]
     if len(shown) < len(visible):
         state.post_rows = (shown[0], shown[-1], len(visible))
-    return Text("\n").join(lines[state.post_top:state.post_top + height])
+    lines = []
+    for index, post in enumerate(visible):
+        start = starts[index]
+        if ends[index] <= top or start >= bottom:
+            continue
+        rows = [post_row(post, state, widths, index == state.sel, focused), *details.get(post.seq, ())]
+        lines.extend(rows[max(top - start, 0):bottom - start])
+    return Text("\n").join(lines)
 
 
 def post_index_at(state, y):
@@ -2012,16 +2024,44 @@ class HelpModal(ModalScreen):
 
 
 class Panel(Static):
-    drawn = None
-    layout_owed = False
+    """Skips content already drawn. With `rows_fit`, one text line is one screen row, so only changed rows redraw."""
+
+    def __init__(self, *args, rows_fit=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rows_fit = rows_fit
+        self.drawn = None
+        self.rows = []
+        self.rows_width = 0
+        self.changed_rows = None
 
     def update(self, content="", *, layout=True):
         drawn = (content, content.style) if isinstance(content, Text) else None
-        if drawn and drawn == self.drawn and not (layout and self.layout_owed):
+        if drawn and drawn == self.drawn:
             return
         self.drawn = drawn
-        self.layout_owed = not layout
-        super().update(content, layout=layout)
+        before = self.rows if self.rows_width == self.size.width else []
+        self.rows_width = self.size.width
+        self.rows = row_keys(content, self.rows_width) if drawn and self.rows_fit else []
+        if before and len(before) == len(self.rows):
+            layout = False
+            self.changed_rows = [y for y, pair in enumerate(zip(before, self.rows)) if pair[0] != pair[1]]
+        try:
+            super().update(content, layout=layout)
+        finally:
+            self.changed_rows = None
+
+    def refresh(self, *regions, repaint=True, layout=False, recompose=False):
+        if self.changed_rows is not None and not regions:
+            regions = [Region(0, y, self.size.width, 1) for y in self.changed_rows]
+        return super().refresh(*regions, repaint=repaint, layout=layout, recompose=recompose)
+
+
+def row_keys(text, width):
+    """One key per row, or none when a row would wrap and no longer match its line number."""
+    rows = text.split("\n", allow_blank=True)
+    if any(row.cell_len > width for row in rows):
+        return []
+    return [(row.plain, row.spans) for row in rows]
 
 
 class Pane(Panel, can_focus=True):
@@ -2121,12 +2161,12 @@ class BoardScreen(Screen):
             yield Panel(id="banner")
             yield Rule()
             yield Panel(id="roster-label")
-            yield Pane(id="roster")
+            yield Pane(id="roster", rows_fit=True)
             yield Panel(id="detail")
         with Vertical(id="posts-sec"):
-            yield Panel(id="comms-bus")
+            yield Panel(id="comms-bus", rows_fit=True)
             yield Panel(id="posts-label")
-            yield Pane(id="posts")
+            yield Pane(id="posts", rows_fit=True)
         with Vertical(id="msg-sec"):
             yield Rule()
             yield Panel(id="message-label")
@@ -2175,12 +2215,12 @@ class BoardScreen(Screen):
         try:
             st = self.state
             with self.app.batch_update():
-                self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now), layout=False)
+                self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
                 if fast_frame or working:
-                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now), layout=False)
+                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
                 if had_pulse or has_pulse:
                     width, height = self.pane_size("posts")
-                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now), layout=False)
+                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
                 if st.finished() and (has_shimmer or (st.finished_at is not None and (now - st.finished_at) < SHIMMER_SECONDS + 0.25)):
                     self.query_one("#banner", Static).update(mission_banner(st, now))
                 if st.show_graph:
@@ -2304,12 +2344,9 @@ class BoardScreen(Screen):
         self.query_one("#compose-to", Static).update(to_label)
         for pane_id in PANES:
             self.query_one(f"#{pane_id}").set_class(pane_id == st.focus, "active-pane")
-        if st.composing:
-            self.query_one("#compose-input").focus()
-        elif st.searching:
-            self.query_one("#search-input").focus()
-        else:
-            self.query_one(f"#{st.focus}").focus()
+        target = "compose-input" if st.composing else "search-input" if st.searching else st.focus
+        if self.focused is None or self.focused.id != target:
+            self.query_one(f"#{target}").focus()
 
     def refresh_board(self):
         self.render_all()
@@ -3502,5 +3539,7 @@ def run_board(args):
     start_archived = getattr(args, "archived", False)
     bell = getattr(args, "bell", False)
     room = args.room if (getattr(args, "room_given", False) and not archive_id) else None
+    gc.collect()
+    gc.freeze()
     browse(r, room, args.url, archive_id=archive_id, start_archived=start_archived, bell=bell)
     return 0
