@@ -14,6 +14,9 @@ one directly.
 | `agy` | Prompt + workspace diff and untracked files (60 KB cap) | Fresh snapshot each wake | Read-only (`writes: false` by default); worker posts stdout |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
 
+Claude reports cost, and Codex reports tokens, as a running total for the session. `swarm worker` saves the last total
+in `<state_dir>/<room>/<agent>.usage` and records only the difference.
+
 If a resumed session fails with a missing-session error, `swarm worker` drops the stale session file and retries fresh
 with a note telling the seat to read `swarm --room <R> history`.
 
