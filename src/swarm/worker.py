@@ -62,7 +62,7 @@ class Worker:
         self.coordinator = os.environ.get("SWARM_COORDINATOR", "coordinator")
         self.wait_secs = float(os.environ.get("SWARM_WAIT_SECS", "60"))
         self.heartbeat_secs = float(os.environ.get("SWARM_HEARTBEAT_SECS", "30"))
-        self.seat_timeout = float(os.environ.get("SWARM_SEAT_TIMEOUT", "3600"))
+        self.seat_timeout = float(os.environ.get("SWARM_SEAT_TIMEOUT", "7200"))
         os.makedirs(self.state_dir, exist_ok=True)
 
     # ---- files: pid lock, session id, stop sentinels -------------------------
@@ -202,35 +202,54 @@ class Worker:
         argv, stdin, env = SEATS[self.seat["kind"]](self, prompt, sid)
         try:
             with tempfile.TemporaryDirectory(prefix="swarm-seat-") as folder:
-                return self.run_watched(argv, stdin, env, os.path.join(folder, "stdout"))
-        except subprocess.TimeoutExpired:
-            return failed(argv, 124, f"seat timed out after {self.seat_timeout:.0f}s (SWARM_SEAT_TIMEOUT)")
+                return self.run_watched(argv, stdin, env, folder)
         except OSError as exc:
             return failed(argv, 127, f"could not start the seat: {type(exc).__name__}: {exc}")
 
-    def run_watched(self, argv, stdin, env, out_path):
-        """Run the seat with stdout in a file, so the model it reports reaches the board while it works."""
+    def run_watched(self, argv, stdin, env, folder):
+        """Run the seat with its streams in files, so a big prompt or a grandchild holding a pipe cannot hang us.
+
+        The model the seat reports reaches the board while it works. The seat is killed after SWARM_SEAT_TIMEOUT
+        seconds without output, and whatever it printed until then is kept."""
+        paths = {name: os.path.join(folder, name) for name in ("stdin", "stdout", "stderr")}
+        with open(paths["stdin"], "w") as f:
+            f.write(stdin or "")
         done = threading.Event()
-        with open(out_path, "w") as out:
-            watcher = threading.Thread(target=self.watch_model, args=(out_path, done), daemon=True)
+        watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done), daemon=True)
+        with open(paths["stdin"]) as sin, open(paths["stdout"], "w") as sout, open(paths["stderr"], "w") as serr:
+            proc = subprocess.Popen(argv, stdin=sin, stdout=sout, stderr=serr, env=env, cwd=self.workspace)
             watcher.start()
             try:
-                result = subprocess.run(
-                    argv,
-                    input=stdin or "",
-                    stdout=out,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    env=env,
-                    cwd=self.workspace,
-                    timeout=self.seat_timeout,
-                )
+                idle = self.wait_until_idle(proc, [paths["stdout"], paths["stderr"]])
             finally:
+                kill(proc)
                 done.set()
                 watcher.join()
-        result.stdout = read_text(out_path)
-        self.record_model(result.stdout)
-        return result
+        stdout, stderr = read_text(paths["stdout"]), read_text(paths["stderr"])
+        self.record_model(stdout)
+        if idle:
+            return subprocess.CompletedProcess(argv, 124, stdout, self.idle_message() + stderr[-500:])
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+    def idle_message(self):
+        return f"seat printed nothing for {self.seat_timeout:.0f}s (SWARM_SEAT_TIMEOUT)\n"
+
+    def wait_until_idle(self, proc, outputs):
+        """Wait for the seat to exit. True when it wrote nothing to `outputs` for the whole limit."""
+        limit = self.seat_timeout
+        poll = min(5, limit / 4) if limit > 0 else 5
+        seen, last_output = output_size(outputs), time.monotonic()
+        while True:
+            try:
+                proc.wait(timeout=poll)
+                return False
+            except subprocess.TimeoutExpired:
+                pass
+            size, now = output_size(outputs), time.monotonic()
+            if size != seen:
+                seen, last_output = size, now
+            elif limit > 0 and now - last_output >= limit:
+                return True
 
     def watch_model(self, out_path, done):
         delay = MODEL_POLL_SECS
@@ -533,6 +552,16 @@ def usage_tokens(usage):
     fresh = (usage.get("input_tokens") or 0) - embedded_cached + (usage.get("cache_creation_input_tokens") or 0)
     cached = (usage.get("cache_read_input_tokens") or 0) + embedded_cached
     return fresh, cached, usage.get("output_tokens") or 0
+
+
+def output_size(paths):
+    return sum(os.path.getsize(p) for p in paths)
+
+
+def kill(proc):
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
 
 
 def read_text(path):

@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,20 +23,34 @@ SRC = os.path.join(ROOT, "src")
 URL = os.environ.get("SWARM_TEST_URL", "redis://127.0.0.1:6379/15")
 
 FAKE_SEAT = textwrap.dedent("""\
-    import json, os, subprocess, sys
+    import json, os, subprocess, sys, time
+    if os.environ.get("FAKE_NOREAD"):
+        time.sleep(1)
+        print("never read the prompt")
+        sys.exit(0)
     prompt = sys.stdin.read()
     log = os.environ["FAKE_LOG"]
     with open(log, "a") as f:
         cmux = sorted(k for k in os.environ if k.startswith("CMUX_"))
         f.write(json.dumps({"session": os.environ.get("SWARM_SESSION", ""), "prompt": prompt,
-                            "cmux": cmux, "path": os.environ.get("PATH", "")}) + "\\n")
+                            "cmux": cmux, "path": os.environ.get("PATH", ""), "pid": os.getpid()}) + "\\n")
     if "INIT" in prompt:
         print(json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5", "session_id": "s"}), flush=True)
     if "THREAD" in prompt:
         print(json.dumps({"type": "thread.started", "thread_id": "t-1"}), flush=True)
     if "SLEEP" in prompt:
-        import time
         time.sleep(30)
+    if "STEADY" in prompt or "CHATTER" in prompt:
+        stream = sys.stdout if "STEADY" in prompt else sys.stderr
+        for _ in range(6):
+            print("working", file=stream, flush=True)
+            time.sleep(1.5)
+        print("steady work finished")
+        sys.exit(0)
+    if "QUIET" in prompt:
+        time.sleep(7)
+        print("quiet work finished")
+        sys.exit(0)
     if "CRASH" in prompt:
         sys.stderr.write("boom: seat fell over\\n")
         sys.exit(7)
@@ -69,6 +84,14 @@ def redis_up():
     if not up and os.environ.get("SWARM_TEST_REQUIRE_REDIS"):
         raise RuntimeError(f"SWARM_TEST_REQUIRE_REDIS is set but Redis is not reachable at {URL}")
     return up
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 class SwarmE2E(unittest.TestCase):
@@ -251,6 +274,43 @@ class RunningTotalUsageE2E(SwarmE2E):
         self.assertEqual(float(self.take_turn(2)["cost_usd"]), 1.0)
 
 
+HANGING_CODEX = textwrap.dedent("""\
+    import json, os, sys, time
+    prompt = sys.stdin.read()
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write(json.dumps({"argv": sys.argv[1:]}) + "\\n")
+    if "HANG" in prompt:
+        print(json.dumps({"type": "thread.started", "thread_id": "t-1"}), flush=True)
+        time.sleep(30)
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "resumed fine"}}))
+""")
+
+
+@unittest.skipUnless(redis_up(), "local Redis not reachable")
+class TimedOutCodexE2E(SwarmE2E):
+    def test_a_first_turn_that_times_out_still_resumes_its_thread(self):
+        seat = os.path.join(self.tmp, "codex")
+        with open(seat, "w") as f:
+            f.write(f"#!{sys.executable}\n" + HANGING_CODEX)
+        os.chmod(seat, 0o755)
+        with open(self.env["SWARM_CONFIG"], "w") as f:
+            json.dump({"seats": {"fake": {"kind": "codex", "launcher": [seat], "models": {}}}}, f)
+        env = dict(self.env, SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="3", PATH=self.tmp + os.pathsep + os.environ["PATH"])
+        self.join_coordinator()
+        self.swarm("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "fake")
+        self.procs.append(subprocess.Popen(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", "w1", "fake"],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+        self.swarm("send", "--from", "coord", "--to", "w1", "HANG")
+        self.wait_for(lambda: any(p.get("kind") == "system" for p in self.posts()))
+        self.swarm("send", "--from", "coord", "--to", "w1", "carry on")
+        self.wait_for(lambda: any("resumed fine" in p["body"] for p in self.posts()))
+        resume = self.seat_calls()[-1]["argv"]
+        self.assertEqual(resume[:2], ["exec", "resume"])
+        self.assertIn("t-1", resume)
+
+
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class SwarmWorkerE2E(SwarmE2E):
     def test_message_runs_seat_records_usage_and_returns_to_waiting(self):
@@ -354,10 +414,63 @@ class SwarmWorkerE2E(SwarmE2E):
         self.wait_for(lambda: self.member().get("state") == "waiting")
         self.assertIsNone(p.poll())
 
-    def test_seat_timeout_is_reported(self):
-        self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="1")
+    def system_posts(self):
+        return [p for p in self.posts() if p.get("kind") == "system"]
+
+    def reply_containing(self, text):
+        return self.wait_for(lambda: next((p for p in self.posts() if p["from"] == "w1" and text in p["body"]), None))
+
+    def test_silent_seat_is_killed_reported_once_and_the_worker_takes_the_next_message(self):
+        p = self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="1")
         self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP now")
-        self.assertIn("timed out", self.system_post()["body"])
+        body = self.system_post()["body"]
+        self.assertIn("exited 124", body)
+        self.assertIn("printed nothing for 1s (SWARM_SEAT_TIMEOUT)", body)
+        self.wait_for(lambda: not pid_alive(self.seat_calls()[0]["pid"]))
+        self.swarm("send", "--from", "coord", "--to", "w1", "second message")
+        self.wait_for(lambda: any(p["body"] == "ack" for p in self.posts()))
+        self.wait_for(lambda: self.member().get("state") == "waiting")
+        self.assertIsNone(p.poll())
+        self.assertEqual(len(self.system_posts()), 1)
+
+    def test_a_seat_that_keeps_printing_outlives_the_limit(self):
+        self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="4")
+        self.swarm("send", "--from", "coord", "--to", "w1", "STEADY")
+        self.reply_containing("steady work finished")
+        self.assertEqual(self.system_posts(), [])
+
+    def test_stderr_alone_counts_as_activity(self):
+        self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="4")
+        self.swarm("send", "--from", "coord", "--to", "w1", "CHATTER")
+        self.reply_containing("steady work finished")
+        self.assertEqual(self.system_posts(), [])
+
+    def test_zero_disables_the_limit(self):
+        self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="0")
+        self.swarm("send", "--from", "coord", "--to", "w1", "QUIET")
+        self.reply_containing("quiet work finished")
+        self.assertEqual(self.system_posts(), [])
+
+    def test_a_prompt_bigger_than_a_pipe_buffer_does_not_hang_a_seat_that_never_reads_it(self):
+        self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="0", FAKE_NOREAD="1")
+        self.swarm("send", "--from", "coord", "--to", "w1", "-", stdin="x" * 200_000)
+        self.reply_containing("never read the prompt")
+        self.assertEqual(self.system_posts(), [])
+
+    def test_an_interrupted_worker_does_not_leave_its_seat_running(self):
+        self.join_coordinator()
+        self.swarm("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "cmd")
+        p = subprocess.Popen(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", "w1", "cmd"],
+            env=dict(self.env, SWARM_SEAT_TIMEOUT="0"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        )
+        self.procs.append(p)
+        self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP now")
+        pid = self.wait_for(lambda: self.seat_calls() and self.seat_calls()[0]["pid"])
+        p.send_signal(signal.SIGINT)
+        p.wait(timeout=15)
+        self.wait_for(lambda: not pid_alive(pid))
 
     def test_done_from_a_non_coordinator_does_not_retire(self):
         p = self.start_worker(SWARM_COORDINATOR="coord")
