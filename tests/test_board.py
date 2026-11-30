@@ -63,6 +63,10 @@ class BoardCase(unittest.IsolatedAsyncioTestCase):
             id=f"{BASE_MS + index * 60_000}-0",
         )
 
+    def tick(self, app, times):
+        for _ in range(times):
+            app.board.tick_animation()
+
     def make_app(self, interval=0, opener=None):
         return board.SwarmBoard(self.r, ROOM, interval=interval, opener=opener)
 
@@ -183,6 +187,65 @@ async def type_text(pilot, text):
 
 def status_of(app):
     return text_of(app.query_one("#status"))
+
+
+@unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+class RedrawTests(BoardCase):
+    def redraws(self, widget):
+        return mock.patch.object(widget, "refresh", wraps=widget.refresh)
+
+    async def test_an_idle_signal_strip_moves_once_per_logo_frame(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            app.state.recent_posts.clear()
+            app.state.recent_speakers.clear()
+            app.state.last_beam = None
+            frame = app.state.frame
+            with self.redraws(app.query_one("#comms-bus")) as strip, self.redraws(app.query_one("#roster")) as roster:
+                for _ in range(6):
+                    self.tick(app, 1)
+                    await pilot.pause(0.1)
+            self.assertEqual(app.state.frame, frame + 2)
+            self.assertLessEqual(strip.call_count, 2)
+            self.assertEqual(roster.call_count, 2)
+            for call in strip.call_args_list + roster.call_args_list:
+                self.assertFalse(call.kwargs.get("layout"))
+
+    async def test_a_frame_that_changed_height_is_laid_out_by_the_next_full_render(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            detail = app.query_one("#detail")
+            taller = board.Text("row\n" * 20)
+            with self.redraws(detail) as drawn:
+                detail.update(taller, layout=False)
+                detail.update(taller.copy())
+                detail.update(taller.copy())
+            self.assertEqual([call.kwargs["layout"] for call in drawn.call_args_list], [False, True])
+
+    async def test_a_new_post_still_animates_on_every_tick(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            self.post(9, "w1", "coordinator", "fresh")
+            await self.load(app, pilot)
+            with mock.patch.object(board, "comms_bus_view", wraps=board.comms_bus_view) as strip:
+                self.tick(app, 3)
+            self.assertEqual(strip.call_count, 3)
+
+    async def test_unchanged_content_is_not_redrawn_and_changed_content_is(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            header = app.query_one("#header")
+            with self.redraws(header) as drawn:
+                await self.load(app, pilot)
+                self.assertEqual(drawn.call_count, 0)
+                self.post(9, "w1", "all", "newer")
+                await self.load(app, pilot)
+                self.assertGreater(drawn.call_count, 0)
+            self.assertIn("5 posts", text_of(header))
 
 
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")

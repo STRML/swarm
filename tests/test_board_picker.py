@@ -48,6 +48,37 @@ async def settle(pilot, predicate, timeout=5):
 
 
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+class HiddenPickerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.r = fakeredis.FakeStrictRedis(decode_responses=True)
+        seed(self.r, "swarm-new", age_ms=60_000, count=3, title="Epic 62", present=1)
+        self.r.hset(store.k_member("swarm-new", "w0"), mapping={"role": "worker", "state": "working"})
+
+    async def test_picker_under_a_board_does_no_work_and_wakes_on_return(self):
+        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0.05, board_interval=0)
+        with mock.patch.object(store, "list_rooms", wraps=store.list_rooms) as listed:
+            async with app.run_test(size=SIZE) as pilot:
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
+                await pilot.pause(0.3)
+                picker = app.screen_stack[0]
+                calls, frame = listed.call_count, picker.radar_frame
+                await pilot.pause(1.0)
+                self.assertEqual((listed.call_count, picker.radar_frame), (calls, frame))
+                app.show_picker()
+                await settle(pilot, lambda: listed.call_count > calls and picker.radar_frame != frame)
+                self.assertEqual(picker.active_table().row_count, 1)
+
+
+    async def test_picker_that_never_loaded_fills_as_soon_as_it_shows(self):
+        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=60, board_interval=0)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
+            await pilot.pause(0.3)
+            app.show_picker()
+            await settle(pilot, lambda: app.screen_stack[0].active_table().row_count == 1, timeout=1)
+
+
+@unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
 class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.r = fakeredis.FakeStrictRedis(decode_responses=True)
