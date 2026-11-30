@@ -42,7 +42,12 @@ def room_load(r, cfg, room, agent):
 
 def pick_seat(cfg, args, r):
     if args.harness:
-        seat = {"harness": args.harness, "model": args.model, "effort": args.effort}
+        entry = {} if args.model else swarm_config.band_model(cfg, args.role, args.harness)
+        seat = {
+            "harness": args.harness,
+            "model": args.model or entry.get("model"),
+            "effort": args.effort or entry.get("effort"),
+        }
     elif args.model and "*" in args.model:
         raise SystemExit(f"swarm spawn: --model '{args.model}' needs --harness, because only codex seats resolve '*'")
     else:

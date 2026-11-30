@@ -142,6 +142,16 @@ def resolve_model(cfg, seat_name, model):
     return max(matches, key=lambda found: [int(n) for n in found[0].split(".")])[1]
 
 
+def band_model(cfg, role, seat_name):
+    """The lowest-scored model in the role's band that a named seat serves, or {} to leave it to the harness."""
+    band = cfg["roles"].get(role) or {}
+    low, high = band.get("min"), band.get("max")
+    if not all(isinstance(bound, (int, float)) for bound in (low, high)):
+        return {}
+    served = [m for m in cfg["models"] if seat_name in m["seats"] and low <= m["index"] <= high]
+    return min(served, key=lambda m: m["index"], default={})
+
+
 def seat(cfg, name):
     if name not in cfg["seats"]:
         raise SystemExit(

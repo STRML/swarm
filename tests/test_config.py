@@ -127,6 +127,26 @@ class NewestModelTest(unittest.TestCase):
         self.assertIn("catalog", str(caught.exception))
 
 
+class HarnessBandTest(unittest.TestCase):
+    def pick(self, harness, role="worker", model=None, effort=None, cfg=CFG):
+        args = types.SimpleNamespace(harness=harness, model=model, effort=effort, role=role, room="r", agent="w")
+        return spawn.pick_seat(cfg, args, None)
+
+    def test_named_harness_runs_the_lowest_scored_model_in_the_band(self):
+        cfg = dict(CFG, models=[*CFG["models"], {"model": "fable", "index": 62, "seats": ["claude"]}])
+        self.assertEqual(self.pick("codex"), {"harness": "codex", "model": "sol", "effort": "high"})
+        self.assertEqual(self.pick("claude", "verifier", cfg=cfg)["model"], "opus")
+
+    def test_explicit_model_and_effort_win(self):
+        self.assertEqual(self.pick("codex", model="luna"), {"harness": "codex", "model": "luna", "effort": None})
+        self.assertEqual(self.pick("codex", effort="low")["effort"], "low")
+
+    def test_harness_default_when_the_band_has_no_model_for_the_seat(self):
+        for harness, role in (("agy", "worker"), ("codex", "no-such-role")):
+            with self.subTest(harness=harness, role=role):
+                self.assertEqual(self.pick(harness, role), {"harness": harness, "model": None, "effort": None})
+
+
 class SpreadTest(unittest.TestCase):
     def cfg(self, **seats):
         return dict(CFG, spread_penalty=10.0, seats=dict(CFG["seats"], **seats))
