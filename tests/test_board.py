@@ -877,6 +877,16 @@ class MouseTests(BoardCase):
         for name in names:
             self.member(name, role="worker", model="claude-sonnet-5-5", state="working")
 
+    async def load(self, app, pilot):
+        """The panes take several layouts to find their places, and a click sent before then lands on another one."""
+        await super().load(app, pilot)
+        regions, unchanged, deadline = None, 0, time.time() + 5
+        while unchanged < 5:
+            self.assertLess(time.time(), deadline, "the panes never settled")
+            await pilot.pause(0.02)
+            before, regions = regions, [app.query_one(f"#{name}").region for name in board.PANES]
+            unchanged = unchanged + 1 if regions == before else 0
+
     async def click(self, pilot, selector, x, y):
         self.assertTrue(await pilot.click(selector, offset=(x + 1, y)))
         await pilot.pause()
