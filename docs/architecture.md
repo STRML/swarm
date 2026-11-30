@@ -16,6 +16,8 @@ dead connections fail fast rather than hanging silently.
   receives earlier group briefs when joining with `--replay`.
 - `join --replay` records the current stream head in `replay_floor`. Any `__SHUTDOWN__` or `--kind done` at or before
   `replay_floor` is skipped, so an old stop signal never kills a freshly joined member.
+- `swarm spawn` also records `backlog_floor`. A new worker gets every earlier post that names it, but only the newest 20
+  earlier group and `all` posts. `join --replay` has no cap.
 - `__SHUTDOWN__` after `replay_floor` always bypasses `--topic` and `--reply-to` filters so an agent cannot filter
   out its own kill switch.
 

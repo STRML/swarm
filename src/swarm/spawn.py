@@ -101,8 +101,10 @@ def clear_stop_sentinel(room, agent):
 
 
 def join_or_rejoin(r, args, seat):
-    """First spawn joins with --replay. A respawn keeps the existing cursor so work resumes where it stopped,
-    clears any leftover stop sentinel, and advances replay_floor past earlier stop signals."""
+    """First spawn replays every post naming the member, and the newest SPAWN_BACKLOG group and `all` posts.
+
+    A respawn keeps the existing cursor so work resumes where it stopped, clears any leftover stop sentinel, and
+    advances replay_floor past earlier stop signals."""
     clear_stop_sentinel(args.room, args.agent)
     if r.exists(store.k_member(args.room, args.agent)):
         last = r.xrevrange(store.k_stream(args.room), count=1)
@@ -125,6 +127,7 @@ def join_or_rejoin(r, args, seat):
         args.room,
         args.agent,
         replay=True,
+        backlog=store.SPAWN_BACKLOG,
         groups=args.group,
         role=args.role,
         harness=seat["harness"],

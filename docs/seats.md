@@ -18,7 +18,7 @@ Claude reports cost, and Codex reports tokens, as a running total for the sessio
 in `<state_dir>/<room>/<agent>.usage` and records only the difference. When a `cmd` seat prints several `total_cost_usd` lines in one turn, the last one counts.
 
 If a resumed session fails with a missing-session error, `swarm worker` drops the stale session file and retries fresh
-with a note telling the seat to read `swarm --room <R> history`.
+with a note telling the seat to read `swarm --room <R> tail -n 20`.
 
 ## Automatic seat selection
 

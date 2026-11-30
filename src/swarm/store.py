@@ -29,6 +29,9 @@ PRESENCE_TTL = 90
 TOPIC_SCAN_CAP = 1000
 # Batch hint for Redis SCAN; default (10) causes hundreds of round trips on a populated db.
 SCAN_COUNT = 5000
+ECHO = "echo"
+PRIVATE_FIELDS = ("replay_floor", "backlog_floor")
+SPAWN_BACKLOG = 20
 
 # A post with this body tells its recipients to stop.
 SHUTDOWN = "__SHUTDOWN__"
@@ -38,7 +41,7 @@ RC_NONE = 10
 RC_SHUTDOWN = 11
 
 # Kinds reserved for `swarm worker`: "auto" when a seat ended without posting, "echo" when replying to auto posts.
-WORKER_KINDS = ("auto", "echo")
+WORKER_KINDS = ("auto", ECHO)
 MEMBER_FIELDS = ("role", "harness", "model", "workspace", "conversation")
 
 MAX_RETAIN_DAYS = 3650  # ten years; keeps EXPIRE inside Redis's range
@@ -388,6 +391,10 @@ def addressed_to(to, agent, groups=()):
     return agent in mentions or bool(mentions & set(groups))
 
 
+def names_agent(to, agent):
+    return not {agent, "@" + agent}.isdisjoint(to.split(","))
+
+
 def is_stop(msg):
     return msg["body"].strip() == SHUTDOWN or msg.get("kind") == "done"
 
@@ -400,16 +407,19 @@ def ends_swarm(msg, sender_role):
     return msg.get("kind") == "done" and sender_role == "coordinator"
 
 
-def deliverable(msg, agent, topic=None, reply_to=None, groups=(), replay_floor=None):
+def deliverable(msg, agent, topic=None, reply_to=None, groups=(), replay_floor=None, backlog_floor=None):
     """Whether `agent` should receive this post.
 
     A post must be addressed to the agent. Its own posts are withheld, and `topic` and `reply_to` each demand an
     exact match; a shutdown overrides all three of those rules. A --replay join records `replay_floor`: stop
-    signals up to and including that id ended an earlier swarm and are never delivered.
+    signals up to and including that id ended an earlier swarm and are never delivered. A spawned worker also records
+    `backlog_floor`: group and `all` posts up to and including that id are old backlog, and only posts naming it arrive.
     """
     if not addressed_to(msg["to"], agent, groups):
         return False
     if replay_floor and is_stop(msg) and id_key(msg["id"]) <= id_key(replay_floor):
+        return False
+    if backlog_floor and id_key(msg["id"]) <= id_key(backlog_floor) and not names_agent(msg["to"], agent):
         return False
     if _is_shutdown(msg):
         return True
@@ -427,7 +437,7 @@ def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply
     """
     cursor = r.get(k_cursor(room, agent)) or "0-0"
     groups = r.smembers(k_groups(room, agent))
-    floor = r.hget(k_member(room, agent), "replay_floor")
+    replay_floor, backlog_floor = r.hmget(k_member(room, agent), PRIVATE_FIELDS)
     reply = r.xread({k_stream(room): cursor}, count=count, block=block_ms)
     if not reply:
         return [], None
@@ -436,7 +446,10 @@ def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply
     delivered = [
         post
         for post in posts
-        if deliverable(post, agent, topic=topic, reply_to=reply_to, groups=groups, replay_floor=floor)
+        if deliverable(
+            post, agent, topic=topic, reply_to=reply_to, groups=groups,
+            replay_floor=replay_floor, backlog_floor=backlog_floor,
+        )
     ]
     last_seen = entries[-1][0] if entries else None
     return delivered, last_seen
@@ -476,9 +489,25 @@ def unknown_mentions(r, room, to):
     return [m for m in mentions if m not in known]
 
 
-def join_member(r, room, agent, *, replay=False, groups=None, role=None, harness=None,
+def backlog_floor_for(r, room, agent, groups, keep, head_id):
+    """The newest broadcast older than the last `keep` addressed to the agent by group or `all`, or None."""
+    broadcasts = [
+        post["id"]
+        for post in (fields_to_msg(*entry) for entry in r.xrange(k_stream(room), max=head_id))
+        if addressed_to(post["to"], agent, groups)
+        and not names_agent(post["to"], agent)
+        and post["from"] != agent
+        and post["kind"] != ECHO
+        and not is_stop(post)
+    ]
+    return broadcasts[-keep - 1] if len(broadcasts) > keep else None
+
+
+def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role=None, harness=None,
                 model=None, workspace=None, conversation=None):
-    """Register presence, set cursor ('0-0' on replay, else stream head), and store member metadata."""
+    """Register presence, set cursor ('0-0' on replay, else stream head), and store member metadata.
+
+    `backlog` caps how many old group and `all` posts a replay delivers; None delivers every one."""
     head_id = "0-0"
     try:
         last = r.xrevrange(k_stream(room), count=1)
@@ -500,6 +529,14 @@ def join_member(r, room, agent, *, replay=False, groups=None, role=None, harness
     fields["joined"] = now_iso()
     if replay:
         fields["replay_floor"] = head_id
+    floor = None
+    if replay and backlog is not None:
+        groups_held = set(groups or ()) | r.smembers(k_groups(room, agent))
+        floor = backlog_floor_for(r, room, agent, groups_held, backlog, head_id)
+    if floor:
+        fields["backlog_floor"] = floor
+    else:
+        r.hdel(k_member(room, agent), "backlog_floor")
     r.hset(k_member(room, agent), mapping=fields)
     if groups:
         r.sadd(k_groups(room, agent), *groups)
@@ -508,7 +545,8 @@ def join_member(r, room, agent, *, replay=False, groups=None, role=None, harness
 
 def roster_entry(r, room, agent):
     member = r.hgetall(k_member(room, agent))
-    member.pop("replay_floor", None)
+    for field in PRIVATE_FIELDS:
+        member.pop(field, None)
     return {
         "agent": agent,
         **member,
@@ -529,7 +567,8 @@ def list_archived_roster(r, aid, prefix=None):
     entries = []
     for agent in agents:
         member = r.hgetall(archive_member(aid, agent, prefix))
-        member.pop("replay_floor", None)
+        for field in PRIVATE_FIELDS:
+            member.pop(field, None)
         entries.append({
             "agent": agent,
             **member,

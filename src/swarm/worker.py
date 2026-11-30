@@ -1,6 +1,6 @@
 """Run one swarm member: sleep on Redis Streams, wake a seat (claude, codex, omp, agy, cmd) when addressed.
 
-The member must already have joined the room (`swarm spawn` joins with `--replay`); the worker never re-joins,
+The member must already have joined the room (`swarm spawn` joins with a capped replay); the worker never re-joins,
 so a brief posted before it started is still delivered. Each wake:
   state=working (heartbeat keeps presence alive) -> run seat with new posts on stdin ->
   record tokens/cost -> auto-post output if the seat didn't post -> state=waiting.
@@ -24,7 +24,7 @@ from swarm import config as swarm_config
 from swarm import store
 
 AUTO = "auto"
-ECHO = "echo"
+ECHO = store.ECHO
 SILENT_REPLY = "NO_REPLY"
 # Usage these seats report as a running total for the whole session, so a resumed turn repeats the earlier ones.
 SESSION_TOTALS = {"claude": ("cost",), "codex": ("in", "cached", "out")}
@@ -194,7 +194,7 @@ class Worker:
         result = self.invoke(prompt, sid)
         if result.returncode and sid and resume_failed(result.stderr):
             self.drop_session()
-            note = f"Your previous session could not be resumed. Run `swarm --room {self.room} history` to catch up.\n\n"
+            note = f"Your previous session could not be resumed. Run `swarm --room {self.room} tail -n 20` to catch up.\n\n"
             result = self.invoke(note + prompt, "")
         return result
 

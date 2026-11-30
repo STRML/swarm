@@ -136,6 +136,24 @@ class SwarmSpawnE2E(SwarmE2E):
         self.assertIn("already running", res.stderr)
         self.assertEqual(self.r.get(store.k_cursor(self.room, "w1")), cursor)
 
+    def prompt_lines(self):
+        return "\n".join(call["prompt"] for call in self.seat_calls()).splitlines()
+
+    def test_new_worker_in_a_long_room_gets_every_direct_post_and_the_newest_twenty_broadcasts(self):
+        self.swarm("send", "--from", "coord", "--to", "@w1", "early brief")
+        for n in range(25):
+            self.swarm("send", "--from", "coord", "--to", "@api" if n % 2 else "all", f"broadcast {n}")
+        out = self.spawn("--as", "w1", "--harness", "cmd", "--group", "api")
+        self.wait_for(lambda: self.member().get("turns") == "1")
+        lines = self.prompt_lines()
+        self.assertIn("early brief", lines)
+        self.assertEqual([x for x in lines if x.startswith("broadcast")], [f"broadcast {n}" for n in range(5, 25)])
+        self.swarm("send", "--from", "coord", "--to", "all", "live post")
+        self.wait_for(lambda: self.member().get("turns") == "2")
+        self.assertIn("live post", self.prompt_lines())
+        roster = json.loads(self.swarm("--json", "roster").stdout.splitlines()[0])
+        self.assertNotIn("backlog_floor", roster)
+
     def test_respawn_after_the_worker_died_keeps_the_cursor(self):
         out = self.spawn("--as", "w1", "--harness", "cmd")
         self.swarm("send", "--from", "coord", "--to", "w1", "first")
