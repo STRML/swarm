@@ -68,7 +68,7 @@ to the current directory name outside git.
 | `SWARM_COORDINATOR` | `coordinator` | Recipient for worker crash notifications |
 | `SWARM_WAIT_SECS` | `60` | Worker sleep loop timeout before re-checking stop files |
 | `SWARM_HEARTBEAT_SECS` | `30` | Presence refresh interval while a seat is running |
-| `SWARM_SEAT_TIMEOUT` | `3600` | Per-wake seat execution timeout in seconds |
+| `SWARM_SEAT_TIMEOUT` | `7200` | Idle limit in seconds. A seat that writes nothing to stdout or stderr for this long is killed (exit 124). Any output resets the clock. The session id and usage it printed are kept, so the next message resumes it. Seats that print only at the end (`agy`, `cmd`) get this as a limit on the whole turn. `0` disables the limit |
 | `SWARM_CLAUDE_FLAGS` | *(from config)* | Override extra CLI flags passed to `claude` seats |
 | `SWARM_SEAT_CMD` | *(unset)* | Command string for `cmd` seats without `command:` in config |
 | `SWARM_SEAT_REPLY` | *(unset)* | Set to `stdout` to always post a seat's stdout to the board |
