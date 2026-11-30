@@ -3,7 +3,9 @@
 Reads $SWARM_CONFIG, else ~/.config/swarm/config.yaml (falling back to ~/.config/messagebus/swarm.yaml
 if present). Without a file, built-in default seats apply.
 """
+import json
 import os
+import re
 import shlex
 
 import yaml
@@ -107,6 +109,37 @@ def choose(cfg, role, scores, load=None):
         raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")
     _, _, name, model = max(found, key=lambda c: (c[0], c[1]))
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
+
+
+def codex_home():
+    return os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+
+def codex_catalog():
+    """Visible model slugs from the catalog Codex refreshes itself."""
+    path = os.path.join(codex_home(), "models_cache.json")
+    try:
+        with open(path) as f:
+            models = [m for m in json.load(f)["models"] if isinstance(m, dict) and isinstance(m.get("slug"), str)]
+        return [m["slug"] for m in models if m.get("visibility") != "hide"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"swarm config: cannot read the Codex model catalog {path}: {exc!r}; name a full model")
+
+
+def resolve_model(cfg, seat_name, model):
+    """Replace `*` in a Codex model with its newest version: `gpt-*-sol` becomes the highest numbered gpt-<n>-sol."""
+    if not model or "*" not in model:
+        return model
+    if model.count("*") > 1:
+        raise SystemExit(f"swarm config: model '{model}' has more than one '*'; it stands for the version only")
+    kind = seat(cfg, seat_name)["kind"]
+    if kind != "codex":
+        raise SystemExit(f"swarm config: model '{model}' uses '*', which only codex seats resolve (seat '{seat_name}' is {kind})")
+    pattern = re.compile(r"(\d+(?:\.\d+)*)".join(re.escape(part) for part in model.split("*")))
+    matches = [(m.group(1), slug) for slug in codex_catalog() if (m := pattern.fullmatch(slug))]
+    if not matches:
+        raise SystemExit(f"swarm config: no model matches '{model}' in the Codex catalog")
+    return max(matches, key=lambda found: [int(n) for n in found[0].split(".")])[1]
 
 
 def seat(cfg, name):

@@ -14,7 +14,7 @@ HARNESSES = ("claude", "codex", "omp", "agy")
 # Starter models, as in examples/config.yaml. A harness without an entry is used through `spawn --harness`.
 STARTER_MODELS = {
     "claude": {"model": "claude-sonnet-5-5", "index": 55},
-    "codex": {"model": "gpt-6.2-terra", "index": 57, "effort": "high"},
+    "codex": {"model": "gpt-*-sol", "index": 57, "effort": "high"},
     "agy": {"model": "gemini-4-neon-xhigh", "index": 61},
 }
 # The verifier band starts low enough that any single detected harness can fill it.

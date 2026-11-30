@@ -29,7 +29,7 @@ seats:
 # and the seats that can run each model. `effort` is passed through to codex.
 models:
   - {model: claude-sonnet-5-5, index: 55, seats: [claude]}
-  - {model: gpt-6.2-terra, index: 57, seats: [codex], effort: high}
+  - {model: gpt-*-sol, index: 57, seats: [codex], effort: high}   # newest sol in Codex's catalog
   - {model: gemini-4-neon-xhigh, index: 61, seats: [agy]}
 
 # Each role gets an intelligence band so a swarm runs at a consistent level.

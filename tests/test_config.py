@@ -1,6 +1,7 @@
 """Seat choice by intelligence band and quota headroom, seat JSON output parsing, and agy workspace snapshots."""
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import types
@@ -8,7 +9,7 @@ import unittest
 from unittest import mock
 
 from swarm import config as swarm_config
-from swarm import worker
+from swarm import spawn, worker
 
 CFG = {
     "seats": {
@@ -63,6 +64,67 @@ class ChooseTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as caught:
             swarm_config.choose(CFG, "monitor", {})
         self.assertIn("roles.monitor", str(caught.exception))
+
+
+class NewestModelTest(unittest.TestCase):
+    CATALOG = [
+        {"slug": "gpt-6.2-sol"}, {"slug": "gpt-6.10-sol"}, {"slug": "gpt-6-sol"}, {"slug": "gpt-5.6-terra"},
+        {"slug": "gpt-6.1-terra"}, {"slug": "gpt-9-terra", "visibility": "hide"}, {"slug": "gpt-x-sol"},
+    ]
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home)
+        patch = mock.patch.dict(os.environ, {"CODEX_HOME": self.home})
+        patch.start()
+        self.addCleanup(patch.stop)
+        with open(os.path.join(self.home, "models_cache.json"), "w") as f:
+            json.dump({"models": self.CATALOG}, f)
+
+    def resolve(self, model, seat="codex"):
+        return swarm_config.resolve_model(CFG, seat, model)
+
+    def test_star_takes_the_highest_visible_version_numerically(self):
+        self.assertEqual(self.resolve("gpt-*-sol"), "gpt-6.10-sol")
+        self.assertEqual(self.resolve("gpt-*-terra"), "gpt-6.1-terra")
+
+    def pick(self, harness=None, model=None):
+        cfg = dict(CFG, picker=None, models=[{"model": "gpt-*-sol", "index": 57, "seats": ["codex"], "effort": "high"}])
+        args = types.SimpleNamespace(harness=harness, model=model, effort=None, role="worker", room="r", agent="w")
+        with mock.patch.object(spawn, "room_load", return_value={}):
+            return spawn.pick_seat(cfg, args, None)["model"]
+
+    def test_spawn_resolves_the_star_from_config_and_from_model(self):
+        self.assertEqual(self.pick(), "gpt-6.10-sol")
+        self.assertEqual(self.pick("codex", "gpt-*-terra"), "gpt-6.1-terra")
+
+    def test_spawn_star_model_without_harness_is_refused_before_picking(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.pick(model="gpt-*-sol")
+        self.assertIn("needs --harness", str(caught.exception))
+
+    def test_explicit_model_needs_no_catalog(self):
+        os.remove(os.path.join(self.home, "models_cache.json"))
+        self.assertEqual(self.pick(model="gpt-6-sol"), "gpt-6-sol")
+
+    def test_odd_catalog_entries_are_skipped(self):
+        with open(os.path.join(self.home, "models_cache.json"), "w") as f:
+            json.dump({"models": ["x", {"slug": None}, {"slug": 5}, {"slug": "gpt-7-sol"}]}, f)
+        self.assertEqual(self.resolve("gpt-*-sol"), "gpt-7-sol")
+
+    def test_plain_models_and_aliases_pass_through(self):
+        for model in ("gpt-5-sol", "opus", None):
+            self.assertEqual(self.resolve(model, "claude"), model)
+
+    def test_star_errors_are_clear(self):
+        for model, seat, message in (("claude-*", "claude", "only codex"), ("gpt-*-luna", "codex", "no model matches"), ("gpt-*-*", "codex", "more than one")):
+            with self.subTest(model=model), self.assertRaises(SystemExit) as caught:
+                self.resolve(model, seat)
+            self.assertIn(message, str(caught.exception))
+        os.remove(os.path.join(self.home, "models_cache.json"))
+        with self.assertRaises(SystemExit) as caught:
+            self.resolve("gpt-*-sol")
+        self.assertIn("catalog", str(caught.exception))
 
 
 class SpreadTest(unittest.TestCase):

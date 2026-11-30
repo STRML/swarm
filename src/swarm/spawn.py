@@ -42,13 +42,17 @@ def room_load(r, cfg, room, agent):
 
 def pick_seat(cfg, args, r):
     if args.harness:
-        return {"harness": args.harness, "model": args.model, "effort": args.effort}
-    chosen = swarm_config.choose(cfg, args.role, headroom(cfg), room_load(r, cfg, args.room, args.agent))
-    return {
-        "harness": chosen["harness"],
-        "model": args.model or chosen["model"],
-        "effort": args.effort or chosen["effort"],
-    }
+        seat = {"harness": args.harness, "model": args.model, "effort": args.effort}
+    elif args.model and "*" in args.model:
+        raise SystemExit(f"swarm spawn: --model '{args.model}' needs --harness, because only codex seats resolve '*'")
+    else:
+        chosen = swarm_config.choose(cfg, args.role, headroom(cfg), room_load(r, cfg, args.room, args.agent))
+        seat = {
+            "harness": chosen["harness"],
+            "model": args.model or chosen["model"],
+            "effort": args.effort or chosen["effort"],
+        }
+    return {**seat, "model": swarm_config.resolve_model(cfg, seat["harness"], seat["model"])}
 
 
 def state_dir(room):

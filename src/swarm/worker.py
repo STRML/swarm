@@ -213,7 +213,7 @@ class Worker:
             if model:
                 self.r.hset(store.k_member(self.room, self.agent), "model", model)
             return model
-        except (redis.RedisError, OSError):
+        except (redis.RedisError, OSError, AttributeError, TypeError):
             return ""
 
     def wake(self, msgs):
@@ -531,8 +531,7 @@ def codex_session_model(thread_id):
     """Codex's --json stream names no model; its session file records one per turn."""
     if not thread_id:
         return None
-    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
-    pattern = os.path.join(glob.escape(home), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(thread_id)}.jsonl")
+    pattern = os.path.join(glob.escape(swarm_config.codex_home()), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(thread_id)}.jsonl")
     model = None
     for path in glob.glob(pattern):
         for obj in json_objects(read_text(path)):
