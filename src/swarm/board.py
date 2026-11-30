@@ -2010,7 +2010,20 @@ class HelpModal(ModalScreen):
         self.dismiss()
 
 
-class Pane(Static, can_focus=True):
+class Panel(Static):
+    drawn = None
+    layout_owed = False
+
+    def update(self, content="", *, layout=True):
+        drawn = (content, content.style) if isinstance(content, Text) else None
+        if drawn and drawn == self.drawn and not (layout and self.layout_owed):
+            return
+        self.drawn = drawn
+        self.layout_owed = not layout
+        super().update(content, layout=layout)
+
+
+class Pane(Panel, can_focus=True):
     def on_resize(self, event):
         self.screen.render_all()
 
@@ -2103,30 +2116,30 @@ class BoardScreen(Screen):
 
     def compose(self):
         with Vertical(id="top"):
-            yield Static(id="header")
-            yield Static(id="banner")
+            yield Panel(id="header")
+            yield Panel(id="banner")
             yield Rule()
-            yield Static(id="roster-label")
+            yield Panel(id="roster-label")
             yield Pane(id="roster")
-            yield Static(id="detail")
+            yield Panel(id="detail")
         with Vertical(id="posts-sec"):
-            yield Static(id="comms-bus")
-            yield Static(id="posts-label")
+            yield Panel(id="comms-bus")
+            yield Panel(id="posts-label")
             yield Pane(id="posts")
         with Vertical(id="msg-sec"):
             yield Rule()
-            yield Static(id="message-label")
+            yield Panel(id="message-label")
             yield Pane(id="message")
         with Vertical(id="bottom"):
             with Horizontal(id="compose"):
-                yield Static(id="compose-to")
+                yield Panel(id="compose-to")
                 yield Input(id="compose-input", placeholder=COMPOSE_HINT, select_on_focus=False)
             with Horizontal(id="search"):
                 yield Static(Text("/ ", style=f"bold {GOLD}"), id="search-label")
                 yield Input(id="search-input", placeholder=SEARCH_HINT, select_on_focus=False)
             with Vertical(id="foot"):
                 yield Rule()
-                yield Static(id="status")
+                yield Panel(id="status")
                 yield Static(Text(ARCHIVE_HINTS if self.state.archived else HINTS, style=DIM), id="hints")
 
     def on_mount(self):
@@ -2148,29 +2161,28 @@ class BoardScreen(Screen):
         had_pulse = bool(self.state.recent_posts or self.state.recent_speakers or self.state.last_beam)
         has_pulse = self.state.has_active_pulse(now)
         has_shimmer = self.state.has_active_shimmer(now)
+        fast_frame = had_pulse or has_pulse or has_shimmer
+        step_avatar = (self._anim_ticks % 3 == 0)
+        if not fast_frame and not step_avatar:
+            return
         working = any(self.state.is_working(n) for n in self.state.active())
         waiting = any(self.state.status(n) == "waiting" for n in self.state.active())
-        fast_frame = had_pulse or has_pulse or has_shimmer
         if not fast_frame and not working and not waiting:
-            return
-        step_avatar = (self._anim_ticks % 3 == 0)
-        if not fast_frame and not working and not step_avatar:
             return
         if step_avatar:
             self.state.frame = (self.state.frame + 1) % 40
         try:
             st = self.state
             with self.app.batch_update():
-                if step_avatar or fast_frame:
-                    self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
+                self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now), layout=False)
                 if fast_frame or working:
-                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
+                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now), layout=False)
                 if had_pulse or has_pulse:
                     width, height = self.pane_size("posts")
-                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
+                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now), layout=False)
                 if st.finished() and (has_shimmer or (st.finished_at is not None and (now - st.finished_at) < SHIMMER_SECONDS + 0.25)):
                     self.query_one("#banner", Static).update(mission_banner(st, now))
-                if st.show_graph and (step_avatar or fast_frame):
+                if st.show_graph:
                     self.render_message(now)
         except NoMatches:
             return
@@ -2905,10 +2917,15 @@ class PickerScreen(Screen):
         if self.interval:
             self.set_interval(self.interval, self.poll)
             self.set_interval(0.6, self.tick_radar)
-        getattr(self.app, "poll", self.poll)()
+        getattr(self.app, "poll", self.load)()
+
+    @property
+    def showing(self):
+        """Textual counts the screen under an opaque one as current, so `is_current` stays true beneath a board."""
+        return self.is_current and not isinstance(self.app.screen, BoardScreen)
 
     def tick_radar(self):
-        if not self.is_current or self.show_archived or not any(self.working.values()):
+        if not self.showing or self.show_archived or not any(self.working.values()):
             return
         self.radar_frame = (self.radar_frame + 1) % 2
         try:
@@ -2948,7 +2965,11 @@ class PickerScreen(Screen):
         return row["archive_id"] if is_arch else row["room"]
 
     def poll(self):
-        if self.polling or not self.is_current:
+        if self.showing:
+            self.load()
+
+    def load(self):
+        if self.polling:
             return
         self.polling = True
         self.run_worker(self.poll_worker, thread=True, group="poll")
@@ -3108,7 +3129,7 @@ class PickerScreen(Screen):
         widget.update(preview_view(self._preview_data, width, time.time()))
 
     def request_preview(self, *, force=False):
-        if not self.is_current:
+        if not self.showing:
             return
         sel = self.selected_name()
         if sel is None:
