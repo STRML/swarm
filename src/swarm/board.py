@@ -2008,12 +2008,14 @@ class HelpModal(ModalScreen):
 
 class Panel(Static):
     drawn = None
+    layout_owed = False
 
     def update(self, content="", *, layout=True):
         drawn = (content, content.style) if isinstance(content, Text) else None
-        if drawn and drawn == self.drawn:
+        if drawn and drawn == self.drawn and not (layout and self.layout_owed):
             return
         self.drawn = drawn
+        self.layout_owed = not layout
         super().update(content, layout=layout)
 
 

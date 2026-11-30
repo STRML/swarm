@@ -212,6 +212,18 @@ class RedrawTests(BoardCase):
             for call in strip.call_args_list + roster.call_args_list:
                 self.assertFalse(call.kwargs.get("layout"))
 
+    async def test_a_frame_that_changed_height_is_laid_out_by_the_next_full_render(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            detail = app.query_one("#detail")
+            taller = board.Text("row\n" * 20)
+            with self.redraws(detail) as drawn:
+                detail.update(taller, layout=False)
+                detail.update(taller.copy())
+                detail.update(taller.copy())
+            self.assertEqual([call.kwargs["layout"] for call in drawn.call_args_list], [False, True])
+
     async def test_a_new_post_still_animates_on_every_tick(self):
         app = self.make_app()
         async with app.run_test(size=SIZE) as pilot:
