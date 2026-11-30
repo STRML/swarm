@@ -2031,6 +2031,7 @@ class Panel(Static):
         self.rows_fit = rows_fit
         self.drawn = None
         self.rows = []
+        self.rows_width = 0
         self.changed_rows = None
 
     def update(self, content="", *, layout=True):
@@ -2038,8 +2039,9 @@ class Panel(Static):
         if drawn and drawn == self.drawn:
             return
         self.drawn = drawn
-        before = self.rows
-        self.rows = row_keys(content, self.size.width) if drawn and self.rows_fit else []
+        before = self.rows if self.rows_width == self.size.width else []
+        self.rows_width = self.size.width
+        self.rows = row_keys(content, self.rows_width) if drawn and self.rows_fit else []
         if before and len(before) == len(self.rows):
             layout = False
             self.changed_rows = [y for y, pair in enumerate(zip(before, self.rows)) if pair[0] != pair[1]]

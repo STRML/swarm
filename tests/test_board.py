@@ -289,6 +289,19 @@ class RedrawTests(BoardCase):
                     self.tick(app, 3)
                     await self.shows_what_a_full_redraw_shows(app, pilot, (width, new_width))
 
+    async def test_shrinking_a_pane_leaves_no_ghost_of_rows_that_wrapped_before_the_resize_render(self):
+        app = self.make_app()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self.load(app, pilot)
+            posts = app.query_one("#posts")
+            posts.update(board.Text("a" * posts.size.width))
+            await pilot.pause()
+            with mock.patch.object(app.board, "render_all"):
+                await pilot.resize_terminal(80, 40)
+                await pilot.pause(0.1)
+                posts.update(board.Text("b" * posts.size.width))
+                await self.shows_what_a_full_redraw_shows(app, pilot, "shrunk")
+
     async def test_only_the_posts_on_screen_are_built(self):
         for i in range(10, 200):
             self.post(i, "w1", "all", f"post {i}")
