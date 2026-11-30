@@ -1130,9 +1130,11 @@ class BoardState:
         self.member = names[target]
 
     def move_post(self, delta):
-        past_end = self.sel + delta >= len(self.visible())
+        visible = self.visible()
+        past_end = visible and self.sel + delta >= len(visible)
         self.select_post(self.sel + delta)
-        self.follow = self.follow or (past_end and not self.archived)
+        if past_end and not self.archived and self.thread_seqs is None:
+            self.follow = True
 
     def select_post(self, index):
         visible = self.visible()

@@ -861,8 +861,28 @@ class MouseTests(BoardCase):
         state.move_post(99)
         self.assertEqual((state.sel, state.follow), (3, False))
         empty = board.BoardState(ROOM)
+        empty.follow = False
         empty.move_post(1)
-        self.assertEqual(empty.sel, 0)
+        self.assertEqual((empty.sel, empty.follow), (0, False))
+
+    async def test_moving_past_the_end_of_an_isolated_thread_does_not_follow(self):
+        self.r.xadd(
+            store.k_stream(ROOM),
+            {"from": "w1", "to": "all", "body": "reply", "kind": "msg", "reply_to": f"{BASE_MS}-0"},
+            id=f"{BASE_MS + 9 * 60_000}-0",
+        )
+        self.post(10, "w1", "all", "outside the thread")
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            st = app.state
+            await pilot.press("k", "t")
+            self.assertEqual(len(st.visible()), 2)
+            await pilot.press(*"jjjj")
+            self.assertFalse(st.follow)
+            await pilot.press("t")
+            await self.load(app, pilot)
+            self.assertEqual(st.sel, 4)
 
     async def test_wheel_moves_posts_roster_and_message(self):
         self.add_workers("w2", "w3")
