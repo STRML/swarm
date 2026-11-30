@@ -107,24 +107,30 @@ class Worker:
 
     def session_totals(self):
         try:
-            return json.loads(read_text(self.path("usage")))
-        except (FileNotFoundError, ValueError):
-            return {}
+            saved = json.loads(read_text(self.path("usage")))
+            return saved["session"], {f: float(v) for f, v in saved["totals"].items()}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return "", {}
 
     def turn_usage(self, parsed, resumed):
         """`parsed` with session running totals cut down to this turn's share.
 
         A session resumed with no saved baseline counts as zero once: its total includes turns already recorded."""
-        fields = [f for f in SESSION_TOTALS.get(self.seat["kind"], ()) if parsed[f]]
+        totals = SESSION_TOTALS.get(self.seat["kind"])
         sid = parsed["session"]
-        if not fields or not sid:
+        if not totals or not sid:
             return parsed
-        saved = self.session_totals()
-        known = saved.get("totals", {}) if saved.get("session") == sid else {}
-        default = None if sid == resumed and not known else 0
+        fields = [f for f in totals if parsed[f]]
+        saved_sid, known = self.session_totals()
+        if saved_sid != sid:
+            known = {}
+        default = None if sid == resumed != saved_sid else 0
+        if default is None and not fields:
+            return parsed
         usage = dict(parsed)
         for field in fields:
-            usage[field] = turn_share(parsed[field], known.get(field, default))
+            share = turn_share(parsed[field], known.get(field, default))
+            usage[field] = share if field == "cost" else int(share)
         with open(self.path("usage"), "w") as f:
             json.dump({"session": sid, "totals": {**known, **{f: parsed[f] for f in fields}}}, f)
         return usage

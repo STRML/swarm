@@ -166,6 +166,9 @@ RUNNING_TOTAL_SEAT = textwrap.dedent("""\
             "input_tokens": 1000 * turn, "cached_input_tokens": 900 * turn, "output_tokens": 10 * turn}}))
     else:
         session = "sess-2" if turn == 4 else "sess-1"
+        if os.environ.get("FAKE_FREE_FIRST") and turn == 1:
+            print(json.dumps({"type": "result", "result": "done", "session_id": session, "usage": {"input_tokens": 50}}))
+            sys.exit(0)
         for cost in (0.5 * turn, 1.0 * turn) if turn < 4 else (0.25, 0.25):
             print(json.dumps({"type": "result", "result": "done", "session_id": session, "total_cost_usd": cost,
                               "usage": {"input_tokens": 50, "output_tokens": 5, "cache_read_input_tokens": 450}}))
@@ -192,6 +195,32 @@ class RunningTotalUsageE2E(SwarmE2E):
     def take_turn(self, number):
         self.swarm("send", "--from", "coord", "--to", "w1", f"turn {number}")
         return self.wait_for(lambda: self.member().get("turns") == str(number) and self.member())
+
+    def test_a_first_turn_without_cost_does_not_lose_the_second(self):
+        self.env["FAKE_FREE_FIRST"] = "1"
+        self.start("claude")
+        self.take_turn(1)
+        self.assertEqual(float(self.take_turn(2)["cost_usd"]), 2.0)
+
+    def test_a_resumed_session_whose_first_turn_has_no_cost_still_skips_the_old_total(self):
+        self.seed_session()
+        self.env["FAKE_FREE_FIRST"] = "1"
+        self.start("claude")
+        self.take_turn(1)
+        self.assertEqual(float(self.take_turn(2).get("cost_usd") or 0), 0.0)
+        self.assertEqual(float(self.take_turn(3)["cost_usd"]), 1.0)
+
+    def test_a_malformed_usage_file_costs_one_turn_not_the_worker(self):
+        for broken in ("null", "[]", '{"session": "sess-1", "totals": "x"}', "{"):
+            with self.subTest(broken=broken):
+                self.tearDown()
+                self.setUp()
+                self.seed_session()
+                with open(os.path.join(self.env["SWARM_STATE_DIR"], self.room, "w1.usage"), "w") as f:
+                    f.write(broken)
+                self.start("claude")
+                self.take_turn(1)
+                self.assertEqual(float(self.take_turn(2)["cost_usd"]), 1.0)
 
     def seed_session(self):
         folder = os.path.join(self.env["SWARM_STATE_DIR"], self.room)
