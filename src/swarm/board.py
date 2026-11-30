@@ -1335,15 +1335,12 @@ def header_text(state):
     text.append(f" · {plural(len(state.posts), 'post')} · ", style=DIM)
     if state.finished():
         text.append("✓ finished", style=f"bold {GREEN}").append(" · ", style=DIM)
-    text.append(f"{plural(len(state.roster()), 'member')} · ", style=DIM)
+    text.append(plural(len(state.roster()), "member"), style=DIM)
     usage = usage_text(*state.total_usage())
     if usage:
-        text.append(usage + " · ", style=DIM)
+        text.append(" · " + usage, style=DIM)
     if state.archived:
-        text.append("[read-only]", style=GOLD)
-    else:
-        on = state.follow
-        text.append(f"[follow: {'on' if on else 'off'}]", style=GREEN if on else DIM)
+        text.append(" · ", style=DIM).append("[read-only]", style=GOLD)
     return text
 
 
@@ -1738,6 +1735,9 @@ def posts_label(state):
     if state.post_rows:
         label += " · rows {}-{} of {}".format(*state.post_rows)
     out = label_text(label, state.focus == "posts")
+    if not state.archived:
+        out.append(" · ", style=DIM)
+        out.append(f"[follow: {'on' if state.follow else 'off'}]", style=GREEN if state.follow else DIM)
     spark = sparkline_text(state.posts)
     if spark.plain:
         out.append(" · ", style=DIM).append_text(spark)

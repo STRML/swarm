@@ -82,7 +82,7 @@ class SwarmBoardTests(BoardCase):
             await self.load(app, pilot)
             self.assertEqual(
                 text_of(app.query_one("#header")),
-                'Swarm board "Epic 62" · 4 posts · 3 members · [follow: on]',
+                'Swarm board "Epic 62" · 4 posts · 3 members',
             )
             self.assertEqual(text_of(app.query_one("#roster-label")), "Roster · 3 members, 2 waiting")
             roster = text_of(app.query_one("#roster"))
@@ -107,7 +107,7 @@ class SwarmBoardTests(BoardCase):
             await self.load(app, pilot)
             self.assertEqual(
                 text_of(app.query_one("#header")),
-                'Swarm board "Epic 62" · 4 posts · 3 members · 1.4M tok · +9M cached · $1.92 · [follow: on]',
+                'Swarm board "Epic 62" · 4 posts · 3 members · 1.4M tok · +9M cached · $1.92',
             )
 
     async def test_retired_members_and_finished_header(self):
@@ -840,8 +840,10 @@ class MouseTests(BoardCase):
             st = app.state
             await pilot.press("k", "j")
             self.assertEqual((st.sel, st.follow), (3, False))
+            self.assertIn("[follow: off]", text_of(app.query_one("#posts-label")))
             await pilot.press("j")
             self.assertEqual((st.sel, st.follow), (3, True))
+            self.assertIn("[follow: on]", text_of(app.query_one("#posts-label")))
             self.post(9, "verifier", "all", "newer")
             await self.load(app, pilot)
             self.assertEqual(st.sel, 4)
