@@ -1,5 +1,6 @@
 """Pilot tests for `swarm board` (SwarmBoard) against an in-memory fakeredis."""
 import os
+import random
 import tempfile
 import time
 import unittest
@@ -212,17 +213,72 @@ class RedrawTests(BoardCase):
             for call in strip.call_args_list + roster.call_args_list:
                 self.assertFalse(call.kwargs.get("layout"))
 
-    async def test_a_frame_that_changed_height_is_laid_out_by_the_next_full_render(self):
+    async def test_a_panel_lays_out_only_when_its_row_count_changes(self):
         app = self.make_app()
         async with app.run_test(size=SIZE) as pilot:
             await self.load(app, pilot)
-            detail = app.query_one("#detail")
-            taller = board.Text("row\n" * 20)
-            with self.redraws(detail) as drawn:
-                detail.update(taller, layout=False)
-                detail.update(taller.copy())
-                detail.update(taller.copy())
-            self.assertEqual([call.kwargs["layout"] for call in drawn.call_args_list], [False, True])
+            roster = app.query_one("#roster")
+            with self.redraws(roster) as drawn:
+                for text in ("a\nb", "a\nc", "a\nc", "a\nc\nd"):
+                    roster.update(board.Text(text))
+            self.assertEqual([call.kwargs["layout"] for call in drawn.call_args_list], [True, False, True])
+
+    async def test_an_idle_poll_redraws_nothing_that_did_not_change(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            await self.load(app, pilot)
+            self.tick(app, 3)
+            await pilot.pause()
+            with mock.patch.object(board.time, "time", return_value=time.time()):
+                app.render_all()
+                await pilot.pause()
+                with self.redraws(app.query_one("#posts")) as posts, \
+                        mock.patch.object(app.board, "_refresh_layout", wraps=app.board._refresh_layout) as layouts:
+                    await self.load(app, pilot)
+                    await pilot.pause(0.1)
+            self.assertEqual((posts.call_count, layouts.call_count), (0, 0))
+
+    async def test_row_by_row_redraws_show_what_a_full_redraw_shows(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            for step in range(12):
+                if step % 3 == 0:
+                    self.post(20 + step, "w1", "coordinator", f"post {step}")
+                    await self.load(app, pilot)
+                if step == 5:
+                    await pilot.press("k", "space")
+                if step == 8:
+                    self.member("w2", role="worker", model="gpt-5", state="working")
+                    await self.load(app, pilot)
+                self.tick(app, 3)
+                await pilot.pause()
+                shown = app.export_screenshot()
+                for widget in app.board.walk_children():
+                    widget.refresh(layout=True)
+                await pilot.pause()
+                self.assertEqual(shown, app.export_screenshot(), step)
+
+    async def test_only_the_posts_on_screen_are_built(self):
+        for i in range(10, 200):
+            self.post(i, "w1", "all", f"post {i}")
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            height = app.query_one("#posts").size.height
+            with mock.patch.object(board, "post_row", wraps=board.post_row) as built:
+                app.render_all()
+            self.assertLessEqual(built.call_count, height)
+
+    async def test_focus_returns_to_the_pane_the_state_names(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            app.set_focus(None)
+            await self.load(app, pilot)
+            await pilot.pause()
+            self.assertEqual(app.focused.id, "posts")
 
     async def test_a_new_post_still_animates_on_every_tick(self):
         app = self.make_app()
@@ -246,6 +302,49 @@ class RedrawTests(BoardCase):
                 await self.load(app, pilot)
                 self.assertGreater(drawn.call_count, 0)
             self.assertIn("5 posts", text_of(header))
+
+
+def every_post_view(state, width, height, now):
+    visible = state.visible()
+    stamp_w = max(len(board.fmt_when(p.ms, now)) for p in state.posts)
+    cell_w = min(max(board.natural_cell_width(p) for p in state.posts), board.SENDER_CELL_WIDTH)
+    widths = (len(str(len(state.posts))), cell_w, stamp_w, width, now)
+    lines, starts, seqs = [], [], []
+    for index, post in enumerate(visible):
+        starts.append(len(lines))
+        lines.append(board.post_row(post, state, widths, index == state.sel, state.focus == "posts"))
+        if post.seq in state.expanded:
+            lines.extend(board.expanded_lines(post, state, width))
+        seqs.extend([post.seq] * (len(lines) - starts[-1]))
+    last = (starts[state.sel + 1] if state.sel + 1 < len(starts) else len(lines)) - 1
+    top = board.keep_visible(state.post_top, starts[state.sel], last, height)
+    shown = [i + 1 for i, start in enumerate(starts) if top <= start < top + height]
+    rows = (shown[0], shown[-1], len(visible)) if len(shown) < len(visible) else None
+    return board.Text("\n").join(lines[top:top + height]), top, rows, seqs
+
+
+@unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+class PostsWindowTests(BoardCase):
+    async def test_the_window_matches_a_view_that_builds_every_post(self):
+        rng = random.Random(7)
+        self.r.delete(store.k_stream(ROOM))
+        self.post(-60 * 24 * 3, "w1", "all", "days ago")
+        for i in range(10, 60):
+            body = "\n".join(f"line {n} of {i}" for n in range(rng.choice((1, 1, 4, 30))))
+            self.post(i, rng.choice(("w1", "verifier")), rng.choice(("all", "w1,verifier")), body)
+        state = board.BoardState(ROOM)
+        state.ingest(board.fetch(self.r, ROOM, "-", 0))
+        for _ in range(400):
+            state.filter = rng.choice((None, None, "w1", "verifier"))
+            count = len(state.visible())
+            state.sel = rng.randrange(count)
+            state.post_top = rng.randrange(count * 2)
+            state.expanded = {p.seq for p in rng.sample(state.posts, rng.randrange(6))}
+            width, height, now = rng.randrange(40, 130), rng.randrange(1, 40), time.time()
+            want, top, rows, seqs = every_post_view(state, width, height, now)
+            got = board.posts_view(state, width, height, now)
+            self.assertEqual((got.plain, got.spans), (want.plain, want.spans))
+            self.assertEqual((state.post_top, state.post_rows, state.line_seqs), (top, rows, seqs))
 
 
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
