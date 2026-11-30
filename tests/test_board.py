@@ -752,6 +752,18 @@ class MouseTests(BoardCase):
             self.assertEqual(app.query_one("#message").size.height, 16)
             self.assertIn("line 15", text_of(app.query_one("#message")))
 
+    async def test_panes_never_run_under_the_footer(self):
+        for i in range(10, 20):
+            self.post(i, "w1", "all", "\n".join(f"line {n}" for n in range(20)))
+        for height in (26, 30, 36, 50):
+            with self.subTest(height=height):
+                app = self.make_app()
+                async with app.run_test(size=(80, height)) as pilot:
+                    await self.load(app, pilot)
+                    await self.settle(pilot)
+                    footer = app.query_one("#bottom").region.y
+                    self.assertLessEqual(app.query_one("#msg-sec").region.bottom, footer)
+
     async def test_very_long_message_leaves_room_for_posts(self):
         for i in range(10, 40):
             self.post(i, "w1", "all", "short")

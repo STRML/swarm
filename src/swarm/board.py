@@ -2262,7 +2262,7 @@ class BoardScreen(Screen):
         return clamp(spare // (CARD_LINES + 1), min(total, ROSTER_ROWS), max(total, 1))
 
     def fit_message(self):
-        """Size the message pane to its text; posts take the rest, down to MIN_POST_ROWS."""
+        """Size the message pane to its text; posts take the rest, down to MIN_POST_ROWS. Short screens keep the CSS split."""
         st, section = self.state, self.query_one("#msg-sec")
         if st.zoom or st.show_log or st.show_graph:
             section.styles.height = None
@@ -2270,7 +2270,8 @@ class BoardScreen(Screen):
         pool = self.outer_height("posts-sec") + self.outer_height("msg-sec")
         posts = min(len(st.visible()), MIN_POST_ROWS) + 2
         wanted = max(st.msg_lines, MIN_MESSAGE_ROWS) + 2
-        section.styles.height = max(min(wanted, pool - posts), MIN_MESSAGE_ROWS + 2)
+        height = min(wanted, pool - posts)
+        section.styles.height = height if height >= MIN_MESSAGE_ROWS + 2 else None
 
     def apply_layout(self):
         st = self.state
