@@ -167,6 +167,8 @@ AVATARS = {
 SENDER_CELL_WIDTH = 28
 MIN_RECIPIENT_WIDTH = 4
 ROSTER_ROWS = 2
+MIN_POST_ROWS = 6
+MIN_MESSAGE_ROWS = 4
 EXPANDED_CAP = 20
 PAGE_FALLBACK = 10
 HINTS = (
@@ -810,6 +812,8 @@ class BoardState:
         self.zoom = False
         self.post_top = 0
         self.roster_top = 0
+        self.roster_rows = ROSTER_ROWS
+        self.msg_lines = 0
         self.msg_top = 0
         self.msg_seq = None
         self.error = ""
@@ -1607,7 +1611,7 @@ def card_at(state, width, x, y):
     colw = card_width(width)
     col, dx = divmod(x, colw + 2)
     row, dy = divmod(y, CARD_LINES + 1)
-    if col >= CARD_COLUMNS or dx >= colw or row >= ROSTER_ROWS or dy >= CARD_LINES:
+    if col >= CARD_COLUMNS or dx >= colw or row >= state.roster_rows or dy >= CARD_LINES:
         return None
     names = state.active()
     index = (state.roster_top + row) * CARD_COLUMNS + col
@@ -1630,9 +1634,10 @@ def roster_view(state, width, now):
     selected = state.member_name()
     active = state.active()
     index = (active.index(selected) if selected in active else 0) // CARD_COLUMNS
-    state.roster_top = keep_visible(state.roster_top, index, index, ROSTER_ROWS)
+    state.roster_top = min(state.roster_top, max(len(rows) - state.roster_rows, 0))
+    state.roster_top = keep_visible(state.roster_top, index, index, state.roster_rows)
     lines = []
-    for row in rows[state.roster_top:state.roster_top + ROSTER_ROWS]:
+    for row in rows[state.roster_top:state.roster_top + state.roster_rows]:
         row = row + [blank] * (CARD_COLUMNS - len(row))
         lines.extend(Text("  ").join(cell[i] for cell in row) for i in range(CARD_LINES))
         lines.append(Text(""))
@@ -1892,10 +1897,12 @@ def log_view(state, width, height):
 def message_view(state, width, height, now):
     post = state.selected_post()
     if post is None:
+        state.msg_lines = 0
         return label_text("Message · none", state.focus == "message"), Text("")
     if state.msg_seq != post.seq:
         state.msg_seq, state.msg_top = post.seq, 0
     lines = body_lines(post.body.strip(), width, state)
+    state.msg_lines = len(lines)
     if state.search_query:
         for line in lines:
             highlight_query(line, state.search_query)
@@ -2218,6 +2225,7 @@ class BoardScreen(Screen):
             if st.finished():
                 self.query_one("#banner", Static).update(mission_banner(st, now))
             self.query_one("#roster-label", Static).update(roster_label(st))
+            st.roster_rows = self.fit_roster_rows()
             self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
             self.query_one("#detail", Static).update(detail_view(st, self.pane_size("detail")[0], now))
             self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
@@ -2237,6 +2245,32 @@ class BoardScreen(Screen):
             label, body = message_view(self.state, width, height, now)
         self.query_one("#message-label", Static).update(label)
         self.query_one("#message", Pane).update(body)
+        self.fit_message()
+
+    def outer_height(self, name):
+        widget = self.query_one(f"#{name}")
+        return widget.outer_size.height if widget.display else 0
+
+    def fit_roster_rows(self):
+        """Every roster row that fits once the other panes keep their minimum, and never fewer than ROSTER_ROWS."""
+        st = self.state
+        total = -(-len(st.active()) // CARD_COLUMNS)
+        chrome = sum(self.outer_height(n) for n in ("header", "banner", "roster-label", "detail", "bottom")) + 1
+        posts = MIN_POST_ROWS + 2
+        message = MIN_MESSAGE_ROWS + 2 if st.message_visible else 0
+        spare = self.size.height - chrome - posts - message - len(retired_lines(st, 80))
+        return clamp(spare // (CARD_LINES + 1), min(total, ROSTER_ROWS), max(total, 1))
+
+    def fit_message(self):
+        """Size the message pane to its text; posts take the rest, down to MIN_POST_ROWS."""
+        st, section = self.state, self.query_one("#msg-sec")
+        if st.zoom or st.show_log or st.show_graph:
+            section.styles.height = None
+            return
+        pool = self.outer_height("posts-sec") + self.outer_height("msg-sec")
+        posts = min(len(st.visible()), MIN_POST_ROWS) + 2
+        wanted = max(st.msg_lines, MIN_MESSAGE_ROWS) + 2
+        section.styles.height = max(min(wanted, pool - posts), MIN_MESSAGE_ROWS + 2)
 
     def apply_layout(self):
         st = self.state
