@@ -833,6 +833,37 @@ class MouseTests(BoardCase):
             await self.click(pilot, "#posts", 10, 2)
             self.assertEqual(app.state.sel, top + 2)
 
+    async def test_moving_down_past_the_last_post_follows_again(self):
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            st = app.state
+            await pilot.press("k", "j")
+            self.assertEqual((st.sel, st.follow), (3, False))
+            await pilot.press("j")
+            self.assertEqual((st.sel, st.follow), (3, True))
+            self.post(9, "verifier", "all", "newer")
+            await self.load(app, pilot)
+            self.assertEqual(st.sel, 4)
+            await pilot.press("k")
+            self.assertFalse(st.follow)
+            await self.wheel(pilot, "#posts", 1)
+            await self.wheel(pilot, "#posts", 1)
+            self.assertTrue(st.follow)
+            self.post(10, "verifier", "all", "newest")
+            await self.load(app, pilot)
+            self.assertEqual(st.sel, 5)
+
+    async def test_moving_past_the_end_of_an_archived_or_empty_list_does_not_follow(self):
+        self.assertFalse(board.BoardState(ROOM, archive_id=f"{ROOM}:1").follow)
+        state = board.BoardState(ROOM, archive_id=f"{ROOM}:1")
+        state.ingest(board.fetch(self.r, ROOM, "-", 0))
+        state.move_post(99)
+        self.assertEqual((state.sel, state.follow), (3, False))
+        empty = board.BoardState(ROOM)
+        empty.move_post(1)
+        self.assertEqual(empty.sel, 0)
+
     async def test_wheel_moves_posts_roster_and_message(self):
         self.add_workers("w2", "w3")
         self.post(9, "w1", "all", "\n".join(f"row {i}" for i in range(80)))
