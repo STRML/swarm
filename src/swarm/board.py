@@ -1708,13 +1708,13 @@ def name_line(state, name, colw, show_glyph=True, slot=None):
 
 
 def runtime_text(info, width):
-    """The model, without its provider prefix when space is short, plus the harness when both fit."""
+    """The short model name, plus the seat it runs on, such as `opus-5-5 (claude-sigint)`, when both fit."""
     model, harness = info.get("model"), info.get("harness")
     if not model:
         return ellipsize(harness or "-", width)
-    short = model.rsplit("/", 1)[-1]
-    options = [f"{model} · {harness}", f"{short} · {harness}"] if harness else []
-    return next((o for o in [*options, model] if cell_len(o) <= width), ellipsize(short, width))
+    short = model.rsplit("/", 1)[-1].removeprefix("claude-")
+    full = f"{short} ({harness})" if harness else short
+    return full if cell_len(full) <= width else ellipsize(short, width)
 
 
 def card_lines(state, name, colw, selected, now, slot=None):
