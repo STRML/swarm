@@ -435,6 +435,16 @@ class InspectE2E(CliE2E):
         self.r.delete(key)  # what TTL expiry does
         self.wait_for(lambda: self.r.exists(key), timeout=5)
 
+    def test_roster_tells_a_retired_member_from_a_crashed_one_after_presence_lapses(self):
+        for agent, state in (("stopped", "retired"), ("crashed", "working"), ("idle", "waiting"), ("new", None)):
+            self.join(agent)
+            if state:
+                self.run_swarm("state", "--as", agent, state)
+        for agent in ("stopped", "crashed"):
+            self.r.delete(store.k_presence(self.room, agent))  # what TTL expiry does
+        rows = [line.split("\t")[:2] for line in self.run_swarm("roster").stdout.splitlines()]
+        self.assertEqual(dict(rows), {"stopped": "retired", "crashed": "gone", "idle": "waiting", "new": "?"})
+
     def test_agents_lists_only_present_members_of_this_room(self):
         self.assertEqual(
             self.run_swarm("agents").stdout, f"(no agents present in room={self.room})\n"

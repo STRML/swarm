@@ -11,7 +11,8 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   (`▸ posted`) + celebration frame when a new post lands, and a proportional budget bar (`━━━╸──`) comparing each
   worker's share of total tokens/cost:
   - **Gemini / `agy`:** buzzing bee
-  - **Claude:** Clawd mascot, still except for its eyes, with drifting copper-bar colors
+  - **Claude:** Clawd mascot in solid color with drifting copper bars. While working, its body stays put as its eyes
+    look around, an arm lifts and its legs take turns. It sits darker while waiting and is a hollow outline when gone
   - **Codex / GPT:** hexagon with a spinning pair and the same drifting colors
   - **DeepSeek:** spouting whale
   - **OMP / GLM / Kimi:** pulsing orbital node
@@ -24,7 +25,7 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   through posts, the panes keep a fixed split so nothing moves under the mouse.
 - Parallel members of the same vendor pick distinct tints from that vendor's palette.
 - `working` members animate briskly; `waiting` members slow to half-speed `zZ` sleeping frames; `gone` and `retired`
-  members render dim.
+  members render dim. A `gone` card has a gray name and a red `✕ gone`.
 - **Animated comms bus:** the divider between Roster and Posts shoots a TrueColor gradient packet
   (`sender ▸ @recipient ══▸▸●`) whenever a message lands, and sweeps a subtle radar pulse while units are working.
 - **Heat sparkline & victory shimmer:** the posts header renders a heat-colored activity sparkline

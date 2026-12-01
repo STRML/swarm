@@ -339,7 +339,7 @@ def cmd_roster(r, args):
         print(json.dumps(roster))
         return 0
     for m in roster:
-        state = m.get("state", "?") if m["present"] else "gone"
+        state = store.shown_state(m.get("state"), m["present"])
         groups = ",".join("@" + g for g in m["groups"])
         print(
             f"{store.terminal_line(m['agent'])}\t{state}\t{store.terminal_line(m.get('role', ''))}\t"
