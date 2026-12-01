@@ -30,11 +30,20 @@ swarm rates --role worker     # this role's models, cheapest first
 swarm rates                   # every known model
 ```
 
-`AGENT` is the price of 100M tokens of a long-lived worker, where about 99% of input is read from the cache. Don't rank
-models by it alone. Models use very different numbers of tokens for the same work, sometimes five times as many, so a model
-with a higher price per token can be the cheaper one. Price per token tells you about one model against itself: what a
-longer context, more turns or more output will cost.
+Read the columns in this order:
 
+| Column | Use it for |
+|---|---|
+| `RATED` | How capable the model is at that effort, from the user's private ratings file |
+| `TASK` | What the benchmark paid per task: the same work for every model, at the tokens each one needs. Compare models by this |
+| `NOTES` | `beaten by X`: X is rated at least as high and costs less. `config says A, rated B`: the index belongs to another effort |
+| `AGENT` | Price of 100M tokens of a long-lived worker. It shows how one model's bill grows with context and turns |
+
+Without a ratings file, `RATED` and `TASK` are empty. Don't rank models by `AGENT` then, because models can differ five times over in
+the tokens they use for the same work.
+
+- Don't use effort `max` unless the user asks for it. It can cost several times as much for a few index points.
+- Skip a model marked `beaten by` unless the other seat has no headroom.
 - A model's `index` belongs to one effort level. The same model at a lower effort can score far lower. Pass `--effort` or
   set `effort` on the model entry, and give each entry the index of that effort.
 - Start each track in the lowest role whose band can do it. Move a track up when its verifier rejects the work twice.

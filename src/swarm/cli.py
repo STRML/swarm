@@ -8,7 +8,7 @@ import sys
 import time
 from collections import defaultdict, deque
 
-from swarm import __version__, rates, store
+from swarm import __version__, rates, ratings, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
@@ -753,39 +753,68 @@ def rate_rows(cfg, role):
         if band and (index is None or not band["min"] <= index <= band["max"]):
             continue
         local = bool(seats) and all(cfg["seats"].get(seat, {}).get("local") for seat in seats)
-        rows.append((resolved_model(cfg, entry), index, seats, local))
+        rows.append((resolved_model(cfg, entry), entry.get("effort"), index, seats, local))
     if not role:
         listed = {row[0] for row in rows}
-        rows += [(model, None, [], False) for model in {**rates.RATES, **cfg["rates"]} if model not in listed]
-    return [rate_row(cfg, *row) for row in rows]
+        rows += [(model, None, None, [], False) for model in {**rates.RATES, **cfg["rates"]} if model not in listed]
+    found = ratings.load()
+    table = [rate_row(cfg, found, *row) for row in rows]
+    for row in table:
+        better = ratings.beaten_by(row, table)
+        row["beaten_by"] = better and " ".join(filter(None, (better["model"], better["effort"])))
+    return found, table
 
 
-def rate_row(cfg, model, index, seats, local):
+def rate_row(cfg, found, model, effort, index, seats, local):
     rate = rates.Rate(0, 0, 0) if local else rates.lookup(model, cfg["rates"])
+    rating = ratings.lookup(found, model, effort)
     return {
-        "model": model, "index": index, "seats": seats, "local": local,
+        "model": model, "effort": effort, "index": index, "rated": rating and rating.index, "seats": seats, "local": local,
         **(rate._asdict() if rate else dict.fromkeys(rates.Rate._fields)),
         "agent_100m": round(rates.agent_cost(rate), 2) if rate else None,
+        "task_usd": 0 if local else rating and rating.task_usd,
     }
 
 
-def cmd_rates(args):
-    cfg = swarm_config.load()
-    def cheapest_then_smartest(row):
-        return row["agent_100m"] is None, row["agent_100m"] or 0, -(row["index"] or 0), row["model"]
+def cheapest_first(row):
+    """Local seats, then rated models by cost per benchmark task, then the rest by price per token."""
+    cost = row["task_usd"]
+    agent = row["agent_100m"]
+    return not row["local"], cost is None, cost or 0, agent is None, agent or 0, -(row["index"] or 0), row["model"]
 
-    rows = sorted(rate_rows(cfg, args.role), key=cheapest_then_smartest)
+
+def rate_notes(row):
+    if row["rated"] is not None and row["index"] is not None and row["rated"] != row["index"]:
+        yield f"config says {row['index']:g}, rated {row['rated']:g}"
+    if row["beaten_by"]:
+        yield f"beaten by {row['beaten_by']}"
+    if row["seats"] and row["effort"] is None and row["rated"] is None:
+        yield "no effort set"
+
+
+def cell(value, form="{:g}", missing="-"):
+    return missing if value is None else form.format(value)
+
+
+def cmd_rates(args):
+    found, rows = rate_rows(swarm_config.load(), args.role)
+    rows.sort(key=cheapest_first)
     if args.json:
-        print(json.dumps({"as_of": rates.AS_OF, "rates": rows}))
+        print(json.dumps({"as_of": rates.AS_OF, "ratings": found.source, "ratings_as_of": found.as_of, "rates": rows}))
         return 0
     print(f"USD per 1M tokens at API list price, {rates.AS_OF}. AGENT is 100M tokens of a long-lived worker (99% cached).")
-    print("Models use very different numbers of tokens for the same work, so AGENT alone does not rank them.")
-    print("\t".join(("MODEL", "INDEX", "INPUT", "CACHED", "OUTPUT", "AGENT", "SEATS")))
+    if found.models:
+        print(f"RATED and TASK use {found.source or 'your ratings file'}, {found.as_of or 'undated'}. TASK is its cost per task in USD.")
+    else:
+        print(f"No ratings in {ratings.default_path()}. AGENT alone does not rank models: they use very different numbers of tokens.")
+    print("\t".join(("MODEL", "EFFORT", "INDEX", "RATED", "TASK", "INPUT", "CACHED", "OUTPUT", "AGENT", "SEATS", "NOTES")))
     for row in rows:
-        prices = [f"{row[field]:g}" if row[field] is not None else "?" for field in ("input", "cached", "output")]
-        agent = "local" if row["local"] else "?" if row["agent_100m"] is None else f"{row['agent_100m']:.2f}"
-        index = "-" if row["index"] is None else f"{row['index']:g}"
-        print("\t".join((row["model"], index, *prices, agent, ",".join(row["seats"]) or "-")))
+        print("\t".join((
+            row["model"], row["effort"] or "-", cell(row["index"]), cell(row["rated"]), "local" if row["local"] else cell(row["task_usd"], "{:.2f}"),
+            *(cell(row[field], missing="?") for field in ("input", "cached", "output")),
+            "local" if row["local"] else cell(row["agent_100m"], "{:.2f}", "?"),
+            ",".join(row["seats"]) or "-", "; ".join(rate_notes(row)) or "-",
+        )))
     return 0
 
 

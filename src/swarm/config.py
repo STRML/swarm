@@ -10,7 +10,7 @@ import shlex
 
 import yaml
 
-from swarm import rates
+from swarm import rates, ratings
 
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
@@ -109,13 +109,28 @@ def role_band(cfg, role):
     return band
 
 
+def cheapness(cfg, found, seat_name, entry):
+    """Orders models of equal headroom and index: a lower cost per task wins, and a known cost beats an unknown one."""
+    try:
+        model = resolve_model(cfg, seat_name, entry["model"])
+    except SystemExit:
+        model = entry["model"]
+    rating = ratings.lookup(found, model, entry.get("effort"))
+    return float("-inf") if rating is None or rating.task_usd is None else -rating.task_usd
+
+
 def choose(cfg, role, scores, load=None):
     """Pick the seat with the most headroom among models in the role's intelligence band."""
     band = role_band(cfg, role)
     found = candidates(cfg, band, scores, load)
     if not found:
         raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")
-    _, _, name, model = max(found, key=lambda c: (c[0], c[1]))
+    top = max(c[:2] for c in found)
+    tied = [c for c in found if c[:2] == top]
+    if len(tied) > 1:
+        known = ratings.load_or_warn()
+        tied = [max(tied, key=lambda c: cheapness(cfg, known, c[2], c[3]))]
+    _, _, name, model = tied[0]
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
 
 

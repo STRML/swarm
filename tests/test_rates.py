@@ -63,7 +63,7 @@ class RatesCommandTests(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(config)
             out = io.StringIO()
-            with mock.patch.dict(os.environ, {"SWARM_CONFIG": path}), contextlib.redirect_stdout(out):
+            with mock.patch.dict(os.environ, {"SWARM_CONFIG": path, "SWARM_RATINGS": os.path.join(folder, "none.json")}), contextlib.redirect_stdout(out):
                 self.assertEqual(cli.main([*argv]), 0)
         return out.getvalue()
 
@@ -72,9 +72,9 @@ class RatesCommandTests(unittest.TestCase):
         self.assertEqual(
             [row[0] for row in rows], ["gpu-box/deepseek-v4", "gpt-6.2-sol", "claude-sonnet-5-5", "house/secret-model"],
         )
-        self.assertEqual(rows[0][5], "local")
-        self.assertEqual(rows[2][2:5], ["3", "0.3", "15"])
-        self.assertEqual(rows[3][2:6], ["?", "?", "?", "?"])
+        self.assertEqual(rows[0][8], "local")
+        self.assertEqual(rows[2][5:8], ["3", "0.3", "15"])
+        self.assertEqual(rows[3][5:9], ["?", "?", "?", "?"])
 
     def test_without_a_role_every_known_model_is_listed_once(self):
         listed = [row["model"] for row in json.loads(self.run_rates("--json", "rates"))["rates"]]
@@ -84,7 +84,7 @@ class RatesCommandTests(unittest.TestCase):
     def test_a_star_model_is_listed_even_without_a_catalog(self):
         config = CONFIG.replace("gpt-6.2-sol", "gpt-*-sol")
         with mock.patch.dict(os.environ, {"CODEX_HOME": "/nonexistent"}):
-            self.assertIn("gpt-*-sol\t57\t?", self.run_rates("rates", "--role", "worker", config=config))
+            self.assertIn("gpt-*-sol\t-\t57\t-\t-\t?", self.run_rates("rates", "--role", "worker", config=config))
 
     def test_odd_model_entries_are_listed_rather_than_crash(self):
         config = """
