@@ -90,6 +90,16 @@ Each rating belongs to one model at one effort. `task_usd` is optional: what the
 marks an `index` in your config that differs from the rating at that entry's effort. Your config's `index` still decides the role
 bands. When two candidates have equal headroom and equal `index`, `swarm spawn` takes the one with the lower cost per task.
 
+To fill the file from [Artificial Analysis](https://artificialanalysis.ai/), create a free API key there and run `swarm ratings fetch`.
+It reads the key from `AA_API_KEY`, or from a command in your config:
+
+```yaml
+ratings_key_command: [security, find-generic-password, -s, artificial-analysis, -w]   # macOS Keychain
+```
+
+A fetch replaces the models it returns and keeps any others you wrote. If it fails, the file stays as it was. The data is for your own
+use: don't commit or publish the file.
+
 A model id that ends in its effort, such as `some-model-high`, uses that effort. An entry without an effort has no rating. If the file is
 broken, `swarm rates` stops with the reason, and a spawn warns and picks without it.
 

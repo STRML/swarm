@@ -57,10 +57,17 @@ def load(path=None):
         "models": raw.get("models") or [],
         "roles": raw.get("roles") or {},
         "rates": rates.parse(raw.get("rates") or {}),
+        "ratings_key_command": key_command(raw.get("ratings_key_command")),
         "unknown_score": float(raw.get("unknown_score", 0)),
         "spread_penalty": float(raw.get("spread_penalty", 10)),
         "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),
     }
+
+
+def key_command(value):
+    if value is not None and not (isinstance(value, list) and value and all(isinstance(word, str) for word in value)):
+        raise SystemExit("swarm config: ratings_key_command must be a list of words, such as [my-secret-tool, get, some-key]")
+    return value
 
 
 def writes(seat_cfg):

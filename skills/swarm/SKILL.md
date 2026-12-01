@@ -39,8 +39,8 @@ Read the columns in this order:
 | `NOTES` | `beaten by X`: X is rated at least as high and costs less. `config says A, rated B`: the index belongs to another effort |
 | `AGENT` | Price of 100M tokens of a long-lived worker. It shows how one model's bill grows with context and turns |
 
-Without a ratings file, `RATED` and `TASK` are empty. Don't rank models by `AGENT` then, because models can differ five times over in
-the tokens they use for the same work.
+Without a ratings file, `RATED` and `TASK` are empty. Offer the user `swarm ratings fetch`, which needs their own free key. Until then,
+don't rank models by `AGENT`, because models can differ five times over in the tokens they use for the same work.
 
 - Don't use effort `max` unless the user asks for it. It can cost several times as much for a few index points.
 - Skip a model marked `beaten by` unless the other seat has no headroom.

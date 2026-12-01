@@ -96,6 +96,12 @@ class TableTests(RatingsCase):
         self.assertIsNone(rows[("house/lean", "max")]["beaten_by"])
         self.assertEqual(self.rows()[0]["model"], "house/lean")
 
+    def test_a_fraction_of_a_point_neither_saves_a_dearer_model_nor_counts_as_a_wrong_index(self):
+        self.put({"models": {"big": {"max": {"index": 70.4, "task_usd": 10}}, "lean": {"max": {"index": 69.6, "task_usd": 2}}}})
+        rows = {(r["model"], r["effort"]): r for r in self.rows()}
+        self.assertEqual(rows[("big", "max")]["beaten_by"], "house/lean max")
+        self.assertNotIn("config says", self.table("--role", "top"))
+
     def test_notes_show_a_config_index_that_belongs_to_another_effort_and_a_missing_effort(self):
         text = self.table("--role", "top")
         self.assertIn("config says 70, rated 60", text)
