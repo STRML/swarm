@@ -227,13 +227,20 @@ def room_arg(value):
     return resolve_room(ident(value))
 
 
-def env_room():
+def named_room_arg(value):
+    if value == REPO_ROOM:
+        raise argparse.ArgumentTypeError("use a named room or put --room . before the command")
+    return room_arg(value)
+
+
+def env_room(*, named_only=False):
     """The room used without --room: $SWARM_ROOM or the default, held to the same rules. Exits 2 if invalid."""
     if os.environ.get("SWARM_AGENT") and not os.environ.get("SWARM_ROOM"):
         sys.stderr.write("swarm: SWARM_ROOM is required when SWARM_AGENT is set. Set it or pass --room.\n")
         raise SystemExit(2)
     try:
-        return room_arg(default_room())
+        parse = named_room_arg if named_only else room_arg
+        return parse(default_room())
     except argparse.ArgumentTypeError as exc:
         sys.stderr.write(f"swarm: SWARM_ROOM: {exc}\n")
         raise SystemExit(2)

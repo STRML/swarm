@@ -70,7 +70,7 @@ class RoomDotE2E(CliE2E):
         repo = self.repo(self.room)
         worktree = os.path.join(self.tmp, "elsewhere")
         self.git(repo, "worktree", "add", "-q", worktree, "-b", "side")
-        res = self.at(worktree, "send", "--room", ".", "--from", "a", "--json", "from the worktree")
+        res = self.at(worktree, "--room", ".", "send", "--from", "a", "--json", "from the worktree")
         self.assertEqual(json.loads(res.stdout)["room"], self.room)
         self.assertEqual([m["body"] for m in self.stored()], ["from the worktree"])
 
@@ -90,7 +90,9 @@ class RoomDotE2E(CliE2E):
 
     def test_swarm_room_environment_dot_resolves_too(self):
         repo = self.repo(self.room)
-        self.assertEqual(self.sent_room(repo, SWARM_ROOM="."), self.room)
+        self.sent_room(repo, "--room", ".")
+        result = self.at(repo, "history", "--json", SWARM_ROOM=".")
+        self.assertEqual(json.loads(result.stdout)["body"], "hi")
 
     def test_unsafe_swarm_room_environment_exits_2_and_touches_no_file_or_stream(self):
         state = os.path.join(self.tmp, "outer", "state")
@@ -200,10 +202,10 @@ class DoneE2E(WorkerRoomE2E):
 
     def test_json_and_flags_work_before_and_after_the_subcommand(self):
         self.lead()
-        flags = ("--url", URL, "--room", self.room, "--json")
+        flags = ("--room", self.room, "--json")
         for argv in ((*flags, "done", "before"), ("done", "after", *flags)):
             with self.subTest(argv=argv):
-                res = self.cli(*argv, SWARM_REDIS_URL=DEAD_URL)
+                res = self.cli("--url", URL, *argv, SWARM_REDIS_URL=DEAD_URL)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 last_id = self.r.xrevrange(store.k_stream(self.room), count=1)[0][0]
                 self.assertEqual(json.loads(res.stdout), {"id": last_id, "room": self.room, "kind": "done"})
@@ -238,7 +240,7 @@ class StopE2E(WorkerRoomE2E):
 
     def test_json_from_and_flags_after_the_subcommand(self):
         self.join("w1")
-        res = self.cli("stop", "w1", "--from", "lead", "--json", "--url", URL, "--room", self.room)
+        res = self.cli("--url", URL, "stop", "w1", "--from", "lead", "--json", "--room", self.room)
         self.assertEqual(res.returncode, 0, res.stderr)
         [(msg_id, fields)] = self.r.xrange(store.k_stream(self.room))
         self.assertEqual(json.loads(res.stdout), {"stopped": "w1", "room": self.room, "id": msg_id})
@@ -522,7 +524,7 @@ class InitE2E(CliE2E):
         res = self.init("--codex-rule")
         line, = (line for line in res.stdout.splitlines() if str(self.rules) in line)
         self.assertIn("without review", line)
-        self.assertIn("spawn, stop, done and clear", line)
+        self.assertIn("reads across rooms and archives", line)
         self.assertEqual(
             self.rules.read_text(),
             'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait"]], decision="allow")\n',

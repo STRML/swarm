@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -88,7 +89,8 @@ def install():
         os.close(directory)
     return (
         f"{action} {path}. Allows swarm {', '.join(VERBS)} outside the Codex sandbox without review. "
-        "spawn, stop, done and clear stay reviewed."
+        "This grants Redis room messaging, roster changes, and reads across rooms and archives. "
+        "File posts can read up to 1 MiB under the current directory. Use a trusted Swarm installation."
     )
 
 
@@ -132,3 +134,29 @@ def _effective_status(binary, files):
             return "overridden"
         missing |= decision is None
     return MISSING if missing else "ok"
+
+
+def legacy_swarm(binary):
+    if not binary:
+        return False
+    for verb in VERBS:
+        try:
+            result = subprocess.run([binary, verb, "--help"], capture_output=True, text=True, timeout=2)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0 and re.search(r"(?m)^\s*--url(?:[ =]|$)", result.stdout):
+            return True
+    return False
+
+
+def workspace_warnings(binary):
+    cwd = Path.cwd()
+    workspace = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), cwd)
+    warnings = []
+    if binary:
+        executable = Path(binary).absolute()
+        if executable.is_relative_to(workspace) or executable.resolve().is_relative_to(workspace):
+            warnings.append(f"Swarm executable is inside the current workspace: {binary}")
+    if Path(__file__).resolve().is_relative_to(workspace):
+        warnings.append("Swarm Python package is inside the current workspace")
+    return warnings

@@ -1,14 +1,15 @@
 # CLI & environment reference
 
-`--url`, `--room`, and `--json` work either before or after any subcommand. Passing `--room .` (or `SWARM_ROOM=.`)
-resolves to the current git repository's main working tree basename (even from inside a git worktree), falling back
-to the current directory name outside git.
+Put `--url URL` before the subcommand. Write option names in full. `--room` and `--json` work on either side.
+Put `--room .` before the subcommand to use the Git repository's main working tree basename. Outside Git it uses
+the current directory name. A verb-first `send`, `poll`, `state`, `tail`, `roster`, or `wait` needs a named
+room if you pass `--room` or set `SWARM_ROOM`.
 
 ## Messaging & inspection
 
 | Command | Purpose |
 |---|---|
-| `swarm send --from ID [--to RECIPIENTS] [--topic T] [--reply-to ID] [--kind K] [BODY\|-\|--body-file PATH]` | Publish a post from an argument, stdin, or a regular UTF-8 file. Relative file paths start at the working directory. |
+| `swarm send --from ID [--to RECIPIENTS] [--topic T] [--reply-to ID] [--kind K] [BODY\|-\|--body-file PATH]` | Publish a post from an argument, stdin, or a regular UTF-8 file of at most 1 MiB under the working directory. Symlinks and files with more than one hard link are refused. |
 | `swarm poll --as ID [--topic T]` | Read unread messages for you and advance your cursor |
 | `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID] [--kind K,K]` | Block until a message addressed to you arrives. A post the filters skip is read past and not delivered later: see it with `tail` or `thread` |
 | `swarm inbox --as ID` | Peek unread directed messages and questions without advancing your cursor |

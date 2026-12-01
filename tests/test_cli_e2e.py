@@ -175,12 +175,48 @@ class SendE2E(CliE2E):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([m["body"] for m in self.stored()], [self.AWKWARD])
 
+    def test_body_file_rejects_links_outside_paths_and_more_than_one_mib(self):
+        workspace = os.path.join(self.tmp, "workspace")
+        os.mkdir(workspace)
+        outside = os.path.join(self.tmp, "outside")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("scratch fixture")
+        os.symlink(outside, os.path.join(workspace, "symlink"))
+        os.link(outside, os.path.join(workspace, "hardlink"))
+        os.symlink(self.tmp, os.path.join(workspace, "parent-link"))
+        with open(os.path.join(workspace, "too-big"), "wb") as f:
+            f.truncate(1024 * 1024 + 1)
+        for path in (outside, "../outside", "symlink", "hardlink", "parent-link/outside", "too-big"):
+            with self.subTest(path=path):
+                result = subprocess.run(
+                    [sys.executable, "-m", "swarm", "send", "--from", "a", "--body-file", path],
+                    cwd=workspace, input="", capture_output=True, text=True, env=self.env, timeout=DEADLINE,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_policy_verbs_require_url_before_the_verb_and_full_flags(self):
+        verbs = {
+            "send": ("--from", "a", "fixture"), "poll": ("--as", "a"),
+            "wait": ("--as", "a", "--timeout", "0"), "state": ("--as", "a", "working"),
+            "tail": (), "roster": (),
+        }
+        for verb, args in verbs.items():
+            for flag in ("--url", "--u"):
+                with self.subTest(verb=verb, flag=flag):
+                    result = self.cli(verb, *args, flag, DEAD_URL)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("unrecognized arguments", result.stderr)
+        result = self.cli("send", "--fr", "a", "fixture")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.stored(), [])
+
     def test_body_file_refuses_nonregular_oversized_and_conflicting_inputs(self):
         fifo = os.path.join(self.tmp, "fifo")
         os.mkfifo(fifo)
         large = os.path.join(self.tmp, "over-limit")
         with open(large, "wb") as f:
-            f.truncate(512 * 1024 * 1024 + 1)
+            f.truncate(1024 * 1024 + 1)
         for path, args, error in (
             (fifo, (), "regular file"),
             (large, (), "too large"),
@@ -188,7 +224,11 @@ class SendE2E(CliE2E):
             (large, ("-",), "not allowed with argument"),
         ):
             with self.subTest(path=path, args=args):
-                result = self.run_swarm("send", "--from", "a", "--body-file", path, *args, rc=2)
+                result = subprocess.run(
+                    [sys.executable, "-m", "swarm", "send", "--from", "a", "--body-file", os.path.basename(path), *args],
+                    cwd=self.tmp, input="", capture_output=True, text=True, env=self.env, timeout=DEADLINE,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn(error, result.stderr)
                 self.assertEqual(self.stored(), [])
 
@@ -621,6 +661,29 @@ class PruneE2E(CliE2E):
 
 
 class DoctorAndFlagsE2E(CliE2E):
+    def test_doctor_reports_legacy_url_parsing_and_workspace_executable(self):
+        self.env["PATH"] = self.tmp
+        binary = os.path.join(self.tmp, "swarm")
+        with open(binary, "w", encoding="utf-8") as out:
+            out.write("#!/bin/sh\nprintf '  --url URL\\n'\n")
+        os.chmod(binary, 0o755)
+        self.run_swarm("init", "--codex-rule")
+        result = subprocess.run(
+            [sys.executable, "-m", "swarm", "doctor", "--json"],
+            cwd=self.tmp, input="", capture_output=True, text=True, env=self.env, timeout=DEADLINE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["codex_rule"], "unsafe: upgrade swarm")
+        self.assertIn("workspace", " ".join(report["warnings"]))
+
+    def test_policy_verbs_refuse_dot_room_without_running_git(self):
+        for args, env in ((("tail", "--room", "."), {}), (("roster",), {"SWARM_ROOM": "."})):
+            with self.subTest(args=args):
+                result = self.cli(*args, **env)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("room", result.stderr)
+
     def doctor(self, *argv, rc=0, **env):
         res = self.cli(*argv, **env)
         self.assertEqual(res.returncode, rc, res.stdout + res.stderr)
@@ -680,25 +743,25 @@ print(json.dumps({"decision": "prompt" if args[args.index("swarm") + 1] == "tail
         self.assertNotIn("codex_rule", self.doctor("doctor", "--json"))
 
     def test_doctor_accepts_flags_before_and_after_the_subcommand(self):
-        flags = ("--url", URL, "--room", self.room, "--json")
+        flags = ("--room", self.room, "--json")
         for name, argv in (("before", (*flags, "doctor")), ("after", ("doctor", *flags))):
             with self.subTest(name):
-                self.assertTrue(self.doctor(*argv, SWARM_REDIS_URL=DEAD_URL)["redis"]["ok"])
+                self.assertTrue(self.doctor("--url", URL, *argv, SWARM_REDIS_URL=DEAD_URL)["redis"]["ok"])
 
-    def test_url_room_and_json_work_before_and_after_subcommands(self):
+    def test_room_and_json_work_before_and_after_subcommands(self):
         other = f"{self.room}-b"  # differs from SWARM_ROOM, so a dropped --room is visible
-        flags = ("--url", URL, "--room", other, "--json")
+        flags = ("--room", other, "--json")
         placements = {
             "before": lambda command: (*flags, *command),
             "after": lambda command: (*command, *flags),
         }
         for name, place in placements.items():
             with self.subTest(name):
-                sent = self.cli(*place(("send", "--from", "a", name)), SWARM_REDIS_URL=DEAD_URL)
+                sent = self.cli("--url", URL, *place(("send", "--from", "a", name)), SWARM_REDIS_URL=DEAD_URL)
                 self.assertEqual(sent.returncode, 0, sent.stderr)
                 receipt = json.loads(sent.stdout)
                 self.assertEqual(receipt["room"], other)
-                read = self.cli(*place(("tail", "-n", "1")), SWARM_REDIS_URL=DEAD_URL)
+                read = self.cli("--url", URL, *place(("tail", "-n", "1")), SWARM_REDIS_URL=DEAD_URL)
                 self.assertEqual(read.returncode, 0, read.stderr)
                 self.assertEqual(json.loads(read.stdout)["id"], receipt["id"])
         self.assertEqual([m["body"] for m in self.stored(other)], ["before", "after"])

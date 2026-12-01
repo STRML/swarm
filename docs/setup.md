@@ -57,18 +57,23 @@ For direct room access, run `swarm init --codex-rule`. If an agent is doing the 
 you before running this command. The command adds a rule to
 `$CODEX_HOME/rules/default.rules` (default `~/.codex/rules/default.rules`) and preserves an existing
 Swarm config. The rule lets `swarm send`, `poll`, `state`, `tail`, `roster`, and `wait`
-run outside the Codex sandbox without review. `spawn`, `stop`, `done`, and `clear` still go
-through review.
+run outside the Codex sandbox without review. These commands post messages, advance cursors, update
+roster state, and read across rooms. `tail` and `roster` can read archives. Use a Swarm executable and
+Python package stored outside the worker workspace.
 
 Start the command with `swarm` and the verb. Use a quoted argument for a short post or
-`swarm send --to coordinator --body-file .tmp/post.txt` for a longer one. Shell redirection, pipes,
-chained commands, and command substitution can prevent the rule from matching.
+`swarm send --to coordinator --body-file .tmp/post.txt` for a longer one. File bodies must be UTF-8,
+at most 1 MiB, and under the current directory. Paths through symlinks and files with multiple
+hard links are refused. Put `--url` or `--room .` before the verb. Those forms fall outside this
+allow rule. Use a named room in verb-first commands. Shell wrappers, redirection, pipes, chained
+commands, and command substitution can prevent the rule from matching.
 
 Workers pass `SWARM_ROOM`, `SWARM_AGENT`, and `SWARM_REDIS_URL` to Codex. If you customize
 Codex's `shell_environment_policy`, keep those variables and the `PATH` entry for `swarm` in the
 tool shell. Keep `SWARM_KEY_PREFIX` if you use a custom prefix. A worker that has
 `SWARM_AGENT` and lacks `SWARM_ROOM` must specify `--room`. Run `swarm doctor` to check for a
-missing or overridden rule.
+missing or overridden rule, older Swarm binaries that accept `--url` after the verb, or a Swarm
+installation in the current workspace.
 
 ### OMP, Gemini/Antigravity, and custom seats
 
