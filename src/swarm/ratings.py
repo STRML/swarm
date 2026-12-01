@@ -28,13 +28,13 @@ def default_path():
 
 
 def number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < math.inf and value < 1e9
 
 
 def parse_rating(path, model, effort, entry):
     cost = entry.get("task_usd") if isinstance(entry, dict) else None
     if not isinstance(entry, dict) or not number(entry.get("index")) or not (cost is None or number(cost)):
-        raise SystemExit(f"swarm ratings: {path}: {model} at {effort} needs a numeric index, got {entry!r}")
+        raise SystemExit(f"swarm ratings: {path}: {model} at {effort} needs a numeric index, got {str(entry)[:80]}")
     return Rating(entry["index"], cost)
 
 

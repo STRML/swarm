@@ -109,9 +109,13 @@ def role_band(cfg, role):
     return band
 
 
-def cheapness(found, entry):
+def cheapness(cfg, found, seat_name, entry):
     """Orders models of equal headroom and index: a lower cost per task wins, and a known cost beats an unknown one."""
-    rating = ratings.lookup(found, entry["model"], entry.get("effort"))
+    try:
+        model = resolve_model(cfg, seat_name, entry["model"])
+    except SystemExit:
+        model = entry["model"]
+    rating = ratings.lookup(found, model, entry.get("effort"))
     return float("-inf") if rating is None or rating.task_usd is None else -rating.task_usd
 
 
@@ -125,7 +129,7 @@ def choose(cfg, role, scores, load=None):
     tied = [c for c in found if c[:2] == top]
     if len(tied) > 1:
         known = ratings.load_or_warn()
-        tied = [max(tied, key=lambda c: cheapness(known, c[3]))]
+        tied = [max(tied, key=lambda c: cheapness(cfg, known, c[2], c[3]))]
     _, _, name, model = tied[0]
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
 

@@ -68,7 +68,7 @@ class FileTests(RatingsCase):
             self.put(text)
             with self.assertRaisesRegex(SystemExit, "swarm ratings: .*ratings.json"):
                 ratings.load()
-        for entry in (3, {}, {"index": "x"}, {"index": True}, {"index": -1}, {"index": 5, "task_usd": "x"}):
+        for entry in (3, {}, {"index": "x"}, {"index": True}, {"index": -1}, {"index": 10 ** 400}, {"index": 5, "task_usd": "x"}):
             self.put({"models": {"big": {"max": entry}}})
             with self.assertRaisesRegex(SystemExit, "big at max"):
                 ratings.load()
@@ -123,6 +123,13 @@ class PickTests(RatingsCase):
         with open(self.config, "w") as f:
             f.write(CONFIG.replace("{model: house/lean, index: 70", "{model: house/lean, index: 69"))
         self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "big")
+
+    def test_a_star_model_is_priced_as_the_model_it_resolves_to(self):
+        with open(self.config, "w") as f:
+            f.write(CONFIG.replace("house/lean", "gpt-*-sol"))
+        self.put({"models": {"gpt-6.2-sol": {"max": {"index": 70, "task_usd": 1}}, "big": {"max": {"index": 70, "task_usd": 5}}}})
+        with mock.patch.object(swarm_config, "codex_catalog", return_value=["gpt-6.1-sol", "gpt-6.2-sol"]):
+            self.assertEqual(self.pick({"a": 5, "b": 5})["harness"], "b")
 
     def test_a_broken_file_warns_and_does_not_stop_the_pick(self):
         self.put("{")
