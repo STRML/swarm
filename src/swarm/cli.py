@@ -679,10 +679,23 @@ def cmd_logs(args):
 
 # ---- doctor ----------------------------------------------------------------
 
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
+
+
+def launcher_binary(launcher):
+    """The program a launcher runs: its first word, after `env`, its options and any VAR=value words."""
+    i = 0
+    if os.path.basename(launcher[0]) == "env":
+        i = 1
+        while i < len(launcher) and (launcher[i].startswith("-") or "=" in launcher[i]):
+            i += 2 if launcher[i] in ENV_OPTIONS_WITH_VALUE else 1
+    return launcher[i] if i < len(launcher) else None
+
+
 def seat_binary(seat_cfg):
     kind = seat_cfg["kind"]
     if kind in ("claude", "omp", "codex"):
-        return swarm_config.parse_launcher(seat_cfg.get("launcher") or [kind])[1]
+        return launcher_binary(seat_cfg.get("launcher") or [kind])
     cmd = seat_cfg.get("command") or ([kind] if kind == "agy" else [])
     return cmd[0] if cmd else None
 
@@ -711,6 +724,7 @@ def cmd_doctor(args):
             binary = seat_binary(entry)
             found = shutil.which(binary) if binary else None
             report["seats"][name] = {"kind": entry["kind"], "binary": binary, "found": bool(found), "path": found}
+            report["seats"][name].update({key: entry[key] for key in ("endpoint", "profile") if key in entry})
         for name, (up, reason) in local.probe_all(cfg).items():
             if cfg["seats"][name].get("probe"):
                 report["seats"][name]["probe"] = {"up": up, "reason": reason}
@@ -731,7 +745,8 @@ def cmd_doctor(args):
             for name, s in report["seats"].items():
                 status = s["path"] if s["found"] else (f"not on PATH ({s['binary']})" if s["binary"] else "env SWARM_SEAT_CMD")
                 probe = f"  probe {'up' if s['probe']['up'] else 'down (' + s['probe']['reason'] + ')'}" if "probe" in s else ""
-                print(f"  {name:<12} ({s['kind']:<6})  {status}{probe}")
+                target = f"  endpoint {s['endpoint']}" if "endpoint" in s else f"  profile {s['profile']}" if "profile" in s else ""
+                print(f"  {name:<12} ({s['kind']:<6})  {status}{target}{probe}")
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
 
 

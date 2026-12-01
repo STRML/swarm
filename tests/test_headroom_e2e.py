@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import unittest
 
 from swarm import store
@@ -16,6 +17,14 @@ except ModuleNotFoundError:
     from test_worker_e2e import URL, SwarmE2E, redis_up
 
 SECTION = "headroom: {daily_pct: 14, floor_pct: 5}\n"
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
@@ -142,6 +151,64 @@ class HeadroomSpawnE2E(SwarmE2E):
         self.assertEqual(self.spawn("--as", "w1")["harness"], "a")
         self.assertTrue(os.path.exists(in_band))
         self.assertFalse(os.path.exists(out_of_band))
+
+    def lock_watching_meter(self, out):
+        path = os.path.join(self.tmp, "lock-meter.py")
+        with open(path, "w") as f:
+            f.write(
+                "import os, redis\n"
+                "r = redis.Redis.from_url(os.environ['SWARM_REDIS_URL'])\n"
+                "room = os.environ['SWARM_ROOM']\n"
+                "held = r.exists(f'swarm:lock:spawn:{room}') or r.exists(f'swarm:lock:pool:gpu-{room}')\n"
+                f"open({out!r}, 'a').write('locked' if held else 'free')\n"
+                "print(3)\n"
+            )
+        return f"meter: {{command: ['{sys.executable}', '{path}']}}"
+
+    def lock_config(self, out, probe):
+        return (
+            f"seats:\n  cloud: {{kind: cmd, {self.lock_watching_meter(out)}}}\n"
+            f"  gpu: {{kind: cmd, local: true, pool: gpu-{self.room}, probe: '{probe}'}}\n"
+            "models:\n  - {model: m, index: 55, seats: [cloud]}\n  - {model: local-m, index: 50, seats: [gpu]}\n"
+            "roles:\n  worker: {min: 50, max: 60}\n" + SECTION
+        )
+
+    def test_no_meter_runs_while_a_lock_is_held_in_any_room_mode(self):
+        server = ProbeServer()
+        self.addCleanup(server.stop)
+        out = os.path.join(self.tmp, "lock-states")
+        self.use(self.lock_config(out, server.url))
+        for mode, agent in ((None, "w1"), ("prefer", "w2")):
+            with self.subTest(mode=mode):
+                if mode:
+                    self.swarm("local", mode)
+                self.spawn("--as", agent)
+        server.status = 500
+        self.spawn("--as", "w3")
+        states = read_file(out)
+        self.assertTrue(states)
+        self.assertEqual(states, "free" * (len(states) // 4))
+
+    def test_a_mode_that_changes_while_a_spawn_waits_never_runs_a_meter_under_the_lock(self):
+        server = ProbeServer()
+        self.addCleanup(server.stop)
+        out = os.path.join(self.tmp, "lock-states")
+        self.use(self.lock_config(out, server.url))
+        self.swarm("local", "only")
+        lock = self.r.lock(store.k_spawn_lock(self.room), timeout=60)
+        lock.acquire()
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", "--as", "w1", "--role", "worker"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
+        )
+        self.addCleanup(proc.kill)
+        time.sleep(1.0)
+        self.swarm("local", "off")
+        lock.release()
+        stdout, stderr = proc.communicate(timeout=90)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.pids.append(json.loads(stdout)["pid"])
+        self.assertEqual(read_file(out), "free")
 
     def test_a_failed_meter_is_eligible_but_last(self):
         self.use(

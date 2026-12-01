@@ -124,6 +124,30 @@ roles: {top: {min: 60, max: 80}}
 """
 
 
+class FailedBaselineTests(RatingsCase):
+    def setUp(self):
+        super().setUp()
+        with open(self.config, "w") as f:
+            f.write(
+                "seats: {c: {kind: claude}, d: {kind: codex}, f: {kind: cmd}}\n"
+                "models:\n  - {model: mid, index: 60, effort: max, seats: [c]}\n"
+                "  - {model: top, index: 70, effort: max, seats: [d]}\n  - {model: cheap, index: 70, effort: max, seats: [f]}\n"
+                "roles: {top: {min: 55, max: 80}}\n"
+            )
+        self.put({"models": {
+            "mid": {"max": {"index": 60, "task_usd": 1}}, "top": {"max": {"index": 70, "task_usd": 5}},
+            "cheap": {"max": {"index": 70, "task_usd": 0.1}},
+        }})
+
+    def test_a_failed_seat_never_sets_the_cost_line_for_the_seats_that_can_work(self):
+        picked = swarm_config.choose(swarm_config.load(), "top", {"c": 0, "d": 0, "f": "failed"})
+        self.assertEqual(picked["harness"], "d")
+
+    def test_a_working_cheap_seat_does_set_the_line(self):
+        picked = swarm_config.choose(swarm_config.load(), "top", {"c": 0, "d": 0, "f": 0})
+        self.assertEqual(picked["harness"], "f")
+
+
 class PickTests(RatingsCase):
     def setUp(self):
         super().setUp()

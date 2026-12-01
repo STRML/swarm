@@ -42,7 +42,7 @@ AGY_TIMEOUT = 10
 AGY_FAIL_SECS = 120
 COMMAND_TIMEOUT = 10
 COMMAND_FAIL_SECS = 120
-FAILED_SCORE = -100.0  # a meter that failed: still eligible, but last
+FAILED = "failed"  # what a meter that failed scores: a tier below every seat with no score, never a number
 MIN_WINDOW_HOURS = 1 / 60
 MAX_WINDOW_HOURS = 24 * 365 * 10
 MAX_RESET_SKEW_SECS = 10 * 365 * 86400
@@ -99,10 +99,12 @@ def window(period, length_h, now=None):
 
 def score(entry, daily, floor):
     """Unused-at-reset of the long window (0.0 without one), "throttled", or None without data."""
+    if entry.get("throttled") or entry.get("limit_reached"):
+        return "throttled"
     windows = entry["windows"]
     if not windows:
         return None
-    if min(100.0 - w["used"] for w in windows) < floor or entry.get("limit_reached"):
+    if min(100.0 - w["used"] for w in windows) < floor:
         return "throttled"
     longs = [w for w in windows if w["length_h"] >= LONG_HOURS]
     if not longs:
@@ -154,7 +156,7 @@ def missing(note):
 
 
 def broken(note):
-    """A meter that failed, timed out or printed junk: it scores FAILED_SCORE."""
+    """A meter that failed, timed out or printed junk: it scores FAILED, a tier below every seat with no score."""
     return {"windows": [], "note": note, "failed": True}
 
 
@@ -196,16 +198,20 @@ def tail_lines(path):
     return lines[1:] if size > CODEX_TAIL_BYTES else lines
 
 
-def codex_limits(path):
-    limits = None
+def codex_readings(path):
+    """(timestamp, rate_limits) for every reading in the last CODEX_TAIL_BYTES of one rollout."""
+    out = []
     for raw in tail_lines(path):
         if b'"rate_limits"' not in raw:
             continue
         try:
-            limits = find(json.loads(raw), "rate_limits") or limits
+            event = json.loads(raw)
         except ValueError:
             continue
-    return limits
+        limits = find(event, "rate_limits")
+        if isinstance(limits, dict):
+            out.append((str(event.get("timestamp") or "") if isinstance(event, dict) else "", limits))
+    return out
 
 
 def mtime(path):
@@ -215,25 +221,49 @@ def mtime(path):
         return 0.0
 
 
+def codex_windows(limits, now):
+    named = {}
+    for key, default_minutes in (("primary", 300), ("secondary", 10080)):
+        period = limits.get(key)
+        minutes = period.get("window_minutes") if isinstance(period, dict) else None
+        named[key] = window(period, (minutes if finite(minutes) and minutes > 0 else default_minutes) / 60.0, now)
+    return {key: w for key, w in named.items() if w}
+
+
+def limit_is_current(reached, named):
+    """Whether a reached limit still holds: not once the window it belongs to has rolled over."""
+    if not reached:
+        return False
+    if reached in named:
+        return not named[reached]["rolled"]
+    return not (named and all(w["rolled"] for w in named.values()))
+
+
 def read_codex(now):
+    """The newest reading by its own timestamp across the newest rollouts, not by file time: a resumed older rollout must not
+    hide a newer one. An out-of-credits reading has no windows and throttles the seat whatever older windows say, and a later
+    reading without it recovers. The bars come from the newest reading that has windows."""
     pattern = os.path.join(swarm_config.codex_home(), "sessions", "*", "*", "*", "*.jsonl")
+    readings = []
     for path in sorted(glob.glob(pattern), key=mtime, reverse=True)[:CODEX_FILES]:
         try:
-            limits = codex_limits(path)
+            readings += [(stamp, mtime(path), limits) for stamp, limits in codex_readings(path)]
         except OSError:
             continue
-        if not isinstance(limits, dict):
-            continue
-        windows = []
-        for key, default_minutes in (("primary", 300), ("secondary", 10080)):
-            period = limits.get(key)
-            minutes = period.get("window_minutes") if isinstance(period, dict) else None
-            windows.append(window(period, (minutes if finite(minutes) and minutes > 0 else default_minutes) / 60.0, now))
-        windows = [w for w in windows if w]
-        if windows:
-            return {"windows": windows, "age_s": now - mtime(path), "note": "",
-                    "limit_reached": limits.get("rate_limit_reached_type")}
-    return missing(f"no rate_limits in recent Codex sessions under {swarm_config.codex_home()}")
+    if not readings:
+        return missing(f"no rate_limits in recent Codex sessions under {swarm_config.codex_home()}")
+    readings.sort(key=lambda reading: (reading[0], reading[1]))
+    latest = readings[-1][2]
+    reached = str(latest.get("rate_limit_reached_type") or "")
+    named = next((windows for windows in (codex_windows(limits, now) for _, _, limits in reversed(readings)) if windows), {})
+    entry = {"windows": list(named.values()), "age_s": now - max(mtime_ for _, mtime_, _ in readings), "note": ""}
+    if "credits_depleted" in reached:
+        return {**entry, "note": "out of credits", "throttled": True}
+    if limit_is_current(reached, named):
+        entry["limit_reached"] = reached
+    if not entry["windows"]:
+        return missing(f"no usable windows in the newest Codex rate_limits under {swarm_config.codex_home()}")
+    return entry
 
 
 def agy_epoch(text):
@@ -260,13 +290,18 @@ def run_bounded(argv, timeout, **options):
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
+def agy_cache_paths(command):
+    """(quota cache, failure marker) for one agy command, so seats that run different agys never share a reading."""
+    key = hashlib.sha1("\0".join(command).encode()).hexdigest()[:16]
+    return os.path.join(cache_dir(), f"agy-quota-{key}.tsv"), os.path.join(cache_dir(), f"agy-failed-{key}")
+
+
 def agy_quota_text(command, now):
     """(agy's quota table, age in seconds) from the cache while it is under five minutes old, else asked for again.
 
     One thread asks at a time, so several agy seats start one `agy` between them, and a failure is remembered for
     AGY_FAIL_SECS so a hung agy does not make every seat and every run wait. ("", 0) when agy cannot say."""
-    cache = os.path.join(cache_dir(), "agy-quota.tsv")
-    failed = os.path.join(cache_dir(), "agy-failed")
+    cache, failed = agy_cache_paths(command)
     with AGY_LOCK:
         age = now - mtime(cache)
         if age < AGY_CACHE_SECS:
@@ -301,7 +336,8 @@ def remember_failure(path):
 
 
 def read_agy(seat_cfg, pool, now):
-    text, age = agy_quota_text(list(seat_cfg.get("command") or ["agy"]), now)
+    command = list(seat_cfg.get("command") or ["agy"])
+    text, age = agy_quota_text(command, now)
     windows = []
     for line in text.splitlines():
         parts = line.split("\t")
@@ -314,7 +350,7 @@ def read_agy(seat_cfg, pool, now):
     if windows:
         return {"windows": windows, "age_s": age, "note": ""}
     note = f"`agy -p /quota` gave no {pool} windows"
-    if now - mtime(os.path.join(cache_dir(), "agy-failed")) < AGY_FAIL_SECS:
+    if now - mtime(agy_cache_paths(command)[1]) < AGY_FAIL_SECS:
         note += f"; a failed agy is remembered for {AGY_FAIL_SECS}s before it is asked again"
     return broken(note)
 
@@ -373,7 +409,7 @@ def summarize(entry, meter, value, note="", failed=False):
     windows = entry.get("windows", [])
     return {
         "meter": meter,
-        "score": FAILED_SCORE if failed else value,
+        "score": FAILED if failed else value,
         "failed": failed,
         "rolled": any(w["rolled"] for w in windows),
         "age_s": entry.get("age_s"),
@@ -495,12 +531,16 @@ def save_status_line(account, raw):
 
 
 def run_child(command, raw):
-    """Run the wrapped status line command with `raw` on its stdin and hand it any stop signal this process gets."""
-    child = None
+    """Run the wrapped status line command with `raw` on its stdin and hand it any stop signal this process gets.
+
+    A signal that arrives before the command exists is kept and delivered as soon as it does."""
+    child, early = None, []
 
     def forward(signum, _frame):
         if child:
             child.send_signal(signum)
+        else:
+            early.append(signum)
 
     previous = {sig: signal.signal(sig, forward) for sig in FORWARDED_SIGNALS}
     try:
@@ -509,6 +549,8 @@ def run_child(command, raw):
         except OSError as exc:
             sys.stderr.write(f"swarm headroom tee: cannot run {command[0]}: {exc.strerror}\n")
             return 127
+        while early:
+            child.send_signal(early.pop(0))
         child.communicate(raw)
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     finally:

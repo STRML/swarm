@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -24,7 +25,7 @@ except ModuleNotFoundError:
     from test_worker_e2e import SRC, URL
 
 DAY = 86400
-FAILED = -100.0
+FAILED = "failed"
 
 
 def read(path):
@@ -337,6 +338,54 @@ class CodexMeterTest(CliCase):
         score = self.seats()["codex"]["score"]
         self.assertTrue(math.isfinite(score))
 
+    DEPLETED = {"limit_id": "premium", "primary": None, "secondary": None,
+                "credits": {"has_credits": False, "unlimited": False, "balance": None},
+                "rate_limit_reached_type": "workspace_owner_credits_depleted"}
+
+    def put_stamped(self, name, records, mtime_age):
+        lines = [json.dumps({"timestamp": ts, "type": "event_msg", "payload": {"type": "token_count", "rate_limits": limits}})
+                 for ts, limits in records]
+        return self.put_rollout(lines, name=name, age_s=mtime_age)
+
+    def healthy(self):
+        return json.loads(rollout(time.time()))["payload"]["rate_limits"]
+
+    def test_an_out_of_credits_account_is_throttled_whatever_an_older_healthy_file_says(self):
+        self.use(self.CONFIG)
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:01:17.000Z", self.DEPLETED)], mtime_age=7200)
+        self.put_stamped("rollout-b.jsonl", [("2026-12-01T05:00:00.000Z", self.healthy())], mtime_age=10)
+        seat = self.seats()["codex"]
+        self.assertEqual(seat["score"], "throttled")
+        self.assertIn("out of credits", seat["note"])
+
+    def test_a_later_reading_without_the_depletion_recovers(self):
+        self.use(self.CONFIG)
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:01:17.000Z", self.DEPLETED)], mtime_age=10)
+        self.put_stamped("rollout-b.jsonl", [("2026-12-01T07:00:00.000Z", self.healthy())], mtime_age=7200)
+        seat = self.seats()["codex"]
+        self.assertTrue(math.isfinite(seat["score"]))
+        self.assertEqual(seat["note"], "")
+
+    def test_a_depletion_inside_one_file_is_cleared_by_a_later_reading_in_it(self):
+        self.use(self.CONFIG)
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", self.DEPLETED), ("2026-12-01T06:30:00.000Z", self.healthy())], 10)
+        self.assertTrue(math.isfinite(self.seats()["codex"]["score"]))
+
+    def test_a_reached_limit_stops_counting_once_its_window_has_rolled(self):
+        self.use(self.CONFIG)
+        limits = self.healthy()
+        limits["rate_limit_reached_type"] = "primary"
+        limits["primary"]["resets_at"] = int(time.time() - 3600)
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", limits)], 10)
+        self.assertTrue(math.isfinite(self.seats()["codex"]["score"]))
+
+    def test_a_reached_limit_on_a_window_that_has_not_rolled_still_throttles(self):
+        self.use(self.CONFIG)
+        limits = self.healthy()
+        limits["rate_limit_reached_type"] = "secondary"
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", limits)], 10)
+        self.assertEqual(self.seats()["codex"]["score"], "throttled")
+
     def test_a_reached_limit_throttles(self):
         self.use(self.CONFIG)
         self.put_rollout([rollout(time.time(), limit_reached="primary")])
@@ -366,6 +415,11 @@ class AgyMeterTest(CliCase):
 
         return QUOTA.format(week=stamp(3 * DAY), five=stamp(7200))
 
+    def agy_cache(self, command=None):
+        command = command or [self.cfg()["seats"]["agy"]["command"][0]]
+        with mock.patch.dict(os.environ, {"SWARM_STATE_DIR": self.state}):
+            return headroom.agy_cache_paths(command)[0]
+
     def calls(self):
         path = os.path.join(self.tmp, "agy-calls")
         return len(read(path).split()) if os.path.exists(path) else 0
@@ -381,7 +435,7 @@ class AgyMeterTest(CliCase):
         quota = self.script("quota.tsv", self.quota(), executable=False)
         self.use(self.config(self.fake_agy(f"cat {quota}")))
         self.seats()
-        cache = os.path.join(self.state, ".headroom", "agy-quota.tsv")
+        cache = self.agy_cache()
         stamp = time.time() - 600
         os.utime(cache, (stamp, stamp))
         self.seats()
@@ -409,7 +463,7 @@ class AgyMeterTest(CliCase):
         quota = self.script("quota.tsv", self.quota(), executable=False)
         self.use(self.config(self.fake_agy(f"cat {quota}")))
         self.seats()
-        cache = os.path.join(self.state, ".headroom", "agy-quota.tsv")
+        cache = self.agy_cache()
         stamp = time.time() - 240
         os.utime(cache, (stamp, stamp))
         self.assertAlmostEqual(self.seats()["agy"]["age_s"], 240, delta=20)
@@ -428,6 +482,19 @@ class AgyMeterTest(CliCase):
         headroom.read_clouds(self.cfg(), time.time())
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.calls(), 1)
+
+    def test_the_quota_cache_is_keyed_by_the_command_so_two_agys_never_share_one(self):
+        first = self.script("quota-a.tsv", self.quota(), executable=False)
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        second = self.script("quota-b.tsv", f"Gemini Models\tWeekly Limit Remaining\t95%\t{week}\n", executable=False)
+        one = self.script("agy-one", f"#!/bin/sh\ncat {first}\n")
+        two = self.script("agy-two", f"#!/bin/sh\ncat {second}\n")
+        self.use(f"seats:\n  one: {{kind: agy, command: ['{one}']}}\n  two: {{kind: agy, command: ['{two}']}}\n" + SECTION)
+        seats = self.seats()
+        self.assertNotEqual(seats["one"]["score"], seats["two"]["score"])
+        self.assertGreater(seats["two"]["score"], seats["one"]["score"])
+        self.assertNotEqual(headroom.agy_cache_paths([one])[0], headroom.agy_cache_paths([two])[0])
+        self.assertEqual(headroom.agy_cache_paths([one]), headroom.agy_cache_paths([one]))
 
     def test_a_missing_agy_scores_as_a_failed_meter(self):
         self.use(self.config(os.path.join(self.tmp, "no-such-agy")))
@@ -602,7 +669,7 @@ class CommandMeterTest(CliCase):
         self.use("seats:\n" + self.seat("good", "print(7)") + self.seat("junk", 'print("lots")') + SECTION)
         text = self.swarm("headroom").stdout
         self.assertRegex(text, r"good\s+cmd\s+command\s+7")
-        self.assertRegex(text, r"junk\s+cmd\s+command\s+-")
+        self.assertRegex(text, r"junk\s+cmd\s+command\s+failed")
 
 
 class ConfigTest(CliCase):
@@ -622,6 +689,8 @@ class ConfigTest(CliCase):
             ("seats:\n  a: {kind: cmd, meter: {nope: 1}}\n", "seats.a.meter"),
             ("seats:\n  a: {kind: cmd, weight: 0}\n", "seats.a.weight"),
             ("seats:\n  a: {kind: cmd, weight: heavy}\n", "seats.a.weight"),
+            ("seats:\n  a: {kind: cmd, weight: .nan}\n", "seats.a.weight"),
+            ("seats:\n  a: {kind: cmd, weight: .inf}\n", "seats.a.weight"),
             ("seats:\n  a: {kind: claude, account: 5}\n", "seats.a.account"),
             ("seats:\n  a: {kind: claude, account: '../x'}\n", "seats.a.account"),
         ):
@@ -759,6 +828,33 @@ class TeeTest(CliCase):
     def test_the_command_may_take_flags_of_its_own(self):
         res = self.swarm("headroom", "tee", "--account", "a", "--", *self.printer("import sys; print(sys.argv[1:])"), "--json", "-x", stdin=self.PAYLOAD)
         self.assertEqual(res.stdout.strip(), "['--json', '-x']")
+
+
+class RunChildRaceTest(CliCase):
+    def test_a_stop_signal_that_arrives_while_the_command_is_starting_is_delivered_to_it(self):
+        marker, ready = os.path.join(self.tmp, "got-signal"), os.path.join(self.tmp, "ready")
+        body = (
+            "import signal, sys, time\n"
+            f"def handle(signum, _frame):\n    open({marker!r}, 'w').write('term')\n    sys.exit(3)\n"
+            f"signal.signal(signal.SIGTERM, handle)\nopen({ready!r}, 'w').close()\ntime.sleep(8)\n"
+        )
+        script = self.script("child.py", body, executable=False)
+        real = subprocess.Popen
+
+        class SlowPopen(real):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                started = time.monotonic()
+                while not os.path.exists(ready) or time.monotonic() - started < 0.6:
+                    time.sleep(0.05)
+
+        timer = threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with mock.patch.object(headroom.subprocess, "Popen", SlowPopen):
+            code = headroom.run_child([sys.executable, script], b"")
+        self.assertEqual(code, 3)
+        self.assertTrue(os.path.exists(marker))
 
 
 class DetectTest(CliCase):

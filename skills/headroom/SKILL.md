@@ -78,8 +78,10 @@ Ask whether the user runs models on their own hardware. If yes, ask these, one a
 3. What is the endpoint, and does it have a health URL that answers 2xx? That URL becomes `probe`.
 4. Which model, and how good is it compared with the cloud models? That is its `index`.
 5. How many workers can it serve at once? That is `capacity`.
-6. Which harness reaches it? A `claude` seat uses `launcher: [env, ANTHROPIC_BASE_URL=..., claude]`. An `omp` seat
-   uses a dedicated profile, `launcher: [omp, --profile, local]`. A `codex` seat or a `cmd` seat works too.
+6. Which harness reaches it? A `claude` or `codex` seat declares `endpoint: <the URL>`, and swarm sets `ANTHROPIC_BASE_URL` or
+   `OPENAI_BASE_URL` to it itself. An `omp` seat declares `profile: <name>`, a profile whose providers are all local, and
+   swarm passes `--profile`; its model is named `<provider>/<model>`. A `cmd` seat is the user's own command. A `launcher` is
+   optional and must be one word, the user's own wrapper script, never `env`, `nohup` or a shell.
 
 Warn about omp: a local omp seat may start its own subagents on a cloud model from its profile's role map. Swarm
 enforces the seat and model it starts, not what a harness does inside a turn. The profile needs local providers only.

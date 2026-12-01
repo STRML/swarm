@@ -6,6 +6,8 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 import types
 import unittest
 from datetime import datetime, timedelta
@@ -283,18 +285,97 @@ class LocalE2E(SwarmE2E):
         self.wake(3)
         self.assertEqual([call["session"] for call in self.seat_calls()], ["", "sess-1", ""])
 
-    def test_a_local_seat_drops_a_session_with_another_model_or_no_record_but_a_cloud_seat_keeps_one(self):
+    def test_the_session_files_are_keyed_by_seat_so_an_old_unkeyed_file_is_never_read(self):
         self.use(self.config(capacity=2))
-        session = os.path.join(self.tmp, "state", self.room, "w1.session")
-        os.makedirs(os.path.dirname(session))
-        with open(session, "w") as f:
-            f.write("old-session")
+        folder = os.path.join(self.tmp, "state", self.room)
+        os.makedirs(folder)
+        for name in ("w1.session", "w1.cloud-old.session"):
+            with open(os.path.join(folder, name), "w") as f:
+                f.write("old-session")
         self.spawn_ok("--as", "w1", "--harness", "cloud", "--model", "cloud-1")
         self.wake(1)
+        self.assertEqual([call["session"] for call in self.seat_calls()], [""])
+        self.assertTrue(os.path.exists(os.path.join(folder, "w1.cloud.session")))
+
+    def test_a_local_seat_never_sees_a_session_made_with_another_model(self):
+        self.use(self.config(capacity=2).replace(
+            f"  - {{model: {MODEL}, index: 48, seats: [gpu]}}\n", f"  - {{model: {MODEL}, index: 48, seats: [gpu]}}\n  - {{model: gpu-box/other, index: 47, seats: [gpu]}}\n"
+        ))
+        self.spawn_ok("--as", "w1", "--harness", "gpu", "--model", MODEL)
+        self.wake(1)
+        self.stop_and_wait()
+        self.spawn_ok("--as", "w1", "--harness", "gpu", "--model", "gpu-box/other")
+        self.wake(2)
         self.stop_and_wait()
         self.spawn_ok("--as", "w1", "--harness", "gpu", "--model", MODEL)
-        self.wake(2)
-        self.assertEqual([call["session"] for call in self.seat_calls()], ["old-session", ""])
+        self.wake(3)
+        self.assertEqual([call["session"] for call in self.seat_calls()], ["", "", "sess-1"])
+
+    def run_in_process(self, *extra, role="worker", harness=None, agent="s1", room=None):
+        args = types.SimpleNamespace(
+            url=URL, room=room or self.room, room_given=True, agent=agent, harness=harness, model=None, effort=None, role=role,
+            group=None, workspace=None, brief=None, frm="coordinator", base=None, track=None,
+        )
+        env = {"SWARM_STATE_DIR": os.path.join(self.tmp, "state"), "SWARM_CONFIG": self.env["SWARM_CONFIG"]}
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(spawn, "refuse_if_sandboxed"), \
+                mock.patch.object(spawn, "start_worker", return_value=(0, "log")) as started, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = spawn.run_spawn(args)
+        return code, err.getvalue(), started
+
+    def test_a_spawn_that_cannot_get_the_pool_lock_in_time_exits_cleanly_and_joins_nobody(self):
+        self.use(self.config(capacity=2))
+        self.run_swarm("local", "prefer")
+        lock = self.r.lock(store.k_pool_lock(self.pool), timeout=60)
+        lock.acquire()
+        try:
+            with mock.patch.object(spawn, "LOCK_WAIT", 1):
+                code, err, started = self.run_in_process()
+        finally:
+            lock.release()
+        self.assertEqual(code, 1)
+        self.assertIn(self.pool, err)
+        self.assertFalse(self.has_member("s1"))
+        started.assert_not_called()
+
+    def test_locks_that_expire_while_a_spawn_works_never_leave_a_member_without_its_worker(self):
+        self.server.delay = 1.6
+        self.use(self.config(capacity=2))
+        self.run_swarm("local", "prefer")
+        with mock.patch.object(spawn, "LOCK_LIFE", 1):
+            code, err, started = self.run_in_process()
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.has_member("s1"))
+        started.assert_called_once()
+
+    def test_the_mode_is_read_once_and_inside_the_room_lock(self):
+        self.use(self.config(capacity=2, section="local: {roles: [simple]}\n"))
+        reads = []
+        real = local.get_mode
+
+        def spy(r, room):
+            reads.append(bool(self.r.exists(store.k_spawn_lock(room))))
+            return real(r, room)
+
+        with mock.patch.object(local, "get_mode", spy):
+            code, err, _ = self.run_in_process(role="simple")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(reads.count(True), 1)
+
+    def test_a_mode_set_to_only_while_a_spawn_waits_for_the_room_lock_still_applies(self):
+        self.use(self.config(capacity=2))
+        lock = self.r.lock(store.k_spawn_lock(self.room), timeout=60)
+        lock.acquire()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(self.run_in_process(harness="cloud")))
+        thread.start()
+        time.sleep(0.5)
+        self.run_swarm("local", "only")
+        lock.release()
+        thread.join(30)
+        self.assertEqual(results[0][0], 5, results[0][1])
+        self.assertFalse(self.has_member("s1"))
 
     def test_a_retired_member_frees_its_slot(self):
         self.use(self.config(capacity=1))

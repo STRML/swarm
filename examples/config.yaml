@@ -24,16 +24,22 @@ seats:
   agy:
     kind: agy
     command: [agy]
-  # A seat on your own hardware. Any kind but agy works; omp, codex and claude take a launcher.
-  # Use a dedicated omp profile whose providers are all local: swarm cannot see what a harness
-  # starts inside a turn. docs/seats.md describes local seats and the `swarm local` modes.
+  # A seat on your own hardware: `local: true` on a claude, codex, omp or cmd seat. A local claude or codex seat
+  # declares `endpoint`, and swarm sets ANTHROPIC_BASE_URL or OPENAI_BASE_URL to it itself. A local omp seat declares
+  # `profile` (an omp profile whose providers are all local), swarm adds --profile, and its models are named
+  # <provider>/<model>. `launcher` is optional there and must be one word, your own wrapper script.
+  # docs/seats.md describes local seats and the `swarm local` modes.
   # omp-local:
   #   kind: omp
-  #   launcher: [omp, --profile, local]
   #   local: true
+  #   profile: local
   #   pool: gpu-box        # seats on one machine share a pool
   #   capacity: 16         # live workers the pool allows across all rooms
   #   probe: "http://gpu-box.local:8080/health"
+  # claude-local:
+  #   kind: claude
+  #   local: true
+  #   endpoint: "http://gpu-box.local:8080"
 
 # Models the swarm may pick, with a numeric capability score (e.g. an eval index)
 # and the seats that can run each model. Each model is listed at its vendor's API-default effort,
@@ -82,9 +88,9 @@ roles:
 
 # Optional: command that prints each seat's spare quota as one JSON object, e.g.:
 #   {"claude": 16.2, "codex": 4.0, "agy": null}
-# Higher wins inside the band; "throttled" skips the seat; null uses unknown_score.
-# With the built-in scores below, a meter that failed scores -100: eligible, but last.
-# Without a picker, every seat scores unknown_score and the higher model index wins.
+# Seats with a score come first, then null (ordered by unknown_score), then "failed", a meter that broke: eligible, but last.
+# Within a tier the higher score wins, and "throttled" skips the seat.
+# Without a picker, every seat is unknown and the higher model index wins.
 # picker: [my-quota-script, --json]
 unknown_score: 0
 

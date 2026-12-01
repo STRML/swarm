@@ -49,8 +49,10 @@ When `swarm spawn` runs without `--harness`:
    ```json
    {"claude": 16.2, "codex": 4.0, "agy": null}
    ```
-   The higher score wins, after the [Pareto dock](#ratings); `"throttled"` excludes the seat; `null` uses `unknown_score` (default `0`). Ties go to the higher
-   model `index`.
+   Seats rank by tier first, then by score. A seat with a score comes before one with `null`, whose order among its own kind
+   uses `unknown_score` (default `0`), and a seat whose meter failed (`"failed"`) comes last of all, so no number a penalty or a
+   weight produces can lift it over a seat that has a score. Within a tier the higher score wins, after the
+   [Pareto dock](#ratings); `"throttled"` excludes the seat. Ties go to the higher model `index`.
 3. **Pool spread penalty:** Cached quota readings do not move between rapid spawns. Under a per-room Redis lock
    (`swarm:lock:spawn:<room>`), each live non-retired member in the room docks its seat's `pool` by `spread_penalty`
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
@@ -75,15 +77,15 @@ seats:
 
 A seat scores the share of its long window that would go unused at reset at a usual pace: `free% - daily_pct * days
 left`. A seat that is ahead of pace scores low or below zero. A window with under `floor_pct` free makes the seat
-`throttled`. Windows shorter than a day only gate. A seat that has no data, such as a meter nobody set up, scores `null`, which spawn reads as
-`unknown_score`. A meter that failed, timed out or printed junk scores `-100` with a note: the seat stays eligible but
-picks last. A `weight` scales a positive score down and a negative one further down.
+`throttled`. Windows shorter than a day only gate. A seat that has no data, such as a meter nobody set up, scores `null`. A meter that failed, timed out or printed junk scores
+`"failed"` with a note. Spawn ranks seats with a score first, then `null`, then `"failed"`, so a failed seat stays eligible but
+picks last, and it never sets the cost line for the others. A `weight` scales a positive score down and a negative one further down.
 
 | Meter | Reads | Needs |
 |---|---|---|
 | `claude` | The status line JSON saved for the seat's config directory, from `CLAUDE_CONFIG_DIR` in its `launcher` or `account:` | `swarm headroom tee` in the status line |
-| `codex` | `rate_limits` in the newest rollout under `$CODEX_HOME/sessions`, read from the file's last megabyte | Nothing |
-| `agy` | `agy -p /quota`, cached for five minutes. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
+| `codex` | The newest `rate_limits` reading, by its own timestamp, across the newest rollouts under `$CODEX_HOME/sessions`, each read from its last megabyte. An out-of-credits reading throttles the seat with the note `out of credits`, and a later reading recovers it. A reached limit stops counting once its window has rolled | Nothing |
+| `agy` | `agy -p /quota`, cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
 | `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
 
 Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
@@ -93,8 +95,11 @@ data. A score that is not finite after the weight is applied, such as `1e308` wi
 are read together under one 12 second deadline, and a meter that is late is a failed one. A meter command gets no
 stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
 
-Spawn reads the scores before it takes the room and pool locks, and runs only the meters of seats that serve a model in
-the role's band, so a slow meter never holds a lock. Load and free slots are still read under the locks.
+Spawn reads the scores before it takes any lock, and runs only the meters of seats that serve a model in the role's band,
+so a slow meter or picker never holds a lock. That holds in every room mode except local-only, where the picker never
+runs. If a room's mode changes while a spawn waits, so that it needs scores it did not read, the spawn leaves the locks and
+reads them first. Load and free slots are still read under the locks. `weight` must be a finite number above 0, and
+`unknown_score` and `spread_penalty` must be finite, with `spread_penalty` not negative.
 
 ### Commands
 
@@ -221,11 +226,15 @@ llama.cpp, LM Studio or Ollama. Local seats are headroom that costs no quota. Us
 seats:
   omp-local:
     kind: omp
-    launcher: [omp, --profile, local]
     local: true
+    profile: local          # swarm passes --profile local; every provider in it must be local
     pool: gpu-box
     capacity: 16
     probe: "http://gpu-box.local:8080/health"
+  claude-local:
+    kind: claude
+    local: true
+    endpoint: "http://gpu-box.local:8080"   # swarm sets ANTHROPIC_BASE_URL to this itself
 models:
   - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 local:
@@ -235,21 +244,25 @@ local:
   below: 20
 ```
 
-Any seat kind except `agy` can be local. `omp`, `codex` and `claude` seats take a `launcher`, the command prefix that
-reaches the local endpoint. A claude seat uses `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]`.
+Any seat kind except `agy` can be local. A local `claude`, `codex` or `omp` seat says where its server is, and swarm points
+the harness there itself, so nothing in a launcher or in the environment the worker inherited can send it back to the
+cloud:
 
-A launcher that still reaches the cloud binary would defeat local-only, so the config load refuses a local `claude`,
-`codex` or `omp` seat whose launcher does. Swarm reads the launcher's words, splits a word that holds spaces
-(`env -S "..."`, `sh -c "..."`) and looks for the binary's name anywhere in it, behind `env`, `nohup`, `nice`, `sh -c`
-and similar, so `[env, claude]`, `[/usr/bin/env, claude]` and `[nohup, codex]` count as bare.
+| Kind | Declare | Swarm does |
+|---|---|---|
+| `claude` | `endpoint: URL` (http or https) | Sets `ANTHROPIC_BASE_URL` to it in the seat's environment, after everything inherited |
+| `codex` | `endpoint: URL` (http or https) | Sets `OPENAI_BASE_URL` to it the same way |
+| `omp` | `profile: NAME` | Adds `--profile NAME`. Every model the seat serves must be named `<provider>/<model>`, as in `gpu-box/deepseek-v4` |
+| `cmd` | nothing | Nothing. A `cmd` seat is your own command and your own word |
 
-| Kind | The launcher must |
-|---|---|
-| `claude` | Set `ANTHROPIC_BASE_URL`, as in `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]` |
-| `codex` | Set `OPENAI_BASE_URL`, or add an argument after the binary, such as `[codex, -c, model_provider=local]` |
-| `omp` | Add an argument after the binary, such as `[omp, --profile, local]`. A bare `omp` passes only when every model it serves is named `<provider>/<model>`, as in `gpu-box/deepseek-v4`, so omp resolves a provider |
+`endpoint` and `profile` are only for local seats of those kinds. The config load refuses a local seat that lacks them, and the
+error names the seat and the fix.
 
-An empty `ANTHROPIC_BASE_URL=` or a later `env -u ANTHROPIC_BASE_URL` leaves the endpoint unset, so it does not count. A wrapper script with another name is your word: swarm cannot see inside it. The error names the seat.
+`launcher` is optional on these seats. It must be exactly one word with no spaces: the path of your own wrapper script, or
+the harness binary. It cannot be a shell or a program that runs another command, such as `env`, `nohup`, `caffeinate`,
+`sh` or `bash`, because swarm cannot check what those run. A wrapper script of your own is your word: swarm cannot see
+inside it, so keep it from calling the cloud. A cloud seat's `launcher` is unchanged and may have several words, such as
+`[env, CLAUDE_CONFIG_DIR=..., claude]`.
 
 | Seat key | Meaning |
 |---|---|
@@ -279,7 +292,7 @@ command prints the mode, each local seat with its used and free slots, and the p
 | `prefer` | Any role takes the best local seat that is up and free. With none, swarm picks a cloud seat as usual and says so on stderr | Used as given, but a local seat must be up and free |
 | `only` | Only local seats. The picker never runs | Must be a local seat that is up and free, with a `--model` the config lists for it |
 
-A named local seat that is full or down also exits `5` in any mode. In an `only` room, `swarm spawn` exits `5` before it joins anyone or posts a brief when no local seat qualifies. A
+A spawn that cannot take a room or pool lock within 50 seconds exits `1` and joins nobody. A named local seat that is full or down also exits `5` in any mode. In an `only` room, `swarm spawn` exits `5` before it joins anyone or posts a brief when no local seat qualifies. A
 missing or unlisted `--model` is refused too, because a harness default could be a cloud model. The message names the
 pool and its counts, or the allowed models. A spawn with `--role coordinator` follows the same rules, since every spawn
 starts a worker. Your own open coordinator session is not a spawn and is not affected.
@@ -289,8 +302,8 @@ starts a worker. Your own open coordinator session is not a spawn and is not aff
 `swarm stop` line for each. Stop them yourself.
 
 With `local.below` and neither hours nor days, every time counts as outside the window, so local seats join only
-when the cloud runs low. A cloud seat with no quota reading scores `unknown_score`. With the default of `0` it counts as not above `local.below`,
-so without a `picker`, `below` admits local seats at any hour.
+when the cloud runs low. A cloud seat with no score does not count as above `local.below`, so without a `picker` or a meter, `below` admits local
+seats at any hour.
 
 `local.hours` are local wall clock times. A range may cross midnight, so `18:00-09:00` covers the night. The start is
 inclusive and the end is not. `local.days` count all day, in addition to the hours. A malformed value stops the config
@@ -298,10 +311,10 @@ load with the key named. A mode in Redis that this version does not know counts 
 
 Archiving a room keeps its mode, `swarm unarchive` restores it and `swarm clear` drops it.
 
-A worker keeps the session it resumes in `<state dir>/<room>/<agent>.session`, with the harness and model that began it
-beside it. When a worker starts it drops a session made on another seat, and for a local seat a session made with
-another model or with no record, so a member respawned on a local seat never resumes an old cloud conversation. A cloud
-seat keeps a session with no record. `omp` is also given `--model` when it resumes.
+A worker keeps the session it resumes in `<state dir>/<room>/<agent>.<seat>.session`, and an omp worker keeps its sessions in
+`<agent>.<seat>.omp/`. For a local seat the name also carries a short hash of the model. A conversation made on another seat,
+or for a local seat on another model, is in a different file, so it is never looked at, and a member respawned on a local seat
+cannot resume an old cloud conversation. `omp` is also given `--model` when it resumes.
 
 ### What swarm does not control
 

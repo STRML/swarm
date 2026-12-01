@@ -77,8 +77,8 @@ def check_meter(name, entry):
             f"swarm config: seats.{name}.meter must be one of {METERS}, {{command: [...]}} or {{agy: POOL}}, got {meter!r}"
         )
     weight = entry.get("weight", 1)
-    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight <= 0:
-        raise SystemExit(f"swarm config: seats.{name}.weight must be a number above 0, got {weight!r}")
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
+        raise SystemExit(f"swarm config: seats.{name}.weight must be a finite number above 0, got {weight!r}")
     account = entry.get("account", "x")
     if not (isinstance(account, str) and re.fullmatch(r"[A-Za-z0-9._-]+", account)):
         raise SystemExit(f"swarm config: seats.{name}.account must be a name of letters, digits, dots, underscores and hyphens, got {account!r}")
@@ -112,88 +112,69 @@ def parse_headroom(raw):
     return out
 
 
-ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
-ENDPOINT_VARS = {"claude": "ANTHROPIC_BASE_URL", "codex": "OPENAI_BASE_URL"}
+ENDPOINT_ENV = {"claude": "ANTHROPIC_BASE_URL", "codex": "OPENAI_BASE_URL"}
+HARNESS_KINDS = ("claude", "codex", "omp")
+WRAPPERS = frozenset((
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "env", "nohup", "caffeinate", "nice", "ionice", "time",
+    "timeout", "stdbuf", "exec", "command", "setsid", "script", "xargs", "sudo", "doas", "unbuffer", "arch", "chroot",
+))
 
 
-def launcher_words(launcher):
-    """A launcher's words, with any word that holds spaces split shell-style, so `env -S "a b"` and `sh -c "a b"` show
-    a and b. `--split-string=a` and `-Sa` are read as the word a."""
-    words = []
-    for word in launcher:
-        if word.startswith("--split-string="):
-            word = word[len("--split-string="):]
-        elif word.startswith("-S") and len(word) > 2:
-            word = word[2:]
-        try:
-            words += shlex.split(word) if any(c.isspace() for c in word) else [word]
-        except ValueError:
-            words.append(word)
-    return words
+def check_local_launcher(name, entry):
+    """A local seat's optional launcher is one word naming the user's own wrapper script or binary, never a shell or a
+    program that runs another command, whose arguments swarm could not check."""
+    launcher = entry.get("launcher")
+    if launcher is None:
+        return
+    word = launcher[0] if len(launcher) == 1 else ""
+    if len(launcher) != 1 or not word or any(c.isspace() for c in word) or os.path.basename(word) in WRAPPERS:
+        raise SystemExit(
+            f"swarm config: seats.{name}.launcher on a local {entry['kind']} seat must be exactly one word with no spaces, "
+            f"naming your own wrapper script or the {entry['kind']} binary, and not a shell or a wrapper such as env, nohup or sh; "
+            f"got {launcher!r}. Swarm sets the endpoint or profile itself: drop the launcher, or put the rest in your script"
+        )
 
 
-def parse_launcher(launcher):
-    """(VAR=value words, binary, arguments) of a launcher: its first word after `env`, its options and assignments."""
-    words, assignments, i = launcher_words(launcher), [], 0
-    if words and os.path.basename(words[0]) == "env":
-        i = 1
-        while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
-            if not words[i].startswith("-"):
-                assignments.append(words[i])
-            i += 2 if words[i] in ENV_OPTIONS_WITH_VALUE else 1
-    return assignments, (words[i] if i < len(words) else None), words[i + 1:]
+def check_local_harness(name, entry, models):
+    """A local claude, codex or omp seat says where its server is, and swarm points the harness there itself.
+
+    claude and codex declare `endpoint`, which swarm sets as ANTHROPIC_BASE_URL or OPENAI_BASE_URL in the seat's environment
+    after everything inherited. omp declares `profile`, which swarm passes as --profile, and serves only models named
+    <provider>/<model>. Nothing in a launcher can undo that."""
+    kind = entry["kind"]
+    check_local_launcher(name, entry)
+    if kind in ENDPOINT_ENV:
+        endpoint = entry.get("endpoint")
+        if not (isinstance(endpoint, str) and endpoint.startswith(("http://", "https://")) and len(endpoint) > 8):
+            raise SystemExit(
+                f"swarm config: seats.{name} is a local {kind} seat, so it needs seats.{name}.endpoint, the http or https URL "
+                f"of your server; swarm sets {ENDPOINT_ENV[kind]} to it. Got {endpoint!r}"
+            )
+        return
+    profile = entry.get("profile")
+    if not (isinstance(profile, str) and profile and not any(c.isspace() for c in profile)):
+        raise SystemExit(
+            f"swarm config: seats.{name} is a local omp seat, so it needs seats.{name}.profile, the name of an omp profile whose "
+            f"providers are all local; swarm passes it as --profile. Got {profile!r}"
+        )
+    served = [m["model"] for m in models if name in (m.get("seats") or [])]
+    if not served or not all("/" in model for model in served):
+        raise SystemExit(
+            f"swarm config: seats.{name} is a local omp seat, so every model it serves must be named <provider>/<model> from "
+            f"a local provider (found {served or 'none'}) and it must serve at least one"
+        )
 
 
-def endpoint_set(endpoint, words):
-    """Whether the launcher's words, applied in order the way `env` applies them, leave `endpoint` set to something.
-
-    `VAR=` empties it and `-u VAR`, `--unset VAR` or `--unset=VAR` removes it, so a later one cancels an earlier value."""
-    pointed = False
-    for i, word in enumerate(words):
-        if word.startswith(endpoint + "="):
-            pointed = bool(word[len(endpoint) + 1:])
-        elif word in ("-u", "--unset") and words[i + 1:i + 2] == [endpoint] or word == f"--unset={endpoint}":
-            pointed = False
-    return pointed
-
-
-def reaches_cloud(kind, launcher):
-    """Whether a launcher can still run the harness's own cloud binary.
-
-    A word that is the binary's name, wherever it sits (behind env, nohup, nice, sh -c and the like), needs something that
-    points it elsewhere: for claude an ANTHROPIC_BASE_URL assignment, for codex an OPENAI_BASE_URL assignment or an
-    argument after it, for omp an argument after it. An empty assignment or a later unset does not count. A wrapper
-    script with another name is the user's word."""
-    if not launcher:
-        return True
-    words = launcher_words(launcher)
-    endpoint = ENDPOINT_VARS.get(kind)
-    pointed = bool(endpoint) and endpoint_set(endpoint, words)
-    for i, word in enumerate(words):
-        if os.path.basename(word) == kind and not pointed and (kind == "claude" or not words[i + 1:]):
-            return True
-    return False
-
-
-def check_launchers(seats, models):
-    """A local seat must not be able to run the cloud harness: its launcher (or an omp model prefix) names the endpoint."""
+def check_local_keys(seats, models):
     for name, entry in seats.items():
-        kind = entry["kind"]
-        if not (is_local(entry) and kind in ("claude", "codex", "omp") and reaches_cloud(kind, entry.get("launcher"))):
-            continue
-        if kind != "omp":
-            hint = f"{ENDPOINT_VARS[kind]}=..." if kind in ENDPOINT_VARS else "SOME_BASE_URL=..."
-            raise SystemExit(
-                f"swarm config: seats.{name} is a local {kind} seat whose launcher still reaches the cloud {kind}; "
-                f"set seats.{name}.launcher to a command that points it at your endpoint, such as [env, {hint}, {kind}]"
-            )
-        served = [m["model"] for m in models if name in (m.get("seats") or [])]
-        if not served or not all("/" in model for model in served):
-            raise SystemExit(
-                f"swarm config: seats.{name} is a local omp seat whose launcher still reaches the cloud omp, so it needs "
-                f"models named <provider>/<model> from a local provider (found {served or 'none'}); or set "
-                f"seats.{name}.launcher to an omp profile with local providers only"
-            )
+        local_harness = is_local(entry) and entry["kind"] in HARNESS_KINDS
+        for key, kinds in (("endpoint", ("claude", "codex")), ("profile", ("omp",))):
+            if key in entry and not (local_harness and entry["kind"] in kinds):
+                raise SystemExit(
+                    f"swarm config: seats.{name}.{key} is only for a local {' or '.join(kinds)} seat (local: true)"
+                )
+        if local_harness:
+            check_local_harness(name, entry, models)
 
 
 def check_pools(seats):
@@ -246,7 +227,7 @@ def load(path=None):
     for name, entry in seats.items():
         check_seat(name, entry)
     check_pools(seats)
-    check_launchers(seats, raw.get("models") or [])
+    check_local_keys(seats, raw.get("models") or [])
     return {
         "seats": seats,
         "picker": raw.get("picker"),
@@ -256,18 +237,20 @@ def load(path=None):
         "headroom": parse_headroom({} if "headroom" in raw and raw["headroom"] is None else raw.get("headroom")),
         "rates": rates.parse(raw.get("rates") or {}),
         "ratings_key_command": key_command(raw.get("ratings_key_command")),
-        "unknown_score": float(raw.get("unknown_score", 0)),
-        "spread_penalty": float(raw.get("spread_penalty", 10)),
-        "pareto_weight": non_negative(raw, "pareto_weight", 30),
-        "pareto_margin": non_negative(raw, "pareto_margin", 5),
+        "unknown_score": setting(raw, "unknown_score", 0),
+        "spread_penalty": setting(raw, "spread_penalty", 10, minimum=0),
+        "pareto_weight": setting(raw, "pareto_weight", 30, minimum=0),
+        "pareto_margin": setting(raw, "pareto_margin", 5, minimum=0),
         "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),
     }
 
 
-def non_negative(raw, key, default):
+def setting(raw, key, default, *, minimum=None):
+    """A numeric top-level setting: a finite number, and at least `minimum` when one is given."""
     value = raw.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-        raise SystemExit(f"swarm config: {key} must be a finite number of at least 0, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (minimum is not None and value < minimum):
+        need = "a finite number" + ("" if minimum is None else f" of at least {minimum}")
+        raise SystemExit(f"swarm config: {key} must be {need}, got {value!r}")
     return float(value)
 
 
@@ -285,11 +268,20 @@ def writes(seat_cfg):
     return seat_cfg.get("writes", seat_cfg["kind"] != "agy")
 
 
-def seat_score(cfg, scores, name):
+METERED, UNKNOWN, FAILED = 0, 1, 2  # a seat's tier: it has a score, it has none, or its meter failed
+
+
+def seat_rank(cfg, scores, name):
+    """(tier, score) of a seat, or None when it is throttled. The tier ranks before the score, so a seat with no score never
+    beats one that has a score, and a failed meter, "failed" in the scores, is last of all and never a number."""
     value = scores.get(name)
     if value == "throttled":
         return None
-    return cfg["unknown_score"] if value is None else float(value)
+    if value == "failed":
+        return FAILED, cfg["unknown_score"]
+    if value is None:
+        return UNKNOWN, cfg["unknown_score"]
+    return METERED, float(value)
 
 
 def pool(cfg, name):
@@ -298,7 +290,7 @@ def pool(cfg, name):
 
 
 def candidates(cfg, band, scores, load=None):
-    """(headroom score, model index, seat name, model entry) for every cloud seat serving a model in the band.
+    """(headroom score, model index, seat name, model entry, tier) for every cloud seat serving a model in the band.
 
     `load` counts live members per pool; each one docks its pool by spread_penalty so parallel spawns spread
     across seats rather than piling onto whichever seat a cached quota reading favors.
@@ -312,11 +304,12 @@ def candidates(cfg, band, scores, load=None):
             seat_cfg = cfg["seats"].get(name)
             if not seat_cfg or is_local(seat_cfg):
                 continue
-            score = seat_score(cfg, scores, name)
-            if score is None or (band.get("writes", True) and not writes(seat_cfg)):
+            rank = seat_rank(cfg, scores, name)
+            if rank is None or (band.get("writes", True) and not writes(seat_cfg)):
                 continue
+            tier, score = rank
             score -= cfg.get("spread_penalty", 0) * load.get(pool(cfg, name), 0)
-            out.append((score, model["index"], name, model))
+            out.append((score, model["index"], name, model, tier))
     return out
 
 
@@ -335,7 +328,7 @@ def local_candidates(cfg, band, local_scores, model=None):
                 continue
             if band.get("writes", True) and not writes(seat_cfg):
                 continue
-            out.append((score, entry["index"], name, entry))
+            out.append((score, entry["index"], name, entry, METERED))
     return out
 
 
@@ -366,42 +359,44 @@ def cost_dock(cfg, rating, rated):
 
     A score within `pareto_margin` counts as as capable, so a few points cannot justify several times the cost."""
     floor = round(rating.index) - cfg.get("pareto_margin", 0)
-    cheapest = max(min(other.task_usd for other in rated if round(other.index) >= floor), PRICE_FLOOR)
+    cheapest = max(min((other.task_usd for other in rated if round(other.index) >= floor), default=rating.task_usd), PRICE_FLOOR)
     return cfg.get("pareto_weight", 0) * math.log2(max(rating.task_usd, PRICE_FLOOR) / cheapest)
 
 
 def prefer_pareto(cfg, found):
     """Candidates with their headroom docked by how much dearer they are than an equal that could take the work now.
 
-    An unrated candidate takes the largest dock, so that leaving a model out of the ratings cannot win it the pick."""
+    An unrated candidate takes the largest dock, so that leaving a model out of the ratings cannot win it the pick. A seat
+    whose meter failed cannot set the line: it is not known to be able to take the work. Each candidate gains a last
+    element, its tie-breaker: the cheaper per task is greater."""
     known = ratings.load_or_warn() if len(found) > 1 else ratings.Ratings()
     by_candidate = [rating_of(cfg, known, c[2], c[3]) for c in found]
-    rated = [rating for rating in by_candidate if rating]
+    rated = [rating for c, rating in zip(found, by_candidate) if rating and c[4] != FAILED]
     if not rated:
         return [(*c, float("-inf")) for c in found]
     docks = [cost_dock(cfg, rating, rated) if rating else None for rating in by_candidate]
     worst = max(dock for dock in docks if dock is not None)
     return [
-        (score - (worst if dock is None else dock), index, name, model, -rating.task_usd if rating else float("-inf"))
-        for (score, index, name, model), dock, rating in zip(found, docks, by_candidate)
+        (score - (worst if dock is None else dock), index, name, model, tier, -rating.task_usd if rating else float("-inf"))
+        for (score, index, name, model, tier), dock, rating in zip(found, docks, by_candidate)
     ]
 
 
 def best(found):
-    """The candidate with the most headroom, then the highest index, then the lowest cost per task."""
-    _, _, name, model, _ = max(found, key=lambda c: (c[0], c[1], c[4]))
+    """The candidate in the best tier, then with the most headroom, then the highest index, then the lowest cost per task."""
+    _, _, name, model, _, _ = max(found, key=lambda c: (-c[4], c[0], c[1], c[5]))
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
 
 
 def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None):
-    """Pick by headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
+    """Pick by tier and headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
 
     Cloud candidates are docked for cost. Local seats join undocked when `local_scores` is given, and with `local_below`
-    only when no cloud seat's undocked headroom is above it."""
+    only when no cloud seat with a score has undocked headroom above it."""
     band = role_band(cfg, role)
     found = candidates(cfg, band, scores, load)
     docked = prefer_pareto(cfg, found)
-    if local_scores and (local_below is None or max((c[0] for c in found), default=local_below) <= local_below):
+    if local_scores and (local_below is None or max((c[0] for c in found if c[4] == METERED), default=local_below) <= local_below):
         docked += [(*c, 0.0) for c in local_candidates(cfg, band, local_scores, local_model)]
     if not docked:
         raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")

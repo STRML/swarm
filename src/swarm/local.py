@@ -219,7 +219,7 @@ def pick_only(cfg, args, rows):
     seat = swarm_config.choose_local(cfg, args.role, scores_of(rows), args.model)
     if not seat:
         raise Refused(f"room {args.room} is local-only and no local seat is available ({unavailable(rows)})")
-    return {**seat, "effort": args.effort or seat["effort"]}
+    return {**seat, "model": args.model or seat["model"], "effort": args.effort or seat["effort"]}
 
 
 def may_pick(cfg, args, mode, now):
