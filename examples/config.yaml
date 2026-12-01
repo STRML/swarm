@@ -55,7 +55,7 @@ roles:
 #   roles: [simple]
 #   hours: ["18:00-09:00"]   # a range may cross midnight
 #   days: [sat, sun]         # count all day, in addition to hours
-#   below: 20
+#   below: 20                # with no hours or days: local seats only when no cloud seat scores above this
 
 # Optional: command that prints each seat's spare quota as one JSON object, e.g.:
 #   {"claude": 16.2, "codex": 4.0, "agy": null}

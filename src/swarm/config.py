@@ -65,24 +65,54 @@ def check_seat(name, entry):
         raise SystemExit(f"swarm config: seats.{name}.capacity must be a whole number of at least 1, got {capacity!r}")
 
 
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir", "-S", "--split-string")
+ENDPOINT_VARS = {"claude": "ANTHROPIC_BASE_URL"}
+
+
+def parse_launcher(launcher):
+    """(VAR=value words, binary, arguments) of a launcher: its first word after `env`, its options and assignments."""
+    words, assignments, i = list(launcher), [], 0
+    if words and words[0] == "env":
+        i = 1
+        while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
+            if not words[i].startswith("-"):
+                assignments.append(words[i])
+            i += 2 if words[i] in ENV_OPTIONS_WITH_VALUE else 1
+    return assignments, (words[i] if i < len(words) else None), words[i + 1:]
+
+
+def reaches_cloud(kind, launcher):
+    """Whether a launcher still runs the harness's own cloud binary: no launcher, or the binary named `kind` with
+    nothing that points it elsewhere. A wrapper script with another name is the user's word."""
+    if not launcher:
+        return True
+    assignments, binary, arguments = parse_launcher(launcher)
+    if os.path.basename(binary or "") != kind:
+        return False
+    endpoint = ENDPOINT_VARS.get(kind)
+    if endpoint:
+        return not any(word.startswith(endpoint + "=") for word in assignments)
+    return not (assignments or arguments)
+
+
 def check_launchers(seats, models):
     """A local seat must not be able to run the cloud harness: its launcher (or an omp model prefix) names the endpoint."""
     for name, entry in seats.items():
         kind = entry["kind"]
-        bare = entry.get("launcher") in (None, [kind])
-        if not (is_local(entry) and kind in ("claude", "codex", "omp") and bare):
+        if not (is_local(entry) and kind in ("claude", "codex", "omp") and reaches_cloud(kind, entry.get("launcher"))):
             continue
         if kind != "omp":
+            hint = f"{ENDPOINT_VARS[kind]}=..." if kind in ENDPOINT_VARS else "SOME_BASE_URL=..."
             raise SystemExit(
-                f"swarm config: seats.{name} is a local {kind} seat with no launcher, so it would run the cloud {kind}; "
-                f"set seats.{name}.launcher to the command that reaches your endpoint, such as [env, SOME_BASE_URL=..., {kind}]"
+                f"swarm config: seats.{name} is a local {kind} seat whose launcher still reaches the cloud {kind}; "
+                f"set seats.{name}.launcher to a command that points it at your endpoint, such as [env, {hint}, {kind}]"
             )
         served = [m["model"] for m in models if name in (m.get("seats") or [])]
         if not served or not all("/" in model for model in served):
             raise SystemExit(
-                f"swarm config: seats.{name} is a local omp seat with no launcher, so it needs models named "
-                f"<provider>/<model> from a local provider (found {served or 'none'}); or set seats.{name}.launcher "
-                "to an omp profile with local providers only"
+                f"swarm config: seats.{name} is a local omp seat whose launcher still reaches the cloud omp, so it needs "
+                f"models named <provider>/<model> from a local provider (found {served or 'none'}); or set "
+                f"seats.{name}.launcher to an omp profile with local providers only"
             )
 
 

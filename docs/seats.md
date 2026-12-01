@@ -76,10 +76,17 @@ local:
 Any seat kind except `agy` can be local. `omp`, `codex` and `claude` seats take a `launcher`, the command prefix that
 reaches the local endpoint. A claude seat uses `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]`.
 
-A bare `claude`, `codex` or `omp` would call the cloud, so the config load refuses a local seat of those kinds that
-could. A local `claude` or `codex` seat needs a `launcher` other than the bare binary. A local `omp` seat needs a
-`launcher` too, such as an omp profile, or every model it serves must be named `<provider>/<model>`, as in
-`gpu-box/deepseek-v4`, so omp resolves a provider. The error names the seat.
+A launcher that still reaches the cloud binary would defeat local-only, so the config load refuses a local `claude`,
+`codex` or `omp` seat whose launcher does. The binary is the first word after `env`, its options and its `VAR=value`
+words. Swarm compares its basename with the kind, so `[env, claude]` and `/usr/local/bin/claude` count as bare.
+
+| Kind | The launcher must |
+|---|---|
+| `claude` | Set `ANTHROPIC_BASE_URL`, as in `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]` |
+| `codex` | Add a `VAR=value` word or an argument after the binary, such as `[codex, -c, model_provider=local]` |
+| `omp` | Do the same, such as `[omp, --profile, local]`. A bare `omp` passes only when every model it serves is named `<provider>/<model>`, as in `gpu-box/deepseek-v4`, so omp resolves a provider |
+
+A wrapper script with another name is your word: swarm cannot see inside it. The error names the seat.
 
 | Seat key | Meaning |
 |---|---|
@@ -114,7 +121,8 @@ starts a worker. Your own open coordinator session is not a spawn and is not aff
 `5` and a system post. Setting `only` does not stop cloud workers that already run. The command lists them and prints the
 `swarm stop` line for each. Stop them yourself.
 
-A cloud seat with no quota reading scores `unknown_score`. With the default of `0` it counts as not above `local.below`,
+With `local.below` and neither hours nor days, every time counts as outside the window, so local seats join only
+when the cloud runs low. A cloud seat with no quota reading scores `unknown_score`. With the default of `0` it counts as not above `local.below`,
 so without a `picker`, `below` admits local seats at any hour.
 
 `local.hours` are local wall clock times. A range may cross midnight, so `18:00-09:00` covers the night. The start is

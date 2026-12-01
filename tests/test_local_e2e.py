@@ -487,6 +487,13 @@ class LocalE2E(SwarmE2E):
         self.use(self.config(capacity=2, section=section, picker='print(\'{"cloud": 50}\')'))
         self.assertEqual(self.spawn_ok("--as", "s2", "--role", "simple")["harness"], "cloud")
 
+    def test_below_alone_keeps_local_seats_for_when_the_cloud_runs_low(self):
+        section = "local: {roles: [simple], below: 20}\n"
+        self.use(self.config(capacity=3, section=section, picker='print(\'{"cloud": 90}\')'))
+        self.assertEqual(self.spawn_ok("--as", "s1", "--role", "simple")["harness"], "cloud")
+        self.use(self.config(capacity=3, section=section, picker='print(\'{"cloud": 10}\')'))
+        self.assertEqual(self.spawn_ok("--as", "s2", "--role", "simple")["harness"], "gpu")
+
     def test_default_mode_never_picks_a_full_or_down_local_seat(self):
         self.use(self.config(section="local: {roles: [simple]}\n", probe=closed_port_url()))
         self.assertEqual(self.spawn_ok("--as", "s1", "--role", "simple")["harness"], "cloud")
