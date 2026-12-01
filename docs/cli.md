@@ -37,7 +37,7 @@ to the current directory name outside git.
 | `swarm roster [--archive ID]` | List all members (including absent/retired), role, model, state, and groups |
 | `swarm agents` | List currently present agent ids (90s presence TTL) |
 | `swarm rooms [--archived]` | List live rooms (sweeping idle ones) or archived rooms |
-| `swarm archive (--room R [--force] \| --idle-hours N)` | Atomically archive a room or sweep idle rooms with nobody present |
+| `swarm archive (--room R [--force] \| --idle-hours N)` | Atomically archive a room or sweep idle rooms with nobody present and no worker process on this machine |
 | `swarm unarchive <room>:<epoch-ms>` | Restore an archived room (refuses if the live name is taken) |
 | `swarm clear --room R [--force]` | Delete every key of a room (requires explicit `--room`) |
 

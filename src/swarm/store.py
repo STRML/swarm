@@ -4,6 +4,7 @@ A room is one stream of posts plus a few keys per member. This module names thos
 them, decides who receives a post, and manages the roster and the room's lifecycle.
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -843,8 +844,24 @@ def list_archived(r, prefix=None):
     return sorted(rows, key=lambda row: row["archived_ms"], reverse=True)
 
 
+def has_worker_process(room):
+    """True when a worker of `room` runs on this machine. Presence expires while the machine sleeps; the process stays."""
+    return any(may_be_running(path) for path in glob.glob(os.path.join(glob.escape(room_file(room, "")), "*.pid")))
+
+
+def may_be_running(pid_file):
+    try:
+        with open(pid_file) as f:
+            os.kill(int(f.read()), 0)
+    except PermissionError:  # a sandbox hides whether it runs
+        return True
+    except (OSError, ValueError, OverflowError):
+        return False
+    return True
+
+
 def sweep_idle(r, hours, retain_seconds, archived=None, prefix=None):
-    """Archive every idle room with nobody present; returns archive results. 0 hours disables."""
+    """Archive every idle room with nobody present and no worker running here; returns archive results. 0 hours disables."""
     archived = [] if archived is None else archived
     if not hours:
         return archived
@@ -852,6 +869,8 @@ def sweep_idle(r, hours, retain_seconds, archived=None, prefix=None):
     cutoff = time.time() * 1000 - idle_ms
     for row in list_rooms(r, prefix=prefix):
         if row["present"] or (row["last_activity_ms"] or 0) > cutoff:
+            continue
+        if has_worker_process(row["room"]):
             continue
         result = archive_room(r, row["room"], retain_seconds, idle_ms=idle_ms, prefix=prefix)
         if result["status"] == "ok":

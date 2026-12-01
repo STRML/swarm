@@ -1507,6 +1507,20 @@ class PureHelperTests(unittest.TestCase):
             with self.subTest(info=info, width=width):
                 self.assertEqual(board.runtime_text(info, width), expected)
 
+    def test_a_member_without_presence_is_gone_whatever_state_it_left(self):
+        st = board.BoardState("r")
+        st.members = {
+            "idle": {"state": "waiting", "present": True},
+            "died-idle": {"state": "waiting", "present": False},
+            "died-busy": {"state": "working", "present": False},
+            "done": {"state": "retired", "present": False},
+        }
+        self.assertEqual(
+            {name: st.status(name) for name in st.members},
+            {"idle": "waiting", "died-idle": "gone", "died-busy": "gone", "done": "retired"},
+        )
+        self.assertEqual(st.waiting_count(), 1)
+
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
     def test_avatar_animation_and_distinct_member_tints(self):
         st = board.BoardState("r")

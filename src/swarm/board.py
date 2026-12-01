@@ -1092,7 +1092,7 @@ class BoardState:
         return [n for n in self.roster() if self.info(n).get("state") != "retired"]
 
     def waiting_count(self):
-        return sum(1 for n in self.active() if not self.is_working(n))
+        return sum(1 for n in self.active() if self.status(n) == "waiting")
 
     def common_model(self):
         models = {self.info(n).get("model") or "" for n in self.active()}
@@ -1109,9 +1109,9 @@ class BoardState:
         info = self.info(name)
         if info.get("state") == "retired":
             return "retired"
-        if info.get("state") != "working":
-            return "waiting"
-        return "working" if info.get("present", True) else "gone"
+        if not info.get("present", True):
+            return "gone"
+        return "working" if info.get("state") == "working" else "waiting"
 
     def is_working(self, name):
         return self.status(name) == "working"
