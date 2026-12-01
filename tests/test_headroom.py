@@ -142,6 +142,8 @@ class CliCase(unittest.TestCase):
         os.makedirs(self.home)
         self.env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
         self.env.update(
+            HOME=self.home,
+            PATH="/usr/bin:/bin",
             PYTHONPATH=os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p),
             SWARM_STATE_DIR=self.state, SWARM_HOME=self.home, CODEX_HOME=self.codex, SWARM_REDIS_URL=URL,
             SWARM_CONFIG=os.path.join(self.tmp, "swarm.yaml"),
@@ -317,7 +319,7 @@ def rollout(now, primary_used=30, secondary_used=50, limit_reached=None):
 
 
 class CodexMeterTest(CliCase):
-    CONFIG = "seats:\n  codex: {kind: codex}\n" + SECTION
+    CONFIG = "seats:\n  codex: {kind: codex}\nheadroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0}\n"
 
     def put_rollout(self, lines, name="rollout-2026-12-01T10-00-00-abc.jsonl", age_s=0):
         folder = os.path.join(self.codex, "sessions", "2026", "12", "01")

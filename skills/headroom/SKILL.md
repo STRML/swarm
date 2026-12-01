@@ -103,20 +103,29 @@ Explain the room modes once: `prefer` takes a free local seat for any role, and 
 
 ## 4. Meters
 
-Each cloud seat reads a meter. Ask how the user wants each one read:
+Each cloud seat reads a meter. Readings older than `headroom.refresh_minutes` (default `10`; set `0` to turn automatic
+live reads off) are refreshed live at zero tokens and cached under `<state dir>/.headroom/` (mode `0600`, shared across
+processes, one refresher at a time). Ask how the user wants each seat read:
 
-- A `claude` seat reads the status line JSON that `swarm headroom tee` saves. Offer to wrap their status line command:
+- A `claude` seat reads the newer of the status line JSON (`swarm headroom tee`) and a live `<launcher> -p /usage` read
+  (which also captures Fable's own weekly limit). Offer to wrap their status line command for live in-session updates:
   `"command": "swarm headroom tee -- sh -c '<their current command>'"`. Their command is shell text that Claude Code runs
   with `sh -c`, so put it inside `sh -c '...'` and write each single quote in it as `'\''`. Show the change, ask, and back
   up the file first.
-  Seats with their own `CLAUDE_CONFIG_DIR` need the wrap in each account's settings.
-- A `codex` seat reads the newest rollout under `$CODEX_HOME/sessions`. It needs nothing.
+  Seats with their own `CLAUDE_CONFIG_DIR` or `claude-*` wrapper launcher use their own account and cache; wrap the status
+  line in each account's settings if desired.
+- A `codex` seat reads the newest rollout under `$CODEX_HOME/sessions`, and refreshes live via `codex app-server` when stale
+  (so recovered credits are noticed with no new session). It needs nothing.
 - An `agy` seat asks `agy -p /quota` and caches it for five minutes. It needs nothing.
 - An `omp` seat that draws a Claude plan gets `meter: claude` and `account: <config dir name>`.
 - Anything else can use `meter: {command: [...]}`, a command that prints one JSON number, `null` or `"throttled"`.
+- If the user runs a model with its own sub-limit (such as Fable on Claude), add `limit: fable` on that model entry so a
+  near-zero Fable limit throttles only Fable and leaves other models on that account usable.
 
-Ask about the pace too. `headroom: {daily_pct: 14, floor_pct: 5}` means a seat is expected to use 14 percent of its
-long window per day, and a window with under 5 percent free is throttled. Keep those unless the user has a reason.
+Ask about the pace and refresh cadence too. `headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 10}` means a seat is
+expected to use 14 percent of its long window per day, a window with under 5 percent free is throttled, and readings older
+than 10 minutes refresh live. Keep those unless the user has a reason. Mention `swarm headroom refresh [--if-older MINUTES]`
+if they prefer a timer or worker hook to keep the cache warm (which works even with `refresh_minutes: 0`).
 A `weight` below 1 on a seat, such as a shared team plan, makes it the last choice.
 
 ## 5. Write and show the diff

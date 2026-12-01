@@ -1,0 +1,607 @@
+"""Live, cached usage readings for Claude (`claude -p /usage`) and Codex (`codex app-server`).
+
+Every live read runs at zero tokens with no model turn, inside a short timeout and process group that is killed on
+exit or deadline. Results are shared across processes under `cache_dir` via 0600 atomic replace and a non-blocking
+per-target lock so at most one process refreshes at a time while others keep using the old value.
+"""
+import contextlib
+import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import zoneinfo
+
+from swarm import config as swarm_config
+
+LIVE_READ_TIMEOUT = 8
+LIVE_FAIL_SECS = 60
+CODEX_MAX_LINES = 512
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CLAUDE_USAGE_RE = re.compile(
+    r"^Current (session|week \([^)]*\)):\s*(\d+(?:\.\d+)?)% used(?:\s*[·•-]\s*resets\s+(.+?)\s*\(([^)]+)\))?",
+    re.M | re.I,
+)
+LIMIT_NAME_RE = re.compile(r"[^a-z0-9._-]+")
+CLOCK_NO_MIN_RE = re.compile(r"(\d+)(AM|PM)$")
+
+LIVE_PROCS = set()
+REGISTRY_LOCK = threading.Lock()
+ACTIVE_LOCKS = set()
+
+
+# ---- process groups ----------------------------------------------------------------------------------
+
+def kill_group(proc):
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def kill_live():
+    """Kill every meter command still running, so one that missed the deadline leaves no process behind."""
+    with REGISTRY_LOCK:
+        procs = list(LIVE_PROCS)
+    for proc in procs:
+        kill_group(proc)
+
+
+def run_bounded(argv, timeout, **options):
+    """Run a command with no stdin and kill its whole process group on timeout or exit, so a child that keeps the
+    output pipes open or forks a sleeper cannot outlive it. Raises subprocess.TimeoutExpired or OSError."""
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8", errors="replace", start_new_session=True, **options,
+    )
+    with REGISTRY_LOCK:
+        LIVE_PROCS.add(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=2)
+        raise
+    finally:
+        kill_group(proc)
+        with REGISTRY_LOCK:
+            LIVE_PROCS.discard(proc)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+# ---- cache, locks and cooldowns ----------------------------------------------------------------------
+
+def mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def atomic_write_text(path, text):
+    """Write `text` atomically to `path` with mode 0600 inside a 0700 parent directory."""
+    parent = os.path.dirname(path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=parent, prefix=os.path.basename(path) + ".")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(temp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+def atomic_write_json(path, data):
+    atomic_write_text(path, json.dumps(data))
+
+
+@contextlib.contextmanager
+def try_refresh_lock(lock_path):
+    """Non-blocking cross-process (and in-process) lock for one refresh target. Yields True if acquired, else False."""
+    key = os.path.abspath(lock_path)
+    with REGISTRY_LOCK:
+        if key in ACTIVE_LOCKS:
+            acquired_mem = False
+        else:
+            ACTIVE_LOCKS.add(key)
+            acquired_mem = True
+    if not acquired_mem:
+        yield False
+        return
+    fd = None
+    locked = False
+    try:
+        os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise
+            locked = False
+        yield locked
+    except OSError:
+        yield False
+    finally:
+        if fd is not None:
+            if locked:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with REGISTRY_LOCK:
+            ACTIVE_LOCKS.discard(key)
+
+
+def read_failure(path, now, fail_secs=LIVE_FAIL_SECS):
+    """The recorded failure reason when the cooldown still holds, else None."""
+    age = now - mtime(path)
+    if age < 0 or age >= fail_secs:
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            reason = f.read(200).strip()
+    except OSError:
+        return None
+    return reason or "live refresh failed recently"
+
+
+def record_failure(path, reason):
+    with contextlib.suppress(OSError):
+        atomic_write_text(path, str(reason).strip()[:200])
+
+
+def clear_failure(path):
+    with contextlib.suppress(OSError):
+        os.remove(path)
+
+
+# ---- launcher helpers --------------------------------------------------------------------------------
+
+def launcher_binary(launcher):
+    """The program a launcher runs: its first word, after `env`, its options and any VAR=value words."""
+    if not launcher:
+        return None
+    i = 0
+    if os.path.basename(launcher[0]) == "env":
+        i = 1
+        while i < len(launcher) and (launcher[i].startswith("-") or "=" in launcher[i]):
+            i += 2 if launcher[i] in ENV_OPTIONS_WITH_VALUE else 1
+    return launcher[i] if i < len(launcher) else None
+
+
+def launcher_env_var(launcher, var):
+    """The value of `VAR=...` passed through a launcher (e.g. `env VAR=val cmd`), or None."""
+    prefix = f"{var}="
+    for part in launcher or ():
+        if part.startswith(prefix):
+            return part.partition("=")[2]
+    return None
+
+
+def launcher_unsets(launcher, var):
+    """True when a launcher runs `env` with `-u VAR` or `--unset VAR`."""
+    if not launcher or os.path.basename(launcher[0]) != "env":
+        return False
+    i = 1
+    while i < len(launcher) and (launcher[i].startswith("-") or "=" in launcher[i]):
+        word = launcher[i]
+        if word in ("-u", "--unset") and i + 1 < len(launcher) and launcher[i + 1] == var:
+            return True
+        if word == f"--unset={var}":
+            return True
+        i += 2 if word in ENV_OPTIONS_WITH_VALUE else 1
+    return False
+
+
+def user_home():
+    return os.environ.get("SWARM_HOME") or os.path.expanduser("~")
+
+
+# ---- timestamps --------------------------------------------------------------------------------------
+
+def parse_iso_epoch(stamp):
+    """UTC epoch seconds for an ISO-8601 timestamp string, or None when empty or unreadable."""
+    if not stamp or not isinstance(stamp, str):
+        return None
+    text = stamp.strip()
+    if not text:
+        return None
+    try:
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def reset_epoch(text, zone, now=None):
+    """`Dec 5 at 12:59am` or `2:40pm` in a time zone, as the next such moment in epoch seconds, or None."""
+    if not text or not zone:
+        return None
+    try:
+        tz = zoneinfo.ZoneInfo(zone.strip())
+    except (ValueError, KeyError, zoneinfo.ZoneInfoNotFoundError):
+        return None
+    ref = datetime.datetime.fromtimestamp(time.time() if now is None else now, tz=tz)
+    clock = " ".join(text.strip().upper().split())
+    if ":" not in clock:
+        clock = CLOCK_NO_MIN_RE.sub(r"\1:00\2", clock)
+    try:
+        if " AT " in clock:
+            at = None
+            for year in (ref.year, ref.year + 1):
+                try:
+                    at = datetime.datetime.strptime(f"{year} {clock}", "%Y %b %d AT %I:%M%p").replace(tzinfo=tz)
+                    break
+                except ValueError:
+                    continue
+            if at is None:
+                return None
+            if at < ref - datetime.timedelta(days=180):
+                with contextlib.suppress(ValueError):
+                    at = at.replace(year=at.year + 1)
+            elif at > ref + datetime.timedelta(days=180):
+                with contextlib.suppress(ValueError):
+                    at = at.replace(year=at.year - 1)
+            return at.timestamp()
+        parsed = datetime.datetime.strptime(clock, "%I:%M%p")
+        at = datetime.datetime(ref.year, ref.month, ref.day, parsed.hour, parsed.minute, tzinfo=tz)
+        if at <= ref - datetime.timedelta(minutes=5):
+            at += datetime.timedelta(days=1)
+        return at.timestamp()
+    except ValueError:
+        return None
+
+
+# ---- Claude live usage -------------------------------------------------------------------------------
+
+def parse_claude_usage(text, now=None):
+    """The limits `claude -p /usage` prints, in status-line shape plus named weekly limits (e.g. `fable`)."""
+    clean = ANSI_RE.sub("", text or "")
+    out = {}
+    for label, used, reset, zone in CLAUDE_USAGE_RE.findall(clean):
+        lower = label.strip().lower()
+        if lower == "session":
+            key = "five_hour"
+        elif lower == "week (all models)":
+            key = "seven_day"
+        elif lower.startswith("week (") and lower.endswith(")"):
+            key = LIMIT_NAME_RE.sub("-", lower[6:-1].strip()).strip("-")
+        else:
+            continue
+        if key:
+            out[key] = {"used_percentage": float(used), "resets_at": reset_epoch(reset, zone, now)}
+    return out
+
+
+def claude_live_paths(cache_root, account):
+    folder = os.path.join(cache_root, "claude")
+    return (
+        os.path.join(folder, f"{account}.live.json"),
+        os.path.join(folder, f"{account}.live.failed"),
+        os.path.join(folder, f"{account}.live.lock"),
+    )
+
+
+def read_claude_live_cache(path, now):
+    """(limits dict, age_s) from a saved live Claude reading, or (None, inf)."""
+    try:
+        age = max(0.0, now - os.path.getmtime(path))
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None, float("inf")
+    limits = data.get("rate_limits") if isinstance(data, dict) else None
+    if not isinstance(limits, dict) or not limits:
+        return None, float("inf")
+    return limits, age
+
+
+def claude_live_cmd(seat_cfg, cfg, account, account_of):
+    """(argv, env) to run `claude -p /usage` for this seat and account. Never called for local seats."""
+    extra = ["-p", "/usage", "--setting-sources", "", "--strict-mcp-config"]
+    if seat_cfg["kind"] == "claude":
+        base = list(seat_cfg.get("launcher") or ["claude"])
+        env = None
+        if (
+            seat_cfg.get("account")
+            and launcher_env_var(base, "CLAUDE_CONFIG_DIR") is None
+            and not launcher_unsets(base, "CLAUDE_CONFIG_DIR")
+            and os.path.basename(launcher_binary(base) or "") == "claude"
+        ):
+            env = dict(os.environ)
+            if account == "claude":
+                env.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                env["CLAUDE_CONFIG_DIR"] = os.path.join(user_home(), f".{account}")
+        return [*base, *extra], env
+    for other in ((cfg or {}).get("seats") or {}).values():
+        if other.get("kind") == "claude" and not swarm_config.is_local(other) and account_of(other) == account:
+            return claude_live_cmd(other, cfg, account, account_of)
+    env = dict(os.environ)
+    home = user_home()
+    if account == "claude":
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        return ["claude", *extra], env
+    cfg_dir = os.path.join(home, f".{account}")
+    if os.path.isdir(cfg_dir):
+        env["CLAUDE_CONFIG_DIR"] = cfg_dir
+        return ["claude", *extra], env
+    if shutil.which(account):
+        return [account, *extra], None
+    env["CLAUDE_CONFIG_DIR"] = cfg_dir
+    return ["claude", *extra], env
+
+
+def ask_claude(argv, timeout, env=None, now=None):
+    """Run `claude -p /usage` (zero tokens, no model turn). Returns (limits, error_reason)."""
+    if timeout <= 0:
+        return {}, "meter deadline exceeded"
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            out = run_bounded(argv, timeout, cwd=folder, env=env)
+    except subprocess.TimeoutExpired:
+        return {}, f"live read timed out after {timeout:g}s"
+    except OSError as exc:
+        return {}, f"cannot run {argv[0]}: {exc.strerror or exc}"
+    if out.returncode:
+        return {}, f"{argv[0]} exited {out.returncode}"
+    limits = parse_claude_usage(out.stdout, now)
+    if not limits:
+        return {}, "no usage limits reported"
+    return limits, ""
+
+
+def refresh_claude(
+    cache_root, seat_cfg, cfg, account, account_of, now,
+    *, timeout=LIVE_READ_TIMEOUT, deadline=None, refresh_s=600.0, force=False, started_at=None,
+):
+    """Refresh Claude live cache under a non-blocking cross-process lock.
+
+    Returns (limits_or_None, note, status) where status is one of: 'refreshed', 'fresh', 'busy', 'failed'.
+    """
+    if swarm_config.is_local(seat_cfg):
+        return None, "", "skipped"
+    live_path, failed_path, lock_path = claude_live_paths(cache_root, account)
+    if not force:
+        recent = read_failure(failed_path, now)
+        if recent is not None:
+            return None, f"live refresh failed recently: {recent}", "failed"
+    with try_refresh_lock(lock_path) as acquired:
+        if not acquired:
+            return None, "", "busy"
+        check_now = time.time()
+        cached, cached_age = read_claude_live_cache(live_path, check_now)
+        if cached:
+            if force and started_at is not None and mtime(live_path) >= started_at:
+                return cached, "", "refreshed"
+            if not force and cached_age <= refresh_s:
+                return cached, "", "fresh"
+        if not force:
+            recent = read_failure(failed_path, check_now)
+            if recent is not None:
+                return None, f"live refresh failed recently: {recent}", "failed"
+        limit = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        argv, env = claude_live_cmd(seat_cfg, cfg, account, account_of)
+        limits, err = ask_claude(argv, limit, env=env, now=check_now)
+        if not limits:
+            record_failure(failed_path, err)
+            return None, f"live refresh failed: {err}", "failed"
+        with contextlib.suppress(OSError):
+            atomic_write_json(live_path, {"rate_limits": limits})
+        clear_failure(failed_path)
+        return limits, "", "refreshed"
+
+
+# ---- Codex live usage --------------------------------------------------------------------------------
+
+def codex_home_for(seat_cfg):
+    configured = launcher_env_var(seat_cfg.get("launcher") or [], "CODEX_HOME")
+    if configured:
+        return os.path.expanduser(configured)
+    return swarm_config.codex_home()
+
+
+def codex_live_cmd(seat_cfg, cfg):
+    if seat_cfg["kind"] == "codex":
+        base = list(seat_cfg.get("launcher") or ["codex"])
+        return [*base, "app-server"]
+    for other in ((cfg or {}).get("seats") or {}).values():
+        if other.get("kind") == "codex" and not swarm_config.is_local(other):
+            base = list(other.get("launcher") or ["codex"])
+            return [*base, "app-server"]
+    return ["codex", "app-server"]
+
+
+def codex_live_paths(cache_root, codex_home, argv):
+    folder = os.path.join(cache_root, "codex")
+    key = hashlib.sha1("\0".join([codex_home, *argv]).encode()).hexdigest()[:16]
+    return (
+        os.path.join(folder, f"{key}.live.json"),
+        os.path.join(folder, f"{key}.live.failed"),
+        os.path.join(folder, f"{key}.live.lock"),
+    )
+
+
+def snake_window(period):
+    if not isinstance(period, dict):
+        return None
+    return {
+        "used_percent": period.get("usedPercent"),
+        "window_minutes": period.get("windowDurationMins"),
+        "resets_at": period.get("resetsAt"),
+    }
+
+
+def parse_codex_result(result):
+    """Convert `account/rateLimits/read` camelCase result into rollout rate_limits shape, or None."""
+    if not isinstance(result, dict):
+        return None
+    live = result.get("rateLimits")
+    if not isinstance(live, dict):
+        return None
+    out = {
+        "primary": snake_window(live.get("primary")),
+        "secondary": snake_window(live.get("secondary")),
+        "plan_type": live.get("planType"),
+        "rate_limit_reached_type": live.get("rateLimitReachedType"),
+    }
+    ordinary = result.get("ordinaryUsageAllowed")
+    if ordinary is None:
+        ordinary = live.get("ordinaryUsageAllowed")
+    if ordinary is not None:
+        out["ordinary_usage_allowed"] = bool(ordinary)
+    return out
+
+
+def read_codex_live_cache(path):
+    """(epoch_ts, limits) from a saved live Codex reading, or None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict):
+        stamp, limits = data.get("timestamp"), data.get("rate_limits")
+    elif isinstance(data, list) and len(data) == 2:
+        stamp, limits = data
+    else:
+        return None
+    if not isinstance(limits, dict):
+        return None
+    ts = parse_iso_epoch(stamp) or mtime(path)
+    return ts, limits
+
+
+def ask_codex(argv, timeout, env=None):
+    """Ask `codex app-server` for account rateLimits over stdio (no model turn). Returns (limits_or_None, error)."""
+    if timeout <= 0:
+        return None, "meter deadline exceeded"
+    requests = (
+        {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "swarm", "version": "1"}}},
+        {"method": "initialized"},
+        {"id": 2, "method": "account/rateLimits/read"},
+    )
+    payload = "".join(json.dumps(req) + "\n" for req in requests).encode("utf-8")
+    timed_out = threading.Event()
+    reply = None
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                cwd=folder, env=env, start_new_session=True,
+            )
+            with REGISTRY_LOCK:
+                LIVE_PROCS.add(proc)
+
+            def on_timeout():
+                timed_out.set()
+                kill_group(proc)
+
+            timer = threading.Timer(timeout, on_timeout)
+            timer.start()
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+                for _ in range(CODEX_MAX_LINES):
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        break
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("id") == 2:
+                        reply = obj
+                        break
+            except OSError:
+                pass
+            finally:
+                timer.cancel()
+                kill_group(proc)
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2)
+                with REGISTRY_LOCK:
+                    LIVE_PROCS.discard(proc)
+    except OSError as exc:
+        return None, f"cannot run {argv[0]}: {exc.strerror or exc}"
+    if timed_out.is_set():
+        return None, f"live read timed out after {timeout:g}s"
+    if reply is None:
+        return None, f"{argv[0]} gave no rateLimits reply"
+    parsed = parse_codex_result(reply.get("result"))
+    if parsed is None:
+        return None, "no rateLimits in codex app-server reply"
+    return parsed, ""
+
+
+def refresh_codex(
+    cache_root, seat_cfg, cfg, now, validator,
+    *, timeout=LIVE_READ_TIMEOUT, deadline=None, refresh_s=600.0, force=False, started_at=None,
+):
+    """Refresh Codex live cache under a non-blocking cross-process lock.
+
+    Returns ((ts, limits)_or_None, note, status) where status is 'refreshed', 'fresh', 'busy', or 'failed'.
+    """
+    if swarm_config.is_local(seat_cfg):
+        return None, "", "skipped"
+    home = codex_home_for(seat_cfg)
+    argv = codex_live_cmd(seat_cfg, cfg)
+    live_path, failed_path, lock_path = codex_live_paths(cache_root, home, argv)
+    if not force:
+        recent = read_failure(failed_path, now)
+        if recent is not None:
+            return None, f"live refresh failed recently: {recent}", "failed"
+    with try_refresh_lock(lock_path) as acquired:
+        if not acquired:
+            return None, "", "busy"
+        check_now = time.time()
+        cached = read_codex_live_cache(live_path)
+        if cached is not None:
+            cached_ts, _ = cached
+            if force and started_at is not None and mtime(live_path) >= started_at:
+                return cached, "", "refreshed"
+            if not force and max(0.0, check_now - cached_ts) <= refresh_s:
+                return cached, "", "fresh"
+        if not force:
+            recent = read_failure(failed_path, check_now)
+            if recent is not None:
+                return None, f"live refresh failed recently: {recent}", "failed"
+        limit = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        limits, err = ask_codex(argv, limit)
+        if limits is None:
+            record_failure(failed_path, err)
+            return None, f"live refresh failed: {err}", "failed"
+        try:
+            validator(limits, check_now)
+        except Exception as exc:  # noqa: BLE001
+            err = f"unreadable live reading: {exc}"
+            record_failure(failed_path, err)
+            return None, f"live refresh failed: {err}", "failed"
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(check_now))
+        with contextlib.suppress(OSError):
+            atomic_write_json(live_path, {"timestamp": stamp, "rate_limits": limits})
+        clear_failure(failed_path)
+        return (check_now, limits), "", "refreshed"

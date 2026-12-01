@@ -1,0 +1,770 @@
+"""Live, cached usage readings: refresh_minutes, cross-process cache/locks, Fable model limit, and `swarm headroom refresh`."""
+import contextlib
+import datetime
+import json
+import math
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+import zoneinfo
+from unittest import mock
+
+from swarm import config as swarm_config
+from swarm import headroom, spawn, usage_live
+
+try:
+    from tests.test_worker_e2e import SRC, URL
+except ModuleNotFoundError:
+    from test_worker_e2e import SRC, URL
+
+DAY = 86400
+ZONE = zoneinfo.ZoneInfo("America/New_York")
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+class LiveCase(unittest.TestCase):
+    """Isolated scratch HOME, SWARM_STATE_DIR, CODEX_HOME, PATH and SWARM_CONFIG. Never touches real home dirs."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.state = os.path.join(self.tmp, "state")
+        self.codex = os.path.join(self.tmp, "codex")
+        self.bindir = os.path.join(self.tmp, "bin")
+        for folder in (self.home, self.state, self.codex, self.bindir):
+            os.makedirs(folder, exist_ok=True)
+        self.env = {
+            "HOME": self.home,
+            "SWARM_HOME": self.home,
+            "SWARM_STATE_DIR": self.state,
+            "CODEX_HOME": self.codex,
+            "SWARM_CONFIG": os.path.join(self.tmp, "swarm.yaml"),
+            "SWARM_REDIS_URL": URL,
+            "PATH": f"{self.bindir}:/usr/bin:/bin",
+            "PYTHONPATH": os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p),
+        }
+
+    def use(self, text):
+        with open(self.env["SWARM_CONFIG"], "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def cfg(self):
+        return swarm_config.load(self.env["SWARM_CONFIG"])
+
+    def script(self, relpath, body, executable=True):
+        path = os.path.join(self.tmp, relpath)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.chmod(path, os.stat(path).st_mode | (stat.S_IXUSR if executable else 0))
+        return path
+
+    def swarm(self, *args, env=None):
+        return subprocess.run(
+            [sys.executable, "-m", "swarm", *args],
+            capture_output=True, text=True,
+            env={**self.env, **(env or {})}, timeout=60,
+        )
+
+    def seats(self, env=None):
+        res = self.swarm("--json", "headroom", env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout)["seats"]
+
+    def inproc(self, **patches):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.dict(os.environ, {
+            "HOME": self.home,
+            "SWARM_HOME": self.home,
+            "SWARM_STATE_DIR": self.state,
+            "CODEX_HOME": self.codex,
+            "PATH": self.env["PATH"],
+        }, clear=False))
+        for name, value in patches.items():
+            stack.enter_context(mock.patch.object(headroom, name, value))
+
+    def when(self, hours):
+        at = datetime.datetime.now(ZONE) + datetime.timedelta(hours=hours)
+        clock = at.strftime("%I:%M%p").lstrip("0").lower().replace(":00", "")
+        return f"{at.strftime('%b')} {at.day} at {clock} (America/New_York)"
+
+    def claude_report(self, session=80, week=35, fable=15):
+        lines = ["You are currently using your subscription to power your Claude Code usage", ""]
+        if session is not None:
+            lines.append(f"Current session: {session}% used · resets {self.when(2)}")
+        if week is not None:
+            lines.append(f"Current week (all models): {week}% used · resets {self.when(72)}")
+        if fable is not None:
+            lines.append(f"Current week (Fable): {fable}% used · resets {self.when(72)}")
+        return "\n".join(lines) + "\n"
+
+    def fake_claude(self, name="claude", report="", body=None):
+        calls = os.path.join(self.tmp, f"{name}-calls")
+        rep = self.script(f"{name}-report.txt", report, executable=False)
+        script_body = f'#!/bin/sh\necho "$PWD|${{CLAUDE_CONFIG_DIR:-}}|$*" >> "{calls}"\n' + (body or f'cat "{rep}"\n')
+        return self.script(f"bin/{name}", script_body), calls
+
+    def put_claude_status(self, account, week_used=10, five_used=20, age_s=0, fable=None):
+        now = time.time()
+        limits = {
+            "five_hour": {"used_percentage": five_used, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": week_used, "resets_at": now + 3 * DAY},
+        }
+        if fable is not None:
+            limits["fable"] = {"used_percentage": fable, "resets_at": now + 3 * DAY}
+        path = os.path.join(self.state, ".headroom", "claude", f"{account}.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"rate_limits": limits}, f)
+        stamp = now - age_s
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def fake_codex(self, name="codex", live=None, extra_result=None, body=None):
+        calls = os.path.join(self.tmp, f"{name}-calls")
+        result = {"rateLimits": live} if live is not None else {}
+        if extra_result:
+            result.update(extra_result)
+        reply = json.dumps({"id": 2, "result": result})
+        default_body = (
+            'while IFS= read -r line; do\n'
+            '  case "$line" in\n'
+            '    *\'"id": 1\'*) echo \'{"id":1,"result":{}}\' ;;\n'
+            f'    *rateLimits/read*) echo \'{{"method":"note"}}\'; printf \'%s\\n\' \'{reply}\' ;;\n'
+            '  esac\n'
+            'done\n'
+        )
+        script_body = f'#!/bin/sh\necho "$PWD|${{CODEX_HOME:-}}|$*" >> "{calls}"\n' + (body or default_body)
+        return self.script(f"bin/{name}", script_body), calls
+
+    def codex_live(self, **overrides):
+        return {
+            "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": int(time.time() + 3600)},
+            "secondary": {"usedPercent": 35, "windowDurationMins": 10080, "resetsAt": int(time.time() + 3 * DAY)},
+            "planType": "pro",
+            "rateLimitReachedType": None,
+            **overrides,
+        }
+
+    def put_codex_rollout(self, records, name="rollout-a.jsonl", codex_home=None, mtime_age=10):
+        folder = os.path.join(codex_home or self.codex, "sessions", "2026", "12", "01")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        lines = [json.dumps({"timestamp": ts, "type": "event_msg", "payload": {"type": "token_count", "rate_limits": limits}})
+                 for ts, limits in records]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        stamp = time.time() - mtime_age
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def stamp(self, minutes_ago):
+        return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 60 * minutes_ago))
+
+    def calls(self, path):
+        return read_text(path).splitlines() if os.path.exists(path) else []
+
+
+class ConfigValidationTest(LiveCase):
+    def refuses(self, text, key):
+        self.use(text)
+        res = self.swarm("headroom")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(key, res.stderr + res.stdout)
+
+    def test_refresh_minutes_accepts_zero_and_positive_and_refuses_bad_values(self):
+        self.use("headroom: {refresh_minutes: 0}\nseats:\n  a: {kind: cmd}\n")
+        self.assertEqual(self.cfg()["headroom"]["refresh_minutes"], 0.0)
+        self.use("headroom: {refresh_minutes: 15}\nseats:\n  a: {kind: cmd}\n")
+        self.assertEqual(self.cfg()["headroom"]["refresh_minutes"], 15.0)
+        for bad in ("-1", "fast", "true", ".nan", ".inf"):
+            with self.subTest(bad=bad):
+                self.refuses(f"headroom: {{refresh_minutes: {bad}}}\nseats:\n  a: {{kind: cmd}}\n", "headroom.refresh_minutes")
+
+    def test_model_limit_key_is_validated(self):
+        self.use(
+            "seats:\n  claude: {kind: claude}\n"
+            "models:\n  - {model: claude-fable-5-2, index: 58, seats: [claude], limit: fable}\n"
+        )
+        self.assertEqual(self.cfg()["models"][0]["limit"], "fable")
+        for bad in ("5", '""', "[fable]", '"../x"'):
+            with self.subTest(bad=bad):
+                self.refuses(
+                    f"seats:\n  claude: {{kind: claude}}\nmodels:\n  - {{model: m, index: 50, seats: [claude], limit: {bad}}}\n",
+                    "limit",
+                )
+
+
+class ClaudeLiveTest(LiveCase):
+    def test_stale_status_line_is_refreshed_live_once_with_0600_cache_and_source_live(self):
+        _, calls = self.fake_claude("claude-sigint", self.claude_report(session=80, week=35, fable=15))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+        )
+        self.put_claude_status("claude-sigint", week_used=10, age_s=3600)
+        first = self.seats()["claude-sigint"]
+        second = self.seats()["claude-sigint"]
+        self.assertEqual(len(self.calls(calls)), 1)
+        self.assertIn("-p /usage --setting-sources  --strict-mcp-config", self.calls(calls)[0])
+        self.assertEqual(first["source"], "live")
+        self.assertEqual(second["source"], "live")
+        self.assertAlmostEqual(first["score"], 65 - 14 * 3, delta=1.5)
+        self.assertIn("fable", first["limits"])
+        self.assertAlmostEqual(first["limits"]["fable"]["used"], 15.0)
+        live_cache = os.path.join(self.state, ".headroom", "claude", "claude-sigint.live.json")
+        self.assertEqual(stat.S_IMODE(os.stat(live_cache).st_mode), 0o600)
+
+    def test_fresh_status_line_is_used_as_session_without_live_read(self):
+        _, calls = self.fake_claude("claude-sigint", self.claude_report(week=90))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+        )
+        self.put_claude_status("claude-sigint", week_used=20, age_s=120)
+        seat = self.seats()["claude-sigint"]
+        self.assertEqual(seat["source"], "session")
+        self.assertEqual(self.calls(calls), [])
+        self.assertAlmostEqual(seat["score"], 80 - 14 * 3, delta=1.5)
+
+    def test_newer_status_line_wins_over_saved_live_read_while_keeping_fable_limit(self):
+        _, calls = self.fake_claude("claude-sigint", self.claude_report(week=35, fable=85))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+        )
+        self.put_claude_status("claude-sigint", week_used=10, age_s=3600)
+        self.assertEqual(self.seats()["claude-sigint"]["source"], "live")
+        self.assertEqual(len(self.calls(calls)), 1)
+        self.put_claude_status("claude-sigint", week_used=55, age_s=-5)
+        seat = self.seats()["claude-sigint"]
+        self.assertEqual(seat["source"], "session")
+        self.assertAlmostEqual(seat["score"], 45 - 14 * 3, delta=1.5)
+        self.assertAlmostEqual(seat["limits"]["fable"]["used"], 85.0)
+        self.assertEqual(len(self.calls(calls)), 1)
+
+    def test_refresh_minutes_zero_disables_live_reads(self):
+        _, calls = self.fake_claude("claude-sigint", self.claude_report(week=80))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+        )
+        self.put_claude_status("claude-sigint", week_used=20, age_s=7200)
+        seat = self.seats()["claude-sigint"]
+        self.assertEqual(seat["source"], "session")
+        self.assertEqual(self.calls(calls), [])
+
+    def test_launcher_with_claude_config_dir_passes_it_to_live_read(self):
+        _, calls = self.fake_claude("claude", self.claude_report(week=40))
+        cfg_dir = os.path.join(self.home, ".claude-work")
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            f"seats:\n  work: {{kind: claude, launcher: [env, CLAUDE_CONFIG_DIR={cfg_dir}, claude]}}\n"
+        )
+        seat = self.seats()["work"]
+        self.assertEqual(seat["source"], "live")
+        self.assertEqual(len(self.calls(calls)), 1)
+        self.assertIn(cfg_dir, self.calls(calls)[0])
+
+    def test_failed_live_read_keeps_old_reading_notes_it_and_waits_a_minute(self):
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+        )
+        self.put_claude_status("claude-sigint", week_used=20, age_s=3600)
+        failed = os.path.join(self.state, ".headroom", "claude", "claude-sigint.live.failed")
+        for body in ("exit 1\n", "echo 'Using API key'\n"):
+            with self.subTest(body=body):
+                if os.path.exists(failed):
+                    os.remove(failed)
+                _, calls = self.fake_claude("claude-sigint", "", body=body)
+                if os.path.exists(calls):
+                    os.remove(calls)
+                first = self.seats()["claude-sigint"]
+                second = self.seats()["claude-sigint"]
+                self.assertAlmostEqual(first["score"], 80 - 14 * 3, delta=1.5)
+                self.assertEqual(first["source"], "session")
+                self.assertTrue(first["note"])
+                self.assertTrue(second["note"])
+                self.assertEqual(len(self.calls(calls)), 1)
+
+    def test_concurrent_process_uses_old_value_while_another_holds_refresh_lock(self):
+        started = os.path.join(self.tmp, "live-started")
+        gate = os.path.join(self.tmp, "live-release")
+        rep = self.script("slow-report.txt", self.claude_report(week=70), executable=False)
+        body = (
+            f'touch "{started}"\n'
+            f'i=0; while [ ! -f "{gate}" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done\n'
+            f'cat "{rep}"\n'
+        )
+        _, calls = self.fake_claude("claude-sigint", "", body=body)
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+        )
+        self.put_claude_status("claude-sigint", week_used=20, age_s=3600)
+        first_proc = subprocess.Popen(
+            [sys.executable, "-m", "swarm", "--json", "headroom"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
+        )
+        self.addCleanup(first_proc.kill)
+        deadline = time.monotonic() + 5
+        while not os.path.exists(started) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(started))
+        t0 = time.monotonic()
+        second = self.seats()["claude-sigint"]
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertEqual(second["source"], "session")
+        self.assertAlmostEqual(second["score"], 80 - 14 * 3, delta=1.5)
+        open(gate, "w").close()
+        out, err = first_proc.communicate(timeout=15)
+        self.assertEqual(first_proc.returncode, 0, err)
+        first = json.loads(out)["seats"]["claude-sigint"]
+        self.assertEqual(first["source"], "live")
+        self.assertAlmostEqual(first["score"], 30 - 14 * 3, delta=1.5)
+        self.assertEqual(len(self.calls(calls)), 1)
+
+
+class CodexLiveTest(LiveCase):
+    DEPLETED = {
+        "limit_id": "premium", "primary": None, "secondary": None,
+        "rate_limit_reached_type": "workspace_owner_credits_depleted",
+    }
+
+    def healthy_rollout(self, secondary_used=25):
+        now = time.time()
+        return {
+            "primary": {"used_percent": 10, "window_minutes": 300, "resets_at": int(now + 3600)},
+            "secondary": {"used_percent": secondary_used, "window_minutes": 10080, "resets_at": int(now + 3 * DAY)},
+            "rate_limit_reached_type": None,
+        }
+
+    def test_stale_depleted_rollout_recovers_via_live_app_server_and_caches_at_0600(self):
+        _, calls = self.fake_codex("codex", self.codex_live())
+        self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  codex: {kind: codex}\n")
+        self.put_codex_rollout([(self.stamp(45), self.DEPLETED)])
+        first = self.seats()["codex"]
+        second = self.seats()["codex"]
+        self.assertEqual(first["source"], "live")
+        self.assertTrue(math.isfinite(first["score"]))
+        self.assertAlmostEqual(first["score"], 65 - 14 * 3, delta=1.5)
+        self.assertEqual(second["source"], "live")
+        self.assertEqual(self.calls(calls), [f"{self.calls(calls)[0].split('|')[0]}|{self.codex}|app-server"])
+        caches = [p for p in os.listdir(os.path.join(self.state, ".headroom", "codex")) if p.endswith(".live.json")]
+        self.assertEqual(len(caches), 1)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.state, ".headroom", "codex", caches[0])).st_mode), 0o600)
+
+    def test_ordinary_usage_allowed_false_throttles_seat(self):
+        self.fake_codex("codex", self.codex_live(), extra_result={"ordinaryUsageAllowed": False})
+        self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  codex: {kind: codex}\n")
+        seat = self.seats()["codex"]
+        self.assertEqual(seat["score"], "throttled")
+        self.assertEqual(seat["source"], "live")
+        self.assertTrue(seat["note"])
+
+    def test_recent_rollout_is_used_without_live_read(self):
+        _, calls = self.fake_codex("codex", self.codex_live(rateLimitReachedType="workspace_owner_credits_depleted"))
+        self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  codex: {kind: codex}\n")
+        self.put_codex_rollout([(self.stamp(3), self.healthy_rollout(secondary_used=20))])
+        seat = self.seats()["codex"]
+        self.assertEqual(seat["source"], "session")
+        self.assertTrue(math.isfinite(seat["score"]))
+        self.assertEqual(self.calls(calls), [])
+
+    def test_newer_rollout_beats_saved_live_read(self):
+        self.fake_codex("codex", self.codex_live())
+        self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  codex: {kind: codex}\n")
+        self.assertEqual(self.seats()["codex"]["source"], "live")
+        self.put_codex_rollout([(self.stamp(-1), self.DEPLETED)])
+        seat = self.seats()["codex"]
+        self.assertEqual(seat["source"], "session")
+        self.assertEqual(seat["score"], "throttled")
+
+    def test_failed_codex_live_read_keeps_old_rollout_notes_it_and_waits_a_minute(self):
+        self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  codex: {kind: codex}\n")
+        self.put_codex_rollout([(self.stamp(45), self.healthy_rollout(secondary_used=20))])
+        _, calls = self.fake_codex("codex", body="exit 1\n")
+        first = self.seats()["codex"]
+        second = self.seats()["codex"]
+        self.assertAlmostEqual(first["score"], 80 - 14 * 3, delta=1.5)
+        self.assertEqual(first["source"], "session")
+        self.assertTrue(first["note"])
+        self.assertTrue(second["note"])
+        self.assertEqual(len(self.calls(calls)), 1)
+
+
+class LimitsAndCleanupTest(LiveCase):
+    def test_local_seats_never_run_live_reads(self):
+        _, c_calls = self.fake_claude("claude", self.claude_report())
+        _, x_calls = self.fake_codex("codex", self.codex_live())
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n"
+            "  local-c: {kind: claude, local: true, endpoint: 'http://127.0.0.1:8080'}\n"
+            "  local-x: {kind: codex, local: true, endpoint: 'http://127.0.0.1:8080'}\n"
+        )
+        self.seats()
+        res = self.swarm("headroom", "refresh")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.calls(c_calls), [])
+        self.assertEqual(self.calls(x_calls), [])
+
+    def test_hung_live_read_kills_process_group_and_removes_temp_dir(self):
+        pid_file = os.path.join(self.tmp, "child-pid")
+        cwd_file = os.path.join(self.tmp, "child-cwd")
+        body = (
+            f'pwd > "{cwd_file}"\n'
+            f'sleep 60 &\n'
+            f'echo $! > "{pid_file}"\n'
+            'exec sleep 60\n'
+        )
+        self.fake_claude("claude", "", body=body)
+        self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  claude: {kind: claude}\n")
+        self.put_claude_status("claude", week_used=20, age_s=3600)
+        self.inproc(LIVE_READ_TIMEOUT=1, METER_DEADLINE=4)
+        t0 = time.monotonic()
+        readings = headroom.read_clouds(self.cfg(), time.time())
+        self.assertLess(time.monotonic() - t0, 4)
+        self.assertAlmostEqual(readings["claude"]["score"], 80 - 14 * 3, delta=1.5)
+        self.assertTrue(readings["claude"]["note"])
+        child_pid = int(read_text(pid_file).strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        self.assertFalse(os.path.exists(read_text(cwd_file).strip()))
+
+
+class FableLimitAndDisplayTest(LiveCase):
+    def test_table_shows_age_source_and_fable_limit(self):
+        self.fake_claude("claude-sigint", self.claude_report(session=40, week=55, fable=15))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+        )
+        res = self.swarm("headroom")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("SOURCE", res.stdout)
+        self.assertIn("live", res.stdout)
+        self.assertRegex(res.stdout, r"(?i)fable.*15%")
+
+    def test_fable_limit_near_zero_throttles_only_fable_model(self):
+        self.fake_claude("claude-a", self.claude_report(session=20, week=20, fable=97))
+        self.fake_claude("claude-b", self.claude_report(session=20, week=50, fable=10))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n"
+            "  claude-a: {kind: claude, launcher: [claude-a]}\n"
+            "  claude-b: {kind: claude, launcher: [claude-b]}\n"
+            "models:\n"
+            "  - {model: claude-fable-5-2, index: 60, seats: [claude-a, claude-b], limit: fable}\n"
+            "  - {model: claude-sonnet-5-5, index: 52, seats: [claude-a, claude-b]}\n"
+            "roles:\n"
+            "  fable: {min: 58, max: 62}\n"
+            "  worker: {min: 45, max: 55}\n"
+        )
+        fable_pick = json.loads(self.swarm("headroom", "--pick", "fable").stdout)
+        worker_pick = json.loads(self.swarm("headroom", "--pick", "worker").stdout)
+        self.assertEqual(fable_pick["harness"], "claude-b")
+        self.assertEqual(worker_pick["harness"], "claude-a")
+
+    def test_tighter_non_throttled_fable_limit_lowers_only_fable_score(self):
+        self.fake_claude("claude-a", self.claude_report(session=20, week=10, fable=80))
+        self.fake_claude("claude-b", self.claude_report(session=20, week=40, fable=20))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n"
+            "  claude-a: {kind: claude, launcher: [claude-a]}\n"
+            "  claude-b: {kind: claude, launcher: [claude-b]}\n"
+            "models:\n"
+            "  - {model: claude-fable-5-2, index: 60, seats: [claude-a, claude-b], limit: fable}\n"
+            "  - {model: claude-sonnet-5-5, index: 52, seats: [claude-a, claude-b]}\n"
+            "roles:\n"
+            "  fable: {min: 58, max: 62}\n"
+            "  worker: {min: 45, max: 55}\n"
+        )
+        fable_pick = json.loads(self.swarm("headroom", "--pick", "fable").stdout)
+        worker_pick = json.loads(self.swarm("headroom", "--pick", "worker").stdout)
+        self.assertEqual(fable_pick["harness"], "claude-b")
+        self.assertEqual(worker_pick["harness"], "claude-a")
+
+
+class RefreshCommandTest(LiveCase):
+    def test_refresh_updates_every_cloud_seat_and_exits_0_with_one_line_per_seat(self):
+        _, c_calls = self.fake_claude("claude", self.claude_report(week=30))
+        _, x_calls = self.fake_codex("codex", self.codex_live())
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n"
+            "  claude: {kind: claude, launcher: [claude]}\n"
+            "  codex: {kind: codex}\n"
+            "  gpu: {kind: claude, local: true, endpoint: 'http://127.0.0.1:8080'}\n"
+        )
+        res = self.swarm("headroom", "refresh")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.strip().splitlines()
+        seats_out = {line.split("\t")[0]: line for line in lines}
+        self.assertIn("claude", seats_out)
+        self.assertIn("codex", seats_out)
+        self.assertNotIn("gpu", seats_out)
+        self.assertIn("refreshed", seats_out["claude"])
+        self.assertIn("refreshed", seats_out["codex"])
+        self.assertEqual(len(self.calls(c_calls)), 1)
+        self.assertEqual(len(self.calls(x_calls)), 1)
+
+    def test_refresh_if_older_skips_fresh_seats_and_refreshes_stale_even_when_refresh_minutes_is_zero(self):
+        _, c_calls = self.fake_claude("claude", self.claude_report(week=30))
+        _, x_calls = self.fake_codex("codex", self.codex_live())
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0}\n"
+            "seats:\n"
+            "  claude: {kind: claude, launcher: [claude]}\n"
+            "  codex: {kind: codex}\n"
+        )
+        self.put_claude_status("claude", week_used=20, age_s=60)
+        res = self.swarm("headroom", "refresh", "--if-older", "10")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        seats_out = {line.split("\t")[0]: line for line in res.stdout.strip().splitlines()}
+        self.assertIn("fresh", seats_out["claude"])
+        self.assertIn("refreshed", seats_out["codex"])
+        self.assertEqual(self.calls(c_calls), [])
+        self.assertEqual(len(self.calls(x_calls)), 1)
+
+    def test_refresh_exits_zero_when_a_seat_fails_and_refuses_bad_if_older(self):
+        self.fake_claude("claude", "", body="exit 1\n")
+        self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  claude: {kind: claude, launcher: [claude]}\n")
+        res = self.swarm("headroom", "refresh")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        seats_out = {line.split("\t")[0]: line for line in res.stdout.strip().splitlines()}
+        self.assertIn("failed", seats_out["claude"])
+        bad = self.swarm("headroom", "refresh", "--if-older", "-5")
+        self.assertEqual(bad.returncode, 2)
+
+    def test_refresh_deduplicates_shared_claude_account_and_refreshes_agy(self):
+        _, c_calls = self.fake_claude("claude-sigint", self.claude_report(week=30))
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        quota = self.script("quota.tsv", f"Gemini Models\tWeekly Limit Remaining\t70%\t{week}\n", executable=False)
+        agy_calls = os.path.join(self.tmp, "agy-calls")
+        agy = self.script("bin/fake-agy", f'#!/bin/sh\necho x >> "{agy_calls}"\ncat "{quota}"\n')
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n"
+            "  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+            "  omp: {kind: omp, meter: claude, account: claude-sigint}\n"
+            f"  agy: {{kind: agy, command: ['{agy}']}}\n"
+        )
+        res = self.swarm("headroom", "refresh", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["claude-sigint"]["status"], "refreshed")
+        self.assertEqual(data["omp"]["status"], "refreshed")
+        self.assertEqual(data["agy"]["status"], "refreshed")
+        self.assertEqual(len(self.calls(c_calls)), 1)
+        self.assertEqual(len(self.calls(agy_calls)), 1)
+
+
+class EdgeCaseTest(LiveCase):
+    def test_parse_claude_usage_handles_time_only_missing_reset_unknown_zone_ansi_and_api_key(self):
+        now = datetime.datetime(2026, 12, 1, 16, 0, tzinfo=ZONE).timestamp()
+        text = (
+            "\x1b[1mCurrent session: 80% used · resets 6:30pm (America/New_York)\x1b[0m\n"
+            "Current week (all models): 12.5% used\n"
+            "Current week (Fable): 7% used · resets soon (Nowhere/Land)\n"
+        )
+        parsed = usage_live.parse_claude_usage(text, now=now)
+        self.assertEqual(parsed["five_hour"]["used_percentage"], 80.0)
+        self.assertAlmostEqual((parsed["five_hour"]["resets_at"] - now) / 3600.0, 2.5, delta=0.05)
+        self.assertEqual(parsed["seven_day"], {"used_percentage": 12.5, "resets_at": None})
+        self.assertEqual(parsed["fable"], {"used_percentage": 7.0, "resets_at": None})
+        self.assertEqual(usage_live.parse_claude_usage("You are currently using an API key.\n", now=now), {})
+
+    def test_codex_hung_app_server_kills_process_group_and_cleans_temp_dir(self):
+        pid_file = os.path.join(self.tmp, "codex-child-pid")
+        cwd_file = os.path.join(self.tmp, "codex-child-cwd")
+        body = (
+            f'pwd > "{cwd_file}"\n'
+            'sleep 60 &\n'
+            f'echo $! > "{pid_file}"\n'
+            'exec sleep 60\n'
+        )
+        self.fake_codex("codex", body=body)
+        self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  codex: {kind: codex}\n")
+        self.put_codex_rollout([(self.stamp(45), {
+            "primary": {"used_percent": 10, "window_minutes": 300, "resets_at": int(time.time() + 3600)},
+            "secondary": {"used_percent": 20, "window_minutes": 10080, "resets_at": int(time.time() + 3 * DAY)},
+            "rate_limit_reached_type": None,
+        })])
+        self.inproc(LIVE_READ_TIMEOUT=1, METER_DEADLINE=4)
+        t0 = time.monotonic()
+        readings = headroom.read_clouds(self.cfg(), time.time())
+        self.assertLess(time.monotonic() - t0, 4)
+        self.assertAlmostEqual(readings["codex"]["score"], 80 - 14 * 3, delta=1.5)
+        self.assertTrue(readings["codex"]["note"])
+        child_pid = int(read_text(pid_file).strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        self.assertFalse(os.path.exists(read_text(cwd_file).strip()))
+
+    def test_codex_custom_launcher_and_codex_home_are_used(self):
+        alt_home = os.path.join(self.tmp, "codex-alt")
+        os.makedirs(alt_home, exist_ok=True)
+        _, calls = self.fake_codex("codex-alt", self.codex_live())
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            f"seats:\n  alt: {{kind: codex, launcher: [env, CODEX_HOME={alt_home}, codex-alt]}}\n"
+        )
+        seat = self.seats()["alt"]
+        self.assertEqual(seat["source"], "live")
+        self.assertEqual(len(self.calls(calls)), 1)
+        self.assertIn(alt_home, self.calls(calls)[0])
+
+    def test_account_limit_tighter_than_fable_still_governs_fable_and_single_seat_fable_throttle_only_blocks_fable(self):
+        self.fake_claude("claude-a", self.claude_report(session=20, week=85, fable=10))
+        self.fake_claude("claude-b", self.claude_report(session=20, week=30, fable=20))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n"
+            "  claude-a: {kind: claude, launcher: [claude-a]}\n"
+            "  claude-b: {kind: claude, launcher: [claude-b]}\n"
+            "models:\n"
+            "  - {model: claude-fable-5-2, index: 60, seats: [claude-a, claude-b], limit: fable}\n"
+            "roles:\n"
+            "  fable: {min: 58, max: 62}\n"
+        )
+        self.assertEqual(json.loads(self.swarm("headroom", "--pick", "fable").stdout)["harness"], "claude-b")
+
+        self.fake_claude("claude-only", self.claude_report(session=20, week=20, fable=97))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-only: {kind: claude, launcher: [claude-only]}\n"
+            "models:\n"
+            "  - {model: claude-fable-5-2, index: 60, seats: [claude-only], limit: fable}\n"
+            "  - {model: claude-sonnet-5-5, index: 52, seats: [claude-only]}\n"
+            "roles:\n"
+            "  fable: {min: 58, max: 62}\n"
+            "  worker: {min: 45, max: 55}\n"
+        )
+        self.assertNotEqual(self.swarm("headroom", "--pick", "fable").returncode, 0)
+        worker_res = self.swarm("headroom", "--pick", "worker")
+        self.assertEqual(worker_res.returncode, 0, worker_res.stderr)
+        self.assertEqual(json.loads(worker_res.stdout)["harness"], "claude-only")
+
+    def test_live_refresh_never_runs_under_a_spawn_lock(self):
+        lock_held = [False]
+        observed = []
+
+        @contextlib.contextmanager
+        def fake_locks(*_args, **_kwargs):
+            lock_held[0] = True
+            try:
+                yield None
+            finally:
+                lock_held[0] = False
+
+        real_ask = usage_live.ask_claude
+
+        def spy_ask(*args, **kwargs):
+            observed.append(lock_held[0])
+            return real_ask(*args, **kwargs)
+
+        self.fake_claude("claude", self.claude_report(week=30))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude: {kind: claude, launcher: [claude]}\n"
+            "models:\n  - {model: claude-sonnet-5-5, index: 52, seats: [claude]}\n"
+            "roles:\n  worker: {min: 45, max: 55}\n"
+        )
+        self.inproc()
+        cfg = self.cfg()
+        args = types.SimpleNamespace(room="r", agent="w1", harness=None, role="worker", model=None, effort=None)
+        with (
+            mock.patch.object(spawn, "spawn_locks", fake_locks),
+            mock.patch.object(spawn.local, "get_mode", return_value=None),
+            mock.patch.object(spawn, "room_load", return_value={}),
+            mock.patch.object(spawn, "join_or_rejoin"),
+            mock.patch.object(usage_live, "ask_claude", side_effect=spy_ask),
+        ):
+            chosen = spawn.pick_and_join(cfg, args, object(), datetime.datetime.now())
+        self.assertEqual(chosen["harness"], "claude")
+        self.assertEqual(observed, [False])
+
+    def test_default_limits_are_8s_live_inside_12s_meter_deadline(self):
+        self.assertEqual(headroom.LIVE_READ_TIMEOUT, 8)
+        self.assertEqual(headroom.METER_DEADLINE, 12)
+
+
+class HugeIntOverflowTest(LiveCase):
+    HUGE = 10 ** 309
+
+    def test_finite_and_valid_score_treat_huge_integers_as_not_finite(self):
+        for val in (self.HUGE, -self.HUGE):
+            with self.subTest(val=val):
+                self.assertFalse(headroom.finite(val))
+                self.assertFalse(swarm_config.valid_score(val))
+
+    def test_picker_printing_huge_integer_marks_seat_failed_and_warns(self):
+        picker = self.script("picker.py", f'print(\'{{"huge": {self.HUGE}, "good": 3}}\')\n', executable=False)
+        self.use(
+            "seats:\n  huge: {kind: cmd}\n  good: {kind: cmd}\n"
+            "models:\n  - {model: m, index: 55, seats: [huge, good]}\n"
+            "roles:\n  worker: {min: 50, max: 60}\n"
+            f"picker: ['{sys.executable}', '{picker}']\n"
+        )
+        res = self.swarm("headroom", "--pick", "worker")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["harness"], "good")
+        self.assertIn("huge", res.stderr)
+
+    def test_command_meter_printing_huge_integer_scores_failed_and_is_remembered(self):
+        counter = os.path.join(self.tmp, "huge-runs")
+        meter = self.script("huge.py", f"open({counter!r}, 'a').write('x')\nprint({self.HUGE})\n", executable=False)
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            f"seats:\n  huge: {{kind: cmd, meter: {{command: ['{sys.executable}', '{meter}']}}}}\n"
+        )
+        first = self.seats()["huge"]
+        second = self.seats()["huge"]
+        self.assertEqual(first["score"], "failed")
+        self.assertIn("not a number", first["note"])
+        self.assertEqual(second["score"], "failed")
+        self.assertEqual(len(read_text(counter)), 1)
+
+    def test_old_codex_reading_with_huge_integer_does_not_crash_or_block_newer_reading(self):
+        self.use("headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0}\nseats:\n  codex: {kind: codex}\n")
+        now = time.time()
+        healthy = {
+            "primary": {"used_percent": 20, "window_minutes": 300, "resets_at": int(now + 3600)},
+            "secondary": {"used_percent": 40, "window_minutes": 10080, "resets_at": int(now + 3 * DAY)},
+            "rate_limit_reached_type": None,
+        }
+        for field in ("used_percent", "resets_at", "window_minutes"):
+            with self.subTest(field=field):
+                bad_old = {
+                    "primary": {"used_percent": 10, "window_minutes": 300, "resets_at": int(now + 3600)},
+                    "secondary": {"used_percent": 40, "window_minutes": 10080, "resets_at": int(now + 3 * DAY)},
+                    "rate_limit_reached_type": None,
+                }
+                bad_old["secondary"][field] = self.HUGE
+                # Older healthy reading, then older bad reading with 10**309, then newer windowless reading that borrows bars
+                self.put_codex_rollout([
+                    (self.stamp(30), healthy),
+                    (self.stamp(20), bad_old),
+                    (self.stamp(5), {"primary": None, "secondary": None, "rate_limit_reached_type": None}),
+                ])
+                seat = self.seats()["codex"]
+                self.assertTrue(math.isfinite(seat["score"]), seat)
+
+
+if __name__ == "__main__":
+    unittest.main()

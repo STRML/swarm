@@ -1026,11 +1026,15 @@ def build_parser():
     options = command("local", "show or set the room's local inference mode: prefer, only or off")
     options.add_argument("mode", nargs="?", choices=(*local.MODES, "off"), help="omit to show the mode, seats and free slots")
 
-    options = command("headroom", "show each seat's spare quota, wrap a status line (tee) or detect local servers")
-    options.add_argument("action", nargs="?", choices=("tee", "detect"), help="tee: cache a status line's rate limits; detect: read-only inventory")
+    options = command("headroom", "show each seat's spare quota, refresh live caches, wrap a status line (tee) or detect local servers")
+    options.add_argument(
+        "action", nargs="?", choices=("tee", "detect", "refresh"),
+        help="refresh: refresh cloud seats live; tee: cache a status line's rate limits; detect: read-only inventory",
+    )
     options.add_argument("--scores", action="store_true", help="print one JSON object of seat scores, as a picker does")
     options.add_argument("--pick", metavar="ROLE", help="print the seat a spawn would choose for this role")
     options.add_argument("--account", help="tee: the Claude account the status line belongs to (default: from CLAUDE_CONFIG_DIR)")
+    options.add_argument("--if-older", type=float, metavar="MINUTES", help="refresh: skip seats with a reading newer than MINUTES old")
 
     options = command("spawn", "pick a seat, join a member, post its brief and start its worker")
     options.add_argument("--as", dest="agent", type=store.ident, required=True, help="member id")
@@ -1101,7 +1105,7 @@ DISPATCH = {
 }
 
 
-OPTIONS_WITH_VALUE = ("--url", "--room", "--account", "--pick")
+OPTIONS_WITH_VALUE = ("--url", "--room", "--account", "--pick", "--if-older")
 
 
 def split_tee_command(argv):
