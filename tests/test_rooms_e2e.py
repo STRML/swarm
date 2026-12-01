@@ -1,5 +1,6 @@
 """End-to-end: `swarm rooms / archive / unarchive / clear` against real local Redis (db 15 by default)."""
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -150,6 +151,22 @@ class RoomsE2E(SwarmE2E):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self.r.exists(store.k_stream(idle)), 0)
         self.assertEqual(self.r.exists(store.k_stream(busy), store.k_stream(fresh)), 2)
+
+    def test_idle_sweep_skips_a_room_whose_worker_has_not_checked_in_since_the_machine_slept(self):
+        asleep, dead = self.other_room("asleep"), self.other_room("dead")
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        for room, pid in ((asleep, os.getpid()), (dead, gone.pid)):
+            self.fill(room, age_ms=8 * 3_600_000)
+            self.join("w1", room=room, present=False)
+            folder = os.path.join(self.env["SWARM_STATE_DIR"], room)
+            os.makedirs(folder)
+            with open(os.path.join(folder, "w1.pid"), "w") as f:
+                f.write(str(pid))
+        res = self.cli("archive", "--idle-hours", "6")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.r.exists(store.k_stream(asleep)), 1)
+        self.assertEqual(self.r.exists(store.k_stream(dead)), 0)
 
     def test_unarchive_refuses_when_live_name_is_taken(self):
         self.fill(self.room, count=2)
