@@ -13,7 +13,7 @@ to the current directory name outside git.
 | `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID]` | Block until a message addressed to you arrives |
 | `swarm inbox --as ID` | Peek unread directed messages and questions without advancing your cursor |
 | `swarm tail [-n 20] [--archive ID]` | Print the latest `N` posts of a live or archived room (read-only, cursor untouched) |
-| `swarm history [-n 1000] [--archive ID]` | Print the full room log of a live or archived room |
+| `swarm history [-n 1000] [--archive ID]` | Print the first `N` posts of a live or archived room, oldest first |
 | `swarm watch [-n 10] [--topic T]` | Live-follow a room (read-only observer, no presence or cursor changes) |
 | `swarm thread <msg-id>` | Print the full `reply_to` tree containing `<msg-id>` |
 | `swarm prune [--keep 5000] [--force]` | Trim old stream entries (refuses if any cursor lags behind, unless `--force`) |

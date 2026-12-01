@@ -784,7 +784,7 @@ def build_parser():
     options = command("tail", "show recent messages without moving your cursor")
     options.add_argument("-n", type=int, default=20)
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
-    options = command("history", "print the full room log")
+    options = command("history", "print the first N posts of a room, oldest first")
     options.add_argument("-n", type=int, default=1000)
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
     options = command("watch", "live-follow all messages in a room (read-only observer)", topic=True)
