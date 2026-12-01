@@ -38,26 +38,37 @@ def parse_rating(path, model, effort, entry):
     return Rating(entry["index"], cost)
 
 
-def load(path=None):
-    path = path or default_path()
+def normal(model):
+    """Publishers write gpt-1-2 where a harness writes gpt-1.2."""
+    return model.lower().replace(".", "-")
+
+
+def read(path):
     try:
         with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
+            return json.load(f)
     except FileNotFoundError:
-        return Ratings()
+        return {}
     except (OSError, ValueError) as exc:
         raise SystemExit(f"swarm ratings: cannot read {path}: {exc}")
+
+
+def load(path=None):
+    path = path or default_path()
+    raw = read(path)
+    if raw == {}:
+        return Ratings()
     models = raw.get("models") if isinstance(raw, dict) else None
     if not isinstance(models, dict) or not all(isinstance(efforts, dict) for efforts in models.values()):
         raise SystemExit(f"swarm ratings: {path} needs models: {{model: {{effort: {{index, task_usd}}}}}}")
     return Ratings(
         str(raw.get("source", "")), str(raw.get("as_of", "")),
-        {m: {e: parse_rating(path, m, e, entry) for e, entry in efforts.items()} for m, efforts in models.items()},
+        {normal(m): {e: parse_rating(path, m, e, entry) for e, entry in efforts.items()} for m, efforts in models.items()},
     )
 
 
 def load_or_warn():
-    """Ratings only break ties in a seat pick, so a broken file must not stop it."""
+    """Ratings only steer a seat pick, so a broken file must not stop it."""
     try:
         return load()
     except SystemExit as exc:
@@ -67,7 +78,7 @@ def load_or_warn():
 
 def lookup(ratings, model, effort):
     """The rating of a model at an effort. An id that ends in its effort carries it. Unknown effort means no rating."""
-    bare = (model or "").rsplit("/", 1)[-1]
+    bare = normal((model or "").rsplit("/", 1)[-1])
     if bare in ratings.models:
         return ratings.models[bare].get(effort)
     match = rates.EFFORT.search(bare)
@@ -77,12 +88,12 @@ def lookup(ratings, model, effort):
 
 
 def beaten_by(row, rows):
-    """The cheapest row that is rated at least as high as this one and costs less, or None."""
+    """The cheapest row that costs less and is rated at least as high, to the whole point, or None."""
     if row["rated"] is None or row["task_usd"] is None:
         return None
     better = [
         other for other in rows
         if other["rated"] is not None and other["task_usd"] is not None
-        and other["rated"] >= row["rated"] and other["task_usd"] < row["task_usd"]
+        and round(other["rated"]) >= round(row["rated"]) and other["task_usd"] < row["task_usd"]
     ]
     return min(better, key=lambda other: other["task_usd"], default=None)

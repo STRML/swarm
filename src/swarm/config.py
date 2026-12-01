@@ -4,6 +4,7 @@ Reads $SWARM_CONFIG, else ~/.config/swarm/config.yaml (falling back to ~/.config
 if present). Without a file, built-in default seats apply.
 """
 import json
+import math
 import os
 import re
 import shlex
@@ -57,10 +58,19 @@ def load(path=None):
         "models": raw.get("models") or [],
         "roles": raw.get("roles") or {},
         "rates": rates.parse(raw.get("rates") or {}),
+        "ratings_key_command": key_command(raw.get("ratings_key_command")),
         "unknown_score": float(raw.get("unknown_score", 0)),
         "spread_penalty": float(raw.get("spread_penalty", 10)),
+        "pareto_weight": float(raw.get("pareto_weight", 30)),
+        "pareto_margin": float(raw.get("pareto_margin", 5)),
         "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),
     }
+
+
+def key_command(value):
+    if value is not None and not (isinstance(value, list) and value and all(isinstance(word, str) for word in value)):
+        raise SystemExit("swarm config: ratings_key_command must be a list of words, such as [my-secret-tool, get, some-key]")
+    return value
 
 
 def writes(seat_cfg):
@@ -109,28 +119,49 @@ def role_band(cfg, role):
     return band
 
 
-def cheapness(cfg, found, seat_name, entry):
-    """Orders models of equal headroom and index: a lower cost per task wins, and a known cost beats an unknown one."""
+def rating_of(cfg, known, seat_name, entry):
+    """The rating of a candidate, or None when it has no score or no cost per task."""
     try:
         model = resolve_model(cfg, seat_name, entry["model"])
     except SystemExit:
         model = entry["model"]
-    rating = ratings.lookup(found, model, entry.get("effort"))
-    return float("-inf") if rating is None or rating.task_usd is None else -rating.task_usd
+    rating = ratings.lookup(known, model, entry.get("effort"))
+    return rating if rating and rating.task_usd else None
+
+
+def cost_dock(cfg, rating, rated):
+    """Points lost for being off the Pareto line: `pareto_weight` per doubling over the cheapest candidate that is as capable.
+
+    A score within `pareto_margin` counts as as capable, so a few points cannot justify several times the cost."""
+    floor = round(rating.index) - cfg.get("pareto_margin", 0)
+    cheapest = min(other.task_usd for other in rated if round(other.index) >= floor)
+    return cfg.get("pareto_weight", 0) * math.log2(rating.task_usd / cheapest)
+
+
+def prefer_pareto(cfg, found):
+    """Candidates with their headroom docked by how much dearer they are than an equal that could take the work now.
+
+    An unrated candidate takes the largest dock, so that leaving a model out of the ratings cannot win it the pick."""
+    known = ratings.load_or_warn() if len(found) > 1 else ratings.Ratings()
+    by_candidate = [rating_of(cfg, known, c[2], c[3]) for c in found]
+    rated = [rating for rating in by_candidate if rating]
+    if not rated:
+        return [(*c, float("-inf")) for c in found]
+    docks = [cost_dock(cfg, rating, rated) if rating else None for rating in by_candidate]
+    worst = max(dock for dock in docks if dock is not None)
+    return [
+        (score - (worst if dock is None else dock), index, name, model, -rating.task_usd if rating else float("-inf"))
+        for (score, index, name, model), dock, rating in zip(found, docks, by_candidate)
+    ]
 
 
 def choose(cfg, role, scores, load=None):
-    """Pick the seat with the most headroom among models in the role's intelligence band."""
+    """Pick by headroom among models in the role's band, strongly preferring the Pareto line of cost per task."""
     band = role_band(cfg, role)
     found = candidates(cfg, band, scores, load)
     if not found:
         raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")
-    top = max(c[:2] for c in found)
-    tied = [c for c in found if c[:2] == top]
-    if len(tied) > 1:
-        known = ratings.load_or_warn()
-        tied = [max(tied, key=lambda c: cheapness(cfg, known, c[2], c[3]))]
-    _, _, name, model = tied[0]
+    _, _, name, model, _ = max(prefer_pareto(cfg, found), key=lambda c: (c[0], c[1], c[4]))
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
 
 

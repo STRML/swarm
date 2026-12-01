@@ -39,15 +39,15 @@ Read the columns in this order:
 | `NOTES` | `beaten by X`: X is rated at least as high and costs less. `config says A, rated B`: the index belongs to another effort |
 | `AGENT` | Price of 100M tokens of a long-lived worker. It shows how one model's bill grows with context and turns |
 
-Without a ratings file, `RATED` and `TASK` are empty. Don't rank models by `AGENT` then, because models can differ five times over in
-the tokens they use for the same work.
+Without a ratings file, `RATED` and `TASK` are empty. Offer the user `swarm ratings fetch`, which needs their own free key. Until then,
+don't rank models by `AGENT`, because models can differ five times over in the tokens they use for the same work.
 
 - Don't use effort `max` unless the user asks for it. It can cost several times as much for a few index points.
 - Skip a model marked `beaten by` unless the other seat has no headroom.
 - A model's `index` belongs to one effort level. The same model at a lower effort can score far lower. Pass `--effort` or
   set `effort` on the model entry, and give each entry the index of that effort.
 - Start each track in the lowest role whose band can do it. Move a track up when its verifier rejects the work twice.
-- Within a band, let `swarm spawn` pick by headroom.
+- Within a band, let `swarm spawn` pick: it weighs headroom and strongly prefers models that nothing cheaper beats.
 - Rates are API list prices. On a subscription nobody pays them, but they track how fast a model uses up the plan.
 - The board marks a cost that swarm worked out from tokens with `~`. Seats that report their own cost have no mark.
 - A worker with a huge context re-reads it on every turn. Reap workers you are done with (step 6).
