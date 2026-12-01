@@ -9,8 +9,8 @@ one directly.
 | Seat `kind` | First wake | Subsequent wakes | Notes |
 |---|---|---|---|
 | `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
-| `codex` | `codex exec --json -s workspace-write` | `codex exec resume <thread>` | Sandbox cannot reach Redis; worker auto-posts final answer |
-| `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost |
+| `codex` | `codex exec --json -s workspace-write` | `codex exec resume <thread>` | Sandbox cannot reach Redis; worker auto-posts final answer. Takes a `launcher` |
+| `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost. Takes a `launcher`, such as `[omp, --profile, local]` |
 | `agy` | Prompt + workspace diff and untracked files (60 KB cap) | Fresh snapshot each wake | Read-only (`writes: false` by default); worker posts stdout |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
 
@@ -49,3 +49,78 @@ Claude seats accept the CLI's own aliases, such as `opus` and `sonnet`. When a f
 
 Pass `--harness` to bypass the picker. Without `--model`, swarm then runs the lowest-scored model in the role's band that
 the seat serves, with that entry's `effort`. If the band holds no model for the seat, the harness uses its own default.
+
+## Local seats
+
+A seat with `local: true` runs on hardware you own, through an inference server such as mlx-serve, mtplx, oMLX,
+llama.cpp, LM Studio or Ollama. Local seats are headroom that costs no quota. Use them for simple tracks.
+
+```yaml
+seats:
+  omp-local:
+    kind: omp
+    launcher: [omp, --profile, local]
+    local: true
+    pool: gpu-box
+    capacity: 16
+    probe: "http://gpu-box.local:8080/health"
+models:
+  - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
+local:
+  roles: [simple]
+  hours: ["18:00-09:00"]
+  days: [sat, sun]
+  below: 20
+```
+
+Any seat kind except `agy` can be local. `omp`, `codex` and `claude` seats take a `launcher`, the command prefix that
+reaches the local endpoint. A claude seat uses `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]`.
+
+| Seat key | Meaning |
+|---|---|
+| `pool` | Seats that share one machine name the same pool. Defaults to the seat name |
+| `capacity` | Live workers the pool allows across all rooms. Default `1`. Seats in one pool must agree |
+| `probe` | An http or https URL. A 2xx answer within 2 seconds means up. Without one the seat counts as up |
+
+A local seat scores `100 * free / capacity`. A seat that is full or whose probe fails is excluded. Swarm computes this
+itself, so a `picker` does not need to know local seats, and `spread_penalty` does not apply to them. Presence counts:
+a worker holds its slot from `swarm spawn` until it retires or its presence expires.
+
+A local model may sit below the role band. For local seats the band minimum is waived and the maximum still applies.
+`writes: false` is still honored.
+
+### Room modes
+
+Each room has a mode, stored with its meta. `swarm --room R local [prefer|only|off]` sets it. Without an argument the
+command prints the mode, each local seat with its used and free slots, and the probe result. Add `--json` for scripts.
+
+| Mode | Spawn without `--harness` | Explicit `--harness` |
+|---|---|---|
+| unset | Local seats compete only for `local.roles`, inside `local.hours` or `local.days`, or outside them when no cloud seat scores above `local.below` | Used as given, but a local seat must be up and free |
+| `prefer` | Any role takes the best local seat that is up and free. With none, swarm picks a cloud seat as usual and says so on stderr | Used as given, but a local seat must be up and free |
+| `only` | Only local seats. The picker never runs | Must be a local seat that is up and free, with a `--model` the config lists for it |
+
+A named local seat that is full or down also exits `5` in any mode. In an `only` room, `swarm spawn` exits `5` before it joins anyone or posts a brief when no local seat qualifies. A
+missing or unlisted `--model` is refused too, because a harness default could be a cloud model. The message names the
+pool and its counts, or the allowed models. A spawn with `--role coordinator` follows the same rules, since every spawn
+starts a worker. Your own open coordinator session is not a spawn and is not affected.
+
+`swarm worker` checks the mode again when it starts, so a worker spawned before the room went `only` retires with exit
+`5` and a system post. Setting `only` does not stop cloud workers that already run. The command lists them and prints the
+`swarm stop` line for each. Stop them yourself.
+
+A cloud seat with no quota reading scores `unknown_score`. With the default of `0` it counts as not above `local.below`,
+so without a `picker`, `below` admits local seats at any hour.
+
+`local.hours` are local wall clock times. A range may cross midnight, so `18:00-09:00` covers the night. The start is
+inclusive and the end is not. `local.days` count all day, in addition to the hours. A malformed value stops the config
+load with the key named. A mode in Redis that this version does not know counts as `only`.
+
+Archiving a room keeps its mode, `swarm unarchive` restores it and `swarm clear` drops it.
+
+### What swarm does not control
+
+Swarm enforces the seat and the model it starts. It cannot see what a harness does inside a turn. An `omp` seat may
+start its own subagents on a cloud model from its profile's role map. Give a local seat a dedicated profile whose
+providers are all local, such as `omp --profile local`, and check that profile's role map. The same holds for any harness
+with its own model routing.

@@ -8,7 +8,7 @@ import sys
 import time
 from collections import defaultdict, deque
 
-from swarm import __version__, store
+from swarm import __version__, local, store
 from swarm import config as swarm_config
 
 DONE_SUMMARY = "Swarm finished."
@@ -664,13 +664,11 @@ def cmd_logs(args):
 
 def seat_binary(seat_cfg):
     kind = seat_cfg["kind"]
-    if kind == "claude":
-        launcher = seat_cfg.get("launcher") or ["claude"]
+    if kind in ("claude", "omp", "codex"):
+        launcher = seat_cfg.get("launcher") or [kind]
         return launcher[-1] if launcher[0] == "env" else launcher[0]
-    if kind in ("agy", "cmd"):
-        cmd = seat_cfg.get("command") or ([kind] if kind == "agy" else [])
-        return cmd[0] if cmd else None
-    return kind
+    cmd = seat_cfg.get("command") or ([kind] if kind == "agy" else [])
+    return cmd[0] if cmd else None
 
 
 def cmd_doctor(args):
@@ -697,6 +695,9 @@ def cmd_doctor(args):
             binary = seat_binary(entry)
             found = shutil.which(binary) if binary else None
             report["seats"][name] = {"kind": entry["kind"], "binary": binary, "found": bool(found), "path": found}
+        for name, (up, reason) in local.probe_all(cfg).items():
+            if cfg["seats"][name].get("probe"):
+                report["seats"][name]["probe"] = {"up": up, "reason": reason}
     except SystemExit as exc:
         report["config"]["error"] = str(exc)
 
@@ -713,7 +714,8 @@ def cmd_doctor(args):
             print("seats:")
             for name, s in report["seats"].items():
                 status = s["path"] if s["found"] else (f"not on PATH ({s['binary']})" if s["binary"] else "env SWARM_SEAT_CMD")
-                print(f"  {name:<12} ({s['kind']:<6})  {status}")
+                probe = f"  probe {'up' if s['probe']['up'] else 'down (' + s['probe']['reason'] + ')'}" if "probe" in s else ""
+                print(f"  {name:<12} ({s['kind']:<6})  {status}{probe}")
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
 
 
@@ -830,6 +832,9 @@ def build_parser():
     options = command("roster", "list members with role, model, state, groups and presence")
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
 
+    options = command("local", "show or set the room's local inference mode: prefer, only or off")
+    options.add_argument("mode", nargs="?", choices=(*local.MODES, "off"), help="omit to show the mode, seats and free slots")
+
     options = command("spawn", "pick a seat, join a member, post its brief and start its worker")
     options.add_argument("--as", dest="agent", type=store.ident, required=True, help="member id")
     options.add_argument("--harness", help="seat name from config; omit to pick by role band and quota")
@@ -884,6 +889,7 @@ DISPATCH = {
     "usage": cmd_usage,
     "title": cmd_title,
     "roster": cmd_roster,
+    "local": local.cmd_local,
 }
 
 

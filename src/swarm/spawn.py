@@ -2,15 +2,18 @@
 
 Exits 3 when that member's worker is already running; a member whose worker died is respawned with its
 cursor kept. Exits 4 before joining anyone when run inside a macOS sandbox (children cannot drop Seatbelt).
+Exits 5 before joining anyone when the room's local mode forbids every seat the spawn could use.
 """
+import contextlib
 import ctypes
+import datetime
 import json
 import os
 import subprocess
 import sys
 
 from swarm import config as swarm_config
-from swarm import store
+from swarm import local, store
 
 PICKER_TIMEOUT = 20  # safely under the 60s spawn lock timeout
 
@@ -40,8 +43,28 @@ def room_load(r, cfg, room, agent):
     return load
 
 
+def pick_auto(cfg, args, r):
+    """The role band and headroom pick. Local seats join it as the room's mode and the config's hours allow."""
+    mode, skip = local.get_mode(r, args.room), (args.room, args.agent)
+    load = room_load(r, cfg, args.room, args.agent)
+    if mode == "prefer":
+        rows = local.status(r, cfg, skip)
+        chosen = swarm_config.choose_local(cfg, args.role, local.scores_of(rows), args.model)
+        if chosen:
+            return chosen
+        chosen = swarm_config.choose(cfg, args.role, headroom(cfg), load)
+        sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
+        return chosen
+    allowed, below = local.default_offer(cfg, args.role, datetime.datetime.now())
+    offered = local.scores_of(local.status(r, cfg, skip)) if allowed else None
+    return swarm_config.choose(cfg, args.role, headroom(cfg), load, offered, below, args.model)
+
+
 def pick_seat(cfg, args, r):
-    if args.harness:
+    if local.get_mode(r, args.room) == "only":
+        seat = local.pick_only(cfg, args, local.status(r, cfg, skip=(args.room, args.agent)))
+    elif args.harness:
+        local.check_named(r, cfg, args)
         entry = {} if args.model else swarm_config.band_model(cfg, args.role, args.harness)
         seat = {
             "harness": args.harness,
@@ -51,13 +74,28 @@ def pick_seat(cfg, args, r):
     elif args.model and "*" in args.model:
         raise SystemExit(f"swarm spawn: --model '{args.model}' needs --harness, because only codex seats resolve '*'")
     else:
-        chosen = swarm_config.choose(cfg, args.role, headroom(cfg), room_load(r, cfg, args.room, args.agent))
+        chosen = pick_auto(cfg, args, r)
         seat = {
             "harness": chosen["harness"],
             "model": args.model or chosen["model"],
             "effort": args.effort or chosen["effort"],
         }
     return {**seat, "model": swarm_config.resolve_model(cfg, seat["harness"], seat["model"])}
+
+
+@contextlib.contextmanager
+def spawn_locks(r, cfg, args):
+    """The room's spawn lock, then one lock per local pool in name order, so two rooms cannot both take a last slot.
+
+    A spawn that cannot end on a local seat leaves the pools alone."""
+    pool_keys = []
+    if local.may_pick(cfg, args, local.get_mode(r, args.room), datetime.datetime.now()):
+        pool_keys = [store.k_pool_lock(pool) for pool in local.pools(cfg)]
+    keys = [store.k_spawn_lock(args.room), *pool_keys]
+    with contextlib.ExitStack() as stack:
+        for key in keys:
+            stack.enter_context(r.lock(key, timeout=60, blocking_timeout=60))
+        yield
 
 
 def state_dir(room):
@@ -178,10 +216,14 @@ def run_spawn(args):
     cfg = swarm_config.load()
     r = store.connect(args.url)
     # Pick and join under one per-room lock so parallel spawns see each other and spread across seats.
-    with r.lock(store.k_spawn_lock(args.room), timeout=60, blocking_timeout=60):
-        seat = pick_seat(cfg, args, r)
-        swarm_config.seat(cfg, seat["harness"])
-        join_or_rejoin(r, args, seat)
+    try:
+        with spawn_locks(r, cfg, args):
+            seat = pick_seat(cfg, args, r)
+            swarm_config.seat(cfg, seat["harness"])
+            join_or_rejoin(r, args, seat)
+    except local.Refused as exc:
+        sys.stderr.write(f"swarm spawn: {exc}\n")
+        return local.EXIT_REFUSED
     post_brief(r, args)
     pid, log = start_worker(args, seat)
     print(json.dumps({

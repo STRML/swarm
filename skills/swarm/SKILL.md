@@ -21,6 +21,36 @@ Split the work into 2-6 independent tracks touching different files. Give each w
 standalone brief file (goal, owned files, acceptance criteria, commit/PR expectations, who to report to). Add
 one verifier for every 2-4 workers.
 
+### Local inference
+
+Seats marked `local: true` run on the user's own hardware (mlx-serve, mtplx, oMLX, llama.cpp, LM Studio, Ollama). They
+cost no cloud quota. Treat their free slots as headroom for simple tracks and say so when you plan.
+
+```bash
+swarm --room "$R" local
+```
+
+Once the room exists (step 2), run it before you split the work. It prints the room's local mode, each local seat with its free slots, and whether its
+probe answers. Size the number of tracks that use local seats to the free slots, and give the rest to cloud seats.
+
+Arguments the user may pass to `/swarm`:
+
+| Argument | You do |
+|---|---|
+| `local` | Run `swarm --room "$R" local prefer`. Spawns take a local seat for any role when one is up and free, and fall back to the cloud with a note on stderr |
+| `local-only` | Run `swarm --room "$R" local only`. Spawns use only local seats and exit `5` when none qualifies. Cloud inference stays with you, the coordinator |
+
+Without an argument leave the mode alone. The config's `local:` section then lets local seats take simple roles at the
+hours the user chose. `swarm --room "$R" local off` returns the room to that.
+
+When `only` is set while cloud workers run, `swarm local` lists them and leaves them running. Tell the user, and stop
+them with `swarm stop` only when they say so. A spawn that exits `5` joined nobody. Read its stderr, then free a slot,
+fix the probe, or ask the user whether to turn the mode off.
+
+A local `omp` seat may start subagents on a cloud model from its profile's role map. Swarm enforces the seat and model
+it starts, not what a harness does inside a turn. If `local-only` matters, check that the seat's profile has only local
+providers.
+
 ## 2. Open the room
 
 Use one room per swarm, named for the work:

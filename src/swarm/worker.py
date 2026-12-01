@@ -23,7 +23,7 @@ import uuid
 import redis
 
 from swarm import config as swarm_config
-from swarm import store
+from swarm import local, store
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -58,6 +58,7 @@ class Worker:
     def __init__(self, args, cfg):
         self.agent = args.agent
         self.harness = args.harness
+        self.cfg = cfg
         self.seat = swarm_config.seat(cfg, args.harness)
         self.claude_flags = cfg["claude_flags"]
         self.model = args.model
@@ -373,9 +374,20 @@ class Worker:
     def run(self):
         self.lock()
         try:
-            return self.loop()
+            return self.refuse_if_not_local() or self.loop()
         finally:
             self.unlock()
+
+    def refuse_if_not_local(self):
+        """In a local-only room a worker whose seat or model is not local retires at once, with a post saying why."""
+        if local.get_mode(self.r, self.room) != "only":
+            return None
+        problem = local.only_violation(self.cfg, self.room, self.harness, self.model)
+        if not problem:
+            return None
+        self.post(self.coordinator, f"{self.agent}: did not start. {problem}", kind="system")
+        self.set_state("retired", doing="refused: the room is local-only")
+        return local.EXIT_REFUSED
 
     def stop_reason(self):
         for name in (f"stop-{self.agent}", "stop-all"):
@@ -446,6 +458,11 @@ def base_env(w, sid):
     return env
 
 
+def launcher(w, default):
+    """The seat's command prefix: its `launcher`, such as [env, ANTHROPIC_BASE_URL=..., claude], else the bare binary."""
+    return list(w.seat.get("launcher") or [default])
+
+
 def claude_seat(w, prompt, sid):
     flags = shlex.split(os.environ["SWARM_CLAUDE_FLAGS"]) if "SWARM_CLAUDE_FLAGS" in os.environ else w.claude_flags
     if sid:
@@ -454,7 +471,7 @@ def claude_seat(w, prompt, sid):
         w._new_sid = str(uuid.uuid4())
         session = ["--session-id", w._new_sid, "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
-    argv = list(w.seat.get("launcher") or ["claude"]) + ["-p", "--output-format", "stream-json", "--verbose", *session, *model, *flags]
+    argv = [*launcher(w, "claude"), "-p", "--output-format", "stream-json", "--verbose", *session, *model, *flags]
     return argv, prompt, base_env(w, sid)
 
 
@@ -462,19 +479,19 @@ def codex_seat(w, prompt, sid):
     model = ["-m", w.model] if w.model else []
     effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
     if sid:
-        argv = ["codex", "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"]
+        argv = [*launcher(w, "codex"), "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"]
         return argv, prompt, base_env(w, sid)
-    argv = ["codex", "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
+    argv = [*launcher(w, "codex"), "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
     return argv, w.system_prompt() + "\n\n" + prompt, base_env(w, sid)
 
 
 def omp_seat(w, prompt, sid):
     session_dir = w.path("omp")
     if sid:
-        return ["omp", "-p", "--mode", "json", "--session-dir", session_dir, "-c", prompt], None, base_env(w, sid)
+        return [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, "-c", prompt], None, base_env(w, sid)
     w._new_sid = session_dir
     model = ["--model", w.model] if w.model else []
-    argv = ["omp", "-p", "--mode", "json", "--session-dir", session_dir, *model, w.system_prompt() + "\n\n" + prompt]
+    argv = [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, w.system_prompt() + "\n\n" + prompt]
     return argv, None, base_env(w, sid)
 
 

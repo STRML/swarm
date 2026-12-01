@@ -32,7 +32,9 @@ CFG = {
     ],
     "roles": {"worker": {"min": 54, "max": 58}, "verifier": {"min": 57, "max": 62, "writes": False}},
     "unknown_score": 0.0,
+    "local": {"roles": [], "hours": [], "days": frozenset(), "below": None},
 }
+NO_MODE = types.SimpleNamespace(hget=lambda *_: None)
 
 
 class ChooseTest(unittest.TestCase):
@@ -97,7 +99,7 @@ class NewestModelTest(unittest.TestCase):
         cfg = dict(CFG, picker=None, models=[{"model": "gpt-*-sol", "index": 57, "seats": ["codex"], "effort": "high"}])
         args = types.SimpleNamespace(harness=harness, model=model, effort=None, role="worker", room="r", agent="w")
         with mock.patch.object(spawn, "room_load", return_value={}):
-            return spawn.pick_seat(cfg, args, None)["model"]
+            return spawn.pick_seat(cfg, args, NO_MODE)["model"]
 
     def test_spawn_resolves_the_star_from_config_and_from_model(self):
         self.assertEqual(self.pick(), "gpt-6.10-sol")
@@ -135,7 +137,7 @@ class NewestModelTest(unittest.TestCase):
 class HarnessBandTest(unittest.TestCase):
     def pick(self, harness, role="worker", model=None, effort=None, cfg=CFG):
         args = types.SimpleNamespace(harness=harness, model=model, effort=effort, role=role, room="r", agent="w")
-        return spawn.pick_seat(cfg, args, None)
+        return spawn.pick_seat(cfg, args, NO_MODE)
 
     def test_named_harness_runs_the_lowest_scored_model_in_the_band(self):
         cfg = dict(CFG, models=[*CFG["models"], {"model": "fable", "index": 62, "seats": ["claude"]}])
