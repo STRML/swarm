@@ -47,7 +47,7 @@ under `roles:`. A role with no band cannot pick a seat.
 When `swarm spawn` runs without `--harness`:
 
 1. **Role band filter:** `roles.<role>: {min, max, writes}` selects models whose numeric `index` lies inside `[min, max]`.
-   Roles with `writes: true` (the default) skip read-only seats (`writes: false`).
+   Roles with `writes: true` (the default) skip read-only seats (`writes: false`). A model entry may also list `roles: [verifier, ...]` to restrict automatic picks to those roles; unknown role names are a config error, and explicit `--harness` or `--model` ignores it.
 2. **Quota headroom:** If `picker` is configured, `swarm spawn` runs it (20s timeout) and reads the last JSON line. With no
    `picker` and a `headroom:` section, swarm computes the scores itself (see [Built-in headroom](#built-in-headroom)). The
    picker prints, for example:
@@ -65,6 +65,18 @@ When `swarm spawn` runs without `--harness`:
    (`swarm:lock:spawn:<room>`), each live non-retired member in the room docks its seat's `pool` by `spread_penalty`
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
    member does not count its own previous seat against itself.
+4. **Vendor diversity:** Each candidate's vendor comes from its model name (`claude-*` is `anthropic`, `gpt-*` is `openai`,
+   `gemini-*` is `google`), else the seat's `kind`; local seats (`local: true`) are their own vendor (`local`).
+   - **Cross-vendor verification (`verifier_vendor_penalty`, default `40`):** when a read-only role (`writes: false`) is
+     spawned with `--track T`, each candidate whose vendor wrote on track `T` in this room (any worker member on that track,
+     live or retired) loses `verifier_vendor_penalty` points. It is a dock, not an exclusion: when only that vendor has room,
+     it still wins.
+   - **Mixed workers (`vendor_penalty`, default `5`):** when a writing role is spawned, each candidate loses `vendor_penalty`
+     points per live working member of its vendor in the room. Applied after `spread_penalty`, same-vendor seats sharing one
+     pool are not docked twice for the same member.
+   - **Tier order & turning it off:** vendor docks never move a candidate across tiers (local, metered, failed, overdue) and
+     never push cloud headroom below `local.below`. Member vendors are read in the existing room load scan, never as an extra
+     read under a lock. Set both `verifier_vendor_penalty: 0` and `vendor_penalty: 0` to turn vendor diversity off.
 
 ## Built-in headroom
 
@@ -134,7 +146,7 @@ reads them first. Load and free slots are still read under the locks. `weight` m
 |---|---|
 | `swarm headroom` | A table of every seat: kind, meter, score, age, source (`session` or `live`), windows (including Fable's weekly limit) and notes. `--json` prints the same data |
 | `swarm headroom --scores` | One JSON object of seat scores (plus `seat:limit` for named model limits), in the format a `picker` prints |
-| `swarm headroom --pick ROLE` | The seat a spawn would take for the role now, from the same scores (a configured `picker` included), with no room load and no room mode |
+| `swarm headroom --pick ROLE [--room R] [--track T]` | The seat a spawn would take for the role now, from the same scores (a configured `picker` included). With `--room` or `--track`, uses that room's load, local mode and vendor diversity just as `spawn` does; without them, picks with no room load and no room mode |
 | `swarm headroom refresh [--if-older MINUTES]` | Refreshes every cloud seat's live cache (for a timer or worker to call; `--if-older` skips fresher readings). Exits `0` with one line per seat (`--json` for JSON) |
 | `swarm headroom detect [--json]` | Harnesses on PATH, Claude config directory names, whether Codex has a model catalog, and which usual local servers answer |
 | `swarm headroom tee [--account NAME] -- CMD...` | Saves a status line's JSON, then runs `CMD` |

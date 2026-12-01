@@ -53,29 +53,52 @@ def picker_scores(cfg):
     return scores
 
 
-def headroom(cfg, role=None):
+def headroom(cfg, role=None, *, model_override=None):
     """Every score that reaches a pick, from the picker or the built-in meters, checked by one validator."""
     if cfg["picker"]:
         scores = picker_scores(cfg)
     elif cfg.get("headroom") is None:
         return {}
     else:
-        scores = swarm_headroom.scores(cfg, swarm_headroom.seats_in_band(cfg, role))
+        scores = swarm_headroom.scores(cfg, swarm_headroom.seats_in_band(cfg, role, model_override=model_override))
     return swarm_config.clean_scores(scores, sys.stderr.write)
 
 
-def room_load(r, cfg, room, agent):
-    """Live members per quota pool in this room (excluding the member being respawned)."""
-    load = {}
+class RoomLoad(dict):
+    """Live members per quota pool, plus live working vendor counts by pool and track writer vendors."""
+
+    def __init__(self, *args, vendors=None, track_vendors=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.vendors = vendors if vendors is not None else {}
+        self.track_vendors = track_vendors if track_vendors is not None else set()
+
+
+def room_load(r, cfg, room, agent, track=None):
+    """Live members per quota pool, live working members per vendor/pool, and vendors that wrote on `track`.
+
+    Everything comes from the single member scan (no extra Redis reads under the spawn lock)."""
+    load = RoomLoad()
     for key in r.scan_iter(match=store.k_member(room, "*")):
         name = key.rsplit(":", 1)[-1]
         member = r.hgetall(key)
-        if name == agent or member.get("state") == "retired" or not member.get("harness"):
+        if name == agent:
+            continue
+        writer = swarm_config.is_writer_member(cfg, member)
+        if track and member.get("track") == track and writer:
+            member_vendor = swarm_config.vendor(cfg, member.get("harness"), member.get("model"))
+            if member_vendor:
+                load.track_vendors.add(member_vendor)
+        if member.get("state") == "retired" or not member.get("harness"):
             continue
         if not r.exists(store.k_presence(room, name)):
             continue
         seat_pool = swarm_config.pool(cfg, member["harness"])
         load[seat_pool] = load.get(seat_pool, 0) + 1
+        if writer and member.get("state") == "working":
+            member_vendor = swarm_config.vendor(cfg, member["harness"], member.get("model"))
+            if member_vendor:
+                by_pool = load.vendors.setdefault(member_vendor, {})
+                by_pool[seat_pool] = by_pool.get(seat_pool, 0) + 1
     return load
 
 
@@ -86,24 +109,32 @@ def prefetch_scores(cfg, args, r):
     before the lock is taken is handled by the caller: it leaves the locks and reads the scores again."""
     if args.harness or local.get_mode(r, args.room) == "only":
         return None
-    return headroom(cfg, args.role)
+    return headroom(cfg, args.role, model_override=args.model)
 
 
 def pick_auto(cfg, args, r, now, mode, scores):
     """The role band and headroom pick. Local seats join it as the room's mode and the config's hours allow."""
     skip = (args.room, args.agent)
-    load = room_load(r, cfg, args.room, args.agent)
+    load = room_load(r, cfg, args.room, args.agent, track=getattr(args, "track", None))
+    vendor_load = getattr(load, "vendors", None)
+    track_vendors = getattr(load, "track_vendors", None)
     if mode == "prefer":
         rows = local.status(r, cfg, skip)
         chosen = swarm_config.choose_local(cfg, args.role, local.scores_of(rows), args.model)
         if chosen:
             return chosen
-        chosen = swarm_config.choose(cfg, args.role, scores, load, model_override=args.model)
+        chosen = swarm_config.choose(
+            cfg, args.role, scores, load, model_override=args.model,
+            vendor_load=vendor_load, track_vendors=track_vendors,
+        )
         sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
         return chosen
     allowed, below = local.default_offer(cfg, args.role, now)
     offered = local.scores_of(local.status(r, cfg, skip)) if allowed else None
-    return swarm_config.choose(cfg, args.role, scores, load, offered, below, args.model, model_override=args.model)
+    return swarm_config.choose(
+        cfg, args.role, scores, load, offered, below, args.model, model_override=args.model,
+        vendor_load=vendor_load, track_vendors=track_vendors,
+    )
 
 
 def pick_seat(cfg, args, r, now=None, mode=READ, scores=None):

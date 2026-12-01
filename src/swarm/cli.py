@@ -1082,6 +1082,7 @@ def build_parser():
     )
     options.add_argument("--scores", action="store_true", help="print one JSON object of seat scores, as a picker does")
     options.add_argument("--pick", metavar="ROLE", help="print the seat a spawn would choose for this role")
+    options.add_argument("--track", help="pick: track title, for cross-vendor verifier picking")
     options.add_argument("--account", help="tee: the Claude account the status line belongs to (default: from CLAUDE_CONFIG_DIR)")
     options.add_argument("--if-older", type=float, metavar="MINUTES", help="refresh: skip seats with a reading newer than MINUTES old")
 
@@ -1154,7 +1155,7 @@ DISPATCH = {
 }
 
 
-OPTIONS_WITH_VALUE = ("--url", "--room", "--account", "--pick", "--if-older")
+OPTIONS_WITH_VALUE = ("--url", "--room", "--account", "--pick", "--track", "--if-older")
 
 
 def split_tee_command(argv):

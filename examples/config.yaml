@@ -61,6 +61,8 @@ models:
   - {model: claude-haiku-5-5, index: 30, seats: [claude], effort: medium}
   # A model with its own weekly sub-limit on a Claude account (only throttles this model when tight):
   # - {model: claude-fable-5-2, index: 60, seats: [claude], limit: fable}
+  # Restrict a model to specific roles (unknown role names are a config error; --harness/--model ignores it):
+  # - {model: gemini-4-neon-high, index: 58, seats: [agy], roles: [verifier]}
   # - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 
 # Each role gets an intelligence band so a swarm runs at a consistent level.
@@ -108,6 +110,12 @@ unknown_score: 0
 # Each live member already in the room docks its seat's pool by this amount so
 # parallel spawns spread across seats instead of piling onto one cached winner.
 spread_penalty: 10
+
+# Vendor diversity docks (set both to 0 to turn off; never moves candidates across tiers):
+# - verifier_vendor_penalty: read-only roles (--track T) dock any vendor that wrote on track T (live or retired)
+# - vendor_penalty: writing roles dock each vendor per live working member (same-pool seats are not docked twice)
+verifier_vendor_penalty: 40
+vendor_penalty: 5
 
 # Extra flags passed to every `claude` seat (headless runs cannot answer prompts).
 claude_flags: >-

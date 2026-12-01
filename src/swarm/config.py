@@ -132,7 +132,18 @@ def parse_headroom(raw):
     return out
 
 
-def check_models(models):
+DEFAULT_VENDOR_PENALTY = 5.0
+DEFAULT_VERIFIER_VENDOR_PENALTY = 40.0
+KIND_VENDORS = {"claude": "anthropic", "codex": "openai", "agy": "google"}
+MODEL_VENDORS = (
+    ("claude-", "anthropic"),
+    ("gpt-", "openai"),
+    ("gemini-", "google"),
+)
+
+
+def check_models(models, roles=None):
+    known = roles if isinstance(roles, dict) else {}
     for i, entry in enumerate(models):
         if not isinstance(entry, dict):
             continue
@@ -141,6 +152,13 @@ def check_models(models):
             raise SystemExit(
                 f"swarm config: models[{i}].limit must be a name of letters, digits, dots, underscores and hyphens, got {limit!r}"
             )
+        entry_roles = entry.get("roles")
+        if entry_roles is not None:
+            if not isinstance(entry_roles, list) or not all(isinstance(r, str) for r in entry_roles):
+                raise SystemExit(f"swarm config: models[{i}].roles must be a list of role names, got {entry_roles!r}")
+            unknown = [r for r in entry_roles if r not in known]
+            if unknown:
+                raise SystemExit(f"swarm config: models[{i}].roles has unknown role(s) {unknown!r}; define them under roles:")
 
 
 ENDPOINT_KINDS = ("claude", "codex")
@@ -283,8 +301,11 @@ def load(path=None):
     for name, entry in seats.items():
         check_seat(name, entry)
     check_pools(seats)
+    roles = raw.get("roles") or {}
+    if not isinstance(roles, dict):
+        raise SystemExit(f"swarm config: roles must be a mapping, got {roles!r}")
     models = raw.get("models") or []
-    check_models(models)
+    check_models(models, roles)
     check_local_keys(seats, models)
     return {
         "seats": seats,
@@ -292,13 +313,15 @@ def load(path=None):
         "alert_command": alert_command(raw),
         "picker": raw.get("picker"),
         "models": models,
-        "roles": raw.get("roles") or {},
+        "roles": roles,
         "local": parse_local(raw.get("local")),
         "headroom": parse_headroom({} if "headroom" in raw and raw["headroom"] is None else raw.get("headroom")),
         "rates": rates.parse(raw.get("rates") or {}),
         "ratings_key_command": key_command(raw.get("ratings_key_command")),
         "unknown_score": setting(raw, "unknown_score", 0),
         "spread_penalty": setting(raw, "spread_penalty", 10, minimum=0),
+        "vendor_penalty": setting(raw, "vendor_penalty", DEFAULT_VENDOR_PENALTY, minimum=0),
+        "verifier_vendor_penalty": setting(raw, "verifier_vendor_penalty", DEFAULT_VERIFIER_VENDOR_PENALTY, minimum=0),
         "pareto_weight": setting(raw, "pareto_weight", 30, minimum=0),
         "pareto_margin": setting(raw, "pareto_margin", 5, minimum=0),
         "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats)),
@@ -451,7 +474,68 @@ def limit_for_model(cfg, name, entry, override):
                  if name in other["seats"] and model_matches(other["model"], override)), None)
 
 
-def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None):
+def vendor(cfg, seat_name, model=None):
+    """Vendor of a candidate or member: 'local' for local seats, from the model name, else the seat kind's."""
+    seat_cfg = (cfg.get("seats") or {}).get(seat_name) or {}
+    if is_local(seat_cfg):
+        return "local"
+    base = (model or "").strip().lower().rsplit("/", 1)[-1]
+    for prefix, name in MODEL_VENDORS:
+        if base.startswith(prefix):
+            return name
+    kind = seat_cfg.get("kind")
+    return KIND_VENDORS.get(kind, kind) or seat_name or None
+
+
+def role_allowed(entry, role):
+    """Whether model `entry` may be picked for `role` (no restriction when `roles` is omitted)."""
+    allowed = entry.get("roles")
+    return allowed is None or role is None or role in allowed
+
+
+def is_writer_member(cfg, member):
+    """Whether a room member is a writing worker (excludes coordinator and read-only roles or seats)."""
+    role = member.get("role")
+    if role == "coordinator":
+        return False
+    band = (cfg.get("roles") or {}).get(role) if role else None
+    if isinstance(band, dict) and not band.get("writes", True):
+        return False
+    seat_cfg = (cfg.get("seats") or {}).get(member.get("harness"))
+    if seat_cfg and not writes(seat_cfg):
+        return False
+    return True
+
+
+def vendor_dock(cfg, seat_name, model, band, *, load=None, vendor_load=None, track_vendors=None, is_local_seat=False):
+    """Headroom points docked for vendor diversity (never moves a candidate across tiers).
+
+    Read-only roles dock candidates whose vendor wrote on the track by `verifier_vendor_penalty`.
+    Writing roles dock candidates by `vendor_penalty` per live working member of the same vendor,
+    without double-docking members already docked by `spread_penalty` in the same pool."""
+    cand_vendor = vendor(cfg, seat_name, model)
+    if not cand_vendor:
+        return 0.0
+    if not band.get("writes", True):
+        penalty = cfg.get("verifier_vendor_penalty", DEFAULT_VERIFIER_VENDOR_PENALTY)
+        return float(penalty) if penalty and track_vendors and cand_vendor in track_vendors else 0.0
+    penalty = cfg.get("vendor_penalty", DEFAULT_VENDOR_PENALTY)
+    if not penalty or not vendor_load:
+        return 0.0
+    entry = vendor_load.get(cand_vendor)
+    if not entry:
+        return 0.0
+    if isinstance(entry, dict):
+        total = sum(entry.values())
+        cand_pool = pool(cfg, seat_name)
+        same_pool = 0 if is_local_seat else min(entry.get(cand_pool, 0), (load or {}).get(cand_pool, 0))
+        other_pool = total - same_pool
+        spread = 0.0 if is_local_seat else cfg.get("spread_penalty", 0)
+        return float(penalty) * other_pool + max(0.0, float(penalty) - float(spread)) * same_pool
+    return float(penalty) * entry
+
+
+def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None, role=None):
     """(headroom score, model index, seat name, model entry, tier) for every cloud seat serving a model in the band.
 
     `load` counts live members per pool; each one docks its pool by spread_penalty so parallel spawns spread
@@ -462,6 +546,8 @@ def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None
     out = []
     for model in cfg["models"]:
         if not band["min"] <= model["index"] <= band["max"]:
+            continue
+        if not model_override and not role_allowed(model, role):
             continue
         for name in model["seats"]:
             rank = model_rank(cfg, scores, name, limit_for_model(cfg, name, model, model_override))
@@ -479,13 +565,15 @@ def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None
     return out
 
 
-def local_candidates(cfg, band, local_scores, model=None):
+def local_candidates(cfg, band, local_scores, model=None, *, role=None):
     """Like `candidates` for local seats: the band minimum is waived and a seat's own free-slot score is used.
 
     `local_scores` holds a score per local seat that is up and has a free slot; others are not candidates."""
     out = []
     for entry in cfg["models"]:
         if entry["index"] > band["max"] or (model and not model_matches(entry["model"], model)):
+            continue
+        if not model and not role_allowed(entry, role):
             continue
         for name in entry["seats"]:
             seat_cfg = cfg["seats"].get(name)
@@ -569,20 +657,34 @@ def best(found):
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
 
 
-def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None, *, model_override=None):
+def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None, *,
+           model_override=None, vendor_load=None, track_vendors=None):
     """Pick by tier and headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
 
     Cloud candidates are docked for cost. Local seats join undocked when `local_scores` is given, and with `local_below`
-    only when no cloud seat with a score has undocked headroom above it."""
+    only when no cloud seat with a score has undocked headroom above it. Vendor diversity docks apply to scores only and
+    never move a candidate across tiers."""
     band = role_band(cfg, role)
     marked = blocks_for(cfg)
-    found = candidates(cfg, band, scores, load, marked=marked, model_override=model_override)
+    found = candidates(cfg, band, scores, load, marked=marked, model_override=model_override, role=role)
     viable = [candidate for candidate in found if candidate[4] != OVERDUE_THROTTLED]
     if not viable and len({candidate[2] for candidate in found}) == 1:
         viable = found
     docked = prefer_pareto(cfg, viable)
     if local_scores and (local_below is None or max((c[0] for c in viable if c[4] == METERED), default=local_below) <= local_below):
-        docked += [(*c, 0.0) for c in local_candidates(cfg, band, local_scores, local_model)]
+        docked += [(*c, 0.0) for c in local_candidates(cfg, band, local_scores, local_model, role=role)]
+    if vendor_load or track_vendors:
+        docked = [
+            (
+                score - vendor_dock(
+                    cfg, name, model_override or model["model"], band,
+                    load=load, vendor_load=vendor_load, track_vendors=track_vendors,
+                    is_local_seat=is_local(cfg["seats"].get(name) or {}),
+                ),
+                index, name, model, tier, tie,
+            )
+            for score, index, name, model, tier, tie in docked
+        ]
     if not docked:
         message = f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}"
         if marked:
@@ -595,7 +697,7 @@ def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, lo
 
 def choose_local(cfg, role, local_scores, model=None):
     """The best local seat for the role, or None when none is up with a free slot."""
-    found = [(*c, 0.0) for c in local_candidates(cfg, role_band(cfg, role), local_scores, model)]
+    found = [(*c, 0.0) for c in local_candidates(cfg, role_band(cfg, role), local_scores, model, role=role)]
     return best(found) if found else None
 
 
