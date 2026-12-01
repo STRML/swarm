@@ -35,7 +35,7 @@ to the current directory name outside git.
 | `swarm verify <agent> [--undo]` | Mark a member's work as verified, so its track counts it as done on the hive |
 | `swarm usage --as ID [--tokens-in N] [--tokens-cached N] [--tokens-out N] [--cost USD]` | Add turn token and cost totals |
 | `swarm title [TEXT]` | Print or set the room title |
-| `swarm roster [--archive ID]` | List all members (including absent/retired), role, model, state, and groups |
+| `swarm roster [--archive ID]` | List all members (including absent/retired), state, role, model with the seat that runs it, and groups |
 | `swarm agents` | List currently present agent ids (90s presence TTL) |
 | `swarm rooms [--archived]` | List live rooms (sweeping idle ones) or archived rooms |
 | `swarm archive (--room R [--force] \| --idle-hours N)` | Atomically archive a room or sweep idle rooms with nobody present and no worker process on this machine |

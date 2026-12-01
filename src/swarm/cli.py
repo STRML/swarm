@@ -358,9 +358,10 @@ def cmd_roster(r, args):
     for m in roster:
         state = store.shown_state(m.get("state"), m["present"])
         groups = ",".join("@" + g for g in m["groups"])
+        runtime = " ".join(filter(None, (m.get("model"), f"({m['harness']})" if m.get("harness") else "")))
         print(
             f"{store.terminal_line(m['agent'])}\t{state}\t{store.terminal_line(m.get('role', ''))}\t"
-            f"{store.terminal_line(m.get('model', ''))}\t{store.terminal_line(groups)}"
+            f"{store.terminal_line(runtime)}\t{store.terminal_line(groups)}"
         )
     return 0
 

@@ -17,8 +17,8 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   - **DeepSeek:** spouting whale
   - **OMP / GLM / Kimi:** pulsing orbital node
   - **Other:** diamond
-- Cards lead with the model and add the harness when both fit. If you spawn a worker without `--model`, its card
-  shows the harness until the seat reports its model. Claude, Codex and OMP seats report it within seconds. `agy` and
+- Cards show the model and the seat that runs it, such as `opus-5-5 (claude-sigint)`, when both fit. If you
+  spawn a worker without `--model`, its card shows the harness until the seat reports its model. Claude, Codex and OMP seats report it within seconds. `agy` and
   `cmd` seats don't, so pass `--model`. The reported model replaces an alias such as `opus`.
 - The roster grows until every member shows, as long as the other panes keep a minimum height. While the
   board follows new posts, the message pane fits its text and the posts list takes the rest. While you read back
