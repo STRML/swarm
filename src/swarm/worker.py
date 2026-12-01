@@ -231,7 +231,7 @@ class Worker:
                 if watcher.is_alive():
                     watcher.join()
         stdout, stderr = read_text(paths["stdout"]), read_text(paths["stderr"])
-        self.record_model(stdout)
+        self.record_model(paths["stdout"])
         if idle:
             return subprocess.CompletedProcess(argv, 124, stdout, self.idle_message() + stderr[-500:])
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
@@ -259,13 +259,13 @@ class Worker:
     def watch_model(self, out_path, done):
         delay = MODEL_POLL_SECS
         while not done.wait(delay):
-            if self.record_model(read_text(out_path)):
+            if self.record_model(out_path):
                 delay = MODEL_RECHECK_SECS
 
-    def record_model(self, text):
+    def record_model(self, out_path):
         """Label the card. A failure here must not cost the turn its result."""
         try:
-            model = observed_model(text)
+            model = observed_model(out_path)
             if model:
                 self.r.hset(store.k_member(self.room, self.agent), "model", model)
             return model
@@ -542,7 +542,11 @@ def file_block(workspace, name):
 # ---- JSON output & token usage parsing ---------------------------------------
 
 def json_objects(text):
-    for line in (text or "").split("\n"):
+    return json_lines((text or "").split("\n"))
+
+
+def json_lines(lines):
+    for line in lines:
         line = line.strip()
         if line.startswith("{"):
             try:
@@ -584,11 +588,12 @@ def read_text(path):
         return f.read()
 
 
-def observed_model(text):
+def observed_model(out_path):
     """The model a seat reports running: Claude's init event, omp's assistant messages, or Codex's session file."""
     model = ""
-    for obj in json_objects(text):
-        model = reported_model(obj) or model
+    with open(out_path, errors="replace") as lines:
+        for obj in json_lines(lines):
+            model = reported_model(obj) or model
     return model
 
 
@@ -611,7 +616,15 @@ def codex_session_model(thread_id):
     pattern = os.path.join(glob.escape(swarm_config.codex_home()), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(thread_id)}.jsonl")
     model = None
     for path in glob.glob(pattern):
-        for obj in json_objects(read_text(path)):
+        model = last_turn_model(path) or model
+    return model
+
+
+def last_turn_model(path):
+    """Read line by line: the file holds the whole session, and a busy worker reads it every few seconds."""
+    model = None
+    with open(path, errors="replace") as lines:
+        for obj in json_lines(line for line in lines if '"turn_context"' in line):
             if obj.get("type") == "turn_context":
                 model = (obj.get("payload") or {}).get("model") or model
     return model
