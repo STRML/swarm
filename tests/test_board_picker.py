@@ -101,6 +101,36 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 [["swarm-new", "Epic 62", "3", "1m ago", "2"], ["swarm-old", "Epic 61", "5", "1d ago", "0"]],
             )
 
+    async def test_a_refresh_keeps_the_hovered_row_and_the_scroll_position(self):
+        for i in range(80):
+            seed(self.r, f"swarm-{i:02}", age_ms=(i + 2) * HOUR_MS)
+        app = self.make_app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await self.load(app, pilot)
+            table = app.active_table()
+            table.scroll_to(y=20, animate=False)
+            await pilot.pause()
+            await pilot.hover(table, offset=(5, 6))
+            hovered, scroll, selected = table.hover_row, table.scroll_y, app.selected_name()
+            self.assertGreater(hovered, 20)
+
+            async def refresh(change):
+                seed(self.r, *change[:1], **change[1])
+                await self.load(app, pilot)
+                await pilot.pause()
+                self.assertEqual((table.hover_row, table.scroll_y, app.selected_name()), (hovered, scroll, selected))
+                self.assertTrue(table._show_hover_cursor)
+
+            rows = cell_text(app)
+            self.r.set(store.k_presence("swarm-new", "late"), "now", ex=90)
+            await self.load(app, pilot)
+            self.assertEqual(cell_text(app), [[*rows[0][:4], "3"], *rows[1:]])
+            self.assertEqual((table.hover_row, table.scroll_y), (hovered, scroll))
+            await refresh(("swarm-40", {"age_ms": 0}))
+            self.assertEqual(cell_text(app)[0][0], "swarm-40")
+            await refresh(("swarm-brand-new", {"age_ms": 0}))
+            self.assertEqual(table.row_count, 83)
+
     async def test_enter_opens_selected_room(self):
         app = self.make_app()
         async with app.run_test(size=SIZE) as pilot:
@@ -123,6 +153,8 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_board_b_goes_back_to_picker(self):
         app = board.SwarmBoard(self.r, ROOM, interval=0)
         async with app.run_test(size=SIZE) as pilot:
+            await pilot.press("r", "left_square_bracket", "right_square_bracket")
+            self.assertIs(app.screen, app.board)
             await pilot.press("b")
         self.assertEqual(app.return_value, board.PICKER)
 
@@ -173,6 +205,75 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("escape")
             await settle(pilot, lambda: isinstance(app.screen, board.PickerScreen) and len(app.screen.rooms) == 2)
             self.assertTrue(app.is_running)
+
+    async def test_room_keys_keep_board_view_and_switch_to_filtered_live_rooms(self):
+        aid = self.seed_archived()
+        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0, board_interval=0)
+        with mock.patch.object(app, "set_tab_title") as title:
+            async with app.run_test(size=SIZE) as pilot:
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.loaded)
+                await pilot.press("m", "r", "left_square_bracket", "right_square_bracket")
+                self.assertEqual(app.screen.query_one("#compose-input").value, "r[]")
+                await pilot.press("escape")
+                await pilot.press("v", "1", "z")
+                self.assertTrue(app.screen.state.hive_full)
+                await pilot.press("right_square_bracket")
+                await settle(pilot, lambda: app.screen.state.room == "swarm-old" and app.screen.state.loaded)
+                self.assertIn("swarm-old", app.screen.query_one("#header").content.plain)
+                self.assertEqual((app.screen.state.view, app.screen.state.hive_full, app.screen.state.focus),
+                                 ("hive", True, "roster"))
+                self.assertEqual(len(app.screen_stack), 2)
+                title.assert_called_with("swarm-old")
+                await pilot.press("left_square_bracket")
+                await settle(pilot, lambda: app.screen.state.room == "swarm-new" and app.screen.state.loaded)
+                await pilot.press("v", "tab", "k", "z")
+                self.assertTrue(app.screen.state.zoom)
+                self.assertFalse(app.screen.state.follow)
+                self.r.xadd(store.k_stream("swarm-old"), {"from": "a", "to": "all", "body": "new unread"})
+                await pilot.press("r")
+                table = app.screen.query_one("#switch-rooms")
+                await settle(pilot, lambda: table.row_count == 2)
+                cells = [[cell.plain for cell in table.get_row_at(i)] for i in range(table.row_count)]
+                self.assertIn("swarm-new", next(row[0] for row in cells if row[0].startswith("●")))
+                self.assertIn("+1", next(row[2] for row in cells if "swarm-old" in row[0]))
+                await pilot.press("6", "1")
+                self.assertEqual(table.row_count, 1)
+                await pilot.press("enter")
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen)
+                             and app.screen.state.room == "swarm-old" and app.screen.state.loaded)
+                self.assertFalse(app.screen.state.zoom)
+                self.assertTrue(app.screen.state.follow)
+                self.assertEqual(app.screen.state.selected_post().body, "new unread")
+
+                await pilot.press("b")
+                app.open_room(archive_id=aid)
+                await pilot.pause()
+                archived = app.screen
+                await pilot.press("left_square_bracket", "right_square_bracket")
+                self.assertIs(app.screen, archived)
+                await pilot.press("r", "escape")
+                self.assertIs(app.screen, archived)
+                await pilot.press("r")
+                await settle(pilot, lambda: app.screen.query_one("#switch-rooms").row_count == 2)
+                await pilot.press("down", "enter")
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.room == "swarm-new")
+
+    async def test_switching_through_fifty_rooms_only_polls_the_current_board(self):
+        for index in range(48):
+            seed(self.r, f"room-{index}", age_ms=(index + 1) * 61_000, count=1)
+        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0, board_interval=0.05)
+        order = [row["room"] for row in store.list_rooms(self.r)]
+        with mock.patch.object(board, "fetch", wraps=board.fetch) as fetch:
+            async with app.run_test(size=(80, 28)) as pilot:
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.loaded)
+                for name in order[1:]:
+                    old = app.screen
+                    await pilot.press("right_square_bracket")
+                    await settle(pilot, lambda: app.screen.state.room == name and not old.is_attached)
+                self.assertEqual(len(app.screen_stack), 2)
+                start = fetch.call_count
+                await settle(pilot, lambda: fetch.call_count >= start + 4)
+                self.assertEqual({call.args[1] for call in fetch.call_args_list[start:]}, {order[-1]})
 
     async def test_force_hint_uses_swarm_cli(self):
         app = board.RoomPicker(self.r, idle_hours=0, interval=0, url="redis://h:6379/3")
@@ -293,6 +394,43 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("escape")
             await pilot.pause()
             self.assertEqual(len(cell_text(app)), 2)
+
+    async def test_preview_grows_and_tails_wrapped_posts_with_a_compact_roster(self):
+        room = "swarm-new"
+        for name, state, present in (("lead", "working", True), ("worker", "waiting", True),
+                                     ("gone", "working", False), ("retired", "retired", False)):
+            self.r.hset(store.k_member(room, name), mapping={"state": state})
+            if present:
+                self.r.set(store.k_presence(room, name), "now", ex=90)
+        for i in range(30):
+            self.r.xadd(store.k_stream(room), {
+                "from": "lead", "to": "all", "body": f"**headline {i}**\nsecond\nthird\nextra", "kind": "msg",
+            })
+        app = self.make_app()
+        async with app.run_test(size=(80, 24)) as pilot:
+            preview = app.query_one("#preview")
+            await settle(pilot, lambda: "headline 29" in preview.content.plain)
+            for height in (24, 55, 80):
+                await pilot.resize_terminal(80, height)
+                await settle(pilot, lambda: len(preview.content.plain.splitlines()) == preview.content_size.height)
+                rows = preview.content.plain.splitlines()
+                self.assertEqual(rows[-3:], ["headline 29", "second", "third"])
+                headline = preview.content.plain.index("headline 29")
+                self.assertTrue(any(span.start == headline and span.style == "bold" for span in preview.content.spans))
+                self.assertNotIn("extra", preview.content.plain)
+                self.assertIn("● lead", rows[1])
+                self.assertIn("◐ worker", rows[1])
+                self.assertIn("✕ gone", rows[1])
+                self.assertIn("1 retired", rows[1])
+                self.assertGreaterEqual(app.active_table().size.height, 7)
+                self.assertAlmostEqual(app.query_one("#preview-sec").size.height, height * 0.4, delta=1)
+            await pilot.resize_terminal(80, 22)
+            await pilot.press("/")
+            await pilot.pause()
+            self.assertGreaterEqual(app.active_table().size.height, 7)  # six room rows plus column headers
+            await pilot.resize_terminal(80, 21)
+            await pilot.pause()
+            self.assertFalse(app.query_one("#preview-sec").display)
 
 
 @unittest.skipUnless(fakeredis is not None and redis_up(), "needs textual and a local Redis")
