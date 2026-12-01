@@ -47,6 +47,16 @@ def kill_group(proc):
         os.killpg(proc.pid, signal.SIGKILL)
 
 
+def register_live(proc, cancel=None):
+    """Track `proc` in LIVE_PROCS unless `cancel` is already set, in which case kill its group at once."""
+    with REGISTRY_LOCK:
+        if cancel is not None and cancel.is_set():
+            kill_group(proc)
+            return False
+        LIVE_PROCS.add(proc)
+        return True
+
+
 def kill_live():
     """Kill every meter command still running, so one that missed the deadline leaves no process behind."""
     with REGISTRY_LOCK:
@@ -78,16 +88,22 @@ def run_bounded(argv, timeout, **options):
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-def run_bounded_stdout(argv, timeout, max_bytes=MAX_LIVE_STDOUT, **options):
+def run_bounded_stdout(argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=None, **options):
     """Run a command with no stdin/stderr, capping stdout at `max_bytes` and killing its process group past the cap or timeout.
 
     Returns (returncode, stdout_text, overflow). Raises subprocess.TimeoutExpired or OSError."""
+    if cancel is not None and cancel.is_set():
+        return -signal.SIGKILL, "", False
     proc = subprocess.Popen(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         start_new_session=True, **options,
     )
-    with REGISTRY_LOCK:
-        LIVE_PROCS.add(proc)
+    if not register_live(proc, cancel):
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        return -signal.SIGKILL, "", False
     timed_out = threading.Event()
     overflow = False
     chunks = []
@@ -403,19 +419,23 @@ def claude_live_cmd(seat_cfg, cfg, account, account_of):
     return ["claude", *extra], env
 
 
-def ask_claude(argv, timeout, env=None, now=None):
+def ask_claude(argv, timeout, env=None, now=None, cancel=None):
     """Run `claude -p /usage` (zero tokens, no model turn). Returns (limits, error_reason)."""
+    if cancel is not None and cancel.is_set():
+        return {}, "cancelled"
     if timeout <= 0:
         return {}, "meter deadline exceeded"
     try:
         with tempfile.TemporaryDirectory() as folder:
             returncode, stdout, overflow = run_bounded_stdout(
-                argv, timeout, max_bytes=MAX_LIVE_STDOUT, cwd=folder, env=env,
+                argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=cancel, cwd=folder, env=env,
             )
     except subprocess.TimeoutExpired:
         return {}, f"live read timed out after {timeout:g}s"
     except OSError as exc:
         return {}, f"cannot run {argv[0]}: {exc.strerror or exc}"
+    if cancel is not None and cancel.is_set():
+        return {}, "cancelled"
     if overflow:
         return {}, f"live read output exceeded {MAX_LIVE_STDOUT // 1024} KB"
     if returncode:
@@ -428,14 +448,16 @@ def ask_claude(argv, timeout, env=None, now=None):
 
 def refresh_claude(
     cache_root, seat_cfg, cfg, account, account_of, now,
-    *, timeout=LIVE_READ_TIMEOUT, deadline=None, refresh_s=600.0, force=False, started_at=None,
+    *, timeout=LIVE_READ_TIMEOUT, deadline=None, refresh_s=600.0, force=False, started_at=None, cancel=None,
 ):
     """Refresh Claude live cache under a non-blocking cross-process lock.
 
-    Returns (limits_or_None, note, status) where status is one of: 'refreshed', 'fresh', 'busy', 'failed'.
+    Returns (limits_or_None, note, status) where status is one of: 'refreshed', 'fresh', 'busy', 'failed', 'cancelled'.
     """
     if swarm_config.is_local(seat_cfg):
         return None, "", "skipped"
+    if cancel is not None and cancel.is_set():
+        return None, "", "cancelled"
     live_path, failed_path, lock_path = claude_live_paths(cache_root, account)
     if not force:
         recent = read_failure(failed_path, now)
@@ -446,6 +468,8 @@ def refresh_claude(
             return None, lock_err, "failed"
         if not acquired:
             return None, "", "busy"
+        if cancel is not None and cancel.is_set():
+            return None, "", "cancelled"
         check_now = time.time()
         cached, cached_age = read_claude_live_cache(live_path, check_now)
         if cached:
@@ -462,7 +486,9 @@ def refresh_claude(
                 return None, f"live refresh failed recently: {recent}", "failed"
         limit = timeout if deadline is None else min(timeout, deadline - time.monotonic())
         argv, env = claude_live_cmd(seat_cfg, cfg, account, account_of)
-        limits, err = ask_claude(argv, limit, env=env, now=check_now)
+        limits, err = ask_claude(argv, limit, env=env, now=check_now, cancel=cancel)
+        if cancel is not None and cancel.is_set():
+            return None, "", "cancelled"
         if not limits:
             record_failure(failed_path, err)
             return None, f"live refresh failed: {err}", "failed"
@@ -554,8 +580,10 @@ def read_codex_live_cache(path):
     return ts, limits
 
 
-def ask_codex(argv, timeout, env=None):
+def ask_codex(argv, timeout, env=None, cancel=None):
     """Ask `codex app-server` for account rateLimits over stdio (no model turn). Returns (limits_or_None, error)."""
+    if cancel is not None and cancel.is_set():
+        return None, "cancelled"
     if timeout <= 0:
         return None, "meter deadline exceeded"
     requests = (
@@ -573,8 +601,14 @@ def ask_codex(argv, timeout, env=None):
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 cwd=folder, env=env, start_new_session=True,
             )
-            with REGISTRY_LOCK:
-                LIVE_PROCS.add(proc)
+            if not register_live(proc, cancel):
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2)
+                return None, "cancelled"
 
             def on_timeout():
                 timed_out.set()
@@ -617,6 +651,8 @@ def ask_codex(argv, timeout, env=None):
                     LIVE_PROCS.discard(proc)
     except OSError as exc:
         return None, f"cannot run {argv[0]}: {exc.strerror or exc}"
+    if cancel is not None and cancel.is_set():
+        return None, "cancelled"
     if timed_out.is_set():
         return None, f"live read timed out after {timeout:g}s"
     if overflow:
@@ -631,14 +667,16 @@ def ask_codex(argv, timeout, env=None):
 
 def refresh_codex(
     cache_root, seat_cfg, cfg, now, validator,
-    *, timeout=LIVE_READ_TIMEOUT, deadline=None, refresh_s=600.0, force=False, started_at=None,
+    *, timeout=LIVE_READ_TIMEOUT, deadline=None, refresh_s=600.0, force=False, started_at=None, cancel=None,
 ):
     """Refresh Codex live cache under a non-blocking cross-process lock.
 
-    Returns ((ts, limits)_or_None, note, status) where status is 'refreshed', 'fresh', 'busy', or 'failed'.
+    Returns ((ts, limits)_or_None, note, status) where status is 'refreshed', 'fresh', 'busy', 'failed', or 'cancelled'.
     """
     if swarm_config.is_local(seat_cfg):
         return None, "", "skipped"
+    if cancel is not None and cancel.is_set():
+        return None, "", "cancelled"
     home = codex_home_for(seat_cfg)
     argv = codex_live_cmd(seat_cfg, cfg)
     live_path, failed_path, lock_path = codex_live_paths(cache_root, home, argv)
@@ -651,6 +689,8 @@ def refresh_codex(
             return None, lock_err, "failed"
         if not acquired:
             return None, "", "busy"
+        if cancel is not None and cancel.is_set():
+            return None, "", "cancelled"
         check_now = time.time()
         cached = read_codex_live_cache(live_path)
         if cached is not None:
@@ -667,7 +707,9 @@ def refresh_codex(
             if recent is not None:
                 return None, f"live refresh failed recently: {recent}", "failed"
         limit = timeout if deadline is None else min(timeout, deadline - time.monotonic())
-        limits, err = ask_codex(argv, limit)
+        limits, err = ask_codex(argv, limit, cancel=cancel)
+        if cancel is not None and cancel.is_set():
+            return None, "", "cancelled"
         if limits is None:
             record_failure(failed_path, err)
             return None, f"live refresh failed: {err}", "failed"
