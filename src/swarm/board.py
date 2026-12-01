@@ -195,6 +195,7 @@ ERROR_STYLE = "bold #ff7b72"
 LOG_TAIL_LINES = 200
 LOG_TAIL_BYTES = 128 * 1024
 WHEEL_STEP = 3
+FRAME_SECONDS = 1 / 30
 BLOCKED_WHILE_COMPOSING = frozenset({
     "compose", "copy", "expand", "filter", "finish", "graph", "help", "leave", "log", "move", "move_horiz",
     "open_workspace", "page", "picker", "search", "search_next", "select_unit", "stop_worker", "thread",
@@ -823,6 +824,7 @@ class BoardState:
         self.colors = {}
         self.post_rows = None
         self.roster_cache = (None, 0, [])
+        self.wrapped_message = (None, None, [])
         self.line_seqs = []
         self.frame = 0
         self.compose_default = None
@@ -1911,6 +1913,15 @@ def log_view(state, width, height):
     return label, Text("\n").join(state.log_lines[top:top + height])
 
 
+def message_lines(state, post, width):
+    members, key, lines = state.wrapped_message
+    wanted = (post, width, len(state.posts))
+    if members is not state.members or key != wanted:
+        lines = body_lines(post.body.strip(), width, state)
+        state.wrapped_message = (state.members, wanted, lines)
+    return lines
+
+
 def message_view(state, width, height, now):
     post = state.selected_post()
     if post is None:
@@ -1918,9 +1929,10 @@ def message_view(state, width, height, now):
         return label_text("Message · none", state.focus == "message"), Text("")
     if state.msg_seq != post.seq:
         state.msg_seq, state.msg_top = post.seq, 0
-    lines = body_lines(post.body.strip(), width, state)
+    lines = message_lines(state, post, width)
     state.msg_lines = len(lines)
     if state.search_query:
+        lines = [line.copy() for line in lines]
         for line in lines:
             highlight_query(line, state.search_query)
     state.msg_top = clamp(state.msg_top, 0, max(len(lines) - height, 0))
@@ -2153,6 +2165,8 @@ class BoardScreen(Screen):
         self.opener = opener or open_path
         self.copier = copier or copy_to_clipboard
         self.polling = False
+        self.render_pending = False
+        self.rendered_at = 0.0
         self._anim_ticks = 0
 
     def compose(self):
@@ -2403,7 +2417,23 @@ class BoardScreen(Screen):
             self.state.move_post(direction)
         else:
             self.state.scroll_message(direction * WHEEL_STEP)
+        self.render_soon()
+
+    def render_soon(self):
+        """Render now, or once at the next frame. A trackpad sends events faster than the board can draw."""
+        if self.render_pending:
+            return
+        wait = self.rendered_at + FRAME_SECONDS - time.monotonic()
+        if wait <= 0:
+            self.render_frame()
+            return
+        self.render_pending = True
+        self.set_timer(wait, self.render_frame)
+
+    def render_frame(self):
+        self.render_pending = False
         self.render_all()
+        self.rendered_at = time.monotonic()
 
     def say(self, message, style="#c9d1d9"):
         self.state.notice = Text(clean(message), style=style)
