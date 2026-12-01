@@ -140,7 +140,7 @@ class SwarmBoardTests(BoardCase):
             await self.load(app, pilot)
             self.assertEqual(
                 text_of(app.query_one("#header")),
-                'Swarm board "Epic 62" · 4 posts · 3 members',
+                'Swarm board "swarm-test" · Epic 62 · 4 posts · 3 members',
             )
             self.assertEqual(text_of(app.query_one("#roster-label")), "Roster · 3 members, 2 waiting")
             roster = text_of(app.query_one("#roster"))
@@ -176,7 +176,7 @@ class SwarmBoardTests(BoardCase):
             await self.load(app, pilot)
             self.assertEqual(
                 text_of(app.query_one("#header")),
-                'Swarm board "Epic 62" · 4 posts · 3 members · 1.4M tok · +9M cached · $1.92',
+                'Swarm board "swarm-test" · Epic 62 · 4 posts · 3 members · 1.4M tok · +9M cached · $1.92',
             )
 
     async def test_retired_members_and_finished_header(self):
@@ -423,7 +423,7 @@ def every_post_view(state, width, height, now):
             lines.extend(board.expanded_lines(post, state, width))
         seqs.extend([post.seq] * (len(lines) - starts[-1]))
     last = (starts[state.sel + 1] if state.sel + 1 < len(starts) else len(lines)) - 1
-    top = board.keep_visible(state.post_top, starts[state.sel], last, height)
+    top = min(board.keep_visible(state.post_top, starts[state.sel], last, height), max(len(lines) - height, 0))
     shown = [i + 1 for i, start in enumerate(starts) if top <= start < top + height]
     rows = (shown[0], shown[-1], len(visible)) if len(shown) < len(visible) else None
     return board.Text("\n").join(lines[top:top + height]), top, rows, seqs
@@ -1230,6 +1230,57 @@ class MouseTests(BoardCase):
             await self.click(pilot, "#posts", 10, 2)
             self.assertEqual(app.state.sel, top + 2)
 
+    async def test_post_tail_fills_the_pane_after_open_resize_and_zoom(self):
+        for i in range(10, 40):
+            self.post(i, "w1", "all", f"tail row {i}\nsecond line")
+        for start_height in (24, 36, 50):
+            app = self.make_app()
+            async with app.run_test(size=(80, start_height)) as pilot:
+                await self.load(app, pilot)
+                for action in (None, "space", 50, 24, "z", "escape", 40):
+                    if isinstance(action, int):
+                        await pilot.resize_terminal(80, action)
+                    elif action:
+                        await pilot.press(action)
+                    await self.settle(pilot)
+                    pane = app.query_one("#posts")
+                    if app.query_one("#posts-sec").display:
+                        rows = text_of(pane).splitlines()
+                        self.assertEqual(len(rows), pane.size.height, (start_height, action))
+                        self.assertIn("second line" if action else "tail row 39", rows[-1])
+                first = app.state.line_seqs[app.state.post_top]
+                await self.click(pilot, "#posts", 10, 0)
+                self.assertEqual(app.state.selected_post().seq, first)
+
+    async def test_search_keeps_the_middle_in_place_and_thread_tail_backfills(self):
+        for i in range(10, 50):
+            self.r.xadd(
+                store.k_stream(ROOM),
+                {"from": "w1", "to": "all", "body": f"tail row {i}", "reply_to": f"{BASE_MS}-0" if i % 2 else ""},
+                id=f"{BASE_MS + i * 60_000}-0",
+            )
+        app = self.make_app()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await self.load(app, pilot)
+            await pilot.press("/")
+            await type_text(pilot, "tail row 13")
+            await pilot.press("enter")
+            pane = app.query_one("#posts")
+            first_row = text_of(pane).splitlines()[0]
+            await pilot.resize_terminal(80, 36)
+            await self.settle(pilot)
+            self.assertEqual(text_of(pane).splitlines()[0], first_row)
+            self.assertFalse(app.state.follow)
+            await pilot.resize_terminal(80, 24)
+            await pilot.press("escape", "t", *("j" for _ in range(18)))
+            self.assertIn("thread (21)", text_of(app.query_one("#posts-label")))
+            await pilot.resize_terminal(80, 50)
+            await self.settle(pilot)
+            rows = text_of(pane).splitlines()
+            self.assertEqual(len(rows), min(pane.size.height, 21))
+            self.assertIn("tail row 49", rows[-1])
+            self.assertNotIn("tail row 48", text_of(pane))
+
     async def test_moving_down_past_the_last_post_follows_again(self):
         app = self.make_app()
         async with app.run_test(size=SIZE) as pilot:
@@ -1442,7 +1493,7 @@ class HelpAndArchiveBoardTests(BoardCase):
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, lambda: len(app.state.posts) == 2)
             header = text_of(app.query_one("#header"))
-            self.assertIn('Swarm archive "Archived epic"', header)
+            self.assertIn('Swarm archive "old-swarm" · Archived epic', header)
             self.assertIn("2 posts", header)
             self.assertIn("✓ finished", header)
             self.assertIn("[read-only]", header)
@@ -1460,6 +1511,28 @@ class HelpAndArchiveBoardTests(BoardCase):
             await pilot.press("escape")
             await pilot.press("escape")
         self.assertEqual(app.return_value, board.PICKER_ARCHIVED)
+
+    async def test_archive_tail_fills_the_pane_when_it_grows(self):
+        aid = self.seed_archive()
+        for i in range(2, 40):
+            self.r.xadd(
+                store.archive_stream(aid),
+                {"from": "w1", "to": "all", "body": f"archive row {i}", "kind": "msg"},
+                id=f"{BASE_MS + i * 60_000}-0",
+            )
+        app = board.SwarmBoard(self.r, "old-swarm", interval=0, archive_id=aid)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, lambda: app.state.loaded)
+            await pilot.press("/")
+            await type_text(pilot, "archive row 39")
+            await pilot.press("enter")
+            await pilot.resize_terminal(80, 50)
+            await pilot.pause()
+            pane = app.query_one("#posts")
+            rows = text_of(pane).splitlines()
+            self.assertEqual(len(rows), pane.size.height)
+            self.assertIn("archive row 39", rows[-1])
+            self.assertFalse(app.state.follow)
 
     async def test_finished_archive_keeps_panes_above_the_footer(self):
         aid = self.seed_archive()
@@ -1721,15 +1794,19 @@ class PureHelperTests(unittest.TestCase):
                 for row in frame:
                     self.assertEqual(cell_len(row), board.AVATAR_WIDTH, f"{vendor} row {row!r} width")
 
-    def test_card_shows_model_first_and_harness_only_when_it_fits(self):
+    def test_card_shows_model_first_and_account_when_it_fits(self):
+        opus = {"model": "claude-opus-5-5", "harness": "claude-sigint"}
         codex = {"model": "gpt-6.2-terra", "harness": "codex"}
         omp = {"model": "anthropic-sigint/claude-sonnet-5-5", "harness": "omp"}
         cases = [
-            (codex, 40, "gpt-6.2-terra · codex"),
-            (codex, 21, "gpt-6.2-terra · codex"),
+            (opus, 40, "opus-5-5 (claude-sigint)"),
+            (opus, 24, "opus-5-5 (claude-sigint)"),
+            (opus, 23, "opus-5-5"),
+            (opus, 5, "opus…"),
+            (codex, 21, "gpt-6.2-terra (codex)"),
             (codex, 20, "gpt-6.2-terra"),
-            (omp, 30, "claude-sonnet-5-5 · omp"),
-            (omp, 20, "claude-sonnet-5-5"),
+            (omp, 30, "sonnet-5-5 (omp)"),
+            (omp, 12, "sonnet-5-5"),
             ({"model": "gpt-6.2-terra"}, 40, "gpt-6.2-terra"),
             ({"harness": "codex"}, 40, "codex"),
             ({}, 40, "-"),

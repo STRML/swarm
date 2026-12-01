@@ -449,6 +449,13 @@ class InspectE2E(CliE2E):
         self.r.delete(key)  # what TTL expiry does
         self.wait_for(lambda: self.r.exists(key), timeout=5)
 
+    def test_roster_shows_the_seat_beside_the_model(self):
+        self.run_swarm("join", "--as", "w1", "--harness", "claude-sigint", "--model", "claude-opus-5-5")
+        self.run_swarm("join", "--as", "w2", "--harness", "codex")
+        self.run_swarm("join", "--as", "w3")
+        rows = {line.split("\t")[0]: line.split("\t")[3] for line in self.run_swarm("roster").stdout.splitlines()}
+        self.assertEqual(rows, {"w1": "claude-opus-5-5 (claude-sigint)", "w2": "(codex)", "w3": ""})
+
     def test_roster_tells_a_retired_member_from_a_crashed_one_after_presence_lapses(self):
         for agent, state in (("stopped", "retired"), ("crashed", "working"), ("idle", "waiting"), ("new", None)):
             self.join(agent)
