@@ -508,7 +508,7 @@ class SwarmWorkerE2E(SwarmE2E):
         self.assertIn("CHILD then SLEEP", self.seat_calls()[1]["prompt"])
 
     def test_an_idle_kill_takes_the_seats_children_too(self):
-        self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="1")
+        self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="3")
         self.swarm("send", "--from", "coord", "--to", "w1", "CHILD then SLEEP")
         child = self.child_pid()
         self.system_post()

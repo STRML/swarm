@@ -38,6 +38,7 @@ AGY_NOTE = (
 SNAPSHOT_LIMIT = 60_000
 MODEL_POLL_SECS = 1
 MODEL_RECHECK_SECS = 15
+EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 BASE_CANDIDATES = ("@{upstream}", "origin/HEAD", "origin/main", "origin/master", "main", "master")
 
 
@@ -227,7 +228,8 @@ class Worker:
             finally:
                 kill(proc)
                 done.set()
-                watcher.join()
+                if watcher.is_alive():
+                    watcher.join()
         stdout, stderr = read_text(paths["stdout"]), read_text(paths["stderr"])
         self.record_model(stdout)
         if idle:
@@ -564,12 +566,16 @@ def output_size(paths):
 def kill(proc):
     """Kill a running seat and everything it started."""
     if proc.poll() is None:
-        os.killpg(proc.pid, signal.SIGKILL)
+        # macOS answers PermissionError when the seat exited a moment ago.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
 
 
-def exit_on_sigterm(signum, _frame):
+def exit_on_signal(signum, _frame):
     """Unwind instead of dying on the spot, so the seat is killed and the pid lock is released."""
+    for sig in EXIT_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
     sys.exit(128 + signum)
 
 
@@ -678,7 +684,9 @@ def senders(msgs):
 
 
 def run_worker(args):
-    signal.signal(signal.SIGTERM, exit_on_sigterm)
+    for sig in EXIT_SIGNALS:
+        if signal.getsignal(sig) != signal.SIG_IGN:  # nohup
+            signal.signal(sig, exit_on_signal)
     cfg = swarm_config.load()
     swarm_config.seat(cfg, args.harness)
     return Worker(args, cfg).run()

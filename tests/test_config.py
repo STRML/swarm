@@ -323,6 +323,12 @@ class SeatOutputTest(unittest.TestCase):
             worker.Worker.invoke(w, "prompt", "sid")
         self.assertEqual(seen["stdin"], "")
 
+    def test_a_seat_that_exits_as_it_is_killed_is_still_reaped(self):
+        proc = mock.Mock(pid=1, **{"poll.return_value": None})
+        with mock.patch.object(worker.os, "killpg", side_effect=PermissionError):
+            worker.kill(proc)
+        proc.wait.assert_called_once_with()
+
     def test_heartbeat_outlives_a_redis_error(self):
         w = worker.Worker.__new__(worker.Worker)
         w.r, w.room, w.agent, w.heartbeat_secs = None, "r", "w1", 0.01
