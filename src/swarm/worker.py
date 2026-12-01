@@ -26,7 +26,7 @@ import uuid
 import redis
 
 from swarm import config as swarm_config
-from swarm import blocks, isolate, local, rates, store
+from swarm import blocks, headroom, isolate, local, rates, store, usage_live
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -50,6 +50,7 @@ MACOS_STALL_ALERT = (
     'on run argv\ndisplay notification (item 1 of argv) with title "Swarm stalled"\nend run',
 )
 CHILD_CLEANUP_TIMEOUT = 4
+IDLE_EXIT = 124
 CODEX_WORKSPACE_DEPLETED = "workspace_owner_credits_depleted"
 CUT_OFF_NOTE = (
     "Your last turn on these posts was cut off when your worker was stopped. Check what you already did "
@@ -82,6 +83,11 @@ class Worker:
         self.next_stall_check = 0
         self.alert_command = cfg["alert_command"] or (MACOS_STALL_ALERT if sys.platform == "darwin" else None)
         self.alert_cancelled = threading.Event()
+        self.refresh_lock = threading.Lock()
+        self.refresh_working = False
+        self.refresh_stop = threading.Event()
+        self.refresh_cancelled = threading.Event()
+        self.refresh_thread = None
         self.claude_flags = cfg["claude_flags"]
         self.rates = cfg["rates"]
         self.model = args.model
@@ -258,7 +264,13 @@ class Worker:
         if not sid and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + prompt
         result = self.invoke(prompt, sid)
-        if result.returncode and sid and not self.fatal(result) and resume_failed(result.stderr):
+        if (
+            result.returncode
+            and result.returncode != IDLE_EXIT
+            and sid
+            and not self.fatal(result)
+            and resume_failed(result.stderr)
+        ):
             self.drop_session()
             result = self.invoke(self.catch_up_note("Previous session unavailable.") + prompt, "")
         return result
@@ -283,6 +295,8 @@ class Worker:
         watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done), daemon=True)
         with open(paths["stdin"]) as sin, open(paths["stdout"], "w") as sout, open(paths["stderr"], "w") as serr:
             proc = None
+            idle = False
+            killed = False
             try:
                 with exit_signals_held():
                     proc = subprocess.Popen(
@@ -300,14 +314,14 @@ class Worker:
                 raise
             finally:
                 if proc:
-                    kill(proc)
+                    killed = kill(proc)
                 done.set()
                 if watcher.is_alive():
                     watcher.join()
         stdout, stderr = read_text(paths["stdout"]), read_text(paths["stderr"])
         self.record_model(paths["stdout"])
-        if idle:
-            return subprocess.CompletedProcess(argv, 124, stdout, self.idle_message() + stderr[-500:])
+        if idle and killed:
+            return subprocess.CompletedProcess(argv, IDLE_EXIT, stdout, self.idle_message() + stderr[-500:])
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
     def keep_cut_off_turn(self, stdout):
@@ -355,7 +369,7 @@ class Worker:
             if size != seen:
                 seen, last_output = size, now
             elif limit > 0 and now - last_output >= limit:
-                return True
+                return proc.poll() is None
 
     def watch_model(self, out_path, done):
         delay = MODEL_POLL_SECS
@@ -386,6 +400,7 @@ class Worker:
             head = self.stream_head()
             resumed = self.session()
             threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
+            self.start_quota_refresh()
             prompt = self.take_cut_off_note() + self.render(msgs)
             result = self.run_seat(prompt)
         except redis.RedisError as exc:
@@ -396,6 +411,7 @@ class Worker:
             return False
         finally:
             stop.set()
+            self.pause_quota_refresh()
         if fatal := self.fatal(result):
             self.remember_fatal(fatal, retry)
             try:
@@ -521,6 +537,63 @@ class Worker:
             ))
         )
 
+    def can_refresh_quota(self):
+        if swarm_config.is_local(self.seat):
+            return False
+        if self.cfg.get("picker") or self.cfg.get("headroom") is None:
+            return False
+        return headroom.refresh_minutes(self.cfg) > 0
+
+    def start_quota_refresh(self):
+        if not self.can_refresh_quota():
+            return
+        with self.refresh_lock:
+            if self.refresh_cancelled.is_set():
+                return
+            self.refresh_working = True
+            self.refresh_stop.clear()
+            if self.refresh_thread is None or not self.refresh_thread.is_alive():
+                self.refresh_thread = threading.Thread(target=self.refresh_quota_loop, daemon=True)
+                self.refresh_thread.start()
+
+    def pause_quota_refresh(self):
+        with self.refresh_lock:
+            self.refresh_working = False
+            self.refresh_stop.set()
+
+    def stop_quota_refresh(self):
+        with self.refresh_lock:
+            self.refresh_working = False
+            self.refresh_cancelled.set()
+            self.refresh_stop.set()
+            thread = self.refresh_thread
+        usage_live.kill_live()
+        if thread and thread.is_alive():
+            thread.join(timeout=CHILD_CLEANUP_TIMEOUT + 1)
+
+    def refresh_quota_loop(self):
+        minutes = headroom.refresh_minutes(self.cfg)
+        cadence = minutes * 60.0
+        while not self.refresh_cancelled.is_set():
+            with self.refresh_lock:
+                if not self.refresh_working:
+                    return
+            self.refresh_quota_once(minutes)
+            if self.refresh_cancelled.is_set():
+                return
+            self.refresh_stop.wait(cadence)
+            with self.refresh_lock:
+                if not self.refresh_working or self.refresh_cancelled.is_set():
+                    return
+
+    def refresh_quota_once(self, minutes):
+        try:
+            if local.get_mode(self.r, self.room) == "only":
+                return
+            headroom.refresh_clouds(self.cfg, if_older=minutes, cancel=self.refresh_cancelled)
+        except Exception:  # noqa: BLE001  background quota refresh never breaks a turn
+            pass
+
     # ---- main loop -----------------------------------------------------------
 
     def run(self):
@@ -528,6 +601,7 @@ class Worker:
         try:
             return self.refuse_if_not_local() or self.loop()
         finally:
+            self.stop_quota_refresh()
             self.alert_cancelled.set()
             if self.alert_thread:
                 self.alert_thread.join(timeout=CHILD_CLEANUP_TIMEOUT + 1)
@@ -1114,10 +1188,12 @@ def signal_group(proc, sig):
 
 
 def kill(proc):
-    """Kill a running seat and everything it started."""
+    """Kill a running seat and everything it started. True when it had to be killed."""
     if proc.poll() is None:
         signal_group(proc, signal.SIGKILL)
         proc.wait()
+        return True
+    return False
 
 
 def stop(proc):

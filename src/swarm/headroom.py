@@ -248,6 +248,7 @@ def needed_limits_for(cfg, seat_name, account):
 
 def read_claude(
     seat_cfg, now, *, seat_name=None, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None,
+    cancel=None,
 ):
     account = claude_account(seat_cfg)
     path = claude_cache_path(account)
@@ -296,7 +297,7 @@ def read_claude(
     if need_live:
         new_limits, refresh_note, refresh_status = usage_live.refresh_claude(
             cache_dir(), seat_cfg, cfg, account, claude_account, now,
-            timeout=LIVE_READ_TIMEOUT, deadline=deadline, refresh_s=cadence, force=force, started_at=started_at,
+            timeout=LIVE_READ_TIMEOUT, deadline=deadline, refresh_s=cadence, force=force, started_at=started_at, cancel=cancel,
         )
         if new_limits:
             live_limits = new_limits
@@ -399,7 +400,10 @@ def limit_is_current(reached, own):
     return not (own and all(w["rolled"] for w in own.values()))
 
 
-def read_codex(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None, recovered_at=0):
+def read_codex(
+    seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None,
+    recovered_at=0, cancel=None,
+):
     """The newest reading by its own timestamp across the newest rollouts and any saved live read, not by file time: a
     resumed older rollout must not hide a newer one. A reading older than refresh_minutes is refreshed live via
     `codex app-server`. An out-of-credits or ordinaryUsageAllowed=false reading throttles the seat whatever older
@@ -437,7 +441,7 @@ def read_codex(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, dead
     if need_live:
         fresh, refresh_note, refresh_status = usage_live.refresh_codex(
             cache_dir(), seat_cfg, cfg, now, codex_windows,
-            timeout=LIVE_READ_TIMEOUT, deadline=deadline, refresh_s=cadence, force=force, started_at=started_at,
+            timeout=LIVE_READ_TIMEOUT, deadline=deadline, refresh_s=cadence, force=force, started_at=started_at, cancel=cancel,
         )
         if fresh is not None:
             live_ts, live_limits = fresh
@@ -517,7 +521,7 @@ def read_cached_text(path, now):
         return "", float("inf")
 
 
-def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, force=False, started_at=None):
+def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, force=False, started_at=None, cancel=None):
     """(agy's quota table, age in seconds, note, status) from cache while fresh, else asked for again.
 
     One thread asks at a time for each command, so several seats that run one agy start one `agy` between them, and a
@@ -526,6 +530,8 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
     lock_path = f"{cache}.lock"
     with agy_lock(command):
         old_text, old_age = read_cached_text(cache, now)
+        if cancel is not None and cancel.is_set():
+            return old_text, old_age, "", "cancelled"
         if force and started_at is not None and old_text and mtime(cache) >= started_at:
             return old_text, 0.0, "", "refreshed"
         if force and started_at is not None and mtime(failed) >= started_at:
@@ -541,25 +547,31 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
                 return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed"
             return "", 0, "", "failed"
 
-        def fetch():
+        def fetch(fallback_text, fallback_age):
+            if cancel is not None and cancel.is_set():
+                return fallback_text, fallback_age, "", "cancelled"
             try:
                 with tempfile.TemporaryDirectory() as folder:
                     returncode, stdout, overflow = usage_live.run_bounded_stdout(
-                        [*command, "-p", "/quota"], AGY_TIMEOUT, max_bytes=usage_live.MAX_LIVE_STDOUT, cwd=folder,
+                        [*command, "-p", "/quota"], AGY_TIMEOUT, max_bytes=usage_live.MAX_LIVE_STDOUT, cancel=cancel, cwd=folder,
                     )
             except (OSError, subprocess.TimeoutExpired):
+                if cancel is not None and cancel.is_set():
+                    return fallback_text, fallback_age, "", "cancelled"
                 remember_failure(failed)
-                if old_text:
-                    return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
+                if fallback_text:
+                    return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed"
                 return "", 0, "", "failed"
+            if cancel is not None and cancel.is_set():
+                return fallback_text, fallback_age, "", "cancelled"
             if overflow:
                 remember_failure(failed)
                 msg = f"live read output exceeded {usage_live.MAX_LIVE_STDOUT // 1024} KB"
-                return (old_text, old_age, msg, "failed") if old_text else ("", 0, msg, "failed")
+                return (fallback_text, fallback_age, msg, "failed") if fallback_text else ("", 0, msg, "failed")
             if returncode or "Remaining" not in stdout:
                 remember_failure(failed)
-                if old_text:
-                    return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
+                if fallback_text:
+                    return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed"
                 return "", 0, "", "failed"
             try:
                 usage_live.atomic_write_text(cache, stdout)
@@ -568,17 +580,29 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
             usage_live.clear_failure(failed)
             return stdout, 0.0, "", "refreshed"
 
-        if old_text:
-            with usage_live.try_refresh_lock(lock_path) as (acquired, lock_err):
-                if lock_err:
-                    return old_text, old_age, lock_err, "failed"
-                if not acquired:
-                    return old_text, old_age, "", "busy"
-                recheck_text, recheck_age = read_cached_text(cache, time.time())
-                if recheck_text and not force and recheck_age < max_age:
+        with usage_live.try_refresh_lock(lock_path) as (acquired, lock_err):
+            if lock_err:
+                return old_text, old_age, lock_err, "failed"
+            if not acquired:
+                return old_text, old_age, "", "busy"
+            if cancel is not None and cancel.is_set():
+                return old_text, old_age, "", "cancelled"
+            check_now = time.time()
+            recheck_text, recheck_age = read_cached_text(cache, check_now)
+            if recheck_text:
+                if force and started_at is not None and mtime(cache) >= started_at:
+                    return recheck_text, 0.0, "", "refreshed"
+                if not force and recheck_age < max_age:
                     return recheck_text, recheck_age, "", "fresh"
-                return fetch()
-        return fetch()
+            if force and started_at is not None and mtime(failed) >= started_at:
+                if recheck_text:
+                    return recheck_text, recheck_age, "live refresh failed; keeping cached reading", "failed"
+                return "", 0, "", "failed"
+            if not force and check_now - mtime(failed) < AGY_FAIL_SECS:
+                if recheck_text:
+                    return recheck_text, recheck_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed"
+                return "", 0, "", "failed"
+            return fetch(recheck_text, recheck_age)
 
 
 def remember_failure(path):
@@ -588,13 +612,13 @@ def remember_failure(path):
     return ""
 
 
-def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, force=False, started_at=None):
+def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, force=False, started_at=None, cancel=None):
     command = list(seat_cfg.get("command") or ["agy"])
     cfg_refresh = refresh_seconds(cfg) if refresh_s is None else refresh_s
     can_live = (cfg_refresh > 0) if allow_live is None else allow_live
     max_age = cfg_refresh if (refresh_s is not None and can_live) else (min(AGY_CACHE_SECS, cfg_refresh) if cfg_refresh > 0 else 0)
     text, age, refresh_note, status = agy_quota_text(
-        command, now, max_age=max_age, allow_live=can_live, force=force, started_at=started_at,
+        command, now, max_age=max_age, allow_live=can_live, force=force, started_at=started_at, cancel=cancel,
     )
     windows = []
     for line in text.splitlines():
@@ -609,6 +633,8 @@ def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, 
     windows = [w for w in windows if w]
     if windows:
         return {"windows": windows, "age_s": age, "source": "live", "note": refresh_note, "refresh_status": status}
+    if status in ("busy", "cancelled"):
+        return {**missing("live refresh already in progress" if status == "busy" else "live refresh cancelled"), "refresh_status": status}
     if not force and not can_live:
         return {**missing("live refresh disabled; no cached agy quota"), "refresh_status": status}
     note = f"`agy -p /quota` gave no {pool} windows"
@@ -719,7 +745,7 @@ def scored_limits(entry, daily, floor, weight):
 
 def read_cloud(
     cfg, name, now,
-    *, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None, include_status=False,
+    *, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None, include_status=False, cancel=None,
 ):
     seat_cfg = cfg["seats"][name]
     meter, argument = meter_of(seat_cfg)
@@ -735,16 +761,17 @@ def read_cloud(
     entry = {
         "claude": lambda: read_claude(
             seat_cfg, now, seat_name=name, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
-            deadline=deadline, force=force, started_at=started_at,
+            deadline=deadline, force=force, started_at=started_at, cancel=cancel,
         ),
         "codex": lambda: read_codex(
             seat_cfg, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
             deadline=deadline, force=force, started_at=started_at,
             recovered_at=blocks.codex_recovered_at(blocks.Key("pool", swarm_config.pool(cfg, name))),
+            cancel=cancel,
         ),
         "agy": lambda: read_agy(
             seat_cfg, argument or AGY_POOL, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
-            force=force, started_at=started_at,
+            force=force, started_at=started_at, cancel=cancel,
         ),
     }.get(meter, lambda: {**missing("no meter configured"), "refresh_status": "skipped"})()
     status = entry.get("refresh_status", "skipped") if include_status else None
@@ -774,6 +801,9 @@ def read_clouds(cfg, now, seats=None, **opts):
     """{seat: reading} for the cloud seats (only `seats`, when given), read together under one deadline.
 
     A meter that is late is a failed meter."""
+    cancel = opts.get("cancel")
+    if cancel is not None and cancel.is_set():
+        return {}
     names = [name for name, seat_cfg in cfg["seats"].items()
              if not swarm_config.is_local(seat_cfg) and (seats is None or name in seats)]
     results = {}
@@ -814,8 +844,10 @@ def refresh_target_key(cfg, name):
     return ("other", name)
 
 
-def refresh_clouds(cfg, if_older=None):
+def refresh_clouds(cfg, if_older=None, *, cancel=None):
     """Refresh every cloud seat's live cache (skipping those fresher than `if_older` minutes when given)."""
+    if cancel is not None and cancel.is_set():
+        return {}
     now = time.time()
     force = if_older is None
     refresh_s = 0.0 if if_older is None else float(if_older) * 60.0
@@ -828,10 +860,12 @@ def refresh_clouds(cfg, if_older=None):
         else:
             primary_for_key[key] = name
             primary.append(name)
-    opts = {"refresh_s": refresh_s, "allow_live": True, "force": force, "started_at": now, "include_status": True}
+    opts = {"refresh_s": refresh_s, "allow_live": True, "force": force, "started_at": now, "include_status": True, "cancel": cancel}
     rows = read_clouds(cfg, now, seats=set(primary), **opts)
+    if cancel is not None and cancel.is_set():
+        return rows
     if shared:
-        shared_opts = {"refresh_s": refresh_s, "allow_live": False, "force": False, "started_at": now, "include_status": True}
+        shared_opts = {"refresh_s": refresh_s, "allow_live": False, "force": False, "started_at": now, "include_status": True, "cancel": cancel}
         shared_rows = read_clouds(cfg, time.time(), seats={name for name, _ in shared}, **shared_opts)
         for name, key in shared:
             lead = rows[primary_for_key[key]]
