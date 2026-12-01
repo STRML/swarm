@@ -30,13 +30,15 @@ swarm rates --role worker     # this role's models, cheapest first
 swarm rates                   # every known model
 ```
 
-`AGENT` is the price of 100M tokens of a long-lived worker, where about 99% of input is read from the cache. Compare models
-by it, because the cached price decides the bill and the input price can mislead: two models at the same input and output
-price can differ by a third. It assumes both use the same number of tokens, so a smarter model that needs fewer turns can
-still be cheaper.
+`AGENT` is the price of 100M tokens of a long-lived worker, where about 99% of input is read from the cache. Don't rank
+models by it alone. Models use very different numbers of tokens for the same work, sometimes five times as many, so a model
+with a higher price per token can be the cheaper one. Price per token tells you about one model against itself: what a
+longer context, more turns or more output will cost.
 
-- Start each track in the lowest role whose band can do it. Move one track up when its verifier rejects the work twice.
-- Within a band, let `swarm spawn` pick by headroom. Prices decide between bands, and between seats with equal headroom.
+- A model's `index` belongs to one effort level. The same model at a lower effort can score far lower. Pass `--effort` or
+  set `effort` on the model entry, and give each entry the index of that effort.
+- Start each track in the lowest role whose band can do it. Move a track up when its verifier rejects the work twice.
+- Within a band, let `swarm spawn` pick by headroom.
 - Rates are API list prices. On a subscription nobody pays them, but they track how fast a model uses up the plan.
 - The board marks a cost that swarm worked out from tokens with `~`. Seats that report their own cost have no mark.
 - A worker with a huge context re-reads it on every turn. Reap workers you are done with (step 6).

@@ -779,6 +779,7 @@ def cmd_rates(args):
         print(json.dumps({"as_of": rates.AS_OF, "rates": rows}))
         return 0
     print(f"USD per 1M tokens at API list price, {rates.AS_OF}. AGENT is 100M tokens of a long-lived worker (99% cached).")
+    print("Models use very different numbers of tokens for the same work, so AGENT alone does not rank them.")
     print("\t".join(("MODEL", "INDEX", "INPUT", "CACHED", "OUTPUT", "AGENT", "SEATS")))
     for row in rows:
         prices = [f"{row[field]:g}" if row[field] is not None else "?" for field in ("input", "cached", "output")]
@@ -936,7 +937,7 @@ def build_parser():
     options.add_argument("view", choices=VIEWS)
     options.add_argument("--archive", type=store.archive_id, help="open one archived room read-only (<room>:<epoch-ms>)")
     options.add_argument("--bell", action="store_true", help="ring terminal bell on questions, worker alerts, and done")
-    options = command("rates", "list model prices, cheapest first for a long-lived worker (no Redis needed)")
+    options = command("rates", "list model prices per token, lowest first (no Redis needed)")
     options.add_argument("--role", help="only models in this role's band")
     command("doctor", "check Redis connectivity, config file and seat binaries")
     options = command("init", "write a starter config for the harnesses found on PATH")

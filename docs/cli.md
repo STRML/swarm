@@ -54,7 +54,7 @@ to the current directory name outside git.
 | `swarm` / `swarm board [--room R \| --archived \| --archive ID] [--bell]` | Open the tabbed room picker (or live/archived board directly); `--bell` enables alerts; non-TTY or `--json` lists rooms |
 | `swarm view (hive\|cards) [--room R \| --archive ID] [--bell]` | Open the board with that roster view for this run. `hive` fills the screen |
 | `swarm init [--force] [--link-skills]` | Scaffold `~/.config/swarm/config.yaml` from detected harnesses on `PATH` and optionally link skills |
-| `swarm rates [--role ROLE]` | List API list prices per 1M tokens, cheapest first for a long-lived worker. Without `--role`, it lists your configured models and every other known one. `?` means no known price |
+| `swarm rates [--role ROLE]` | List API list prices per 1M tokens, lowest price per token first. Without `--role`, it lists your configured models and every other known one. `?` means no known price |
 | `swarm doctor` | Verify Redis reachability, config validity, and seat binaries on `PATH` |
 
 ## Environment variables
