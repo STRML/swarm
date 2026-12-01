@@ -212,7 +212,7 @@ def read_codex(now):
         for key, default_minutes in (("primary", 300), ("secondary", 10080)):
             period = limits.get(key)
             minutes = period.get("window_minutes") if isinstance(period, dict) else None
-            windows.append(window(period, (minutes if isinstance(minutes, (int, float)) and minutes > 0 else default_minutes) / 60.0, now))
+            windows.append(window(period, (minutes if finite(minutes) and minutes > 0 else default_minutes) / 60.0, now))
         windows = [w for w in windows if w]
         if windows:
             return {"windows": windows, "age_s": now - mtime(path), "note": "",
@@ -294,7 +294,12 @@ def read_agy(seat_cfg, pool, now):
         windows.append(window(
             {"used_percent": 100 - int(parts[2].rstrip("%")), "resets_at": agy_epoch(parts[3])}, AGY_WINDOWS[parts[1]], now
         ))
-    return {"windows": windows, "age_s": age, "note": "" if windows else f"`agy -p /quota` gave no {pool} windows"}
+    note = ""
+    if not windows:
+        note = f"`agy -p /quota` gave no {pool} windows"
+        if now - mtime(os.path.join(cache_dir(), "agy-failed")) < AGY_FAIL_SECS:
+            note += f"; a failed agy is remembered for {AGY_FAIL_SECS}s before it is asked again"
+    return {"windows": windows, "age_s": age, "note": note}
 
 
 def read_command(command):

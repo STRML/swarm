@@ -1,6 +1,7 @@
 """Built-in headroom: window scores, the claude, codex and agy meters, the status-line tee and local server detection."""
 import contextlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -290,6 +291,15 @@ class CodexMeterTest(CliCase):
         self.put_rollout([json.dumps(event)])
         self.assertIsNotNone(self.seats()["codex"]["score"])
 
+    def test_a_window_length_of_infinity_falls_back_to_the_default_and_the_score_stays_finite(self):
+        self.use(self.CONFIG)
+        event = json.loads(rollout(time.time() - 8 * DAY))
+        event["payload"]["rate_limits"]["secondary"]["window_minutes"] = float("inf")
+        event["payload"]["rate_limits"]["primary"]["window_minutes"] = float("-inf")
+        self.put_rollout([json.dumps(event)])
+        score = self.seats()["codex"]["score"]
+        self.assertTrue(math.isfinite(score))
+
     def test_a_reached_limit_throttles(self):
         self.use(self.CONFIG)
         self.put_rollout([rollout(time.time(), limit_reached="primary")])
@@ -345,6 +355,7 @@ class AgyMeterTest(CliCase):
         seat = self.seats()["agy"]
         self.assertIsNone(seat["score"])
         self.assertIn("agy", seat["note"])
+        self.assertIn("remembered for 120s", seat["note"])
 
     def test_several_agy_seats_start_one_agy_between_them(self):
         quota = self.script("quota.tsv", self.quota(), executable=False)

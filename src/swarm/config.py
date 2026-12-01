@@ -109,14 +109,30 @@ def parse_headroom(raw):
     return out
 
 
-ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir", "-S", "--split-string")
-ENDPOINT_VARS = {"claude": "ANTHROPIC_BASE_URL"}
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
+ENDPOINT_VARS = {"claude": "ANTHROPIC_BASE_URL", "codex": "OPENAI_BASE_URL"}
+
+
+def launcher_words(launcher):
+    """A launcher's words, with any word that holds spaces split shell-style, so `env -S "a b"` and `sh -c "a b"` show
+    a and b. `--split-string=a` and `-Sa` are read as the word a."""
+    words = []
+    for word in launcher:
+        if word.startswith("--split-string="):
+            word = word[len("--split-string="):]
+        elif word.startswith("-S") and len(word) > 2:
+            word = word[2:]
+        try:
+            words += shlex.split(word) if any(c.isspace() for c in word) else [word]
+        except ValueError:
+            words.append(word)
+    return words
 
 
 def parse_launcher(launcher):
     """(VAR=value words, binary, arguments) of a launcher: its first word after `env`, its options and assignments."""
-    words, assignments, i = list(launcher), [], 0
-    if words and words[0] == "env":
+    words, assignments, i = launcher_words(launcher), [], 0
+    if words and os.path.basename(words[0]) == "env":
         i = 1
         while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
             if not words[i].startswith("-"):
@@ -126,17 +142,20 @@ def parse_launcher(launcher):
 
 
 def reaches_cloud(kind, launcher):
-    """Whether a launcher still runs the harness's own cloud binary: no launcher, or the binary named `kind` with
-    nothing that points it elsewhere. A wrapper script with another name is the user's word."""
+    """Whether a launcher can still run the harness's own cloud binary.
+
+    A word that is the binary's name, wherever it sits (behind env, nohup, nice, sh -c and the like), needs something that
+    points it elsewhere: for claude an ANTHROPIC_BASE_URL assignment, for codex an OPENAI_BASE_URL assignment or an
+    argument after it, for omp an argument after it. A wrapper script with another name is the user's word."""
     if not launcher:
         return True
-    assignments, binary, arguments = parse_launcher(launcher)
-    if os.path.basename(binary or "") != kind:
-        return False
+    words = launcher_words(launcher)
     endpoint = ENDPOINT_VARS.get(kind)
-    if endpoint:
-        return not any(word.startswith(endpoint + "=") for word in assignments)
-    return not (assignments or arguments)
+    pointed = bool(endpoint) and any(word.startswith(endpoint + "=") for word in words)
+    for i, word in enumerate(words):
+        if os.path.basename(word) == kind and not pointed and (kind == "claude" or not words[i + 1:]):
+            return True
+    return False
 
 
 def check_launchers(seats, models):
