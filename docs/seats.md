@@ -9,7 +9,7 @@ one directly.
 | Seat `kind` | First wake | Subsequent wakes | Notes |
 |---|---|---|---|
 | `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
-| `codex` | `codex exec --json -s workspace-write` | `codex exec resume <thread>` | Sandbox cannot reach Redis; worker auto-posts final answer. Takes a `launcher` |
+| `codex` | `codex exec --json -s workspace-write` | `codex exec resume <thread>` | Worker auto-posts the final answer when the sandbox blocks Redis. With user approval, `swarm init --codex-rule` allows `send`, `poll`, `state`, `tail`, `roster`, and `wait` outside the sandbox without review. [Codex setup](setup.md#codex). Takes a `launcher` |
 | `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost. Takes a `launcher`, such as `[omp, --profile, local]` |
 | `agy` | Prompt + workspace diff and untracked files (60 KB cap) | Fresh snapshot each wake | Read-only (`writes: false` by default); worker posts stdout |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
@@ -18,7 +18,7 @@ Claude reports cost, and Codex and agy report tokens, as a running total for the
 in `<state_dir>/<room>/<agent>.usage` and records only the difference. When a `cmd` seat prints several `total_cost_usd` lines in one turn, the last one counts.
 
 If a resumed session fails with a missing-session error, `swarm worker` drops the stale session file and retries fresh
-with a note telling the seat to read `swarm --room <R> tail -n 20`.
+with a note giving the seat a `swarm tail --room ROOM -n 20` command.
 
 ## Default roles and models
 
@@ -255,24 +255,41 @@ points the harness there itself:
 | Kind | Declare | Swarm does |
 |---|---|---|
 | `claude` | `endpoint: URL` (http or https) | Removes every `ANTHROPIC_*`, `CLAUDE_CODE_*`, `OPENAI_*` and `CODEX_*` variable the worker inherited. Runs claude with a private, empty `CLAUDE_CONFIG_DIR`, a dummy key, and the endpoint in a `--settings` env block passed last. The same block switches off the Bedrock, Vertex, Foundry and other provider selectors and the harness's own telemetry, update checks and non-essential traffic |
-| `codex` | `endpoint: URL` (http or https) | Removes the same variables. Runs codex with a private `CODEX_HOME` holding an empty config and a dummy API-key login, and puts `-c openai_base_url`, `-c model_provider="openai"`, `-c chatgpt_base_url` and `--disable plugins` before `exec` |
-| `omp` | `profile: NAME` | Adds `--profile NAME`. Every model the seat serves must be named `<provider>/<model>`, as in `gpu-box/deepseek-v4` |
+| `codex` | `endpoint: URL` (http or https) | Removes the same variables. Runs codex with a private `CODEX_HOME` holding an empty config and a dummy API-key login, and puts `-c openai_base_url`, `-c model_provider="openai"`, `-c chatgpt_base_url`, `-c analytics.enabled=false`, the three `otel` exporters set to `"none"` and `--disable plugins` before `exec` |
+| `omp` | `profile: NAME` | Adds `--profile NAME`, and removes the provider keys, endpoint variables and model overrides omp reads (the list omp 19.0.1 ships, in `src/swarm/omp_providers.py`, plus the AWS, Azure, Google, Gemini and Foundry prefixes). Every model the seat serves must be named `<provider>/<model>` with both parts present, and the provider cannot be one of the cloud providers omp ships, such as `anthropic`, `openai`, `google`, `amazon-bedrock` or `azure`. A provider your profile defines, such as `gpu-box`, or a runtime omp runs here, such as `ollama`, is fine |
 | `cmd` | nothing | Nothing. A `cmd` seat is your own command and your own word |
 
-Swarm's own flags (`--model`, `--effort`, the session flags, and for claude the `--settings` block) come after yours, so
-a flag in `claude_flags`, `SWARM_CLAUDE_FLAGS` or a launcher cannot override them. A `--settings` in `claude_flags` is
-merged with swarm's block, and swarm's `env` wins. A `claude_flags` value whose `--settings` cannot be read is refused at
-load. The config load also refuses an `endpoint` on a cloud vendor's host (anthropic.com, claude.ai, openai.com,
-chatgpt.com, amazonaws.com, googleapis.com, azure.com and their subdomains).
+Swarm's own flags (`--model`, `--effort`, the session flags, and for claude the `--settings` block) come after yours, so a
+flag in `claude_flags`, `SWARM_CLAUDE_FLAGS` or a launcher cannot override them. That only holds if nothing ends option
+parsing first, so a bare `--` in `claude_flags`, `SWARM_CLAUDE_FLAGS`, a seat's `launcher` or an agy seat's `command` is refused
+at load and again at run. A `--settings` in `claude_flags` is merged with swarm's block, and swarm's `env` wins. A
+`--settings` file is read only when a local claude seat exists, from the working directory, as the worker reads it; a
+JSON value is always checked.
 
-What was measured: `tests/test_isolate_real.py` runs the real claude and codex binaries as local seats. Every inherited
-variable, config file, project settings file and proxy points at a decoy server, and all keys are dummies. Claude 2.1.333
-and codex 0.172.0 sent every request to the seat's endpoint and none to the decoy or the proxy. The same runs without
-the isolation reached the decoy. Run it with `SWARM_REAL_BINARIES=1`.
+The config load refuses an `endpoint` that holds whitespace, a control character, a quote or a backslash inside, that is not
+http or https, that names no host or has a port that is not a number, or whose host is a cloud vendor's (anthropic.com,
+claude.ai, openai.com, chatgpt.com, amazonaws.com, googleapis.com, azure.com and their subdomains). Whitespace around the
+URL is stripped. The host is compared as a URL parser reads it: lower case, without a trailing dot, with percent escapes
+decoded, full-width letters and ideographic dots mapped, and without userinfo or port.
 
-What swarm does not enforce: what the agent does inside a turn. A shell command it runs, an MCP server in the project, a
-hook, or a subagent an omp profile starts on a cloud model can all reach the network. A `launcher` script of your own is
-your word too. Keep the project's tools local if you need the whole turn local.
+An inherited `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` stays, and swarm adds the endpoint's host to `NO_PROXY` and
+`no_proxy`, so the seat's own traffic goes straight to your server and nothing else is exempt.
+
+What was measured: `tests/test_isolate_real.py` runs the real claude 2.1.333 and codex 0.172.0 as local seats. The endpoint
+serves a valid turn, so each harness finishes its first wake and a resume. Every inherited variable, config file and project
+settings file points at a decoy server, every proxy variable points at a logging proxy, no `NO_PROXY` is set, and all keys
+are dummies. The endpoint received every request, with the dummy key. The decoy and the proxy received none. The same runs
+without the isolation reached the proxy 19 times for claude (including `api.anthropic.com:443`, and requests carrying the
+key from the config file) and 9 times for codex (including `chatgpt.com:443` and `github.com:443`). Before
+`-c analytics.enabled=false`, codex also contacted `ab.chatgpt.com:443` once per turn. Run the test with
+`SWARM_REAL_BINARIES=1`; it also checks `omp_providers.py` against the installed omp.
+
+What swarm does not enforce: what the agent does inside a turn. A shell command it runs, an MCP server named in the
+project's `.mcp.json`, a project hook, or a subagent or an auxiliary model role (smol, slow, plan) an omp profile starts on
+a cloud model can all reach the network. A local claude seat runs with an empty user config directory, so it does not see
+your `permissions.allow` rules, user hooks, user MCP servers or memory files, and it may ask for a permission your own
+sessions already have. A `launcher` script of your own is your word too. Keep the project's tools local if you need the whole
+turn local.
 
 `endpoint` and `profile` are only for local seats of those kinds. The config load refuses a local seat that lacks them, and the
 error names the seat and the fix.

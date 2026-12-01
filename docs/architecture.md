@@ -38,8 +38,9 @@ dead connections fail fast rather than hanging silently.
 - **Single-instance lock:** Each worker holds `<state_dir>/<room>/<agent>.pid`. A duplicate worker or `swarm spawn`
   for a live pid exits `3` without touching the cursor.
 - **Stop rule (`ends_swarm`):** Shared by `swarm worker` and `swarm board`: either `__SHUTDOWN__` from anyone, or
-  `--kind done` from a member whose roster `role` is `coordinator`. A `--kind done` from a non-coordinator is treated
-  as an ordinary post.
+  a swarm completion from a member whose roster `role` is `coordinator`. `swarm done` and the board's Finish
+  action publish swarm completions. A worker's `send --kind done` is a report and stays a report if its sender
+  later becomes coordinator.
 
 ## Auto-post loop guard (`auto` / `echo`)
 

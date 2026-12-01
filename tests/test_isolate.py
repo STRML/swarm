@@ -188,7 +188,10 @@ class CodexSeatTest(unittest.TestCase):
                 self.assertIn('openai_base_url="http://gpu-box.local:8080/v1"', before)
                 self.assertIn('model_provider="openai"', before)
                 self.assertIn('chatgpt_base_url="http://gpu-box.local:8080/v1"', before)
-                self.assertEqual(before.count("-c"), 3)
+                self.assertIn("analytics.enabled=false", before)
+                for exporter in ("exporter", "trace_exporter", "metrics_exporter"):
+                    self.assertIn(f'otel.{exporter}="none"', before)
+                self.assertEqual(before.count("-c"), 7)
                 self.assertEqual(argv[argv.index("--disable") + 1], "plugins")
                 self.assertLess(argv.index("--disable"), argv.index("exec"))
 
@@ -262,7 +265,7 @@ class CatchUpTest(unittest.TestCase):
         [(prompt, sid)] = self.wake("", "3")
         self.assertEqual(sid, "")
         self.assertTrue(prompt.startswith("Your earlier session is not available."))
-        self.assertIn("swarm --room r tail -n 20", prompt)
+        self.assertIn("swarm tail --room r -n 20", prompt)
         self.assertTrue(prompt.endswith("the posts"))
 
     def test_a_new_member_and_a_resumed_one_get_the_posts_as_they_are(self):
