@@ -25,7 +25,7 @@ import uuid
 import redis
 
 from swarm import config as swarm_config
-from swarm import local, rates, store
+from swarm import isolate, local, rates, store
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -219,13 +219,20 @@ class Worker:
             with contextlib.suppress(redis.RedisError):
                 store.touch_presence(self.r, self.room, self.agent)
 
+    def catch_up_note(self, reason):
+        return f"{reason} Run `swarm --room {self.room} tail -n 20` to catch up.\n\n"
+
+    def has_earlier_turns(self):
+        return int(self.r.hget(store.k_member(self.room, self.agent), "turns") or 0) > 0
+
     def run_seat(self, prompt):
         sid = self.session()
+        if not sid and self.has_earlier_turns():
+            prompt = self.catch_up_note("Your earlier session is not available.") + prompt
         result = self.invoke(prompt, sid)
         if result.returncode and sid and resume_failed(result.stderr):
             self.drop_session()
-            note = f"Your previous session could not be resumed. Run `swarm --room {self.room} tail -n 20` to catch up.\n\n"
-            result = self.invoke(note + prompt, "")
+            result = self.invoke(self.catch_up_note("Your previous session could not be resumed.") + prompt, "")
         return result
 
     def invoke(self, prompt, sid):
@@ -318,10 +325,13 @@ class Worker:
             if self.record_model(out_path):
                 delay = MODEL_RECHECK_SECS
 
+    def codex_home(self):
+        return isolate.codex_home(self) if isolated(self.seat) and self.seat["kind"] == "codex" else swarm_config.codex_home()
+
     def record_model(self, out_path):
         """Label the card. A failure here must not cost the turn its result."""
         try:
-            model = observed_model(out_path)
+            model = observed_model(out_path, self.codex_home())
             if model:
                 self.r.hset(store.k_member(self.room, self.agent), "model", model)
             return model
@@ -466,6 +476,8 @@ def base_env(w, sid):
     # Strip terminal-multiplexer shims and env vars so headless seats don't inherit interactive hooks.
     path = os.pathsep.join(p for p in raw_path.split(os.pathsep) if p and "/cmux-cli-shims" not in p)
     env = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
+    if isolated(w.seat):
+        env = isolate.clean_env(env)
     env.update(
         SWARM_AGENT=w.agent,
         SWARM_SESSION=sid,
@@ -475,10 +487,11 @@ def base_env(w, sid):
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",
     )
-    variable = swarm_config.ENDPOINT_ENV.get(w.seat["kind"])
-    if variable and swarm_config.is_local(w.seat):
-        env[variable] = w.seat["endpoint"]  # last, so nothing inherited can point the harness back at the cloud
     return env
+
+
+def isolated(seat):
+    return swarm_config.is_local(seat) and seat["kind"] in swarm_config.ENDPOINT_KINDS
 
 
 def session_key(harness, seat, model):
@@ -504,18 +517,29 @@ def claude_seat(w, prompt, sid):
         session = ["--session-id", w._new_sid, "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
     effort = ["--effort", w.effort] if w.effort else []
-    argv = [*launcher(w, "claude"), "-p", "--output-format", "stream-json", "--verbose", *session, *model, *effort, *flags]
-    return argv, prompt, base_env(w, sid)
+    env = base_env(w, sid)
+    tail = []
+    if isolated(w.seat):
+        endpoint = w.seat["endpoint"]
+        flags, user = isolate.split_settings(flags)
+        tail = ["--settings", json.dumps(isolate.merge_settings(user, isolate.claude_settings_env(endpoint)))]
+        env.update(isolate.claude_process_env(endpoint), CLAUDE_CONFIG_DIR=isolate.claude_home(w))
+    argv = [*launcher(w, "claude"), "-p", "--output-format", "stream-json", "--verbose", *flags, *session, *model, *effort, *tail]
+    return argv, prompt, env
 
 
 def codex_seat(w, prompt, sid):
     model = ["-m", w.model] if w.model else []
     effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
+    env = base_env(w, sid)
+    head = launcher(w, "codex")
+    if isolated(w.seat):
+        env["CODEX_HOME"] = isolate.prepare_codex_home(w)
+        head += isolate.codex_flags(w.seat["endpoint"])
     if sid:
-        argv = [*launcher(w, "codex"), "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"]
-        return argv, prompt, base_env(w, sid)
-    argv = [*launcher(w, "codex"), "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
-    return argv, w.system_prompt() + "\n\n" + prompt, base_env(w, sid)
+        return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"], prompt, env
+    argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
+    return argv, w.system_prompt() + "\n\n" + prompt, env
 
 
 def omp_seat(w, prompt, sid):
@@ -706,32 +730,32 @@ def read_text(path):
         return f.read()
 
 
-def observed_model(out_path):
+def observed_model(out_path, codex_home):
     """The model a seat reports running: Claude's init event, omp's assistant messages, or Codex's session file."""
     model = ""
     with open(out_path, errors="replace") as lines:
         for obj in json_lines(lines):
-            model = reported_model(obj) or model
+            model = reported_model(obj, codex_home) or model
     return model
 
 
-def reported_model(obj):
+def reported_model(obj, codex_home):
     kind = obj.get("type")
     if kind == "system" and obj.get("subtype") == "init":
         return obj.get("model")
     if kind == "thread.started":
-        return codex_session_model(obj.get("thread_id"))
+        return codex_session_model(obj.get("thread_id"), codex_home)
     message = obj.get("message") or {}
     if kind in ("message_start", "turn_end") and message.get("role") == "assistant":
         return message.get("model")
     return None
 
 
-def codex_session_model(thread_id):
+def codex_session_model(thread_id, home=None):
     """Codex's --json stream names no model; its session file records one per turn."""
     if not thread_id:
         return None
-    pattern = os.path.join(glob.escape(swarm_config.codex_home()), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(thread_id)}.jsonl")
+    pattern = os.path.join(glob.escape(home or swarm_config.codex_home()), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(thread_id)}.jsonl")
     model = None
     for path in glob.glob(pattern):
         model = last_turn_model(path) or model
