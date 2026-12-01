@@ -164,6 +164,34 @@ class SendE2E(CliE2E):
         self.run_swarm("send", "--from", "a", "from argv", stdin="from stdin")
         self.assertEqual([m["body"] for m in self.stored()], ["from argv"])
 
+    def test_body_file_delivers_literal_utf8_from_the_working_directory(self):
+        path = os.path.join(self.tmp, "literal body")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"\n{self.AWKWARD}\n")
+        result = subprocess.run(
+            [sys.executable, "-m", "swarm", "send", "--from", "a", "--body-file", "literal body"],
+            cwd=self.tmp, input="ignored stdin", capture_output=True, text=True, env=self.env, timeout=DEADLINE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([m["body"] for m in self.stored()], [self.AWKWARD])
+
+    def test_body_file_refuses_nonregular_oversized_and_conflicting_inputs(self):
+        fifo = os.path.join(self.tmp, "fifo")
+        os.mkfifo(fifo)
+        large = os.path.join(self.tmp, "over-limit")
+        with open(large, "wb") as f:
+            f.truncate(512 * 1024 * 1024 + 1)
+        for path, args, error in (
+            (fifo, (), "regular file"),
+            (large, (), "too large"),
+            (large, ("inline",), "not allowed with argument"),
+            (large, ("-",), "not allowed with argument"),
+        ):
+            with self.subTest(path=path, args=args):
+                result = self.run_swarm("send", "--from", "a", "--body-file", path, *args, rc=2)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(self.stored(), [])
+
     def test_topic_reply_to_and_question_kind_reach_readers(self):
         parent = self.send("parent")
         child = self.send("why?", "--topic", "api", "--reply-to", parent, "--kind", "question", "--to", "dev,qa")
@@ -622,6 +650,34 @@ class DoctorAndFlagsE2E(CliE2E):
         self.assertTrue(report["redis"]["ok"])
         self.assertFalse(report["config"]["ok"])
         self.assertIn("broken", report["config"]["error"])
+
+    def test_doctor_checks_codex_seat_policy_across_rule_files(self):
+        self.env.update(CODEX_HOME=os.path.join(self.tmp, "codex-home"), PATH=self.tmp)
+        rules = os.path.join(self.env["CODEX_HOME"], "rules")
+        os.makedirs(rules)
+        self.assertEqual(self.doctor("doctor", "--json")["codex_rule"], "missing (swarm init --codex-rule)")
+        self.run_swarm("init", "--codex-rule")
+        self.assertEqual(self.doctor("doctor", "--json")["codex_rule"], "ok")
+        override = os.path.join(rules, "local.rules")
+        open(override, "w").close()
+        binary = os.path.join(self.tmp, "codex")
+        with open(binary, "w") as f:
+            f.write(f"#!{sys.executable}\n" + """\
+import json, sys
+args = sys.argv[1:]
+if args == ["execpolicy", "check", "--help"]:
+    sys.exit(0)
+assert args[:2] == ["execpolicy", "check"], args
+paths = [args[i + 1] for i, arg in enumerate(args) if arg == "--rules"]
+assert {p.rsplit("/", 1)[-1] for p in paths} == {"default.rules", "local.rules"}, args
+print(json.dumps({"decision": "prompt" if args[args.index("swarm") + 1] == "tail" else "allow"}))
+""")
+        os.chmod(binary, 0o755)
+        self.assertEqual(self.doctor("doctor", "--json")["codex_rule"], "overridden")
+        self.assertIn("codex rule: overridden", self.run_swarm("doctor").stdout)
+        with open(self.env["SWARM_CONFIG"], "w") as f:
+            f.write("seats:\n  cmd:\n    kind: cmd\n")
+        self.assertNotIn("codex_rule", self.doctor("doctor", "--json"))
 
     def test_doctor_accepts_flags_before_and_after_the_subcommand(self):
         flags = ("--url", URL, "--room", self.room, "--json")

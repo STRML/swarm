@@ -15,6 +15,13 @@ and retire the swarm when verified.
 plan ─▶ room + title ─▶ worktrees ─▶ spawn members ─▶ watch + answer ─▶ verify ─▶ done
 ```
 
+## Setup
+
+Run `swarm doctor` before starting a new installation. If a Codex seat needs the optional
+`swarm init --codex-rule`, ask the user before running it. The rule lets `send`, `poll`, `state`,
+`tail`, `roster`, and `wait` run outside the Codex sandbox without review. `spawn`, `stop`,
+`done`, and `clear` still go through review.
+
 ## 1. Plan
 
 Split the work into 2-6 independent tracks touching different files. Give each worker its own worktree and a

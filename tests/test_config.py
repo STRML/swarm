@@ -411,9 +411,10 @@ class SeatOutputTest(unittest.TestCase):
         return mock.call(4242, signal.SIGTERM) in killed.call_args_list
 
     def test_prompts_use_plain_swarm_matching_claude_allowlist(self):
-        w = types.SimpleNamespace(agent="w1", room="r", coordinator="coordinator")
-        self.assertIn("Reply on the board: swarm --room r send", worker.Worker.render(w, []))
-        self.assertIn("`swarm --room r send --from w1", worker.Worker.system_prompt(w))
+        w = worker.Worker.__new__(worker.Worker)
+        w.agent, w.room, w.coordinator, w.seat = "w1", "r", "coordinator", {"kind": "claude"}
+        self.assertIn("Reply on the board: swarm send --to <who> -", w.render([]))
+        self.assertIn("Pass the body on stdin", w.system_prompt())
         self.assertIn("Bash(swarm:*)", swarm_config.DEFAULT_CLAUDE_FLAGS)
 
 

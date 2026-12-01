@@ -229,6 +229,9 @@ def room_arg(value):
 
 def env_room():
     """The room used without --room: $SWARM_ROOM or the default, held to the same rules. Exits 2 if invalid."""
+    if os.environ.get("SWARM_AGENT") and not os.environ.get("SWARM_ROOM"):
+        sys.stderr.write("swarm: SWARM_ROOM is required when SWARM_AGENT is set. Set it or pass --room.\n")
+        raise SystemExit(2)
     try:
         return room_arg(default_room())
     except argparse.ArgumentTypeError as exc:

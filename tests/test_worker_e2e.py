@@ -124,12 +124,14 @@ class SwarmE2E(unittest.TestCase):
             SWARM_REDIS_URL=URL,
             SWARM_ROOM=self.room,
             SWARM_STATE_DIR=os.path.join(self.tmp, "state"),
+            CODEX_HOME=os.path.join(self.tmp, "codex-home"),
             SWARM_WAIT_SECS="1",
             SWARM_HEARTBEAT_SECS="1",
             FAKE_LOG=self.log,
             SWARM_CONFIG=os.path.join(self.tmp, "no-config.yaml"),
             SWARM_SEAT_CMD=f"{sys.executable} {seat}",
         )
+        self.env.pop("SWARM_AGENT", None)
         self.procs = []
 
     def tearDown(self):
@@ -334,10 +336,10 @@ HANGING_CODEX = textwrap.dedent("""\
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class TimedOutCodexE2E(SwarmE2E):
-    def test_a_first_turn_that_times_out_still_resumes_its_thread(self):
+    def start_codex(self, source):
         seat = os.path.join(self.tmp, "codex")
         with open(seat, "w") as f:
-            f.write(f"#!{sys.executable}\n" + HANGING_CODEX)
+            f.write(f"#!{sys.executable}\n" + source)
         os.chmod(seat, 0o755)
         with open(self.env["SWARM_CONFIG"], "w") as f:
             json.dump({"seats": {"fake": {"kind": "codex", "launcher": [seat], "models": {}}}}, f)
@@ -348,6 +350,9 @@ class TimedOutCodexE2E(SwarmE2E):
             [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", "w1", "fake"],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         ))
+
+    def test_a_first_turn_that_times_out_still_resumes_its_thread(self):
+        self.start_codex(HANGING_CODEX)
         self.swarm("send", "--from", "coord", "--to", "w1", "HANG")
         self.wait_for(lambda: any(p.get("kind") == "system" for p in self.posts()))
         self.swarm("send", "--from", "coord", "--to", "w1", "carry on")
@@ -355,6 +360,33 @@ class TimedOutCodexE2E(SwarmE2E):
         resume = self.seat_calls()[-1]["argv"]
         self.assertEqual(resume[:2], ["exec", "resume"])
         self.assertIn("t-1", resume)
+
+    def test_worker_shell_routes_short_commands_and_refuses_a_filtered_room(self):
+        self.start_codex(textwrap.dedent("""\
+            import json, os, shlex, subprocess, sys
+            prompt = sys.stdin.read()
+            command = shlex.quote(sys.executable) + ' -m swarm send --to coord "from shell"'
+            env = dict(os.environ)
+            if "filter-room" in prompt:
+                env.pop("SWARM_ROOM")
+            result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True, timeout=5)
+            with open(os.environ["FAKE_LOG"], "a") as f:
+                f.write(json.dumps({"prompt": prompt, "rc": result.returncode, "err": result.stderr}) + "\\n")
+            print(json.dumps({"type": "thread.started", "thread_id": "t-1"}))
+            print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "checked shell"}}))
+        """))
+        self.swarm("send", "--from", "coord", "--to", "w1", "inherit environment")
+        self.wait_for(lambda: any(p["from"] == "w1" and p["body"] == "from shell" for p in self.posts()))
+        self.swarm("send", "--from", "coord", "--to", "w1", "filter-room")
+        self.wait_for(lambda: self.member().get("turns") == "2")
+        first, second = self.seat_calls()
+        self.assertEqual(first["rc"], 0)
+        self.assertEqual(second["rc"], 2)
+        self.assertIn("SWARM_ROOM", second["err"])
+        self.assertIn('swarm send --to <who> "text"', first["prompt"])
+        self.assertIn("--body-file .tmp/", first["prompt"])
+        self.assertEqual(first["prompt"].splitlines()[-1], second["prompt"].splitlines()[-1])
+        self.assertEqual(sum(p["body"] == "from shell" for p in self.posts()), 1)
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")

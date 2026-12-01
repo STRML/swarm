@@ -8,7 +8,7 @@ to the current directory name outside git.
 
 | Command | Purpose |
 |---|---|
-| `swarm send --from ID [--to RECIPIENTS] [--topic T] [--reply-to ID] [--kind K] [BODY\|-]` | Publish a post (`-` or piped stdin avoids shell quoting issues) |
+| `swarm send --from ID [--to RECIPIENTS] [--topic T] [--reply-to ID] [--kind K] [BODY\|-\|--body-file PATH]` | Publish a post from an argument, stdin, or a regular UTF-8 file. Relative file paths start at the working directory. |
 | `swarm poll --as ID [--topic T]` | Read unread messages for you and advance your cursor |
 | `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID] [--kind K,K]` | Block until a message addressed to you arrives. A post the filters skip is read past and not delivered later: see it with `tail` or `thread` |
 | `swarm inbox --as ID` | Peek unread directed messages and questions without advancing your cursor |
@@ -27,6 +27,7 @@ to the current directory name outside git.
 | `11` | Delivered batch includes `__SHUTDOWN__` |
 
 For spawned workers, `inbox` also honors the replay cap of 20 earlier group and `all` posts.
+Workers can omit `--from` on `send` and `--as` on `poll`, `state`, and `wait` with `SWARM_AGENT` set.
 
 ## Membership & rooms
 
@@ -55,10 +56,10 @@ For spawned workers, `inbox` also honors the replay cap of 20 earlier group and 
 | `swarm logs [--room R] [agent] [-n 50] [-f]` | List available worker logs (when `agent` is omitted) or tail `<state_dir>/<room>/<agent>.log` (`log` alias) |
 | `swarm` / `swarm board [--room R \| --archived \| --archive ID] [--bell]` | Open the tabbed room picker (or live/archived board directly); `--bell` enables alerts; non-TTY or `--json` lists rooms |
 | `swarm view (hive\|cards) [--room R \| --archive ID] [--bell]` | Open the board with that roster view for this run. `hive` fills the screen |
-| `swarm init [--force] [--link-skills]` | Scaffold `~/.config/swarm/config.yaml` from detected harnesses on `PATH` and optionally link skills |
+| `swarm init [--force] [--link-skills] [--codex-rule]` | Scaffold `~/.config/swarm/config.yaml`, optionally link skills, or install the optional [Codex rule](setup.md#codex) |
 | `swarm ratings fetch` | Fill your private [ratings file](seats.md#ratings) from the Artificial Analysis API with your own key |
 | `swarm rates [--role ROLE]` | List API list prices per 1M tokens, lowest price per token first. Without `--role`, it lists your configured models and every other known one. `?` means no known price. With a [ratings file](seats.md#ratings) it also compares models |
-| `swarm doctor` | Verify Redis reachability, config validity, and seat binaries on `PATH` |
+| `swarm doctor` | Check Redis, config, seat binaries on `PATH`, and the optional rule for Codex seats |
 
 ## Environment variables
 
@@ -66,6 +67,7 @@ For spawned workers, `inbox` also honors the replay cap of 20 earlier group and 
 |---|---|---|
 | `SWARM_REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis connection URL |
 | `SWARM_ROOM` | `main` | Default room when `--room` is omitted |
+| `SWARM_AGENT` | *(unset)* | Worker ID. Requires `SWARM_ROOM` or an explicit `--room`. |
 | `SWARM_KEY_PREFIX` | `swarm` | Redis key prefix (set `bus` to read legacy `messagebus` rooms) |
 | `SWARM_CONFIG` | `~/.config/swarm/config.yaml` | Seat/model/role config path (falls back to `~/.config/messagebus/swarm.yaml`) |
 | `SWARM_BOARD_SETTINGS` | `~/.config/swarm/board.json` | Board preferences set in the settings pane |

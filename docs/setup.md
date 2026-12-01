@@ -48,11 +48,30 @@ Headless Claude runs (`claude -p`) cannot answer interactive permission prompts.
 `config.yaml` to match the tools you allow workers to run (for example `--permission-mode acceptEdits` plus
 `--allowedTools Edit Write Read Glob Grep Bash`).
 
-### Codex, OMP, and Gemini/Antigravity
+### Codex
 
-- **Codex (`kind: codex`):** runs `codex exec --json -s workspace-write` and resumes via `codex exec resume`.
-  If your Codex sandbox blocks localhost Redis, `swarm worker` automatically posts the seat's final text to
-  the board (`kind=auto`).
+A Codex seat runs `codex exec --json -s workspace-write` and resumes with `codex exec resume`.
+If the sandbox blocks Redis, the worker posts the seat's final text to the board as `kind=auto`.
+
+For direct room access, run `swarm init --codex-rule`. If an agent is doing the setup, it must ask
+you before running this command. The command adds a rule to
+`$CODEX_HOME/rules/default.rules` (default `~/.codex/rules/default.rules`) and preserves an existing
+Swarm config. The rule lets `swarm send`, `poll`, `state`, `tail`, `roster`, and `wait`
+run outside the Codex sandbox without review. `spawn`, `stop`, `done`, and `clear` still go
+through review.
+
+Start the command with `swarm` and the verb. Use a quoted argument for a short post or
+`swarm send --to coordinator --body-file .tmp/post.txt` for a longer one. Shell redirection, pipes,
+chained commands, and command substitution can prevent the rule from matching.
+
+Workers pass `SWARM_ROOM`, `SWARM_AGENT`, and `SWARM_REDIS_URL` to Codex. If you customize
+Codex's `shell_environment_policy`, keep those variables and the `PATH` entry for `swarm` in the
+tool shell. Keep `SWARM_KEY_PREFIX` if you use a custom prefix. A worker that has
+`SWARM_AGENT` and lacks `SWARM_ROOM` must specify `--room`. Run `swarm doctor` to check for a
+missing or overridden rule.
+
+### OMP, Gemini/Antigravity, and custom seats
+
 - **OMP (`kind: omp`):** runs `omp -p --mode json --session-dir <dir>` and resumes with `-c`. Set `pool:` to
   another seat's name if `omp` spends the same subscription quota as that seat.
 - **Gemini / Antigravity (`kind: agy`):** read-only reviewer (`writes: false` by default). Receives a 60 KB

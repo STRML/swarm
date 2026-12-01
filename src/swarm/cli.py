@@ -4,16 +4,18 @@ import codecs
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 from collections import defaultdict, deque
 
-from swarm import __version__, rates, ratings, store
+from swarm import __version__, codex_rule, rates, ratings, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
 DONE_SUMMARY = "Swarm finished."
 FOLLOW_POLL_SECONDS = 0.1
+MAX_BODY_BYTES = 512 * 1024 * 1024  # Redis's default maximum bulk string size.
 
 
 def _post(r, room, frm, to, body, **fields):
@@ -28,8 +30,30 @@ def _read_body(body):
     return (sys.stdin.read() if use_stdin else body or "").strip()
 
 
+def _read_body_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        if info.st_size > MAX_BODY_BYTES:
+            raise ValueError("body file is too large (limit 512 MiB)")
+        with os.fdopen(fd, "rb", closefd=False) as body:
+            data = body.read(info.st_size + 1)
+        if len(data) != info.st_size:
+            raise ValueError("body file changed while reading")
+        return data.decode("utf-8").strip()
+    finally:
+        os.close(fd)
+
+
 def cmd_send(r, args):
-    body = _read_body(args.body)
+    body_file = getattr(args, "body_file", None)
+    try:
+        body = _read_body(args.body) if body_file is None else _read_body_file(body_file)
+    except (OSError, ValueError) as exc:
+        print(f"swarm send: cannot read body: {exc}", file=sys.stderr)
+        return 2
     if not body:
         print("swarm send: empty body", file=sys.stderr)
         return 2
@@ -711,6 +735,10 @@ def cmd_doctor(args):
     except SystemExit as exc:
         report["config"]["error"] = str(exc)
 
+    codex_seats = [seat for seat in report["seats"].values() if seat["kind"] == "codex"]
+    if codex_seats:
+        report["codex_rule"] = codex_rule.status(codex_seats[0]["path"])
+
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -725,6 +753,8 @@ def cmd_doctor(args):
             for name, s in report["seats"].items():
                 status = s["path"] if s["found"] else (f"not on PATH ({s['binary']})" if s["binary"] else "env SWARM_SEAT_CMD")
                 print(f"  {name:<12} ({s['kind']:<6})  {status}")
+        if "codex_rule" in report:
+            print(f"codex rule: {report['codex_rule']}")
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
 
 
@@ -833,17 +863,20 @@ def build_parser():
     shared.add_argument("--room", type=store.room_arg, help="room name, or . for this git repository's name")
     shared.add_argument("--json", action="store_true", help="machine-readable output")
     commands = parser.add_subparsers(dest="cmd")
+    worker_agent = os.environ.get("SWARM_AGENT") or None
+    worker_identity = {"default": worker_agent, "required": worker_agent is None}
 
     def command(name, help_text, *, agent=False, topic=False, aliases=()):
         options = commands.add_parser(name, aliases=aliases, parents=[shared], help=help_text)
         if agent:
-            options.add_argument("--as", dest="as_agent", type=store.ident, required=True, help="your agent id")
+            identity = worker_identity if name in ("poll", "state", "wait") else {"required": True}
+            options.add_argument("--as", dest="as_agent", type=store.ident, help="your agent id", **identity)
         if topic:
             options.add_argument("--topic", type=store.ident, help="only deliver messages with this exact topic")
         return options
 
     options = command("send", "publish a message to a room")
-    options.add_argument("--from", dest="frm", type=store.ident, required=True, help="your agent id")
+    options.add_argument("--from", dest="frm", type=store.ident, help="your agent id", **worker_identity)
     options.add_argument(
         "--to", type=store.recipients, default="all",
         help="comma list of agent ids, @name (agent or group) and 'all' (default all)",
@@ -851,7 +884,9 @@ def build_parser():
     options.add_argument("--topic", type=store.ident, help="optional topic slug ([A-Za-z0-9._-]+)")
     options.add_argument("--reply-to", default="", help="message id you're replying to")
     options.add_argument("--kind", default="msg", help="msg|question|answer|system|done (default msg)")
-    options.add_argument("body", nargs="?", help="message text, or '-' / piped stdin")
+    body = options.add_mutually_exclusive_group()
+    body.add_argument("body", nargs="?", help="message text, or '-' / piped stdin")
+    body.add_argument("--body-file", metavar="PATH", help="read the message from a regular UTF-8 file")
 
     options = command("done", "end the swarm: post --kind done to all")
     options.add_argument(
@@ -970,6 +1005,7 @@ def build_parser():
     options.add_argument(
         "--link-skills", action="store_true", help="symlink the bundled skills into your harness skills directories"
     )
+    options.add_argument("--codex-rule", action="store_true", help="allow Swarm room commands outside the Codex sandbox")
     return parser
 
 
