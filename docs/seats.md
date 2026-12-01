@@ -71,6 +71,28 @@ If the full model name has no price, swarm drops the provider prefix (`provider/
 
 Estimates run slightly low, because cache writes count as plain input. Turns recorded before this version aren't priced.
 
+## Ratings
+
+Swarm ships no benchmark numbers, because publishers such as Artificial Analysis restrict redistribution. Keep the ones you may
+use in `~/.config/swarm/ratings.json` (`SWARM_RATINGS` overrides the path):
+
+```json
+{
+  "source": "Name and version of the index",
+  "as_of": "2026-01-02",
+  "models": {"some-model": {"high": {"index": 50, "task_usd": 1.25}}}
+}
+```
+
+Each rating belongs to one model at one effort. `task_usd` is optional: what the benchmark paid per task, in USD.
+
+`swarm rates` then shows the rating and the cost per task, marks models that a cheaper one equals or beats, and
+marks an `index` in your config that differs from the rating at that entry's effort. Your config's `index` still decides the role
+bands. When two candidates have equal headroom and equal `index`, `swarm spawn` takes the one with the lower cost per task.
+
+A model id that ends in its effort, such as `some-model-high`, uses that effort. An entry without an effort has no rating. If the file is
+broken, `swarm rates` stops with the reason, and a spawn warns and picks without it.
+
 ## Newest models
 
 In a codex model, `*` stands for the version. `gpt-*-sol` runs the newest `gpt-<version>-sol` in the catalog that Codex
