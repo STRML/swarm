@@ -21,7 +21,8 @@ DEFAULT_ROOM = "main"
 DEFAULT_PREFIX = "swarm"
 DEFAULT_STALL_MINUTES = 15
 STALL_ALERT_TOPIC = "stall-alert"
-STALL_FAILURE_KINDS = frozenset({"system", "blocked"})
+SEAT_CRASH_TOPIC = "seat-crash"
+SEAT_RECOVERY_TOPIC = "seat-recovery"
 
 # Seconds the client waits on the socket before it declares the server unreachable.
 SOCKET_TIMEOUT = 5
@@ -829,8 +830,21 @@ def stall_members(r, room, prefix):
     }
 
 
+def is_stall_failure(fields):
+    if fields.get("kind") == "blocked" or fields.get("topic") == SEAT_CRASH_TOPIC:
+        return True
+    if fields.get("kind") != "system":
+        return False
+    body = fields.get("body", "")
+    name = fields.get("from", "")
+    return (
+        body.startswith("seat crashed")
+        or (body.startswith(f"{name}: seat `") and "` exited " in body)
+    )
+
+
 def stall_failures(r, room, workers, members, prefix):
-    """The newest failure and last relevant event per worker, from the live stream."""
+    """Return the newest failure and reasons for live workers whose last relevant event failed."""
     newest = None
     remaining = set(workers)
     reasons = {}
@@ -842,26 +856,24 @@ def stall_failures(r, room, workers, members, prefix):
                 fields_to_msg(sid, fields), members.get(name, {}).get("role"),
             ):
                 return None, {}
-            if name not in remaining or fields.get("topic") == STALL_ALERT_TOPIC:
+            topic = fields.get("topic")
+            if name not in remaining or topic == STALL_ALERT_TOPIC:
                 continue
-            kind = fields.get("kind")
+            body = fields.get("body", "")
+            if topic == SEAT_RECOVERY_TOPIC or (
+                fields.get("kind") == "system" and body.startswith(f"{name}: ") and body.rstrip().endswith(" unblocked.")
+            ):
+                remaining.remove(name)
+                continue
             info = workers[name]
-            if kind not in STALL_FAILURE_KINDS:
-                if info.get("state") != "blocked":
-                    return None, {}
-                continue
-            newest = newest or sid
-            doing = info.get("doing") if info.get("state") == "blocked" else None
-            reasons[name] = doing or fields.get("body") or kind
-            remaining.remove(name)
-            if not remaining:
-                break
+            if is_stall_failure(fields):
+                newest = newest or sid
+                doing = info.get("doing") if info.get("state") == "blocked" else None
+                reasons[name] = doing or body or "blocked"
+                remaining.remove(name)
+            elif info.get("state") != "blocked":
+                remaining.remove(name)
         before = f"({batch[-1][0]}"
-    for name in remaining:
-        info = workers[name]
-        if info.get("state") != "blocked":
-            return None, {}
-        reasons[name] = info.get("doing") or "blocked"
     return newest, reasons
 
 
@@ -869,27 +881,48 @@ def stalled_room(r, room, minutes=DEFAULT_STALL_MINUTES, *, members=None, prefix
     """Return the stalled episode's latest failure ID and reasons, or None."""
     p = prefix or key_prefix()
     members = stall_members(r, room, p) if members is None else members
+    present = {name: info for name, info in members.items() if info.get("present")}
+    if any(info.get("state") == "working" for info in present.values()):
+        return None
     workers = {
-        name: info for name, info in members.items()
+        name: info for name, info in present.items()
         if info.get("role") != "coordinator" and info.get("state") != "retired"
         and (name != "operator" or info.get("harness"))
     }
-    if not workers or any(info.get("state") == "working" and info.get("present") for info in workers.values()):
-        return None
     newest, reasons = stall_failures(r, room, workers, members, p)
-    if not newest or time.time() * 1000 - ms_of(newest) <= minutes * 60_000:
+    if not newest:
         return None
-    present = [
-        k_cursor(room, name, p) for name, info in members.items()
-        if info.get("role") == "coordinator" and info.get("present")
-    ]
-    if present and any(cursor and id_key(cursor) >= id_key(newest) for cursor in r.mget(present)):
+    seconds, micros = r.time()
+    if seconds * 1000 + micros // 1000 - ms_of(newest) <= minutes * 60_000:
+        return None
+    cursors = [k_cursor(room, name, p) for name, info in members.items() if info.get("role") == "coordinator"]
+    if cursors and any(cursor and id_key(cursor) >= id_key(newest) for cursor in r.mget(cursors)):
         return None
     return newest, reasons
 
 
+CLAIM_STALL_ALERT = """
+local latest = redis.call('GET', KEYS[1])
+if latest then
+    local old_ms, old_seq = string.match(latest, '^(%d+)-(%d+)$')
+    local new_ms, new_seq = string.match(ARGV[1], '^(%d+)-(%d+)$')
+    if tonumber(old_ms) > tonumber(new_ms)
+        or (old_ms == new_ms and tonumber(old_seq) >= tonumber(new_seq)) then
+        return false
+    end
+end
+if not redis.call('SET', KEYS[2], '1', 'NX', 'EX', 86400) then
+    return false
+end
+return redis.call('SET', KEYS[1], ARGV[1], 'EX', 86400)
+"""
+
+
 def claim_stall_alert(r, room, episode):
-    return r.set(_key("stall-alert", room, episode), "1", nx=True, ex=86400)
+    # A disappearing failure can expose an older one from the same episode.
+    latest = _key("stall-alert-latest", room)
+    seen = _key("stall-alert", room, episode)
+    return r.eval(CLAIM_STALL_ALERT, 2, latest, seen, episode)
 
 
 def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):

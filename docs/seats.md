@@ -41,27 +41,26 @@ When `swarm spawn` runs without `--harness`:
 
 When the last structured error reports exhausted credits, an authentication failure, or a disabled plan,
 the worker enters **blocked** and posts the reason to its coordinator. An explicit `pool` groups seats using
-the same billing account. A seat without a pool keeps its own billing mark. Authentication marks apply to a
-seat, and plan marks apply to one model on that seat. The worker keeps pending posts until work resumes.
+the same billing account. A missing or null `pool` uses the seat name. Seats with the same resulting pool
+name share their billing mark. Use different pool names for different accounts. Authentication marks apply
+to one seat, and plan marks apply to one model on that seat. The worker keeps pending posts until work resumes.
 
 To clear a block after restoring the account, run `swarm unblock SEAT`, where `SEAT` is the name in your
 config. This clears the seat's authentication and model marks and its billing pool mark. `swarm doctor` shows
 the reason for each mark.
 
-Workers test blocked seats in an empty temporary directory using the seat's launcher and account environment.
-Probes drop the room's command and Redis variables. Claude probe turns also disable settings, MCP servers,
-and built-in tools.
+When a retry is due and work is queued, one worker at a time can try the pending posts with its configured
+model in its existing workspace. A fatal result keeps the posts queued and doubles the delay up to the cap.
+Any other result clears older matching marks and advances the cursor as usual. An idle worker waits for work
+while the mark ages out. When a mark is overdue by more than its delay, automatic selection considers that
+seat after healthy choices.
 
-- For a Codex billing block, the worker asks the app server whether the account allows ordinary usage. The
-  first check runs after five minutes, with a 15-minute cap on the delay. If the app server cannot answer,
-  the worker runs a read-only probe turn and saves its session so usage tools can see the latest limits.
-- For a Claude authentication block, the worker runs `claude -p /usage` to verify login without a model turn.
-  Claude billing blocks use a probe turn to verify credits.
-
-Other probes start after 15 minutes and cap the delay at two hours. Set `SWARM_BLOCK_PROBE_SECS` to override
-the first delay. A fatal result doubles the delay, while a transient failure keeps it. When a probe is overdue
-by more than its delay, automatic spawns can choose that seat last and probe it before processing any work. A plan probe uses the
-blocked model. If a mark cannot be updated on disk, the current worker tracks the result in memory.
+For a Codex billing block, the worker first asks the seat's app server whether the account allows ordinary
+usage. The check uses the seat's launcher and credentials and takes up to eight seconds. If the account
+confirms depletion, the worker delays the queued turn. If the account confirms access or cannot give a
+definitive answer, the worker tries the queued turn. Codex billing retries start after five minutes and cap
+at 15 minutes. Other blocks start after 15 minutes and cap at two hours. Set `SWARM_BLOCK_PROBE_SECS` to
+override the initial delay. If the worker cannot save a mark, it waits locally before trying again.
 
 ## Effort
 

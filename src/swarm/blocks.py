@@ -175,10 +175,11 @@ class Mark:
     def overdue(self):
         return time.time() > self.next_probe_at + self.delay
 
-    def after_failed_probe(self, fatal=None, *, cap=MAX_DELAY):
+    def after_failure(self, fatal=None, *, cap=MAX_DELAY):
         delay = min(self.delay * (2 if fatal else 1), cap)
         reason = fatal.reason if fatal and fatal.code == self.code else self.reason
-        return replace(self, next_probe_at=time.time() + delay, delay=delay, reason=reason)
+        now = time.time()
+        return replace(self, created_at=now if fatal else self.created_at, next_probe_at=now + delay, delay=delay, reason=reason)
 
     def valid(self, now, mtime):
         return (
@@ -221,7 +222,8 @@ def read(key):
 
 
 def find(keys):
-    return next(((key, mark) for key in keys if (mark := read(key))), None)
+    active = ((key, mark) for key in keys if (mark := read(key)) and not mark.overdue())
+    return max(active, key=lambda item: item[1].next_probe_at, default=None)
 
 
 def write(key, mark):
@@ -238,7 +240,7 @@ def write(key, mark):
 
 @contextmanager
 def locked(key, purpose="mark", *, blocking=True):
-    """Probes use a separate lock so turns and manual unblock can update a mark during the probe."""
+    """Retry locks let other workers update or clear the mark during a turn."""
     path = key.path
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path.with_suffix(f".{purpose}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
@@ -255,7 +257,8 @@ def locked(key, purpose="mark", *, blocking=True):
 
 def record(key, mark):
     with locked(key):
-        if read(key) is None:
+        previous = read(key)
+        if previous is None or previous.overdue():
             write(key, mark)
 
 

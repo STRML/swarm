@@ -86,8 +86,9 @@ cards and the hive on any board, and `z` fills the screen with the hive while th
 
 ## Room picker & archive view
 
-A live room shows **stalled** in the board header and the picker after its workers stop progressing and
-its coordinator has not caught up. The condition also appears in `swarm rooms` and `swarm roster`.
+A room shows **stalled** when a live worker is blocked or has crashed, nobody present is working, and the
+latest failure has been unread by the coordinator for 15 minutes. The board header, picker, `swarm rooms`,
+and `swarm roster` show the same status.
 
 On macOS, the first worker to detect a stall sends one banner for the episode. The banner names the room and
 lists the affected workers and their last failure or block reason. Set `stall_minutes` in the swarm config

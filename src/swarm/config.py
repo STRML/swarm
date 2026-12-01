@@ -3,7 +3,6 @@
 Reads $SWARM_CONFIG, else ~/.config/swarm/config.yaml (falling back to ~/.config/messagebus/swarm.yaml
 if present). Without a file, built-in default seats apply.
 """
-import hashlib
 import json
 import math
 import os
@@ -104,21 +103,11 @@ def seat_score(cfg, scores, name):
 
 def pool(cfg, name):
     """The quota pool a seat draws from. Seats sharing one subscription name the same pool."""
-    return (cfg["seats"].get(name) or {}).get("pool", name)
+    return (cfg["seats"].get(name) or {}).get("pool") or name
 
 
 def block_keys(cfg, name, model=None):
-    entry = cfg["seats"][name]
-    account = pool(cfg, name)
-    if "pool" in entry:
-        billing = blocks.Key("pool", account)
-    else:
-        kind = entry["kind"]
-        launcher_field = {"claude": "launcher", "codex": "launcher", "agy": "command"}.get(kind)
-        launcher = tuple(entry.get(launcher_field) or [kind])
-        fingerprint = hashlib.sha256(repr((kind, launcher)).encode()).hexdigest()[:20]
-        billing = blocks.Key("pool", account, fingerprint)
-    return blocks.Key("seat", name), billing, blocks.Key("plan", name, model or "")
+    return blocks.Key("seat", name), blocks.Key("pool", pool(cfg, name)), blocks.Key("plan", name, model or "")
 
 
 def block_inventory(cfg, name):
@@ -284,24 +273,6 @@ def band_model(cfg, role, seat_name):
         return {}
     served = [m for m in cfg["models"] if seat_name in m["seats"] and low <= m["index"] <= high]
     return min(served, key=lambda m: m["index"], default={})
-
-
-def probe_model(cfg, role, seat_name):
-    band = cfg["roles"].get(role) or {}
-    choices = [
-        model for model in cfg["models"]
-        if seat_name in model["seats"] and band.get("min", math.inf) <= model["index"] <= band.get("max", -math.inf)
-    ]
-
-    def price(entry):
-        try:
-            model = resolve_model(cfg, seat_name, entry["model"])
-        except SystemExit:
-            return math.inf, entry["index"]
-        rate = rates.lookup(model, cfg["rates"])
-        return (rates.agent_cost(rate) if rate is not None else math.inf, entry["index"])
-
-    return min(choices, key=price, default={})
 
 
 def seat(cfg, name):

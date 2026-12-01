@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import subprocess
 import sys
 import time
 
@@ -26,12 +25,6 @@ def account_check(folder, kind, agent, argv):
             "profile": os.environ.get("SWARM_FAKE_PROFILE", ""),
             "swarm_env": sorted(key for key in os.environ if key.startswith("SWARM_")),
         }) + "\n")
-    if kind == "claude":
-        if mode == "ready":
-            print("Current session: 7% used · resets Dec 2 at 3pm (America/New_York)")
-            return 0
-        print("Not logged in · Please run /login")
-        return 0
     initialized = False
     for line in sys.stdin:
         request = json.loads(line)
@@ -44,6 +37,8 @@ def account_check(folder, kind, agent, argv):
             if mode == "error":
                 emit(id=request["id"], error={"code": -32000, "message": "usage check failed"})
                 continue
+            if mode == "deep":
+                print('{"ignored":' + "[" * 2000 + "0" + "]" * 2000 + "}", flush=True)
             emit(method="account/rateLimits/updated", params={})
             limits = {"rateLimitReachedType": "workspace_owner_credits_depleted" if mode == "depleted" else None}
             if mode == "ready":
@@ -59,7 +54,7 @@ def main():
     folder, kind, *argv = sys.argv[1:]
     folder = Path(folder)
     agent = os.environ.get("SWARM_AGENT") or os.environ.get("FAKE_ACCOUNT_AGENT", "")
-    if (kind == "codex" and argv == ["app-server"]) or (kind == "claude" and "/usage" in argv):
+    if kind == "codex" and argv == ["app-server"]:
         return account_check(folder, kind, agent, argv)
     mode_file = folder / f"{agent}.mode"
     mode = (mode_file if mode_file.exists() else folder / "mode").read_text().strip()
@@ -77,12 +72,6 @@ def main():
         while not (folder / f"release-{agent}").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         mode = "success"
-    if mode in ("probe-child", "probe-orphan"):
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
-        (folder / f"child-{agent}").write_text(str(child.pid))
-        if mode == "probe-child":
-            time.sleep(20)
-        return 1
     if mode == "claude-plan" and "cheap" in argv:
         mode = "success"
     if mode == "success":
