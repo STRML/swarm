@@ -57,10 +57,10 @@ SPARK_HEAT = ("#388bfd", "#56d4dd", "#7ee787", "#f2cc60")
 DOING_STYLE = "italic #8b949e"
 
 # 4x5 single-width Unicode avatars per model/harness family:
-#   gemini/agy -> little bee, claude -> Clawd mascot, codex/gpt -> rotating hex-knot,
+#   gemini/agy -> little bee, claude -> Clawd mascot, codex/gpt -> hexagon with a spinning pair,
 #   deepseek -> spouting whale, omp/glm/kimi -> pulsing orbital node, generic -> diamond.
 # Each vendor has a palette of distinct tints so parallel workers of the same vendor look distinct,
-# brisk working frames, and calm half-speed sleeping frames (`z`/`Z`).
+# brisk working frames, and calm half-speed sleeping frames (`z`/`Z`). A `tall` body fills rows 2 to 4 in one color.
 AVATARS = {
     "gemini": {
         "colors": ("#f2cc60", "#ffd866", "#f0b429", "#ffe082"),
@@ -99,19 +99,20 @@ AVATARS = {
     "codex": {
         "colors": ("#10a37f", "#34d399", "#2dd4bf", "#4ade80"),
         "accent": "#7ee787",
+        "tall": True,
         "working": (
-            (" ╭─╮ ", "╱ ◎ ╲", "╲ ◉ ╱", " ╰─╯ "),
-            (" ╭◈╮ ", "│╲ ╱│", "│╱ ╲│", " ╰◈╯ "),
-            (" ╭─╮ ", "╱ ◉ ╲", "╲ ◎ ╱", " ╰─╯ "),
-            (" ╭·╮ ", "│╱ ╲│", "│╲ ╱│", " ╰·╯ "),
+            ("     ", "⡤⠖⣿⠲⢤", "⡇   ⢸", "⠓⠦⣿⠴⠚"),
+            ("     ", "⡤⠖⠛⣲⢤", "⡇⣀ ⠉⢸", "⠓⠯⣤⠴⠚"),
+            ("     ", "⡤⠖⠛⠲⢤", "⡇⠶ ⠶⢸", "⠓⠦⣤⠴⠚"),
+            ("     ", "⡤⣖⠛⠲⢤", "⡇⠉ ⣀⢸", "⠓⠦⣤⠽⠚"),
         ),
         "waiting": (
-            ("   z ", " ╭─╮ ", " │─│ ", " ╰─╯ "),
-            ("  zZ ", " ╭─╮ ", " │─│ ", " ╰─╯ "),
-            ("   Z ", " ╭─╮ ", " │─│ ", " ╰─╯ "),
-            ("   · ", " ╭─╮ ", " │─│ ", " ╰─╯ "),
+            ("   z ", "⡤⠖⠛⠲⢤", "⡇ ⠶ ⢸", "⠓⠦⣤⠴⠚"),
+            ("  zZ ", "⡤⠖⠛⠲⢤", "⡇ ⠶ ⢸", "⠓⠦⣤⠴⠚"),
+            ("   Z ", "⡤⠖⠛⠲⢤", "⡇ ⠶ ⢸", "⠓⠦⣤⠴⠚"),
+            ("   · ", "⡤⠖⠛⠲⢤", "⡇ ⠶ ⢸", "⠓⠦⣤⠴⠚"),
         ),
-        "dim":     (" ╭─╮ ", "│ · │", "│   │", " ╰─╯ "),
+        "dim":     ("     ", "⡤⠖⠛⠲⢤", "⡇   ⢸", "⠓⠦⣤⠴⠚"),
     },
     "deepseek": {
         "colors": ("#58a6ff", "#4d6bfe", "#38bdf8", "#60a5fa"),
@@ -355,7 +356,7 @@ def avatar_lines(state, name, frame=0, now=None):
             Text(rows[0], style=Style(color=burst, bold=True)),
             Text(rows[1], style=Style(color=body_style, bold=True)),
             Text(rows[2], style=Style(color=body_style, bold=True)),
-            Text(rows[3], style=Style(color=burst, bold=True)),
+            Text(rows[3], style=Style(color=body_style if spec.get("tall") else burst, bold=True)),
         ]
     if status == "working":
         rows = spec["working"][(frame + phase) % len(spec["working"])]
@@ -363,9 +364,9 @@ def avatar_lines(state, name, frame=0, now=None):
         live_accent = lerp_hex(accent_style, "#ffffff", 0.28 * breath)
         return [
             Text(rows[0], style=live_accent),
-            Text(rows[1], style=Style(color=body_style, bold=True)),
+            Text(rows[1], style=Style(color=body_style, bold=not spec.get("tall"))),
             Text(rows[2], style=body_style),
-            Text(rows[3], style=live_accent),
+            Text(rows[3], style=body_style if spec.get("tall") else live_accent),
         ]
     if status == "waiting":
         rows = spec["waiting"][((frame // 2) + phase) % len(spec["waiting"])]
@@ -373,7 +374,7 @@ def avatar_lines(state, name, frame=0, now=None):
             Text(rows[0], style=DIM),
             Text(rows[1], style=body_style),
             Text(rows[2], style=body_style),
-            Text(rows[3], style=DIM),
+            Text(rows[3], style=body_style if spec.get("tall") else DIM),
         ]
     return [Text(row, style=DIM) for row in spec["dim"]]
 
