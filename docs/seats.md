@@ -30,12 +30,83 @@ When `swarm spawn` runs without `--harness`:
    ```json
    {"claude": 16.2, "codex": 4.0, "agy": null}
    ```
-   Higher score wins; `"throttled"` excludes the seat; `null` uses `unknown_score` (default `0`). Ties go to the higher
+   The higher score wins, after the [Pareto dock](#ratings); `"throttled"` excludes the seat; `null` uses `unknown_score` (default `0`). Ties go to the higher
    model `index`.
 3. **Pool spread penalty:** Cached quota readings do not move between rapid spawns. Under a per-room Redis lock
    (`swarm:lock:spawn:<room>`), each live non-retired member in the room docks its seat's `pool` by `spread_penalty`
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
    member does not count its own previous seat against itself.
+
+## Effort
+
+`effort` on a model entry, or `spawn --effort`, reaches the seat as follows. Without it, the harness uses its own default.
+
+| Seat | Passed as |
+|---|---|
+| `claude` | `--effort` |
+| `codex` | `-c model_reasoning_effort=` |
+| `omp` | `--thinking` |
+| `agy` | Not passed. Its model ids carry the effort, as in `gemini-4-neon-xhigh` |
+| `cmd` | Not passed |
+
+A benchmark score belongs to one effort level, so give each model entry the `index` of the effort it runs at.
+
+## Model rates
+
+`swarm rates` lists the API list prices of common models and the date they were checked. To add or correct a price, put it in
+the config in USD per million tokens:
+
+```yaml
+rates:
+  gpt-6.2-sol: {input: 2, cached: 0.1, output: 10}
+```
+
+If the full model name has no price, swarm drops the provider prefix (`provider/`) and the effort suffix (`-high`) and looks again.
+
+| Seat | Cost on the board |
+|---|---|
+| Reports its own cost (Claude, OMP) | That cost |
+| Reports only tokens (Codex, agy) | Price of its model times its tokens, marked `~` |
+| Local, or no known price | None |
+
+Estimates run slightly low, because cache writes count as plain input. Turns recorded before this version aren't priced.
+
+## Ratings
+
+Swarm ships no benchmark numbers, because publishers such as Artificial Analysis restrict redistribution. Keep the ones you may
+use in `~/.config/swarm/ratings.json` (`SWARM_RATINGS` overrides the path):
+
+```json
+{
+  "source": "Name and version of the index",
+  "as_of": "2026-01-02",
+  "models": {"some-model": {"high": {"index": 50, "task_usd": 1.25}}}
+}
+```
+
+Each rating belongs to one model at one effort. `task_usd` is optional: what the benchmark paid per task, in USD.
+
+`swarm rates` then shows the rating and the cost per task, marks models that a cheaper one equals or beats, and
+marks an `index` in your config that differs from the rating at that entry's effort. Your config's `index` still decides the role
+bands.
+
+`swarm spawn` strongly prefers the Pareto line. A candidate is off the line if another one that could take the work now costs less
+per task and is rated at least as high, or at most `pareto_margin` points lower (default 5). Being off it costs `pareto_weight` points of headroom (default 30) for each doubling of cost over that
+other candidate, so one that costs five times as much needs 70 more points to win. A throttled seat can't set the line, live members still spread
+the work through `spread_penalty`, and an unrated candidate takes the largest dock. `pareto_weight: 0` leaves cost as the last tie-breaker only.
+
+To fill the file from [Artificial Analysis](https://artificialanalysis.ai/), create a free API key there and run `swarm ratings fetch`.
+It reads the key from `AA_API_KEY`, or from a command in your config:
+
+```yaml
+ratings_key_command: [security, find-generic-password, -s, artificial-analysis, -w]   # macOS Keychain
+```
+
+A fetch replaces the models it returns and keeps any others you wrote. If it fails, the file stays as it was. The data is for your own
+use: don't commit or publish the file.
+
+A model id that ends in its effort, such as `some-model-high`, uses that effort. An entry without an effort has no rating. If the file is
+broken, `swarm rates` stops with the reason, and a spawn warns and picks without it.
 
 ## Newest models
 

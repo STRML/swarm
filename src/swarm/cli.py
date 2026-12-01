@@ -8,7 +8,7 @@ import sys
 import time
 from collections import defaultdict, deque
 
-from swarm import __version__, local, store
+from swarm import __version__, local, rates, ratings, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
@@ -106,9 +106,9 @@ def cmd_stop(r, args):
     return 0
 
 
-def _read_and_advance(r, args, *, block_ms=None, reply_to=None):
+def _read_and_advance(r, args, *, block_ms=None, reply_to=None, kinds=()):
     messages, examined_through = store.read_from_cursor(
-        r, args.room, args.as_agent, topic=args.topic, block_ms=block_ms, reply_to=reply_to,
+        r, args.room, args.as_agent, topic=args.topic, block_ms=block_ms, reply_to=reply_to, kinds=kinds,
     )
     if examined_through:
         r.set(store.k_cursor(args.room, args.as_agent), examined_through)
@@ -137,7 +137,7 @@ def cmd_wait(r, args):
         if seconds_left <= 0:
             break
         chunk_ms = min(store.BLOCK_CHUNK_MS, max(1, int(seconds_left * 1000)))
-        messages = _read_and_advance(r, args, block_ms=chunk_ms, reply_to=args.reply_to)
+        messages = _read_and_advance(r, args, block_ms=chunk_ms, reply_to=args.reply_to, kinds=args.kind)
     return _report_delivery(messages, args.json, "(timeout, no messages)")
 
 
@@ -735,6 +735,90 @@ def cmd_doctor(args):
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
 
 
+# ---- rates -----------------------------------------------------------------
+
+def resolved_model(cfg, entry):
+    """A config model's id with its `*` filled in, or as written when the catalog cannot fill it."""
+    seats = entry.get("seats") or [None]
+    try:
+        return swarm_config.resolve_model(cfg, seats[0], entry["model"])
+    except SystemExit:
+        return entry["model"]
+
+
+def rate_rows(cfg, role):
+    band = swarm_config.role_band(cfg, role) if role else None
+    rows = []
+    for entry in cfg["models"]:
+        index, seats = entry.get("index"), entry.get("seats") or []
+        if band and (index is None or not band["min"] <= index <= band["max"]):
+            continue
+        local = bool(seats) and all(cfg["seats"].get(seat, {}).get("local") for seat in seats)
+        rows.append((resolved_model(cfg, entry), entry.get("effort"), index, seats, local))
+    if not role:
+        listed = {row[0] for row in rows}
+        rows += [(model, None, None, [], False) for model in {**rates.RATES, **cfg["rates"]} if model not in listed]
+    found = ratings.load()
+    table = [rate_row(cfg, found, *row) for row in rows]
+    for row in table:
+        better = ratings.beaten_by(row, table)
+        row["beaten_by"] = better and " ".join(filter(None, (better["model"], better["effort"])))
+    return found, table
+
+
+def rate_row(cfg, found, model, effort, index, seats, local):
+    rate = rates.Rate(0, 0, 0) if local else rates.lookup(model, cfg["rates"])
+    rating = ratings.lookup(found, model, effort)
+    return {
+        "model": model, "effort": effort, "index": index, "rated": rating and rating.index, "seats": seats, "local": local,
+        **(rate._asdict() if rate else dict.fromkeys(rates.Rate._fields)),
+        "agent_100m": round(rates.agent_cost(rate), 2) if rate else None,
+        "task_usd": 0 if local else rating and rating.task_usd,
+    }
+
+
+def cheapest_first(row):
+    """Local seats, then rated models by cost per benchmark task, then the rest by price per token."""
+    cost = row["task_usd"]
+    agent = row["agent_100m"]
+    return not row["local"], cost is None, cost or 0, agent is None, agent or 0, -(row["index"] or 0), row["model"]
+
+
+def rate_notes(row):
+    if row["rated"] is not None and row["index"] is not None and round(row["rated"]) != round(row["index"]):
+        yield f"config says {row['index']:g}, rated {row['rated']:g}"
+    if row["beaten_by"]:
+        yield f"beaten by {row['beaten_by']}"
+    if row["seats"] and row["effort"] is None and row["rated"] is None:
+        yield "no effort set"
+
+
+def cell(value, form="{:g}", missing="-"):
+    return missing if value is None else form.format(value)
+
+
+def cmd_rates(args):
+    found, rows = rate_rows(swarm_config.load(), args.role)
+    rows.sort(key=cheapest_first)
+    if args.json:
+        print(json.dumps({"as_of": rates.AS_OF, "ratings": found.source, "ratings_as_of": found.as_of, "rates": rows}))
+        return 0
+    print(f"USD per 1M tokens at API list price, {rates.AS_OF}. AGENT is 100M tokens of a long-lived worker (99% cached).")
+    if found.models:
+        print(f"RATED and TASK use {found.source or 'your ratings file'}, {found.as_of or 'undated'}. TASK is its cost per task in USD.")
+    else:
+        print(f"No ratings in {ratings.default_path()}. AGENT alone does not rank models: they use very different numbers of tokens.")
+    print("\t".join(("MODEL", "EFFORT", "INDEX", "RATED", "TASK", "INPUT", "CACHED", "OUTPUT", "AGENT", "SEATS", "NOTES")))
+    for row in rows:
+        print("\t".join((
+            row["model"], row["effort"] or "-", cell(row["index"]), cell(row["rated"]), "local" if row["local"] else cell(row["task_usd"], "{:.2f}"),
+            *(cell(row[field], missing="?") for field in ("input", "cached", "output")),
+            "local" if row["local"] else cell(row["agent_100m"], "{:.2f}", "?"),
+            ",".join(row["seats"]) or "-", "; ".join(rate_notes(row)) or "-",
+        )))
+    return 0
+
+
 # ---- argparse --------------------------------------------------------------
 
 def build_parser():
@@ -798,6 +882,10 @@ def build_parser():
     options = command("wait", "block until a message addressed to you arrives", agent=True, topic=True)
     options.add_argument("--timeout", type=float, default=30.0, help="seconds (default 30)")
     options.add_argument("--reply-to", type=store.ident, help="only wake on replies to this id")
+    options.add_argument(
+        "--kind", type=store.kinds, default=(),
+        help="only wake on posts of these kinds, a comma list such as done,question,system",
+    )
 
     options = command("tail", "show recent messages without moving your cursor")
     options.add_argument("-n", type=int, default=20)
@@ -882,6 +970,10 @@ def build_parser():
     options.add_argument("view", choices=VIEWS)
     options.add_argument("--archive", type=store.archive_id, help="open one archived room read-only (<room>:<epoch-ms>)")
     options.add_argument("--bell", action="store_true", help="ring terminal bell on questions, worker alerts, and done")
+    options = command("rates", "list model prices per token, lowest first (no Redis needed)")
+    options.add_argument("--role", help="only models in this role's band")
+    options = command("ratings", "fetch benchmark ratings into your private ratings file (no Redis needed)")
+    options.add_argument("action", choices=("fetch",))
     command("doctor", "check Redis connectivity, config file and seat binaries")
     options = command("init", "write a starter config for the harnesses found on PATH")
     options.add_argument("--force", action="store_true", help="overwrite an existing config")
@@ -930,6 +1022,11 @@ def main(argv=None):
             args.cmd = "rooms"
             args.archived = False
 
+    if args.cmd == "ratings":
+        from swarm import ratings_fetch
+        return ratings_fetch.run(swarm_config.load())
+    if args.cmd == "rates":
+        return cmd_rates(args)
     if args.cmd == "doctor":
         return cmd_doctor(args)
     if args.cmd in ("logs", "log"):
