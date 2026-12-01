@@ -57,8 +57,9 @@ same on every board and after a restart.
   Waiting members stir (`?`), dream (`♥`) or yawn (`o`). Either kind can very rarely shine (`★`). Members rarely act at the
   same moment. `gone` and `retired` members never act.
 
-Rare actions come from the clock and the member's hash alone, so nothing is stored. They add no repaints: a board with
-nobody working or waiting stays quiet, and no action moves or resizes a pane. There is no reduced-motion setting yet.
+Rare actions come from the clock and the member's hash alone, so nothing is stored. A board with
+nobody working or waiting still repaints nothing. A board of waiting members repaints a little more than before, because
+they move at their own pace. No action moves or resizes a pane. There is no reduced-motion setting yet.
 
 ## Hive view
 
