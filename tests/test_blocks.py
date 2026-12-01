@@ -83,3 +83,20 @@ class FatalSeatErrors(unittest.TestCase):
             {"type": "error", "message": "oauth token expired"},
             {"type": "turn.failed", "error": {"message": RESET}},
         ))
+
+    def test_timeout_and_signal_exits_are_never_fatal(self):
+        error = {"type": "error", "message": "HTTP 401"}
+        for code in (124, -9, -15):
+            with self.subTest(code=code):
+                self.assertIsNone(self.classify("codex", code, error))
+
+    def test_only_progress_after_an_error_supersedes_it(self):
+        for kind, error, progress in (
+            ("codex", {"type": "error", "message": "HTTP 401"}, {"type": "item.completed"}),
+            ("omp", {"type": "turn_end", "message": {
+                "role": "assistant", "stopReason": "error", "errorMessage": "HTTP 401",
+            }}, {"type": "turn_end", "message": {"role": "assistant", "stopReason": "stop"}}),
+        ):
+            with self.subTest(kind=kind):
+                self.assertIsNone(self.classify(kind, 1, error, progress))
+                self.assertEqual(self.classify(kind, 1, progress, error).code, "auth")

@@ -791,7 +791,7 @@ def present_counts(r, prefix=None):
     return counts
 
 
-def room_state_counts(r, prefix=None):
+def room_state_counts(r, prefix=None, *, possible_stalls=None):
     """Count present, working, and blocked members in a single pass over presence keys."""
     p = prefix or key_prefix()
     pairs = []
@@ -803,9 +803,11 @@ def room_state_counts(r, prefix=None):
         return {}
     pipe = r.pipeline()
     for room, agent in pairs:
-        pipe.hget(k_member(room, agent, p), "state")
+        pipe.hmget(k_member(room, agent, p), "state", "doing")
     counts = {}
-    for (room, _), state in zip(pairs, pipe.execute()):
+    for (room, _), (state, doing) in zip(pairs, pipe.execute()):
+        if possible_stalls is not None and failed_state(state, doing):
+            possible_stalls.add(room)
         room_counts = counts.setdefault(room, {"present": 0, "working": 0, "blocked": 0})
         room_counts["present"] += 1
         if state in ("working", "blocked"):
@@ -853,37 +855,40 @@ def is_stall_failure(fields):
     )
 
 
-def stall_failures(r, room, workers, members, prefix):
+def failed_state(state, doing):
+    return state == "blocked" or (state == "waiting" and (doing or "").startswith("crashed (exit "))
+
+
+def stall_failures(entries, workers, members):
     """Return the newest failure and reasons for live workers whose last relevant event failed."""
     newest = None
     remaining = set(workers)
     reasons = {}
-    before = "+"
-    while remaining and (batch := r.xrevrange(k_stream(room, prefix), max=before, count=128)):
-        for sid, fields in batch:
-            name = fields.get("from")
-            if newest is None and "all" in fields.get("to", "").split(",") and ends_swarm(
-                fields_to_msg(sid, fields), members.get(name, {}).get("role"),
-            ):
-                return None, {}
-            topic = fields.get("topic")
-            if name not in remaining or topic == STALL_ALERT_TOPIC:
-                continue
-            body = fields.get("body", "")
-            if topic == SEAT_RECOVERY_TOPIC or (
-                fields.get("kind") == "system" and body.startswith(f"{name}: ") and body.rstrip().endswith(" unblocked.")
-            ):
-                remaining.remove(name)
-                continue
-            info = workers[name]
-            if is_stall_failure(fields):
-                newest = newest or sid
-                doing = info.get("doing") if info.get("state") == "blocked" else None
-                reasons[name] = doing or body or "blocked"
-                remaining.remove(name)
-            elif info.get("state") != "blocked":
-                remaining.remove(name)
-        before = f"({batch[-1][0]}"
+    for sid, fields in entries:
+        name = fields.get("from")
+        if newest is None and "all" in fields.get("to", "").split(",") and ends_swarm(
+            fields_to_msg(sid, fields), members.get(name, {}).get("role"),
+        ):
+            return None, {}
+        topic = fields.get("topic")
+        if name not in remaining or topic == STALL_ALERT_TOPIC:
+            continue
+        body = fields.get("body", "")
+        if topic == SEAT_RECOVERY_TOPIC or (
+            fields.get("kind") == "system" and body.startswith(f"{name}: ") and body.rstrip().endswith(" unblocked.")
+        ):
+            remaining.remove(name)
+            continue
+        info = workers[name]
+        if is_stall_failure(fields):
+            newest = newest or sid
+            doing = info.get("doing") if info.get("state") == "blocked" else None
+            reasons[name] = doing or body or "blocked"
+            remaining.remove(name)
+        elif info.get("state") != "blocked":
+            remaining.remove(name)
+        if not remaining:
+            break
     return newest, reasons
 
 
@@ -896,17 +901,22 @@ def stalled_room(r, room, minutes=DEFAULT_STALL_MINUTES, *, members=None, prefix
         return None
     workers = {
         name: info for name, info in present.items()
-        if info.get("role") != "coordinator" and info.get("state") != "retired"
+        if info.get("role") != "coordinator" and failed_state(info.get("state"), info.get("doing"))
         and (name != "operator" or info.get("harness"))
     }
-    newest, reasons = stall_failures(r, room, workers, members, p)
-    if not newest:
-        return None
-    seconds, micros = r.time()
-    if seconds * 1000 + micros // 1000 - ms_of(newest) <= minutes * 60_000:
+    if not workers:
         return None
     cursors = [k_cursor(room, name, p) for name, info in members.items() if info.get("role") == "coordinator"]
-    if cursors and any(cursor and id_key(cursor) >= id_key(newest) for cursor in r.mget(cursors)):
+    pipe = r.pipeline(transaction=False)
+    pipe.xrevrange(k_stream(room, p), count=500)
+    pipe.time()
+    if cursors:
+        pipe.mget(cursors)
+    entries, (seconds, micros), *acknowledgements = pipe.execute()
+    newest, reasons = stall_failures(entries, workers, members)
+    if not newest or seconds * 1000 + micros // 1000 - ms_of(newest) <= minutes * 60_000:
+        return None
+    if acknowledgements and any(cursor and id_key(cursor) >= id_key(newest) for cursor in acknowledgements[0]):
         return None
     return newest, reasons
 
@@ -939,7 +949,8 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
     """Every room with a stream or live presence, newest activity first (title, messages, last_activity, present)."""
     p = prefix or key_prefix()
     stream_prefix = k_stream("", p)
-    counts = room_state_counts(r, p)
+    possible_stalls = set()
+    counts = room_state_counts(r, p, possible_stalls=possible_stalls)
     stream_names = {
         n for n in (key[len(stream_prefix):] for key in r.scan_iter(match=k_stream("*", p), count=SCAN_COUNT))
         if _ID_RE.match(n)
@@ -958,7 +969,10 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
         title, length, last = results[3 * i:3 * i + 3]
         last_ms = ms_of(last[0][0]) if last else None
         room_counts = counts.get(name, dict.fromkeys(("present", "working", "blocked"), 0))
-        stalled = bool(last and not room_counts["working"] and stalled_room(r, name, stall_minutes, prefix=p))
+        stalled = bool(
+            last and name in possible_stalls and not room_counts["working"]
+            and stalled_room(r, name, stall_minutes, prefix=p)
+        )
         rows.append({
             "room": name,
             "title": title or "",

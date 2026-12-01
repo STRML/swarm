@@ -92,10 +92,15 @@ def omp_error(event):
 
 
 ERROR_READERS = {"codex": codex_error, "claude": claude_error, "omp": omp_error}
+PROGRESS_EVENTS = {
+    "codex": ("item.started", "item.updated", "item.completed", "turn.started", "turn.completed"),
+    "claude": ("assistant", "user", "stream_event", "result"),
+    "omp": ("message_update", "tool_execution_start", "tool_execution_update", "tool_execution_end", "turn_end"),
+}
 
 
 def structured_errors(kind, stdout):
-    """Extract messages only from the harness's error events, preserving event order."""
+    """Extract messages from harness error records since the most recent progress."""
     reader = ERROR_READERS.get(kind)
     if reader is None:
         return ()
@@ -110,6 +115,8 @@ def structured_errors(kind, stdout):
         message = reader(event)
         if message is not None:
             reasons.append(message)
+        elif event.get("type") in PROGRESS_EVENTS[kind]:
+            reasons.clear()
     return tuple(reasons)
 
 
@@ -123,7 +130,7 @@ def fatal_reason(reason):
 
 
 def classify(kind, returncode, stdout, stderr):
-    if not returncode:
+    if returncode <= 0 or returncode == 124:
         return None
     reasons = structured_errors(kind, stdout)
     return fatal_reason(reasons[-1]) if reasons else None
@@ -221,8 +228,11 @@ def read(key):
     return None
 
 
-def find(keys):
-    active = ((key, mark) for key in keys if (mark := read(key)) and not mark.overdue())
+def find(keys, *, newer_than=0):
+    active = (
+        (key, mark) for key in keys
+        if (mark := read(key)) and mark.created_at >= newer_than and not mark.overdue()
+    )
     return max(active, key=lambda item: item[1].next_probe_at, default=None)
 
 
@@ -255,10 +265,10 @@ def locked(key, purpose="mark", *, blocking=True):
         os.close(fd)
 
 
-def record(key, mark):
+def record(key, mark, *, replace_before=0):
     with locked(key):
         previous = read(key)
-        if previous is None or previous.overdue():
+        if previous is None or previous.created_at < replace_before or previous.overdue():
             write(key, mark)
 
 

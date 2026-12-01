@@ -70,7 +70,15 @@ def load(path=None):
 
 
 def stall_minutes(raw=None):
-    raw = read_file(config_path()) if raw is None else raw
+    if raw is not None:
+        return validate_stall_minutes(raw)
+    try:
+        return validate_stall_minutes(read_file(config_path()))
+    except (OSError, yaml.YAMLError, UnicodeError, AttributeError, OverflowError, SystemExit):
+        return store.DEFAULT_STALL_MINUTES
+
+
+def validate_stall_minutes(raw):
     value = raw.get("stall_minutes", store.DEFAULT_STALL_MINUTES)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
         raise SystemExit("swarm config: stall_minutes must be a finite non-negative number")

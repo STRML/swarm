@@ -71,6 +71,7 @@ class Worker:
         self.seat = swarm_config.seat(cfg, args.harness)
         self.block_keys = swarm_config.block_keys(cfg, args.harness, args.model)
         self.block_retry_at = 0
+        self.block_cleared_before = 0
         self.alert_thread = None
         self.next_stall_check = 0
         self.alert_command = cfg["alert_command"] or (MACOS_STALL_ALERT if sys.platform == "darwin" else None)
@@ -351,20 +352,29 @@ class Worker:
         except (redis.RedisError, OSError, AttributeError, TypeError):
             return ""
 
-    def wake(self, msgs, retry=None):
-        self.set_state("working", doing="")
-        head = self.stream_head()
-        resumed = self.session()
+    def wake(self, msgs, retry=None, blocked_reason=None):
+        if retry:
+            blocked_reason = retry[1].reason
         stop = threading.Event()
-        threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
+        started_at = None
         try:
+            self.set_state("working", doing="")
+            head = self.stream_head()
+            resumed = self.session()
+            threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
             prompt = self.take_cut_off_note() + self.render(msgs)
             started_at = time.time()
             result = self.run_seat(prompt)
+        except Exception as exc:
+            if retry is None or started_at is not None:
+                raise
+            with contextlib.suppress(redis.RedisError):
+                self.report_wake_error(exc)
+            return False
         finally:
             stop.set()
         if fatal := self.fatal(result):
-            self.remember_fatal(fatal, retry)
+            self.remember_fatal(fatal, retry, blocked_reason)
             try:
                 self.record_turn(result.stdout, resumed, save=bool(resumed))
             except (OSError, ValueError, redis.RedisError) as exc:
@@ -373,7 +383,7 @@ class Worker:
         self.clear_blocks(started_at)
         parsed = self.record_turn(result.stdout, resumed)
         auto_reply = not result.returncode and (self.replies_on_stdout() or not self.posted_since(head))
-        if retry and not blocks.find(self.block_keys) and time.monotonic() >= self.block_retry_at:
+        if blocked_reason is not None and not self.current_block():
             self.unblocked()
         if result.returncode:
             self.report_crash(result)
@@ -390,7 +400,7 @@ class Worker:
     def fatal(self, result):
         return blocks.classify(self.seat["kind"], result.returncode, result.stdout, result.stderr)
 
-    def remember_fatal(self, fatal, retry):
+    def remember_fatal(self, fatal, retry, blocked_reason):
         auth, billing, plan = self.block_keys
         key = {"auth": auth, "billing": billing, "plan": plan}[fatal.code]
         previous = retry[1] if retry and retry[0] == key else None
@@ -398,13 +408,13 @@ class Worker:
         mark = previous.after_failure(fatal, cap=cap) if previous else blocks.Mark.new(fatal, default=default, cap=cap)
         try:
             if previous is None or not blocks.renew(key, previous, mark):
-                blocks.record(key, mark)
+                blocks.record(key, mark, replace_before=self.block_cleared_before)
             saved = True
         except OSError:
             self.defer_block(mark)
             saved = False
         with contextlib.suppress(redis.RedisError):
-            self.announce_block(key, mark, saved=saved, repeat=previous and previous.reason == mark.reason)
+            self.announce_block(key, mark, saved=saved, repeat=blocked_reason == mark.reason)
         with contextlib.suppress(OSError):
             with open(self.path("cut-off"), "w"):
                 pass
@@ -417,6 +427,9 @@ class Worker:
     def defer_block(self, mark):
         self.block_retry_at = time.monotonic() + mark.delay
 
+    def current_block(self):
+        return blocks.find(self.block_keys, newer_than=self.block_cleared_before)
+
     def clear_blocks(self, started_at):
         for key in self.block_keys:
             mark = blocks.read(key)
@@ -424,7 +437,7 @@ class Worker:
                 try:
                     blocks.remove(key, expected=mark)
                 except OSError:
-                    self.defer_block(mark)
+                    self.block_cleared_before = max(self.block_cleared_before, started_at)
 
     def stream_head(self):
         last = self.r.xrevrange(store.k_stream(self.room), count=1)
@@ -504,30 +517,32 @@ class Worker:
         waiting_blocked = False
         while not self.should_stop():
             self.check_stall()
-            mark = blocks.find(self.block_keys)
+            mark = self.current_block()
             if mark or time.monotonic() < self.block_retry_at:
                 waiting_blocked = True
                 try:
                     stopped, pending = self.wait_blocked(mark)
+                    if pending and not self.should_stop():
+                        self.retry_blocked(*mark, *pending)
                 except redis.RedisError:
-                    stopped, pending = None, None
+                    stopped = None
                 if stopped:
                     return self.retire(stopped)
-                if pending and not self.should_stop():
-                    self.retry_blocked(*mark, *pending)
-                else:
-                    time.sleep(min(1, self.wait_secs))
+                time.sleep(min(1, self.wait_secs))
                 continue
             try:
-                self.ready_state()
+                blocked_reason = self.ready_state()
             except redis.RedisError:
                 if not waiting_blocked:
                     raise
                 time.sleep(min(1, self.wait_secs))
                 continue
             waiting_blocked = False
-            if finished := self.wait_ready():
+            if finished := self.wait_ready(blocked_reason):
                 return self.retire(finished)
+        with contextlib.suppress(redis.RedisError):
+            if waiting_blocked or self.r.hget(store.k_member(self.room, self.agent), "state") == "blocked":
+                self.blocked_stop()
         with contextlib.suppress(redis.RedisError):
             self.set_state("retired", doing=self.stop_reason())
         return 0
@@ -589,18 +604,19 @@ class Worker:
         return False
 
     def ready_state(self):
-        state = self.r.hget(store.k_member(self.room, self.agent), "state")
+        state, doing = self.r.hmget(store.k_member(self.room, self.agent), "state", "doing")
         if state == "blocked":
-            self.unblocked()
-        elif state != "waiting":
+            return doing or ""
+        if state != "waiting":
             self.set_state("waiting")
+        return None
 
-    def wait_ready(self):
+    def wait_ready(self, blocked_reason):
         msgs, cursor = self.wait()
         if stopped := next((m for m in reversed(msgs) if self.ends_swarm(m)), None):
             self.commit(cursor)
             return stopped
-        if msgs and not blocks.find(self.block_keys) and self.wake_safely(msgs):
+        if msgs and not self.current_block() and self.wake_safely(msgs, blocked_reason=blocked_reason):
             self.commit(cursor)
         return None
 
@@ -631,16 +647,23 @@ class Worker:
             cursor = seen
         return [], None
 
+    def blocked_stop(self):
+        controls, cursor = self.blocked_mail(lambda msg: store.is_stop(msg) and self.ends_swarm(msg))
+        if controls:
+            self.commit(cursor)
+            return controls[-1]
+        return None
+
     def wait_blocked(self, found):
         if found:
             self.announce_block(*found)
         store.touch_presence(self.r, self.room, self.agent)
-        controls, _ = self.blocked_mail(lambda msg: store.is_stop(msg) and self.ends_swarm(msg))
-        if controls:
-            return controls[-1], None
+        if stopped := self.blocked_stop():
+            return stopped, None
         if found and time.time() >= found[1].next_probe_at and time.monotonic() >= self.block_retry_at:
             msgs, cursor = self.blocked_mail(lambda msg: msg["kind"] != ECHO or store.is_stop(msg))
             if stopped := next((m for m in reversed(msgs) if store.is_stop(m) and self.ends_swarm(m)), None):
+                self.commit(cursor)
                 return stopped, None
             if msgs:
                 return None, (msgs, cursor)
@@ -669,8 +692,7 @@ class Worker:
             except OSError:
                 self.defer_block(mark)
                 return
-            if not acquired or blocks.find(self.block_keys) != (key, mark):
-                time.sleep(min(1, self.wait_secs))
+            if not acquired or self.current_block() != (key, mark):
                 return
             if mark.code == "billing" and self.seat["kind"] == "codex":
                 if self.account_defers_retry(key, mark):
@@ -708,12 +730,15 @@ class Worker:
     def ends_swarm(self, msg):
         return store.ends_swarm(msg, self.r.hget(store.k_member(self.room, msg["from"]), "role"))
 
-    def wake_safely(self, msgs, retry=None):
+    def wake_safely(self, msgs, retry=None, blocked_reason=None):
         try:
-            return self.wake(msgs, retry)
+            return self.wake(msgs, retry, blocked_reason)
         except Exception as exc:
-            self.report_crash(failed([], 1, f"swarm worker error: {type(exc).__name__}: {exc}"))
+            self.report_wake_error(exc)
             return True
+
+    def report_wake_error(self, exc):
+        self.report_crash(failed([], 1, f"swarm worker error: {type(exc).__name__}: {exc}"))
 
 
 @contextlib.contextmanager
