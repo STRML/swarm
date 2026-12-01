@@ -82,9 +82,29 @@ legacy Swarm binaries, and installations in the current workspace.
   another seat's name if `omp` spends the same subscription quota as that seat.
 - **Gemini / Antigravity (`kind: agy`):** read-only reviewer (`writes: false` by default). Receives a 60 KB
   workspace snapshot (commits since `--base`, `git diff HEAD`, and untracked files) and has its stdout posted
-  to the board automatically.
+  to the board automatically. Set `writes: true` to run it as a worker: `agy --print` in the member's workspace with
+  its own tools and `--dangerously-skip-permissions`, resumed on each wake. Name any model from `agy models` in `config.yaml` or with `--model`.
 - **Custom CLI (`kind: cmd`):** set `command: [my-agent, --flag]` in `config.yaml` (or `SWARM_SEAT_CMD`).
   Receives the prompt on stdin and may emit JSON usage lines on stdout.
+
+#### Antigravity terms
+
+Section 6 of Google's Antigravity terms, as of 2026-12-01, says that running the unmodified harness through its supported
+interfaces is permitted. It names the CLI in headless mode and calls from another harness as a tool or subagent, which is
+how an `agy` seat runs. Google's [FAQ](https://antigravity.google/docs/faq/) answers the same question for `agy -p`.
+
+![Section 6 of the Antigravity terms](assets/antigravity-terms-section-6.png)
+
+Keep to these limits:
+
+| Do | Don't |
+|---|---|
+| Run the official `agy` binary, signed in as yourself | Use its OAuth token in another tool, such as an OMP provider |
+| Let `agy` run its own agent loop | Wrap it as a model endpoint for another agent's loop |
+| Use one person's plan for that person's swarm | Share or pool one plan between people |
+
+Violations may lead to suspension of Antigravity access, with an appeal path, and the terms say this does not affect your
+broader Google account. Read the current terms before you rely on this page.
 
 ### Plugging in a quota picker
 
