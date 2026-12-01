@@ -20,6 +20,20 @@ in `<state_dir>/<room>/<agent>.usage` and records only the difference. When a `c
 If a resumed session fails with a missing-session error, `swarm worker` drops the stale session file and retries fresh
 with a note telling the seat to read `swarm --room <R> tail -n 20`.
 
+## Default roles and models
+
+[examples/config.yaml](../examples/config.yaml) ships these bands. `swarm init` writes the cheapest subset that lets
+any one detected harness fill the `worker`, `deep` and `verifier` bands.
+
+| Role | Band | Models, by index |
+|---|---|---|
+| `simple` | 51 to 54 | `gpt-*-terra` 51 (codex), `gemini-4-hydrogen-xhigh` 54 (agy, read only) |
+| `worker` | 54 to 58 | `claude-sonnet-5-5` 55 (claude), `gpt-*-sol` 57 (codex) |
+| `deep` | 59 to 62 | `claude-opus-5-5` 59, `claude-fable-5-2` 62 (claude), `gpt-*-astra` 62 (codex) |
+| `verifier` | 59 to 62, read only allowed | the `deep` models, `gemini-4-carbon-high` 60 and `gemini-4-neon-xhigh` 61 (agy) |
+
+Name every role you spawn, and every role in `local.roles`, under `roles:`. A role with no band cannot pick a seat.
+
 ## Automatic seat selection
 
 When `swarm spawn` runs without `--harness`:

@@ -39,17 +39,21 @@ lives. If there is no config yet, run `swarm init` and edit the file it writes.
 
 ## 2. Model preferences
 
-Ask which model each role should use. Offer the defaults from `examples/config.yaml` first and keep them unless the
-user names another:
+Ask which models each role should use, one role at a time. For each role, offer the defaults from
+`examples/config.yaml` first and keep them unless the user names another. The `index` is a capability score. A role
+only gets models inside its band, so a swarm runs at one level.
 
-| Role | Default | Index band |
-|---|---|---|
-| worker | `claude-sonnet-5-5` (55), `gpt-*-sol` (57, effort high) | 54 to 58 |
-| verifier | adds `gemini-4-neon-xhigh` (61) through `agy`, read only | 57 to 62 |
+| Role | Band | Writes | Default models (index, seat) |
+|---|---|---|---|
+| `simple` | 51 to 54 | yes | `gpt-*-terra` (51, codex), `gemini-4-hydrogen-xhigh` (54, agy, read only) |
+| `worker` | 54 to 58 | yes | `claude-sonnet-5-5` (55, claude), `gpt-*-sol` (57, codex, effort high) |
+| `deep` | 59 to 62 | yes | `claude-opus-5-5` (59, claude), `claude-fable-5-2` (62, claude), `gpt-*-astra` (62, codex, effort xhigh) |
+| `verifier` | 59 to 62 | read only allowed | the `deep` models plus `gemini-4-carbon-high` (60, agy) and `gemini-4-neon-xhigh` (61, agy) |
 
-The `index` is a capability score you and the user choose. A role only gets models inside its band, so a swarm runs
-at one level. Ask whether the user has a third role, such as `simple` for small tracks, and give it a lower band.
-Add a `models:` entry for each model, listing the seats that serve it.
+A model can serve several roles when its index sits in more than one band. Each `models:` entry names the seats that
+run it. Say which models each seat's harness needs, and drop the ones the user does not have. If a role ends up with
+no model from the user's seats, tell them: a role with no model cannot pick a seat, and `local.roles` may only name
+roles that have a band. Local models may sit below a band, because the band minimum is waived for them.
 
 ## 3. Local inference
 

@@ -38,16 +38,25 @@ seats:
 # Models the swarm may pick, with a numeric capability score (e.g. an eval index)
 # and the seats that can run each model. `effort` is passed through to codex.
 models:
-  - {model: claude-sonnet-5-5, index: 55, seats: [claude]}
-  - {model: gpt-*-sol, index: 57, seats: [codex], effort: high}   # newest sol in Codex's catalog
+  - {model: gpt-*-astra, index: 62, seats: [codex], effort: xhigh}   # newest astra in Codex's catalog
+  - {model: claude-fable-5-2, index: 62, seats: [claude]}
   - {model: gemini-4-neon-xhigh, index: 61, seats: [agy]}
+  - {model: gemini-4-carbon-high, index: 60, seats: [agy]}
+  - {model: claude-opus-5-5, index: 59, seats: [claude]}
+  - {model: gpt-*-sol, index: 57, seats: [codex], effort: high}
+  - {model: claude-sonnet-5-5, index: 55, seats: [claude]}
+  - {model: gemini-4-hydrogen-xhigh, index: 54, seats: [agy]}
+  - {model: gpt-*-terra, index: 51, seats: [codex], effort: high}
   # - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 
 # Each role gets an intelligence band so a swarm runs at a consistent level.
-# A role with `writes: false` may use read-only seats (like `agy`).
+# A role with `writes: false` may use read-only seats (like `agy`). Name every role you spawn, and
+# every role in `local.roles` below, here: a role with no band cannot pick a seat.
 roles:
+  simple: {min: 51, max: 54}
   worker: {min: 54, max: 58}
-  verifier: {min: 57, max: 62, writes: false}
+  deep: {min: 59, max: 62}
+  verifier: {min: 59, max: 62, writes: false}
 
 # Local seats are headroom for simple tracks. In a room with no `swarm local` mode they compete
 # only for these roles, at these local times, or outside them when no cloud seat scores above `below`.

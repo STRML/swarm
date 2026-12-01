@@ -11,14 +11,23 @@ from swarm import config as swarm_config
 from swarm import store
 
 HARNESSES = ("claude", "codex", "omp", "agy")
-# Starter models, as in examples/config.yaml. A harness without an entry is used through `spawn --harness`.
+# Starter models: the cheapest set from examples/config.yaml that lets any one detected harness fill the worker, deep and
+# verifier bands (codex adds terra for simple work). A harness without an entry is used through `spawn --harness`.
 STARTER_MODELS = {
-    "claude": {"model": "claude-sonnet-5-5", "index": 55},
-    "codex": {"model": "gpt-*-sol", "index": 57, "effort": "high"},
-    "agy": {"model": "gemini-4-neon-xhigh", "index": 61},
+    "claude": [{"model": "claude-sonnet-5-5", "index": 55}, {"model": "claude-opus-5-5", "index": 59}],
+    "codex": [
+        {"model": "gpt-*-terra", "index": 51, "effort": "high"},
+        {"model": "gpt-*-sol", "index": 57, "effort": "high"},
+        {"model": "gpt-*-astra", "index": 62, "effort": "xhigh"},
+    ],
+    "agy": [{"model": "gemini-4-neon-xhigh", "index": 61}],
 }
-# The verifier band starts low enough that any single detected harness can fill it.
-STARTER_ROLES = {"worker": {"min": 54, "max": 58}, "verifier": {"min": 55, "max": 62, "writes": False}}
+STARTER_ROLES = {
+    "simple": {"min": 51, "max": 54},
+    "worker": {"min": 54, "max": 58},
+    "deep": {"min": 59, "max": 62},
+    "verifier": {"min": 59, "max": 62, "writes": False},
+}
 SKILL_LINKS = {"swarm": "swarm", "rooms": "swarm-rooms", "headroom": "swarm-headroom"}
 SKILL_HOMES = {".claude": "claude", ".gemini": "agy"}
 
@@ -40,7 +49,7 @@ def _section(comment, key, value):
 
 
 def render_config(seats):
-    models = [{**model, "seats": [name]} for name, model in STARTER_MODELS.items() if name in seats]
+    models = [{**model, "seats": [name]} for name, entries in STARTER_MODELS.items() if name in seats for model in entries]
     return "\n".join([
         "# Seat, model and role config for `swarm spawn` and `swarm worker`. Written by `swarm init`.\n"
         "# docs/seats.md describes every option, including quota pickers and shared pools.\n",

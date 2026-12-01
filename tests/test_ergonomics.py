@@ -457,10 +457,13 @@ class InitE2E(CliE2E):
         self.assertIn("claude, codex, cmd", res.stdout)
         self.assertRegex(res.stdout, r"redis: +ok")
 
-    def test_every_detected_writer_can_be_picked_for_both_roles(self):
-        cases = {("claude",): ("claude", "claude"), ("codex",): ("codex", "codex"),
-                 ("claude", "codex", "agy"): ("codex", "agy")}
-        for binaries, (worker, verifier) in cases.items():
+    def test_every_detected_writer_can_fill_the_worker_deep_and_verifier_bands(self):
+        cases = {
+            ("claude",): ("claude", "claude", "claude", "claude-opus-5-5"),
+            ("codex",): ("codex", "codex", "codex", "gpt-*-astra"),
+            ("claude", "codex", "agy"): ("codex", "codex", "codex", "gpt-*-astra"),
+        }
+        for binaries, (worker, deep, verifier, verifier_model) in cases.items():
             with self.subTest(binaries=binaries):
                 shutil.rmtree(self.bin)
                 os.makedirs(self.bin)
@@ -468,7 +471,25 @@ class InitE2E(CliE2E):
                 self.init("--force")
                 cfg = swarm_config.load(self.config)
                 self.assertEqual(swarm_config.choose(cfg, "worker", {})["harness"], worker)
-                self.assertEqual(swarm_config.choose(cfg, "verifier", {})["harness"], verifier)
+                self.assertEqual(swarm_config.choose(cfg, "deep", {})["harness"], deep)
+                chosen = swarm_config.choose(cfg, "verifier", {})
+                self.assertEqual((chosen["harness"], chosen["model"]), (verifier, verifier_model))
+
+    def test_a_lone_agy_fills_the_verifier_band_with_neon(self):
+        self.install("agy")
+        self.init()
+        cfg = swarm_config.load(self.config)
+        self.assertEqual(swarm_config.choose(cfg, "verifier", {})["model"], "gemini-4-neon-xhigh")
+
+    def test_the_starter_has_the_four_default_roles_and_a_cheap_codex_model_for_simple_work(self):
+        self.install("claude", "codex")
+        self.init()
+        cfg = swarm_config.load(self.config)
+        self.assertEqual(cfg["roles"], {
+            "simple": {"min": 51, "max": 54}, "worker": {"min": 54, "max": 58},
+            "deep": {"min": 59, "max": 62}, "verifier": {"min": 59, "max": 62, "writes": False},
+        })
+        self.assertEqual(swarm_config.choose(cfg, "simple", {})["model"], "gpt-*-terra")
 
     def test_a_seat_without_a_starter_model_still_yields_a_loadable_config(self):
         self.install("omp")

@@ -134,6 +134,39 @@ class NewestModelTest(unittest.TestCase):
         self.assertIn("catalog", str(caught.exception))
 
 
+class ExampleConfigTest(unittest.TestCase):
+    """examples/config.yaml is the default most users copy: its bands and models must agree."""
+
+    PATH = os.path.join(os.path.dirname(__file__), os.pardir, "examples", "config.yaml")
+
+    def setUp(self):
+        self.cfg = swarm_config.load(self.PATH)
+
+    def test_it_has_the_four_default_roles(self):
+        self.assertEqual(self.cfg["roles"], {
+            "simple": {"min": 51, "max": 54}, "worker": {"min": 54, "max": 58},
+            "deep": {"min": 59, "max": 62}, "verifier": {"min": 59, "max": 62, "writes": False},
+        })
+
+    def test_it_lists_the_default_models_with_their_indexes(self):
+        models = {m["model"]: (m["index"], m["seats"], m.get("effort")) for m in self.cfg["models"]}
+        self.assertEqual(models, {
+            "gpt-*-astra": (62, ["codex"], "xhigh"), "claude-fable-5-2": (62, ["claude"], None),
+            "gemini-4-neon-xhigh": (61, ["agy"], None), "gemini-4-carbon-high": (60, ["agy"], None),
+            "claude-opus-5-5": (59, ["claude"], None), "gpt-*-sol": (57, ["codex"], "high"),
+            "claude-sonnet-5-5": (55, ["claude"], None), "gemini-4-hydrogen-xhigh": (54, ["agy"], None),
+            "gpt-*-terra": (51, ["codex"], "high"),
+        })
+
+    def test_every_role_has_a_seat_to_fill_it(self):
+        for role in self.cfg["roles"]:
+            with self.subTest(role=role):
+                self.assertTrue(swarm_config.choose(self.cfg, role, {}))
+
+    def test_simple_work_stays_off_read_only_seats(self):
+        self.assertNotIn(swarm_config.choose(self.cfg, "simple", {})["harness"], ("agy",))
+
+
 class HarnessBandTest(unittest.TestCase):
     def pick(self, harness, role="worker", model=None, effort=None, cfg=CFG):
         args = types.SimpleNamespace(harness=harness, model=model, effort=effort, role=role, room="r", agent="w")
