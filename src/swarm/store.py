@@ -321,14 +321,23 @@ def archive_idle_hours():
 _FIELD_DEFAULTS = {"from": "?", "to": "all", "topic": "", "reply_to": "", "kind": "msg", "body": ""}
 
 
-def make_fields(frm, to, body, kind="msg", topic="", reply_to=""):
+def make_fields(frm, to, body, kind="msg", topic="", reply_to="", *, done_report=False):
     """The field mapping to append to a room's stream."""
-    return dict(zip(_FIELD_DEFAULTS, (frm, to, topic, reply_to, kind, body)))
+    fields = dict(zip(_FIELD_DEFAULTS, (frm, to, topic, reply_to, kind, body)))
+    if done_report:
+        fields["done_report"] = "1"
+    return fields
+
+
+def finish_fields(frm, body):
+    return make_fields(frm, "all", body, kind="done")
 
 
 def fields_to_msg(msg_id, fields):
     """A stored entry as a complete post dict, ignoring fields this version does not know."""
     known = {name: fields.get(name, default) for name, default in _FIELD_DEFAULTS.items()}
+    if fields.get("done_report") == "1":
+        known["done_report"] = True
     return {"id": msg_id, **known}
 
 
@@ -406,16 +415,17 @@ def names_agent(to, agent):
     return not {agent, "@" + agent}.isdisjoint(to.split(","))
 
 
+def _is_completion(msg):
+    return msg.get("kind") == "done" and not msg.get("done_report")
+
+
 def is_stop(msg):
-    return msg["body"].strip() == SHUTDOWN or msg.get("kind") == "done"
+    return _is_shutdown(msg) or _is_completion(msg)
 
 
 def ends_swarm(msg, sender_role):
-    """The one rule for 'this post ends the swarm', shared by worker and board: __SHUTDOWN__ from anyone,
-    or `--kind done` from a member whose roster role is coordinator."""
-    if msg["body"].strip() == SHUTDOWN:
-        return True
-    return msg.get("kind") == "done" and sender_role == "coordinator"
+    """Recognize shutdowns and swarm completions from the coordinator. Done reports stay ordinary posts."""
+    return _is_shutdown(msg) or (_is_completion(msg) and sender_role == "coordinator")
 
 
 def deliverable(

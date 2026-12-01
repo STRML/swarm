@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from swarm import codex_rule
 from swarm import config as swarm_config
 from swarm import store
 
@@ -125,15 +126,20 @@ def link_skills(root, detected, force):
 def print_summary(report):
     redis_info = report["redis"]
     redis_line = "ok" if redis_info["ok"] else f"unreachable ({redis_info['error']})"
-    print(f"config:  wrote {report['config']}")
-    print(f"seats:   {', '.join(report['seats'])}")
-    if not report["detected"]:
-        print("         (no harness found on PATH, so every default seat was written)")
+    if "seats" in report:
+        print(f"config:  wrote {report['config']}")
+        print(f"seats:   {', '.join(report['seats'])}")
+        if not report["detected"]:
+            print("         (no harness found on PATH, so every default seat was written)")
+    else:
+        print(f"config:  kept {report['config']}")
     print(f"redis:   {redis_line}  [{redis_info['url']}]")
     for skill in report["skills"]:
         print(f"skill:   {skill['link']}  {skill['status']}")
     for note in report["notes"]:
         print(f"note:    {note}")
+    if "codex_rule" in report:
+        print(f"codex rule: {report['codex_rule']}")
 
 
 def refuse(message):
@@ -143,17 +149,48 @@ def refuse(message):
 
 def run_init(args):
     existing = swarm_config.config_path()
-    if os.path.exists(existing) and not args.force:
-        return refuse(f"{existing} already exists; pass --force to write a new config")
-    path = target_path()
+    keep_config = os.path.exists(existing) and not args.force
     detected = detected_harnesses()
-    seats = starter_seats(detected)
-    try:
-        write_config(path, render_config(seats), args.force)
-    except OSError as exc:
-        return refuse(f"cannot write {path}: {exc.strerror}")
+    notes = []
+    if not args.codex_rule and "codex" in detected and codex_rule.status(None) == codex_rule.MISSING:
+        notes.append(f"Codex rule {codex_rule.MISSING}")
+    if keep_config and not args.codex_rule:
+        message = f"{existing} already exists; pass --force to write a new config"
+        if notes:
+            message += f"\nnote:    {notes[0]}"
+        return refuse(message)
+    rule_info = {}
+    if args.codex_rule:
+        try:
+            rule_info["codex_rule"] = codex_rule.install()
+        except (OSError, ValueError, RuntimeError) as exc:
+            return refuse(f"cannot update {codex_rule.rules_path()}: {exc}")
+        if keep_config and not args.link_skills:
+            if args.json:
+                print(json.dumps({"config": existing, **rule_info}, indent=2))
+            else:
+                print(f"config:  kept {existing}")
+                print(f"codex rule: {rule_info['codex_rule']}")
+            return 0
 
-    notes = [f"{existing} is left untouched; {path} now takes precedence"] if existing != path else []
+    path = existing if keep_config else target_path()
+    config_info = {}
+    if not keep_config:
+        seats = starter_seats(detected)
+        try:
+            write_config(path, render_config(seats), args.force)
+        except FileExistsError as exc:
+            if not args.codex_rule or args.force:
+                return refuse(f"cannot write {path}: {exc.strerror}")
+        except OSError as exc:
+            if rule_info:
+                print(json.dumps(rule_info, indent=2) if args.json else f"codex rule: {rule_info['codex_rule']}")
+            return refuse(f"cannot write {path}: {exc.strerror}")
+        else:
+            config_info["seats"] = list(seats)
+
+    if existing != path:
+        notes.insert(0, f"{existing} is left untouched; {path} now takes precedence")
     skills = []
     if args.link_skills:
         root = bundled_skills()
@@ -164,10 +201,11 @@ def run_init(args):
     report = {
         "config": path,
         "detected": detected,
-        "seats": list(seats),
         "redis": redis_status(args.url),
         "skills": skills,
         "notes": notes,
+        **config_info,
+        **rule_info,
     }
     if args.json:
         print(json.dumps(report, indent=2))

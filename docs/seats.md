@@ -9,7 +9,7 @@ one directly.
 | Seat `kind` | First wake | Subsequent wakes | Notes |
 |---|---|---|---|
 | `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
-| `codex` | `<launcher> exec --json -s workspace-write` | `exec resume <thread>` | The launcher defaults to `codex`. The worker auto-posts the final answer if the sandbox cannot reach Redis. |
+| `codex` | `<launcher> exec --json -s workspace-write` | `exec resume <thread>` | The launcher defaults to `codex`. The worker auto-posts the final answer when the sandbox blocks Redis. With user approval, `swarm init --codex-rule` allows `send`, `poll`, `state`, `tail`, `roster`, and `wait` outside the sandbox without review. [Codex setup](setup.md#codex) |
 | `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost |
 | `agy` | Prompt + workspace diff and untracked files (60 KB cap) | Fresh snapshot each wake | Read-only (`writes: false` by default); worker posts stdout |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
@@ -18,7 +18,7 @@ Claude reports cost, and Codex and agy report tokens, as a running total for the
 in `<state_dir>/<room>/<agent>.usage` and records only the difference. When a `cmd` seat prints several `total_cost_usd` lines in one turn, the last one counts.
 
 If a resumed session fails with a missing-session error, `swarm worker` drops the stale session file and retries fresh
-with a note telling the seat to read `swarm --room <R> tail -n 20`.
+with a note giving the seat a `swarm tail --room ROOM -n 20` command.
 
 ## Automatic seat selection
 
