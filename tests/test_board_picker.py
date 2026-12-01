@@ -148,6 +148,24 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(app.screen, picker)
             self.assertTrue(picker.show_archived)
 
+    async def test_the_tab_title_follows_the_room_on_screen(self):
+        aid = self.seed_archived()
+        app = board.SwarmApp(self.r, picker_interval=0, board_interval=0)
+        with mock.patch.object(app, "write_terminal") as written:
+            async with app.run_test(size=SIZE) as pilot:
+                await settle(pilot, lambda: isinstance(app.screen, board.PickerScreen) and len(app.screen.rooms) == 2)
+                await pilot.press("enter")
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
+                await pilot.press("escape")
+                await pilot.pause()
+                app.open_room(archive_id=aid)
+                await pilot.pause()
+        self.assertEqual(
+            [call.args[0] for call in written.call_args_list],
+            [f"\x1b]2;🐝 {name}\x07" for name in
+             ("swarm", "swarm-new", "swarm", f"{store.archive_room_name(aid)} (archived)")],
+        )
+
     async def test_swarm_app_started_on_room_switches_to_picker_on_escape(self):
         app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0, board_interval=0)
         async with app.run_test(size=SIZE) as pilot:

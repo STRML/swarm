@@ -1471,7 +1471,7 @@ class HudAndControlsTests(BoardCase):
 
 class PureHelperTests(unittest.TestCase):
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
-    def test_the_codex_hexagon_keeps_its_outline_and_one_color_while_it_animates(self):
+    def test_codex_and_claude_sprites_stay_still_while_they_animate(self):
         def dots(rows):
             return [[ord(ch) - 0x2800 if ch != " " else 0 for ch in row] for row in rows]
 
@@ -1479,13 +1479,26 @@ class PureHelperTests(unittest.TestCase):
         for frame in board.AVATARS["codex"]["working"] + board.AVATARS["codex"]["waiting"]:
             for row, kept in zip(dots(frame[1:]), outline):
                 self.assertEqual([cell & keep for cell, keep in zip(row, kept)], kept)
-        st = board.BoardState("r")
-        for state in ("working", "waiting"):
-            st.members = {"c": {"harness": "codex", "state": state, "present": True}}
-            st.assign_colors()
-            lines = board.avatar_lines(st, "c", 0)[1:]
-            colors = {getattr(line.style, "color", None) and line.style.color.name or str(line.style) for line in lines}
-            self.assertEqual(len(colors), 1, (state, colors))
+        clawd = board.AVATARS["claude"]
+        still = {
+            (frame[1][0], frame[1][4], frame[2][0], frame[2][4], frame[3])
+            for frame in (*clawd["working"], *clawd["waiting"], clawd["dim"])
+        }
+        self.assertEqual(len(still), 1)
+
+    @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+    def test_sprite_colors_drift_in_small_steps_and_loop(self):
+        for vendor in ("codex", "claude"):
+            spec = board.AVATARS[vendor]
+            for row in (1, 2, 3):
+                for col in range(board.AVATAR_WIDTH):
+                    shades = [
+                        board.hex_to_rgb(board.copper(spec["colors"][0], spec["glow"], row, col, frame))
+                        for frame in range(board.AVATAR_LOOP)
+                    ]
+                    steps = [max(abs(a - b) for a, b in zip(shades[i - 1], shades[i])) for i in range(len(shades))]
+                    self.assertLess(max(steps), 45, (vendor, row, col))
+                    self.assertGreater(len(set(shades)), 10)
 
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
     def test_vendor_detection_and_avatar_cell_widths(self):

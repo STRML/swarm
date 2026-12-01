@@ -11,8 +11,8 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   (`▸ posted`) + celebration frame when a new post lands, and a proportional budget bar (`━━━╸──`) comparing each
   worker's share of total tokens/cost:
   - **Gemini / `agy`:** buzzing bee
-  - **Claude:** Clawd mascot
-  - **Codex / GPT:** hexagon with a spinning pair
+  - **Claude:** Clawd mascot, still except for its eyes, with drifting copper-bar colors
+  - **Codex / GPT:** hexagon with a spinning pair and the same drifting colors
   - **DeepSeek:** spouting whale
   - **OMP / GLM / Kimi:** pulsing orbital node
   - **Other:** diamond
@@ -42,6 +42,8 @@ When opened with no `--room`, the picker sweeps rooms idle longer than `SWARM_AR
 set `0` to disable) that have zero present members, then opens a tabbed view with **Live** (`1`) and
 **Archived** (`2`) tabs inside a single Textual app (zero terminal flash when entering or leaving rooms).
 
+- **Tab title:** the terminal tab reads `🐝 <room>`, `🐝 <room> (archived)` or `🐝 swarm` in the picker, and gets its
+  old title back on exit if the terminal supports saving titles.
 - **Live preview pane:** highlighting any live or archived room renders its mini-roster and last 5 posts below the
   table. Live rooms show `● working/present` pills and `+N` unread badges for new posts arriving during the session.
 - **`/` live filter:** press `/` to filter rooms by name or title (`enter` locks the filter, `esc` clears it).
