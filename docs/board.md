@@ -25,7 +25,8 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   through posts, the panes keep a fixed split so nothing moves under the mouse.
 - In short terminals, the board keeps the footer visible. It hides member detail first, reduces the roster,
   hides the message pane, then lets the posts pane shrink to three rows. Resize the terminal to bring the panes back.
-- Parallel members of the same vendor pick distinct tints from that vendor's palette.
+- Parallel members of the same vendor pick distinct tints from that vendor's palette. Each vendor has eight tints in its
+  own color family. Members that share a tint wear different accessories (see Personalities).
 - `working` members animate briskly; `waiting` members slow to half-speed `zZ` sleeping frames; `gone` and `retired`
   members render dim. A `gone` card has a gray name and a red `✕ gone`.
 - **Animated comms bus:** the divider between Roster and Posts shoots a TrueColor gradient packet
@@ -36,6 +37,27 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
 - **Tactical Comms Map (`g`):** toggle an agent-to-agent flow graph with proportional colored routes, active
   traffic pulses, and per-unit activity bars.
 - The focused pane gets a `#58a6ff` left accent bar. Click any pane or press `tab` to switch focus.
+
+## Personalities
+
+Every member has a small personality. It comes from a hash of the room name and the member's name, so it is the
+same on every board and after a restart.
+
+- **Pace:** a member steps through its animation quickly, steadily or a little slowly.
+- **Posture (hive):** a bee sits still, bobs or sits low. It faces left or right and blinks at its own rhythm.
+- **Markings and accessories:** a bee has a marking (saddle, freckles, stripes, belly or none) and an accessory (halo,
+  specs, beanie, bobbles, scarf, bow or flag). A card shows the accessory as one glyph in a corner of the avatar.
+  Members take turns through the tints and accessories, so no two members share both. The coordinator keeps its
+  crown and wears nothing else.
+- **Temper:** each member is spry, dreamy, showy or steady. The temper sets how often it does a rare action and which
+  ones it prefers.
+- **Rare actions:** every few minutes a working or waiting member does a short action, about three seconds long, and a
+  small emote shows beside it. Working members hum (`♪`), dash (`»`), have an idea (`!`) or, very rarely, twirl (`↻`).
+  Waiting members stir (`?`), dream (`♥`) or yawn (`o`). Either kind can very rarely shine (`★`). Members rarely act at the
+  same moment. `gone` and `retired` members never act.
+
+Rare actions come from the clock and the member's hash alone, so nothing is stored. They add no repaints: a board with
+nobody working or waiting stays quiet, and no action moves or resizes a pane. There is no reduced-motion setting yet.
 
 ## Hive view
 
