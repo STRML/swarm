@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tracemalloc
 import types
 import unittest
 from unittest import mock
@@ -319,6 +320,24 @@ class SeatOutputTest(unittest.TestCase):
                 mock.patch.dict(worker.SEATS, {"omp": lambda *_: (["omp"], None, {})}):
             worker.Worker.invoke(w, "prompt", "sid")
         self.assertEqual(seen["stdin"], "")
+
+    def test_reading_the_model_from_a_long_codex_session_takes_little_memory(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        day = os.path.join(home, "sessions", "2026", "11", "30")
+        os.makedirs(day)
+        with open(os.path.join(day, "rollout-2026-11-30T11-54-54-t-1.jsonl"), "w") as f:
+            f.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-old"}}) + "\n")
+            for _ in range(200):
+                f.write(json.dumps({"type": "response_item", "payload": "x" * 100_000}) + "\n")
+            f.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-new"}}) + "\n")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": home}):
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            model = worker.codex_session_model("t-1")
+            peak = tracemalloc.get_traced_memory()[1]
+        self.assertEqual(model, "gpt-new")
+        self.assertLess(peak, 2_000_000)
 
     def test_prompts_use_plain_swarm_matching_claude_allowlist(self):
         w = types.SimpleNamespace(agent="w1", room="r", coordinator="coordinator")
