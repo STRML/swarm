@@ -25,7 +25,7 @@ seats:
     kind: agy
     command: [agy]
   # A seat on your own hardware: `local: true` on a claude, codex, omp or cmd seat. A local claude or codex seat
-  # declares `endpoint`, and swarm sets ANTHROPIC_BASE_URL or OPENAI_BASE_URL to it itself. A local omp seat declares
+  # declares `endpoint`, and swarm points the harness there itself. A local omp seat declares
   # `profile` (an omp profile whose providers are all local), swarm adds --profile, and its models are named
   # <provider>/<model>. `launcher` is optional there and must be one word, your own wrapper script.
   # docs/seats.md describes local seats and the `swarm local` modes.

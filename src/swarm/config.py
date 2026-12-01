@@ -11,7 +11,7 @@ import shlex
 
 import yaml
 
-from swarm import rates, ratings
+from swarm import isolate, rates, ratings
 
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
@@ -112,7 +112,7 @@ def parse_headroom(raw):
     return out
 
 
-ENDPOINT_ENV = {"claude": "ANTHROPIC_BASE_URL", "codex": "OPENAI_BASE_URL"}
+ENDPOINT_KINDS = ("claude", "codex")
 HARNESS_KINDS = ("claude", "codex", "omp")
 WRAPPERS = frozenset((
     "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "env", "nohup", "caffeinate", "nice", "ionice", "time",
@@ -135,21 +135,38 @@ def check_local_launcher(name, entry):
         )
 
 
+def check_endpoint(name, kind, endpoint):
+    if not (isinstance(endpoint, str) and endpoint.startswith(("http://", "https://")) and len(endpoint) > 8):
+        raise SystemExit(
+            f"swarm config: seats.{name} is a local {kind} seat, so it needs seats.{name}.endpoint, the http or https URL "
+            f"of your server. Got {endpoint!r}"
+        )
+    vendor = isolate.vendor_host(endpoint)
+    if vendor:
+        raise SystemExit(
+            f"swarm config: seats.{name}.endpoint {endpoint!r} is on {vendor}, a cloud vendor's host. "
+            "A local seat must point at your own server"
+        )
+
+
+def check_claude_flags(flags):
+    try:
+        isolate.split_settings(flags)
+    except SystemExit as exc:
+        raise SystemExit(f"swarm config: claude_flags: {exc}") from None
+    return flags
+
+
 def check_local_harness(name, entry, models):
     """A local claude, codex or omp seat says where its server is, and swarm points the harness there itself.
 
-    claude and codex declare `endpoint`, which swarm sets as ANTHROPIC_BASE_URL or OPENAI_BASE_URL in the seat's environment
-    after everything inherited. omp declares `profile`, which swarm passes as --profile, and serves only models named
+    claude and codex declare `endpoint`, which swarm hands the harness through flags and settings that outrank anything
+    inherited, in an environment stripped of other providers (see isolate.py). omp declares `profile`, which swarm passes as --profile, and serves only models named
     <provider>/<model>. Nothing in a launcher can undo that."""
     kind = entry["kind"]
     check_local_launcher(name, entry)
-    if kind in ENDPOINT_ENV:
-        endpoint = entry.get("endpoint")
-        if not (isinstance(endpoint, str) and endpoint.startswith(("http://", "https://")) and len(endpoint) > 8):
-            raise SystemExit(
-                f"swarm config: seats.{name} is a local {kind} seat, so it needs seats.{name}.endpoint, the http or https URL "
-                f"of your server; swarm sets {ENDPOINT_ENV[kind]} to it. Got {endpoint!r}"
-            )
+    if kind in ENDPOINT_KINDS:
+        check_endpoint(name, kind, entry.get("endpoint"))
         return
     profile = entry.get("profile")
     if not (isinstance(profile, str) and profile and not any(c.isspace() for c in profile)):
@@ -241,7 +258,7 @@ def load(path=None):
         "spread_penalty": setting(raw, "spread_penalty", 10, minimum=0),
         "pareto_weight": setting(raw, "pareto_weight", 30, minimum=0),
         "pareto_margin": setting(raw, "pareto_margin", 5, minimum=0),
-        "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),
+        "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS)),
     }
 
 

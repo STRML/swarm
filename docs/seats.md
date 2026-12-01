@@ -234,7 +234,7 @@ seats:
   claude-local:
     kind: claude
     local: true
-    endpoint: "http://gpu-box.local:8080"   # swarm sets ANTHROPIC_BASE_URL to this itself
+    endpoint: "http://gpu-box.local:8080"   # swarm points the claude binary here itself
 models:
   - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 local:
@@ -244,16 +244,30 @@ local:
   below: 20
 ```
 
-Any seat kind except `agy` can be local. A local `claude`, `codex` or `omp` seat says where its server is, and swarm points
-the harness there itself, so nothing in a launcher or in the environment the worker inherited can send it back to the
-cloud:
+Any seat kind except `agy` can be local. A local `claude`, `codex` or `omp` seat says where its server is, and swarm
+points the harness there itself:
 
 | Kind | Declare | Swarm does |
 |---|---|---|
-| `claude` | `endpoint: URL` (http or https) | Sets `ANTHROPIC_BASE_URL` to it in the seat's environment, after everything inherited |
-| `codex` | `endpoint: URL` (http or https) | Sets `OPENAI_BASE_URL` to it the same way |
+| `claude` | `endpoint: URL` (http or https) | Removes every `ANTHROPIC_*`, `CLAUDE_CODE_*`, `OPENAI_*` and `CODEX_*` variable the worker inherited. Runs claude with a private, empty `CLAUDE_CONFIG_DIR`, a dummy key, and the endpoint in a `--settings` env block passed last. The same block switches off the Bedrock, Vertex, Foundry and other provider selectors and the harness's own telemetry, update checks and non-essential traffic |
+| `codex` | `endpoint: URL` (http or https) | Removes the same variables. Runs codex with a private `CODEX_HOME` holding an empty config and a dummy API-key login, and puts `-c openai_base_url`, `-c model_provider="openai"`, `-c chatgpt_base_url` and `--disable plugins` before `exec` |
 | `omp` | `profile: NAME` | Adds `--profile NAME`. Every model the seat serves must be named `<provider>/<model>`, as in `gpu-box/deepseek-v4` |
 | `cmd` | nothing | Nothing. A `cmd` seat is your own command and your own word |
+
+Swarm's own flags (`--model`, `--effort`, the session flags, and for claude the `--settings` block) come after yours, so
+a flag in `claude_flags`, `SWARM_CLAUDE_FLAGS` or a launcher cannot override them. A `--settings` in `claude_flags` is
+merged with swarm's block, and swarm's `env` wins. A `claude_flags` value whose `--settings` cannot be read is refused at
+load. The config load also refuses an `endpoint` on a cloud vendor's host (anthropic.com, claude.ai, openai.com,
+chatgpt.com, amazonaws.com, googleapis.com, azure.com and their subdomains).
+
+What was measured: `tests/test_isolate_real.py` runs the real claude and codex binaries as local seats. Every inherited
+variable, config file, project settings file and proxy points at a decoy server, and all keys are dummies. Claude 2.1.333
+and codex 0.172.0 sent every request to the seat's endpoint and none to the decoy or the proxy. The same runs without
+the isolation reached the decoy. Run it with `SWARM_REAL_BINARIES=1`.
+
+What swarm does not enforce: what the agent does inside a turn. A shell command it runs, an MCP server in the project, a
+hook, or a subagent an omp profile starts on a cloud model can all reach the network. A `launcher` script of your own is
+your word too. Keep the project's tools local if you need the whole turn local.
 
 `endpoint` and `profile` are only for local seats of those kinds. The config load refuses a local seat that lacks them, and the
 error names the seat and the fix.

@@ -372,9 +372,13 @@ class SeatBinaryTest(unittest.TestCase):
 class LauncherTest(unittest.TestCase):
     """What a worker runs for omp, codex and claude seats."""
 
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
     def worker(self, seat, model="m", effort="high"):
         return types.SimpleNamespace(
-            seat=seat, model=model, effort=effort, agent="w1", room="r", url="redis://x", path=lambda name: f"/tmp/{name}",
+            seat=seat, model=model, effort=effort, agent="w1", room="r", url="redis://x", path=lambda name: os.path.join(self.tmp.name, name),
             system_prompt=lambda: "SYS", claude_flags=[], harness="seat", key="seat",
         )
 
@@ -396,13 +400,6 @@ class LauncherTest(unittest.TestCase):
         argv, _, _ = worker.omp_seat(self.worker({"kind": "omp", "launcher": ["omp", "--profile", "work"]}), "hi", "")
         self.assertEqual(argv[:5], ["omp", "--profile", "work", "-p", "--mode"])
         self.assertEqual(argv.count("--profile"), 1)
-
-    def test_swarm_sets_the_endpoint_variable_last_so_nothing_inherited_wins(self):
-        for kind, variable, seat_fn in (("claude", "ANTHROPIC_BASE_URL", worker.claude_seat), ("codex", "OPENAI_BASE_URL", worker.codex_seat)):
-            with self.subTest(kind=kind), mock.patch.dict(os.environ, {variable: "https://cloud.example/v1"}):
-                seat = {"kind": kind, "local": True, "endpoint": "http://gpu-box.local:8080"}
-                _, _, env = seat_fn(self.worker(seat), "hi", "")
-                self.assertEqual(env[variable], "http://gpu-box.local:8080")
 
     def test_a_cloud_seat_keeps_whatever_endpoint_the_environment_has(self):
         with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "https://proxy.example"}):

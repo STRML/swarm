@@ -78,8 +78,8 @@ Ask whether the user runs models on their own hardware. If yes, ask these, one a
 3. What is the endpoint, and does it have a health URL that answers 2xx? That URL becomes `probe`.
 4. Which model, and how good is it compared with the cloud models? That is its `index`.
 5. How many workers can it serve at once? That is `capacity`.
-6. Which harness reaches it? A `claude` or `codex` seat declares `endpoint: <the URL>`, and swarm sets `ANTHROPIC_BASE_URL` or
-   `OPENAI_BASE_URL` to it itself. An `omp` seat declares `profile: <name>`, a profile whose providers are all local, and
+6. Which harness reaches it? A `claude` or `codex` seat declares `endpoint: <the URL>`, and swarm points the harness there itself,
+   with a private config directory, a dummy key and none of the user's cloud variables. An endpoint on a vendor host is refused. An `omp` seat declares `profile: <name>`, a profile whose providers are all local, and
    swarm passes `--profile`; its model is named `<provider>/<model>`. A `cmd` seat is the user's own command. A `launcher` is
    optional and must be one word, the user's own wrapper script, never `env`, `nohup` or a shell.
 
