@@ -23,6 +23,8 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
 - The roster grows until every member shows, as long as the other panes keep a minimum height. While the
   board follows new posts, the message pane fits its text and the posts list takes the rest. While you read back
   through posts, the panes keep a fixed split so nothing moves under the mouse.
+- In short terminals, the board keeps the footer visible. It hides member detail first, reduces the roster,
+  hides the message pane, then lets the posts pane shrink to three rows. Resize the terminal to bring the panes back.
 - Parallel members of the same vendor pick distinct tints from that vendor's palette.
 - `working` members animate briskly; `waiting` members slow to half-speed `zZ` sleeping frames; `gone` and `retired`
   members render dim. A `gone` card has a gray name and a red `✕ gone`.
