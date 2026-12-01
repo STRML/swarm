@@ -2,9 +2,10 @@
 """Compare the CPU and terminal output of one or more board builds on a live room.
 
 Each build runs `swarm board` in a hidden terminal at the same time, so they share the room's activity and the
-machine's load. The boards only read the room. CPU is a percent of one core over each window.
+machine's load. The boards only read Redis: the idle-room sweep that a board runs at start is off. CPU is a percent of
+one core over each window. Linux `ps` counts whole seconds, so use long windows there.
 
-    git archive origin/main src | tar -x -C /tmp/main
+    mkdir -p /tmp/main && git archive origin/main src | tar -x -C /tmp/main
     python3 scripts/board_bench.py --room my-room main=/tmp/main/src branch=src
 """
 from __future__ import annotations
@@ -28,7 +29,8 @@ class Board:
         self.written = 0
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.environ.update(PYTHONPATH=os.path.abspath(src), TERM="xterm-256color", COLORTERM="truecolor")
+            os.environ.update(PYTHONPATH=os.path.abspath(src), TERM="xterm-256color", COLORTERM="truecolor",
+                              SWARM_ARCHIVE_IDLE_HOURS="0")
             os.execv(sys.executable, [sys.executable, "-m", "swarm", "board", "--room", room])
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         threading.Thread(target=self.drain, daemon=True).start()
@@ -54,12 +56,8 @@ class Board:
         return seconds
 
     def stop(self):
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.kill(self.pid, sig)
-            except ProcessLookupError:
-                return
-            time.sleep(1)
+        os.kill(self.pid, signal.SIGKILL)
+        os.waitpid(self.pid, 0)
 
 
 def main():
@@ -72,8 +70,10 @@ def main():
     parser.add_argument("--warmup", type=float, default=10)
     parser.add_argument("builds", nargs="+", metavar="name=src-dir")
     args = parser.parse_args()
-    boards = [Board(*build.split("=", 1), args.room, args.rows, args.cols) for build in args.builds]
+    boards = []
     try:
+        for build in args.builds:
+            boards.append(Board(*build.split("=", 1), args.room, args.rows, args.cols))
         time.sleep(args.warmup)
         for window in range(args.windows):
             before = [(b.cpu_seconds(), b.written, time.time()) for b in boards]
