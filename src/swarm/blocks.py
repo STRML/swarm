@@ -133,15 +133,13 @@ def classify(kind, returncode, stdout, stderr):
 class Key:
     scope: str
     name: str
+    partition: str = ""
 
     @property
     def path(self):
         name = quote(self.name, safe="")
-        return Path(state_root()) / "blocked" / f"{self.scope}-{name}.json"
-
-
-def keys_for(seat, pool):
-    return Key("seat", seat), Key("pool", pool)
+        partition = f".{self.partition}" if self.partition else ""
+        return Path(state_root()) / "blocked" / f"{self.scope}-{name}{partition}.json"
 
 
 @dataclass(frozen=True)
@@ -161,9 +159,10 @@ class Mark:
     def overdue(self):
         return time.time() > self.next_probe_at + self.delay
 
-    def after_failed_probe(self):
-        delay = min(self.delay * 2, MAX_DELAY)
-        return replace(self, next_probe_at=time.time() + delay, delay=delay)
+    def after_failed_probe(self, fatal=None):
+        delay = min(self.delay * 2, MAX_DELAY) if fatal else self.delay
+        reason = fatal.reason if fatal and fatal.code == self.code else self.reason
+        return replace(self, next_probe_at=time.time() + delay, delay=delay, reason=reason)
 
     def valid(self, now, mtime):
         return (
@@ -205,8 +204,8 @@ def read(key):
     return None
 
 
-def find(seat, pool):
-    return next(((key, mark) for key in keys_for(seat, pool) if (mark := read(key))), None)
+def find(keys):
+    return next(((key, mark) for key in keys if (mark := read(key))), None)
 
 
 def write(key, mark):
@@ -256,11 +255,7 @@ def remove(key, *, expected=None):
         return True
 
 
-def reschedule(key, expected, fatal=None):
+def renew(key, expected, updated):
     with locked(key):
-        if read(key) != expected:
-            return
-        updated = expected.after_failed_probe()
-        if fatal is not None and expected.code == fatal.code:
-            updated = replace(updated, reason=fatal.reason)
-        write(key, updated)
+        if read(key) == expected:
+            write(key, updated)

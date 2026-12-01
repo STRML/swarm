@@ -71,12 +71,16 @@ class BlockedRoom(SwarmE2E):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def launch(self, agent="w1", seat="billing-a", *, rejoin=True, url=URL, **overrides):
+    def launch(self, agent="w1", seat="billing-a", *, rejoin=True, url=URL, probe_timeout=None, **overrides):
         if rejoin:
             self.run_cli("join", "--as", agent, "--role", "worker", "--harness", seat, "--model", "expensive")
+        command = self.cli("worker", agent, seat, "--model", "expensive", "--workspace", str(self.worktree), url=url)
+        if probe_timeout is not None:
+            entry = f"from swarm import cli, worker; worker.PROBE_TIMEOUT = {probe_timeout}; raise SystemExit(cli.main())"
+            command[1:3] = ["-c", entry]
         with (self.root / f"{agent}.stderr").open("ab") as stderr:
             proc = subprocess.Popen(
-                self.cli("worker", agent, seat, "--model", "expensive", "--workspace", str(self.worktree), url=url),
+                command,
                 env=dict(self.env, **overrides), stdout=subprocess.DEVNULL, stderr=stderr,
             )
         self.procs.append(proc)
@@ -161,7 +165,7 @@ class BillingWorkerE2E(BlockedRoom):
                 self.assertIn(CREDITS, self.member(agent)["doing"])
         for path in self.mark_files():
             mark = json.loads(path.read_text())
-            self.assertAlmostEqual(mark["next_probe_at"] - mark["created_at"], 900, places=2)
+            self.assertAlmostEqual(mark["next_probe_at"] - mark["created_at"], 300, places=2)
 
     def test_credits_quoted_by_agent_or_tool_stays_transient(self):
         _, post = self.start_failure("quoted")
@@ -375,7 +379,7 @@ class BillingWorkerE2E(BlockedRoom):
         path, = self.mark_files()
         mark = json.loads(path.read_text())
         now = time.time()
-        mark.update(created_at=now - 2000, next_probe_at=now - 950, delay=900)
+        mark.update(created_at=now - 2000, next_probe_at=now - 350, delay=300)
         path.write_text(json.dumps(mark))
         self.cfg["seats"]["healthy"] = {**self.cfg["seats"]["billing-a"], "pool": "healthy-pool"}
         self.cfg["models"][0]["seats"].append("healthy")
@@ -392,12 +396,12 @@ class BillingWorkerE2E(BlockedRoom):
         self.mode("clean")
         retried = self.spawn("retry")
         self.assertIn(retried["harness"], ("billing-a", "billing-b"))
-        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 1800)
+        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 600)
         self.assertEqual(self.member("retry")["state"], "blocked")
         self.run_cli("stop", "retry", "--from", "coord")
         self.wait_for(lambda: self.member("retry")["state"] == "retired")
 
-        mark.update(created_at=now - 4000, next_probe_at=now - 1900, delay=1800)
+        mark.update(created_at=now - 4000, next_probe_at=now - 650, delay=600)
         path.write_text(json.dumps(mark))
         self.mode("success")
         self.spawn("recovered")
@@ -428,6 +432,83 @@ class BillingWorkerE2E(BlockedRoom):
         error = self.assert_spawn_refused("pinned", "--harness", "billing-a")
         self.assertIn(CREDITS, error)
         self.assertIn("swarm unblock billing-a", error)
+
+    def account_mode(self, mode, agent="w1"):
+        (self.root / f"{agent}.account").write_text(mode)
+
+    def account_checks(self):
+        path = self.root / "account.log"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_codex_billing_probe_clears_only_when_ordinary_usage_is_allowed(self):
+        seat = self.cfg["seats"]["billing-a"]
+        seat["launcher"] = ["env", "SWARM_FAKE_PROFILE=account-a", *seat["launcher"]]
+        self.write_config()
+        self.account_mode("depleted")
+        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        path, = self.mark_files()
+        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 2)
+        self.assertEqual(len(self.seat_calls()), 1)
+        self.assertEqual(self.member()["state"], "blocked")
+
+        self.account_mode("disallowed")
+        before = json.loads(path.read_text())
+        self.wait_for(lambda: json.loads(path.read_text())["next_probe_at"] > before["next_probe_at"])
+        self.assertEqual(len(self.seat_calls()), 1)
+        self.assertEqual(json.loads(path.read_text())["delay"], 2)
+
+        self.account_mode("ready")
+        self.mode("success", "w1")
+        self.resumed()
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        self.assertFalse(path.exists())
+        self.assertEqual(len(self.seat_calls()), 2)
+        checks = self.account_checks()
+        self.assertEqual([check["mode"] for check in checks], ["depleted", "disallowed", "ready"])
+        self.assertTrue(all(check["profile"] == "account-a" for check in checks))
+
+    def test_codex_account_error_falls_back_to_a_saved_turn(self):
+        self.account_mode("malformed")
+        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        self.mode("success", "w1")
+        self.resumed()
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        self.assertEqual(len(self.account_checks()), 1)
+        probe = next(call for call in self.seat_calls() if call["cwd"] != str(self.worktree.resolve()))
+        self.assertNotIn("--ephemeral", probe["argv"])
+        self.assertNotIn("resume", probe["argv"])
+        self.assertEqual(probe["files"], [])
+
+    def test_claude_auth_probe_uses_usage_on_the_configured_launcher(self):
+        seat = self.cfg["seats"]["claude-code"]
+        seat["launcher"] = ["env", "SWARM_FAKE_PROFILE=claude-a", *seat["launcher"]]
+        self.write_config()
+        self.account_mode("denied")
+        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="1")
+        path, = self.mark_files()
+        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 2)
+        self.assertEqual(len(self.seat_calls()), 1)
+
+        self.account_mode("ready")
+        self.mode("success", "w1")
+        self.resumed()
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        self.assertEqual(len(self.seat_calls()), 2)
+        checks = self.account_checks()
+        self.assertEqual([check["mode"] for check in checks], ["denied", "ready"])
+        self.assertTrue(all(check["profile"] == "claude-a" for check in checks))
+        self.assertTrue(all(
+            check["argv"] == ["-p", "/usage", "--setting-sources", "", "--strict-mcp-config"]
+            for check in checks
+        ))
+
+    def test_claude_billing_still_probes_with_a_turn(self):
+        self.blocked("claude-billing", seat="claude-code", SWARM_BLOCK_PROBE_SECS="1")
+        self.mode("success", "w1")
+        self.resumed()
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        self.assertEqual(self.account_checks(), [])
+        self.assertEqual(len(self.seat_calls()), 3)
 
     def test_one_successful_probe_unblocks_pool_and_uses_empty_workspace(self):
         self.env["SWARM_BLOCK_PROBE_SECS"] = "3"
@@ -468,8 +549,8 @@ class BillingWorkerE2E(BlockedRoom):
         self.env["SWARM_BLOCK_PROBE_SECS"] = "1"
         _, body = self.blocked()
         self.assertRegex(body.lower(), r"(?:next )?probe.*(?:\d|utc)")
-        self.mode("runtime")
-        self.mode("runtime", "w1")
+        self.mode("clean")
+        self.mode("clean", "w1")
         self.wait_for(lambda: len(self.seat_calls()) >= 4, timeout=11)
         initial, first, second, third = [call["at"] for call in self.seat_calls()[:4]]
         self.assertGreaterEqual(first - initial, 0.9)
@@ -478,13 +559,106 @@ class BillingWorkerE2E(BlockedRoom):
         path, = self.mark_files()
         self.wait_for(lambda: json.loads(path.read_text())["delay"] == 8)
         capped = json.loads(path.read_text())
-        capped.update(delay=5000, next_probe_at=time.time() + 0.5)
+        capped.update(delay=500, next_probe_at=time.time() + 0.5)
         staged = path.with_suffix(".fixture")
         staged.write_text(json.dumps(capped))
         staged.chmod(0o600)
         staged.replace(path)
         self.wait_for(lambda: len(self.seat_calls()) >= 5)
-        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 7200)
+        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 900)
+
+    def test_probe_waits_two_minutes_by_default_and_timeout_preserves_delay(self):
+        from swarm import worker
+
+        self.assertEqual(worker.PROBE_TIMEOUT, 120)
+        self.blocked(SWARM_BLOCK_PROBE_SECS="1", probe_timeout=0.4)
+        self.mode("timeout", "w1")
+        path, = self.mark_files()
+        initial = json.loads(path.read_text())
+        after = self.wait_for(lambda: (mark := json.loads(path.read_text())) != initial and mark)
+        self.assertEqual(after["delay"], initial["delay"])
+        self.assertGreater(after["next_probe_at"], initial["next_probe_at"])
+        self.assertEqual(self.member()["state"], "blocked")
+
+    def test_unsaved_mark_still_probes_and_replays_work(self):
+        self.marks.parent.mkdir()
+        self.marks.write_text("block mark directory is unwritable")
+        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        self.mode("success", "w1")
+        self.resumed()
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        initial, probe, replay = self.seat_calls()
+        self.assertIn("finish the assigned work", initial["prompt"])
+        self.assertEqual(probe["files"], [])
+        self.assertIn("finish the assigned work", replay["prompt"])
+        self.assertIn("cut off", replay["prompt"].lower())
+
+    def test_success_which_started_before_a_new_mark_cannot_clear_it(self):
+        self.mode("gated-success", "w2")
+        self.launch("w2", "billing-b")
+        self.send("start before billing failure", "w2")
+        self.wait_for(self.seat_calls)
+        self.blocked()
+        (self.root / "release-w2").touch()
+        self.wait_for(lambda: self.own_posts("w2", "auto"))
+        self.assertEqual(len(self.mark_files()), 1)
+        self.assertEqual(self.member()["state"], "blocked")
+
+    def test_seats_default_to_their_own_pool_and_unrelated_credentials_stay_separate(self):
+        self.cfg["seats"]["billing-a"].pop("pool")
+        self.cfg["seats"]["billing-b"].pop("pool")
+        self.cfg["seats"]["gemini"] = {
+            "kind": "agy", "pool": "shared-name", "command": self.cfg["seats"]["billing-a"]["launcher"],
+        }
+        self.cfg["seats"]["claude-code"]["pool"] = "shared-name"
+        self.cfg["seats"]["claude-alt"] = {
+            **self.cfg["seats"]["claude-code"],
+            "launcher": ["env", "CLAUDE_CONFIG_DIR=alternate", *self.cfg["seats"]["claude-code"]["launcher"]],
+        }
+        self.write_config()
+        _, note = self.blocked()
+        self.assertIn("pool billing-a", note)
+        self.mode("success", "w2")
+        self.launch("w2", "billing-b")
+        self.send("different implicit pool", "w2")
+        self.wait_for(lambda: self.own_posts("w2", "auto"))
+
+        self.blocked("claude-billing", "w3", "claude-code")
+        self.mode("success", "w4")
+        self.launch("w4", "gemini")
+        self.send("separate account sharing a label", "w4")
+        self.wait_for(lambda: self.own_posts("w4", "auto"))
+        self.mode("success", "w5")
+        self.launch("w5", "claude-alt")
+        self.send("different Claude profile sharing a label", "w5")
+        self.wait_for(lambda: self.own_posts("w5", "auto"))
+
+    def test_probe_shutdown_reaps_the_group_and_removes_the_temporary_directory(self):
+        for agent, reason in (("w1", "stop"), ("w2", "term"), ("w3", "orphan")):
+            with self.subTest(reason=reason):
+                proc, _ = self.blocked(agent=agent, SWARM_BLOCK_PROBE_SECS="0.8")
+                self.mode("probe-orphan" if reason == "orphan" else "probe-child", agent)
+                child_file = self.root / f"child-{agent}"
+                self.wait_for(child_file.exists)
+                pid = int(child_file.read_text())
+                folder = Path(self.seat_calls()[-1]["cwd"]).parent
+
+                def child_reaped():
+                    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
+                    return not result.stdout.strip() or result.stdout.lstrip().startswith("Z")
+
+                self.addCleanup(self.stop_detached, pid)
+                if reason == "stop":
+                    self.run_cli("stop", agent, "--from", "coord")
+                elif reason == "term":
+                    proc.terminate()
+                else:
+                    self.wait_for(child_reaped, timeout=2)
+                    self.run_cli("stop", agent, "--from", "coord")
+                proc.wait(timeout=4)
+                self.assertTrue(child_reaped())
+                self.assertFalse(folder.exists())
+                self.run_cli("unblock", "billing-a")
 
     @unittest.skipUnless(shutil.which("redis-server"), "redis-server required for outage fixture")
     def test_redis_outage_leaves_blocked_worker_alive_without_running_seat(self):
@@ -508,6 +682,8 @@ class BillingWorkerE2E(BlockedRoom):
             self.assertEqual(private.hget(store.k_member(self.room, "w1"), "state"), "blocked")
             server.terminate()
             server.wait(timeout=4)
+            path, = self.mark_files()
+            path.unlink()
             self.assertEqual(len(self.seat_calls()), 1)
             with self.assertRaises(subprocess.TimeoutExpired):
-                worker.wait(timeout=1.25)
+                worker.wait(timeout=4)

@@ -39,11 +39,12 @@ from textual.screen import ModalScreen, Screen
 from textual.strip import Strip
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
-from swarm import hive, store
+from swarm import hive, personality, store
 from swarm.pixels import quadrants
 from swarm.settings import OPTIONS, Settings, default_path
 
-PALETTE = ["#ff7b72", "#7ee787", "#79c0ff", "#d2a8ff", "#56d4dd", "#ff9bce", "#f0883e", "#c9a27e", "#d8dee9"]
+PALETTE = ["#ff7b72", "#7ee787", "#79c0ff", "#d2a8ff", "#56d4dd", "#ff9bce", "#f0883e", "#c9a27e", "#d8dee9",
+           "#c7e25a", "#5ae2b9", "#e87de8", "#d4dd88", "#dd8891"]
 GLYPHS = "◆▲■✦⬢◗"
 GREEN, DIM, BLUE, GOLD = "#3fb950", "#8b949e", "#79c0ff", "#f2cc60"
 BG_HEX, RAIL_HEX = "#0b0e14", "#21262d"
@@ -53,6 +54,10 @@ CARD_COLUMNS = 3
 CARD_LINES = 4
 AVATAR_WIDTH = 5
 AVATAR_LOOP = 40  # frames until every avatar repeats
+FREE_CELLS = (
+    ((0, 0), (0, 4), (3, 0), (3, 4), (0, 1), (0, 3), (3, 2)),
+    ((0, 4), (0, 0), (3, 4), (3, 0), (0, 3), (0, 1), (3, 2)),
+)
 AVATAR_MIN_COLW = 24
 ANIM_INTERVAL = 0.35
 FAST_ANIM_INTERVAL = 0.09
@@ -105,7 +110,7 @@ CLAWD_HOLLOW = quadrants((".########.", ".#......#.", ".#.#..#.#.", ".#......#."
 # and keeps its body in place while its colors drift. `rest` darkens it while it waits.
 AVATARS = {
     "gemini": {
-        "colors": ("#f2cc60", "#ffd866", "#f0b429", "#ffe082"),
+        "colors": ("#f2cc60", "#f28c0d", "#f2de0d", "#e2bc8d", "#f2b50d", "#cc8833", "#e2db8d", "#f6e95a"),
         "accent": "#79c0ff",
         "working": (
             ("╲ ✧ ╱", "╭█═█╮", "╰█═█╯", " · · "),
@@ -122,7 +127,7 @@ AVATARS = {
         "dim":     ("     ", "╭█═█╮", "╰█═█╯", "     "),
     },
     "claude": {
-        "colors": ("#d97757", "#e8916f", "#cc6b49", "#f0a07c"),
+        "colors": ("#d97757", "#f24c0d", "#e2b48d", "#f48b34", "#e45344", "#e2958d", "#e9a267", "#cc7933"),
         "accent": "#f2cc60",
         "glow": "#ffe08a",
         "rest": 0.4,
@@ -131,7 +136,7 @@ AVATARS = {
         "dim": ("     ", *CLAWD_HOLLOW),
     },
     "codex": {
-        "colors": ("#10a37f", "#34d399", "#2dd4bf", "#4ade80"),
+        "colors": ("#10a37f", "#0df27a", "#77f8b5", "#8de2d5", "#20dfc0", "#33cc7c", "#8de2b6", "#0df2a4"),
         "accent": "#7ee787",
         "glow": "#5ee7ff",
         "working": (
@@ -149,7 +154,7 @@ AVATARS = {
         "dim":     ("     ", "⡤⠖⠛⠲⢤", "⡇   ⢸", "⠓⠦⣤⠴⠚"),
     },
     "deepseek": {
-        "colors": ("#58a6ff", "#4d6bfe", "#38bdf8", "#60a5fa"),
+        "colors": ("#58a6ff", "#8dc2e2", "#5a84f6", "#3393cc", "#8da3e2", "#5abcf6", "#5481d4", "#7799f8"),
         "accent": "#56d4dd",
         "working": (
             (" ╲│╱ ", "╭───╮", "█ ◉ █", "╰═══╯"),
@@ -166,7 +171,7 @@ AVATARS = {
         "dim":     ("     ", "╭───╮", "█ ─ █", "╰═══╯"),
     },
     "omp": {
-        "colors": ("#d2a8ff", "#c084fc", "#a78bfa", "#e879f9"),
+        "colors": ("#d2a8ff", "#ac5af6", "#9874dc", "#d277f8", "#a067e9", "#be74dc", "#aa8de2", "#c98de2"),
         "accent": "#56d4dd",
         "working": (
             ("  ·  ", "╭─◈─╮", "╰─○─╯", "  ·  "),
@@ -408,47 +413,89 @@ def copper_line(cells, body, glow, row, frame):
     return line
 
 
+@functools.lru_cache(maxsize=256)
+def mark_style(color):
+    return Style(color=color, bold=True)
+
+
+def adorn(state, name, spec, body, status, act, rows):
+    """The sprite rows with the member's accessory on a blank cell and the emote of what it is doing on the next.
+    Returns the rows and (row, col, color) for each cell placed."""
+    who = state.person(name)
+    gear = personality.CARD_GLYPHS[state.accessory(name, len(spec["colors"]) or None)]
+    if not gear and not act:
+        return rows, ()
+    tint = {
+        "blocked": lerp_hex(hive.BLOCKED_HEX, GHOST, 0.6), "gone": GHOST, "retired": GHOST,
+    }.get(status) or personality.accent_for(body, who.accent)
+    marks = [(gear, tint)] if gear else []
+    if act:
+        marks.append((act.action.emote, act.action.color))
+    rows, placed = list(rows), []
+    blank = [(row, col) for row, col in FREE_CELLS[who.faces] if rows[row][col] == " "]
+    for (glyph, color), (row, col) in zip(marks, blank):
+        rows[row] = rows[row][:col] + glyph + rows[row][col + 1:]
+        placed.append((row, col, color))
+    return rows, placed
+
+
 def avatar_lines(state, name, frame=0, now=None):
     """Return 4 Rich Text lines (each 5 cells wide) for a member's animated avatar."""
     info = state.info(name)
     spec = AVATARS[vendor_of(info)]
     status = state.status(name)
+    who = state.person(name)
+    act = personality.moment(who, status, now) if now is not None else None
+    step = act.pose if act else hive.STILL
     body_style = avatar_color(state, name, spec)
+    if step.glow:
+        body_style = lerp_hex(body_style, "#ffffff", 0.3)
     accent_style = spec["accent"] or body_style
-    glow = spec.get("glow")
+    glow = spec.get("glow") and lerp_hex(spec["glow"], body_style, 0.4)
     phase = member_hash(name) % 4
-    just_posted = now is not None and (now - state.recent_speakers.get(name, 0)) < 0.7
+    beat = personality.beat(who, frame) * (2 if step.flap else 1)
+    just_posted = status != "blocked" and now is not None and (now - state.recent_speakers.get(name, 0)) < 0.7
+    if just_posted or status == "working":
+        rows = spec["working"][(beat + phase) % len(spec["working"])]
+    elif status == "waiting":
+        frames = spec["working" if step.awake else "waiting"]
+        rows = frames[((beat if step.awake else beat // 2) + phase) % len(frames)]
+    else:
+        rows = spec["dim"]
+    rows, placed = adorn(state, name, spec, body_style, status, act, rows)
     if just_posted:
-        rows = spec["working"][(frame + phase) % len(spec["working"])]
         burst = lerp_hex(GOLD, "#ffffff", 0.45)
-        return [
+        lines = [
             Text(rows[0], style=Style(color=burst, bold=True)),
             Text(rows[1], style=Style(color=body_style, bold=True)),
             Text(rows[2], style=Style(color=body_style, bold=True)),
             Text(rows[3], style=Style(color=body_style if glow else burst, bold=True)),
         ]
-    if status == "working":
-        rows = spec["working"][(frame + phase) % len(spec["working"])]
-        if glow:
-            return [Text(rows[0])] + [copper_line(rows[y], body_style, glow, y, frame + phase) for y in (1, 2, 3)]
-        breath = 0.5 + 0.5 * math.sin((frame + phase) * 0.85)
+    elif status == "working" and glow:
+        lines = [Text(rows[0])] + [copper_line(rows[y], body_style, glow, y, beat + phase) for y in (1, 2, 3)]
+    elif status == "working":
+        breath = 0.5 + 0.5 * math.sin((beat + phase) * 0.85)
         live_accent = lerp_hex(accent_style, "#ffffff", 0.28 * breath)
-        return [
+        lines = [
             Text(rows[0], style=live_accent),
             Text(rows[1], style=Style(color=body_style, bold=True)),
             Text(rows[2], style=body_style),
             Text(rows[3], style=live_accent),
         ]
-    if status == "waiting":
-        rows = spec["waiting"][((frame // 2) + phase) % len(spec["waiting"])]
+    elif status == "waiting":
         resting = lerp_hex(body_style, "#000000", spec.get("rest", 0))
-        return [
+        lines = [
             Text(rows[0], style=DIM),
             Text(rows[1], style=resting),
             Text(rows[2], style=resting),
             Text(rows[3], style=resting if glow else DIM),
         ]
-    return [Text(row, style=GHOST) for row in spec["dim"]]
+    else:
+        tint = hive.BLOCKED_HEX if status == "blocked" else GHOST
+        lines = [Text(row, style=tint) for row in rows]
+    for row, col, color in placed:
+        lines[row].stylize(mark_style(color), col, col + 1)
+    return lines
 
 
 def clean(value):
@@ -1039,9 +1086,16 @@ class BoardState:
         if self.is_coordinator(name):
             return GOLD
         index = self.colors.get(name)
-        if index is None or index >= len(PALETTE):
+        if index is None:
             return PALETTE[member_hash(name) % len(PALETTE)]
-        return PALETTE[index]
+        return PALETTE[index % len(PALETTE)]
+
+    def person(self, name):
+        return personality.person(self.room, name)
+
+    def accessory(self, name, span=None):
+        """Which accessory a member wears: distinct for members that share a tint of `span` tints."""
+        return personality.accessory(self.person(name), self.colors.get(name), span or len(PALETTE), self.is_coordinator(name))
 
     def glyph(self, name):
         index = self.colors.get(name)

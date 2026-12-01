@@ -33,6 +33,7 @@ SCAN_COUNT = 5000
 ECHO = "echo"
 PRIVATE_FIELDS = ("replay_floor", "backlog_floor")
 SPAWN_BACKLOG = 20
+BACKLOG_PAGE_SIZE = 100
 
 # A post with this body tells its recipients to stop.
 SHUTDOWN = "__SHUTDOWN__"
@@ -439,19 +440,15 @@ def deliverable(
     return all(msg[field] == wanted for field, wanted in filters if wanted)
 
 
-def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=(), *, cursor=None):
-    """Read one batch of posts beyond the agent's cursor, leaving the cursor where it is.
-
-    Returns (posts to deliver, id of the last entry examined or None). The caller saves that id as the new cursor
-    once it has handled the batch. `block_ms` of None returns immediately.
-    """
+def read_cursor_batch(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=(), *, cursor=None):
+    """Return (deliverable posts, last ID examined or None, number of entries examined) without advancing."""
     if cursor is None:
         cursor = r.get(k_cursor(room, agent)) or "0-0"
     groups = r.smembers(k_groups(room, agent))
     replay_floor, backlog_floor = r.hmget(k_member(room, agent), PRIVATE_FIELDS)
     reply = r.xread({k_stream(room): cursor}, count=count, block=block_ms)
     if not reply:
-        return [], None
+        return [], None, 0
     [(_, entries)] = reply
     posts = (fields_to_msg(*entry) for entry in entries)
     delivered = [
@@ -463,6 +460,12 @@ def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply
         )
     ]
     last_seen = entries[-1][0] if entries else None
+    return delivered, last_seen, len(entries)
+
+
+def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=(), *, cursor=None):
+    """Return deliverable posts and the last examined ID for the caller to commit after handling the batch."""
+    delivered, last_seen, _ = read_cursor_batch(r, room, agent, block_ms, count, topic, reply_to, kinds, cursor=cursor)
     return delivered, last_seen
 
 
@@ -502,16 +505,24 @@ def unknown_mentions(r, room, to):
 
 def backlog_floor_for(r, room, agent, groups, keep, head_id):
     """The newest broadcast older than the last `keep` addressed to the agent by group or `all`, or None."""
-    broadcasts = [
-        post["id"]
-        for post in (fields_to_msg(*entry) for entry in r.xrange(k_stream(room), max=head_id))
-        if addressed_to(post["to"], agent, groups)
-        and not names_agent(post["to"], agent)
-        and post["from"] != agent
-        and post["kind"] != ECHO
-        and not is_stop(post)
-    ]
-    return broadcasts[-keep - 1] if len(broadcasts) > keep else None
+    stream = k_stream(room)
+    upper = head_id
+    remaining = keep + 1
+    while entries := r.xrevrange(stream, max=upper, count=BACKLOG_PAGE_SIZE):
+        for entry in entries:
+            post = fields_to_msg(*entry)
+            if (
+                addressed_to(post["to"], agent, groups)
+                and not names_agent(post["to"], agent)
+                and post["from"] != agent
+                and post["kind"] != ECHO
+                and not is_stop(post)
+            ):
+                remaining -= 1
+                if not remaining:
+                    return post["id"]
+        upper = f"({entries[-1][0]}"
+    return None
 
 
 def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role=None, harness=None,

@@ -43,7 +43,7 @@ def room_load(r, cfg, room, agent):
 def pick_seat(cfg, args, r, scores=None):
     if args.harness:
         swarm_config.seat(cfg, args.harness)
-        if found := blocks.find(args.harness, swarm_config.pool(cfg, args.harness)):
+        if found := blocks.find(swarm_config.block_keys(cfg, args.harness)):
             key, mark = found
             raise SystemExit(
                 f"swarm spawn: {key.scope} {key.name} blocked: {mark.reason}. "

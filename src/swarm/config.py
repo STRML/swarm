@@ -3,6 +3,7 @@
 Reads $SWARM_CONFIG, else ~/.config/swarm/config.yaml (falling back to ~/.config/messagebus/swarm.yaml
 if present). Without a file, built-in default seats apply.
 """
+import hashlib
 import json
 import math
 import os
@@ -89,6 +90,31 @@ def pool(cfg, name):
     return (cfg["seats"].get(name) or {}).get("pool", name)
 
 
+def shares_claude_billing(cfg, name, label):
+    providers = {
+        model["model"].split("/", 1)[0] for model in cfg["models"]
+        if name in model["seats"] and "/" in model["model"]
+    }
+    if providers - {"anthropic-sigint"}:
+        return False
+    return any(
+        other["kind"] == "claude" and pool(cfg, other_name) == label
+        for other_name, other in cfg["seats"].items()
+    )
+
+
+def block_keys(cfg, name):
+    label = pool(cfg, name)
+    entry = cfg["seats"][name]
+    kind = entry["kind"]
+    if kind == "omp" and shares_claude_billing(cfg, name, label):
+        kind = "claude"
+    launcher_field = {"claude": "launcher", "agy": "command"}.get(kind)
+    launcher = tuple(entry.get(launcher_field) or [kind])
+    fingerprint = hashlib.sha256(repr((kind, launcher)).encode()).hexdigest()[:20]
+    return blocks.Key("seat", name), blocks.Key("pool", label, fingerprint)
+
+
 def candidates(cfg, band, scores, load=None, *, marked=None, recovery=False):
     """(headroom score, model index, seat name, model entry) for every seat serving a model in the band.
 
@@ -164,7 +190,7 @@ def blocks_for(cfg):
     result = {}
     for name in cfg["seats"]:
         marks = []
-        for key in blocks.keys_for(name, pool(cfg, name)):
+        for key in block_keys(cfg, name):
             if key not in cache:
                 cache[key] = blocks.read(key)
             if cache[key] is not None:

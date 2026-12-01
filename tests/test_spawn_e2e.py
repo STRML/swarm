@@ -9,9 +9,9 @@ import unittest
 
 from swarm import store
 try:
-    from tests.test_worker_e2e import SRC, URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import SRC, URL, SwarmE2E, pid_alive, redis_up
 except ModuleNotFoundError:
-    from test_worker_e2e import SRC, URL, SwarmE2E, redis_up
+    from test_worker_e2e import SRC, URL, SwarmE2E, pid_alive, redis_up
 
 
 def stream_order(entry_id):
@@ -167,6 +167,42 @@ class SwarmSpawnE2E(SwarmE2E):
         self.assertEqual(len(self.seat_calls()), 2)
         self.assertIn("second", self.seat_calls()[1]["prompt"])
         self.assertNotIn("\nfirst\n", self.seat_calls()[1]["prompt"])
+
+    def test_respawn_after_archive_and_restore_keeps_the_original_backlog_floor(self):
+        def interrupt(pid):
+            os.kill(pid, signal.SIGTERM)
+            self.wait_for(lambda: not pid_alive(pid))
+
+        stream = store.k_stream(self.room)
+        self.r.xadd(stream, store.make_fields("coord", "w1", "SLEEP early brief"))
+        for n in range(25):
+            target = "@api" if n % 2 else "all"
+            self.r.xadd(stream, store.make_fields("coord", target, f"broadcast {n}"))
+        first = self.spawn("--as", "w1", "--harness", "cmd", "--group", "api")
+        try:
+            self.wait_for(lambda: len(self.seat_calls()) == 1)
+        finally:
+            interrupt(first["pid"])
+        self.assertEqual(self.r.get(store.k_cursor(self.room, "w1")), "0-0")
+
+        archived = self.swarm("--json", "archive", "--force", timeout=20)
+        self.assertEqual(archived.returncode, 0, archived.stderr)
+        aid = json.loads(archived.stdout)["archive_id"]
+        restored = self.swarm("unarchive", aid, timeout=20)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.r.xadd(stream, store.make_fields("coord", "all", "broadcast after restore"))
+        second = self.spawn("--as", "w1", "--harness", "cmd")
+        try:
+            self.wait_for(lambda: len(self.seat_calls()) == 2)
+        finally:
+            interrupt(second["pid"])
+
+        lines = self.seat_calls()[1]["prompt"].splitlines()
+        self.assertIn("SLEEP early brief", lines)
+        self.assertEqual(
+            [line for line in lines if line.startswith("broadcast ")],
+            [*(f"broadcast {n}" for n in range(5, 25)), "broadcast after restore"],
+        )
 
     def test_worker_killed_mid_wake_gets_the_post_again_on_respawn(self):
         out = self.spawn("--as", "w1", "--harness", "cmd")

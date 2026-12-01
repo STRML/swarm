@@ -41,7 +41,8 @@ MODEL_POLL_SECS = 1
 MODEL_RECHECK_SECS = 15
 EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 STOP_GRACE_SECS = 5
-PROBE_TIMEOUT = 15
+PROBE_TIMEOUT = 120
+PROBE_CLEANUP_TIMEOUT = 4
 CUT_OFF_NOTE = (
     "Your last turn on these posts was cut off when your worker was stopped. Check what you already did "
     "(commits, pushes, posts) before you repeat any of it.\n\n"
@@ -62,7 +63,7 @@ class Worker:
         self.agent = args.agent
         self.harness = args.harness
         self.seat = swarm_config.seat(cfg, args.harness)
-        self.pool = swarm_config.pool(cfg, args.harness)
+        self.block_keys = swarm_config.block_keys(cfg, args.harness)
         self.block_scan = None
         self.unsaved_block = None
         self.probing = False
@@ -76,10 +77,10 @@ class Worker:
         self.url = getattr(args, "url", None) or store.default_url()
         self.room = getattr(args, "room", None) or store.default_room()
         self.r = store.connect(self.url)
-        self.role = self.r.hget(store.k_member(self.room, self.agent), "role") or "worker"
+        self.role = "worker"
         self.state_dir = os.path.join(store.state_root(), self.room)
         self.coordinator = os.environ.get("SWARM_COORDINATOR", "coordinator")
-        self.wait_secs = float(os.environ.get("SWARM_WAIT_SECS", "60"))
+        self.wait_secs = max(0.05, float(os.environ.get("SWARM_WAIT_SECS", "60")))
         self.heartbeat_secs = float(os.environ.get("SWARM_HEARTBEAT_SECS", "30"))
         self.seat_timeout = float(os.environ.get("SWARM_SEAT_TIMEOUT", "7200"))
         os.makedirs(self.state_dir, exist_ok=True)
@@ -160,11 +161,17 @@ class Worker:
     # ---- store ---------------------------------------------------------------
 
     def set_state(self, state, doing=None):
-        fields = {"state": state, "state_at": store.now_iso()}
+        pipe = self.r.pipeline()
+        self.queue_state(pipe, state, doing)
+        pipe.execute()
+
+    def queue_state(self, pipe, state, doing):
+        now = store.now_iso()
+        fields = {"state": state, "state_at": now}
         if doing is not None:
             fields["doing"] = doing
-        self.r.hset(store.k_member(self.room, self.agent), mapping=fields)
-        store.touch_presence(self.r, self.room, self.agent)
+        pipe.hset(store.k_member(self.room, self.agent), mapping=fields)
+        pipe.set(store.k_presence(self.room, self.agent), now, ex=store.PRESENCE_TTL)
 
     def wait(self):
         """Return (posts for this member, cursor to commit once handled).
@@ -338,7 +345,9 @@ class Worker:
         stop = threading.Event()
         threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
         try:
-            result = self.run_seat(self.take_cut_off_note() + self.render(msgs))
+            prompt = self.take_cut_off_note() + self.render(msgs)
+            started_at = time.time()
+            result = self.run_seat(prompt)
         finally:
             stop.set()
         if fatal := self.fatal(result):
@@ -349,7 +358,7 @@ class Worker:
                 print(f"swarm worker: cannot record blocked turn: {exc}", file=sys.stderr)
             return False
         if not result.returncode:
-            self.clear_blocks()
+            self.clear_blocks(started_at)
         parsed = self.record_turn(result.stdout, resumed)
         if result.returncode:
             self.report_crash(result)
@@ -365,7 +374,7 @@ class Worker:
         return blocks.classify(self.seat["kind"], result.returncode, result.stdout, result.stderr)
 
     def remember_fatal(self, fatal):
-        seat, pool = blocks.keys_for(self.harness, self.pool)
+        seat, pool = self.block_keys
         key = pool if fatal.code == "billing" else seat
         try:
             blocks.record(key, fatal)
@@ -377,11 +386,12 @@ class Worker:
         except OSError as exc:
             print(f"swarm worker: cannot save cut-off note: {exc}", file=sys.stderr)
 
-    def clear_blocks(self):
-        for key in blocks.keys_for(self.harness, self.pool):
-            if blocks.read(key) is not None:
+    def clear_blocks(self, started_at):
+        for key in self.block_keys:
+            mark = blocks.read(key)
+            if mark and mark.created_at < started_at:
                 with contextlib.suppress(OSError):
-                    blocks.remove(key)
+                    blocks.remove(key, expected=mark)
 
     def stream_head(self):
         last = self.r.xrevrange(store.k_stream(self.room), count=1)
@@ -436,7 +446,7 @@ class Worker:
         finally:
             self.probe_cancelled.set()
             if self.probe_thread:
-                self.probe_thread.join(timeout=1)
+                self.probe_thread.join(timeout=PROBE_CLEANUP_TIMEOUT + 1)
             self.unlock()
 
     def stop_reason(self):
@@ -451,30 +461,36 @@ class Worker:
 
     def loop(self):
         while not self.should_stop():
-            found = blocks.find(self.harness, self.pool) or self.unsaved_block
-            if found:
-                try:
-                    finished = self.wait_blocked(*found)
-                except redis.RedisError:
-                    time.sleep(max(0.05, min(1, self.wait_secs)))
-                    continue
+            found = blocks.find(self.block_keys) or self.unsaved_block
+            try:
+                finished = self.wait_blocked(*found) if found else self.wait_ready()
                 if finished:
                     return self.retire(finished)
-                continue
-            if self.block_scan is not None:
-                self.post(self.coordinator, f"{self.agent}: {self.harness} unblocked.", kind="system")
-                self.set_state("waiting", doing="")
-                self.block_scan = None
-            elif self.r.hget(store.k_member(self.room, self.agent), "state") != "waiting":
-                self.set_state("waiting")
-            msgs, cursor = self.wait()
-            if finished := next((m for m in reversed(msgs) if self.ends_swarm(m)), None):
-                self.commit(cursor)
-                return self.retire(finished)
-            if msgs and not blocks.find(self.harness, self.pool) and self.wake_safely(msgs):
-                self.commit(cursor)
-        self.set_state("retired", doing=self.stop_reason())
+            except redis.RedisError:
+                if not found and self.block_scan is None:
+                    raise
+                time.sleep(min(1, self.wait_secs))
+        with contextlib.suppress(redis.RedisError):
+            self.set_state("retired", doing=self.stop_reason())
         return 0
+
+    def wait_ready(self):
+        if self.block_scan is not None:
+            pipe = self.r.pipeline()
+            body = f"{self.agent}: {self.harness} unblocked."
+            pipe.xadd(store.k_stream(self.room), store.make_fields(self.agent, self.coordinator, body, kind="system"))
+            self.queue_state(pipe, "waiting", doing="")
+            pipe.execute()
+            self.block_scan = None
+        elif self.r.hget(store.k_member(self.room, self.agent), "state") != "waiting":
+            self.set_state("waiting")
+        msgs, cursor = self.wait()
+        if finished := next((m for m in reversed(msgs) if self.ends_swarm(m)), None):
+            self.commit(cursor)
+            return finished
+        if msgs and not blocks.find(self.block_keys) and self.wake_safely(msgs):
+            self.commit(cursor)
+        return None
 
     def retire(self, finished):
         first_line = (finished["body"].strip().splitlines() or [""])[0][:200]
@@ -487,7 +503,7 @@ class Worker:
         store.touch_presence(self.r, self.room, self.agent)
         msgs, seen = store.read_from_cursor(
             self.r, self.room, self.agent, cursor=self.block_scan,
-            block_ms=max(1, min(store.BLOCK_CHUNK_MS, int(1000 * self.wait_secs))),
+            block_ms=int(1000 * min(store.BLOCK_CHUNK_MS / 1000, self.wait_secs)),
             kinds=("done",),
         )
         if seen:
@@ -499,51 +515,58 @@ class Worker:
 
     def announce_block(self, key, mark):
         member_key = store.k_member(self.room, self.agent)
-        member = self.r.hmget(member_key, "state", "doing")
+        state, doing, role = self.r.hmget(member_key, "state", "doing", "role")
+        self.role = role or "worker"
         cursor = self.r.get(store.k_cursor(self.room, self.agent)) or "0-0"
         pipe = self.r.pipeline()
-        if member != ["blocked", mark.reason]:
+        if (state, doing) != ("blocked", mark.reason):
             retry = store.iso_from_ms(int(mark.next_probe_at * 1000))
             body = f"{self.agent}: {self.harness} blocked ({mark.code}, {key.scope} {key.name}). {mark.reason}"
             if self.unsaved_block:
                 body += " The block mark was not saved."
             body += f" Next probe at {retry}. To retry manually, run swarm unblock {self.harness}."
             pipe.xadd(store.k_stream(self.room), store.make_fields(self.agent, self.coordinator, body, kind="blocked"))
-        now = store.now_iso()
-        pipe.hset(member_key, mapping={"state": "blocked", "state_at": now, "doing": mark.reason})
-        pipe.set(store.k_presence(self.room, self.agent), now, ex=store.PRESENCE_TTL)
+        self.queue_state(pipe, "blocked", doing=mark.reason)
         pipe.execute()
         self.block_scan = cursor
 
     def maybe_probe(self, key, mark):
         if time.time() < mark.next_probe_at or (self.probe_thread and self.probe_thread.is_alive()):
             return
-        if self.unsaved_block:
-            return
-        self.probe_thread = threading.Thread(target=self.probe, args=(key,), daemon=True)
+        unsaved = self.unsaved_block == (key, mark)
+        target = self.probe_unsaved if unsaved else self.probe_saved
+        self.probe_thread = threading.Thread(target=target, args=(key, mark))
         self.probe_thread.start()
 
-    def probe(self, key):
-        mark = None
+    def probe_unsaved(self, key, mark):
+        result = self.probe_result(key, mark)
+        if self.unsaved_block == (key, mark):
+            self.unsaved_block = (key, result) if result else None
+
+    def probe_saved(self, key, expected):
         try:
             with blocks.locked(key, "probe", blocking=False) as acquired:
-                if not acquired or self.probe_cancelled.is_set():
+                if not acquired or blocks.read(key) != expected:
                     return
-                mark = blocks.read(key)
-                if mark is None or time.time() < mark.next_probe_at:
-                    return
-                result = self.run_probe()
+                result = self.probe_result(key, expected)
                 if result is None:
-                    return
-                if result.returncode:
-                    blocks.reschedule(key, mark, self.fatal(result))
-                else:
-                    blocks.remove(key, expected=mark)
+                    blocks.remove(key, expected=expected)
+                elif result != expected:
+                    blocks.renew(key, expected, result)
+        except OSError as exc:
+            print(f"swarm worker: cannot update probe mark for {key.name}: {exc}", file=sys.stderr)
+
+    def probe_result(self, key, mark):
+        if self.probe_cancelled.is_set():
+            return mark
+        try:
+            result = self.run_probe()
         except (OSError, SystemExit) as exc:
             print(f"swarm worker: probe for {key.name} failed: {exc}", file=sys.stderr)
-            if mark is not None:
-                with contextlib.suppress(OSError):
-                    blocks.reschedule(key, mark)
+            return mark.after_failed_probe()
+        if result is None:
+            return mark
+        return mark.after_failed_probe(self.fatal(result)) if result.returncode else None
 
     def run_probe(self):
         entry = swarm_config.probe_model(self.cfg, self.role, self.harness)
@@ -577,7 +600,9 @@ class Worker:
                     return None
             return failed(argv, 124, "block probe timed out")
         finally:
-            kill(proc)
+            signal_group(proc, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=PROBE_CLEANUP_TIMEOUT)
 
     def ends_swarm(self, msg):
         return store.ends_swarm(msg, self.r.hget(store.k_member(self.room, msg["from"]), "role"))
