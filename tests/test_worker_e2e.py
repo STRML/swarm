@@ -282,6 +282,21 @@ class RunningTotalUsageE2E(SwarmE2E):
                 (str(100 * number), str(900 * number), str(10 * number)),
             )
 
+    def test_a_seat_that_reports_no_cost_is_priced_from_its_model(self):
+        self.r.hset(store.k_member(self.room, "w1"), "model", "gpt-6.2-sol")
+        self.start("codex")
+        for number in (1, 2):
+            member = self.take_turn(number)
+        self.assertAlmostEqual(float(member["cost_usd"]), 2 * (100 * 2 + 900 * 0.10 + 10 * 10) / 1e6)
+        self.assertEqual(member["cost_estimated"], "1")
+
+    def test_a_model_without_a_price_stays_uncosted(self):
+        self.r.hset(store.k_member(self.room, "w1"), "model", "house-model")
+        self.start("codex")
+        member = self.take_turn(1)
+        self.assertNotIn("cost_usd", member)
+        self.assertNotIn("cost_estimated", member)
+
     def test_agy_tokens_are_the_conversation_total_with_cache_reads_apart_from_input(self):
         self.start("agy")
         for number in (1, 2, 3):

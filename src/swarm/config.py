@@ -10,6 +10,8 @@ import shlex
 
 import yaml
 
+from swarm import rates
+
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
     "Bash(git:*) Bash(gh:*) Bash(swarm:*) Bash(python:*) Bash(pytest:*) Bash(ls:*) "
@@ -54,6 +56,7 @@ def load(path=None):
         "picker": raw.get("picker"),
         "models": raw.get("models") or [],
         "roles": raw.get("roles") or {},
+        "rates": rates.parse(raw.get("rates") or {}),
         "unknown_score": float(raw.get("unknown_score", 0)),
         "spread_penalty": float(raw.get("spread_penalty", 10)),
         "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),

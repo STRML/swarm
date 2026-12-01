@@ -37,6 +37,26 @@ When `swarm spawn` runs without `--harness`:
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
    member does not count its own previous seat against itself.
 
+## Model rates
+
+`swarm rates` lists the API list prices of common models and the date they were checked. To add or correct a price, put it in
+the config in USD per million tokens:
+
+```yaml
+rates:
+  gpt-6.2-sol: {input: 2, cached: 0.1, output: 10}
+```
+
+If the full model name has no price, swarm drops the provider prefix (`provider/`) and the effort suffix (`-high`) and looks again.
+
+| Seat | Cost on the board |
+|---|---|
+| Reports its own cost (Claude, OMP) | That cost |
+| Reports only tokens (Codex, agy) | Price of its model times its tokens, marked `~` |
+| Local, or no known price | None |
+
+Estimates run slightly low, because cache writes count as plain input. Turns recorded before this version aren't priced.
+
 ## Newest models
 
 In a codex model, `*` stands for the version. `gpt-*-sol` runs the newest `gpt-<version>-sol` in the catalog that Codex

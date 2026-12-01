@@ -23,7 +23,7 @@ import uuid
 import redis
 
 from swarm import config as swarm_config
-from swarm import store
+from swarm import rates, store
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -60,6 +60,7 @@ class Worker:
         self.harness = args.harness
         self.seat = swarm_config.seat(cfg, args.harness)
         self.claude_flags = cfg["claude_flags"]
+        self.rates = cfg["rates"]
         self.model = args.model
         self.effort = args.effort
         self.workspace = args.workspace
@@ -187,9 +188,22 @@ class Worker:
         pipe.hincrby(key, "tokens_cached", usage["cached"])
         pipe.hincrby(key, "tokens_out", usage["out"])
         pipe.hincrby(key, "turns", 1)
-        if usage["cost"] is not None:
-            pipe.hincrbyfloat(key, "cost_usd", usage["cost"])
+        cost = usage["cost"]
+        if cost is None:
+            cost = self.estimated_cost(usage)
+            if cost:
+                pipe.hset(key, "cost_estimated", "1")
+        if cost is not None:
+            pipe.hincrbyfloat(key, "cost_usd", cost)
         pipe.execute()
+
+    def estimated_cost(self, usage):
+        """List price of a turn whose seat reports tokens but no cost, or None for a local or unknown model."""
+        if self.seat.get("local"):
+            return None
+        model = self.r.hget(store.k_member(self.room, self.agent), "model") or self.model
+        rate = rates.lookup(model, self.rates)
+        return rate and rates.cost(rate, usage["in"], usage["cached"], usage["out"])
 
     # ---- one wake ------------------------------------------------------------
 
