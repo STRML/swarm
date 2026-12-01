@@ -365,11 +365,19 @@ class SeatOutputTest(unittest.TestCase):
         self.assertLess(peak, 2_000_000)
 
     def test_a_stop_that_lands_while_the_seat_starts_still_kills_it(self):
+        self.assertTrue(self.killed_by_a_stop_during_start(missing=False))
+
+    def test_a_stop_that_lands_while_the_seat_fails_to_start_is_not_lost(self):
+        self.assertFalse(self.killed_by_a_stop_during_start(missing=True))
+
+    def killed_by_a_stop_during_start(self, missing):
         class StartingPopen:
             pid, returncode = 4242, None
 
             def __init__(self, *_, **__):
                 signal.raise_signal(signal.SIGTERM)
+                if missing:
+                    raise FileNotFoundError("no seat")
 
             def wait(self, timeout=None):
                 self.returncode = -9
@@ -388,7 +396,7 @@ class SeatOutputTest(unittest.TestCase):
                 mock.patch.dict(worker.SEATS, {"omp": lambda *_: (["omp"], None, {})}), \
                 self.assertRaises(SystemExit):
             worker.Worker.invoke(w, "prompt", "sid")
-        killed.assert_any_call(4242, signal.SIGTERM)
+        return mock.call(4242, signal.SIGTERM) in killed.call_args_list
 
     def test_prompts_use_plain_swarm_matching_claude_allowlist(self):
         w = types.SimpleNamespace(agent="w1", room="r", coordinator="coordinator")

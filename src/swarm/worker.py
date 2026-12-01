@@ -637,8 +637,8 @@ def exit_signals_held():
     finally:
         for sig, handler in usual.items():
             signal.signal(sig, handler)
-    if held:
-        signal.raise_signal(held[0])
+        if held:
+            signal.raise_signal(held[0])
 
 
 def exit_on_signal(signum, _frame):
