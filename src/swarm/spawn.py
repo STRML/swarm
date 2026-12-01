@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from swarm import config as swarm_config
+from swarm import headroom as swarm_headroom
 from swarm import local, store
 
 PICKER_TIMEOUT = 20  # safely under the 60s spawn lock timeout
@@ -20,7 +21,7 @@ PICKER_TIMEOUT = 20  # safely under the 60s spawn lock timeout
 
 def headroom(cfg):
     if not cfg["picker"]:
-        return {}
+        return swarm_headroom.scores(cfg) if cfg.get("headroom") is not None else {}
     try:
         out = subprocess.run(list(cfg["picker"]), capture_output=True, text=True, check=True, timeout=PICKER_TIMEOUT)
     except subprocess.TimeoutExpired:

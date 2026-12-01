@@ -19,7 +19,7 @@ STARTER_MODELS = {
 }
 # The verifier band starts low enough that any single detected harness can fill it.
 STARTER_ROLES = {"worker": {"min": 54, "max": 58}, "verifier": {"min": 55, "max": 62, "writes": False}}
-SKILL_LINKS = {"swarm": "swarm", "rooms": "swarm-rooms"}
+SKILL_LINKS = {"swarm": "swarm", "rooms": "swarm-rooms", "headroom": "swarm-headroom"}
 SKILL_HOMES = {".claude": "claude", ".gemini": "agy"}
 
 

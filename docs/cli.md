@@ -46,13 +46,16 @@ to the current directory name outside git.
 | Command | Purpose |
 |---|---|
 | `swarm spawn --room R --as ID [--role worker] [--harness SEAT] [--model M] [--effort E] [--group G]... [--workspace DIR] [--base REF] [--brief FILE\|-] [--from coordinator]` | Pick seat, join with a replay capped at the newest 20 group and `all` posts, post brief, launch detached worker. Exits `3` when the member already runs, `4` inside a macOS sandbox and `5` when the room's local mode forbids every candidate seat or a named local seat is full or down |
+| `swarm headroom [--json \| --scores \| --pick ROLE]` | Show each seat's spare-quota score, meter, age and notes. `--scores` prints a picker-style object, `--pick` the seat a spawn would choose |
+| `swarm headroom tee [--account NAME] -- CMD...` | Status line wrapper: save the JSON that carries `rate_limits`, then run `CMD` with the same stdin and pass its output and exit code through |
+| `swarm headroom detect [--json]` | Read-only inventory: harnesses on `PATH`, Claude config directory names, Codex catalog, and local servers answering `/v1/models` on 127.0.0.1 |
 | `swarm local [--room R] [prefer\|only\|off]` | Print the room's local mode, local seats with free slots and probe status. With a mode, set it (`--room` required). `only` lists running cloud workers and leaves them running |
 | `swarm worker <id> <seat> [--model M] [--effort E] [--workspace DIR]` | Run one headless member loop (normally launched by `swarm spawn`) |
 | `swarm done [--room R] [--from coordinator] [SUMMARY\|-]` | Post `--kind done` to `all` (retires every worker and marks board `✓ finished`) |
 | `swarm stop [--room R] [--from coordinator] <agent> [REASON]` | Retire a single worker cleanly (`__SHUTDOWN__` to `<agent>` + stop sentinel) |
 | `swarm logs [--room R] [agent] [-n 50] [-f]` | List available worker logs (when `agent` is omitted) or tail `<state_dir>/<room>/<agent>.log` (`log` alias) |
 | `swarm` / `swarm board [--room R \| --archived \| --archive ID] [--bell]` | Open the tabbed room picker (or live/archived board directly); `--bell` enables alerts; non-TTY or `--json` lists rooms |
-| `swarm init [--force] [--link-skills]` | Scaffold `~/.config/swarm/config.yaml` from detected harnesses on `PATH` and optionally link skills |
+| `swarm init [--force] [--link-skills]` | Scaffold `~/.config/swarm/config.yaml` from detected harnesses on `PATH` and optionally link the bundled skills (`swarm`, `swarm-rooms`, `swarm-headroom`) |
 | `swarm doctor` | Verify Redis reachability, config validity, seat binaries on `PATH` and the probe of each local seat |
 
 ## Environment variables

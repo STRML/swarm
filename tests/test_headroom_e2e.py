@@ -1,0 +1,121 @@
+"""End-to-end: `swarm spawn` and `swarm headroom` use the built-in scores, against Redis (db 15) and fake seats."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import unittest
+
+try:
+    from tests.probe_server import ProbeServer
+    from tests.test_worker_e2e import URL, SwarmE2E, redis_up
+except ModuleNotFoundError:
+    from probe_server import ProbeServer
+    from test_worker_e2e import URL, SwarmE2E, redis_up
+
+SECTION = "headroom: {daily_pct: 14, floor_pct: 5}\n"
+
+
+@unittest.skipUnless(redis_up(), "local Redis not reachable")
+class HeadroomSpawnE2E(SwarmE2E):
+    def setUp(self):
+        super().setUp()
+        self.pids = []
+
+    def tearDown(self):
+        for pid in self.pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        super().tearDown()
+
+    def meter(self, name, value):
+        path = os.path.join(self.tmp, f"{name}.py")
+        with open(path, "w") as f:
+            f.write(f"import json\nprint(json.dumps({value!r}))\n")
+        return f"meter: {{command: ['{sys.executable}', '{path}']}}"
+
+    def use(self, text):
+        path = os.path.join(self.tmp, "swarm.yaml")
+        with open(path, "w") as f:
+            f.write(text)
+        self.env["SWARM_CONFIG"] = path
+
+    def config(self, fast=10, slow=4, extra=""):
+        return (
+            f"seats:\n  fast: {{kind: cmd, {self.meter('fast', fast)}}}\n  slow: {{kind: cmd, {self.meter('slow', slow)}}}\n"
+            "models:\n  - {model: m, index: 55, seats: [fast, slow]}\nroles:\n  worker: {min: 50, max: 60}\n"
+            "spread_penalty: 10\n" + extra
+        )
+
+    def spawn(self, *args):
+        res = subprocess.run(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", *args],
+            capture_output=True, text=True, env=self.env, timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.pids.append(out["pid"])
+        return out
+
+    def test_spawn_picks_by_the_built_in_scores_when_there_is_a_headroom_section_and_no_picker(self):
+        self.use(self.config(fast=10, slow=4, extra=SECTION))
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "fast")
+        self.use(self.config(fast=4, slow=30, extra=SECTION))
+        self.assertEqual(self.spawn("--as", "w2")["harness"], "slow")
+
+    def test_the_spread_penalty_still_applies_to_built_in_scores(self):
+        self.use(self.config(fast=20, slow=15, extra=SECTION))
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "fast")
+        self.assertEqual(self.spawn("--as", "w2")["harness"], "slow")
+
+    def test_a_configured_picker_still_wins(self):
+        picker = os.path.join(self.tmp, "picker.py")
+        with open(picker, "w") as f:
+            f.write('import json\nprint(json.dumps({"fast": 1, "slow": 50}))\n')
+        self.use(self.config(fast=90, slow=1, extra=SECTION + f"picker: ['{sys.executable}', '{picker}']\n"))
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "slow")
+
+    def test_without_a_headroom_section_the_seats_have_no_scores_as_before(self):
+        self.use(self.config(fast=1, slow=99))
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "fast")
+
+    def test_a_meter_that_fails_leaves_that_seat_at_the_unknown_score(self):
+        self.use(
+            "seats:\n  broken: {kind: cmd, meter: {command: ['/no/such/meter']}}\n"
+            f"  fine: {{kind: cmd, {self.meter('fine', 3)}}}\n"
+            "models:\n  - {model: m, index: 55, seats: [broken, fine]}\nroles:\n  worker: {min: 50, max: 60}\n" + SECTION
+        )
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "fine")
+
+    def test_a_throttled_seat_is_skipped(self):
+        self.use(self.config(fast="throttled", slow=-5, extra=SECTION))
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "slow")
+
+    def test_local_seats_show_their_free_slot_score_in_the_headroom_json(self):
+        server = ProbeServer()
+        self.addCleanup(server.stop)
+        self.use(
+            f"seats:\n  gpu: {{kind: cmd, local: true, capacity: 4, probe: '{server.url}'}}\n"
+            f"  cloud: {{kind: cmd, {self.meter('cloud', 6)}}}\n" + SECTION
+        )
+        res = subprocess.run(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "--json", "headroom"],
+            capture_output=True, text=True, env=self.env, timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        seats = json.loads(res.stdout)["seats"]
+        self.assertEqual((seats["gpu"]["score"], seats["gpu"]["meter"]), (100.0, "local"))
+        self.assertEqual(seats["cloud"]["score"], 6.0)
+        server.status = 500
+        down = json.loads(subprocess.run(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "--json", "headroom"],
+            capture_output=True, text=True, env=self.env, timeout=60,
+        ).stdout)["seats"]["gpu"]
+        self.assertIsNone(down["score"])
+        self.assertIn("HTTP 500", down["note"])
+
+
+if __name__ == "__main__":
+    unittest.main()

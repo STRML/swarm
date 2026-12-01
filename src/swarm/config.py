@@ -17,6 +17,7 @@ DEFAULT_CLAUDE_FLAGS = (
 )
 KINDS = ("claude", "codex", "omp", "agy", "cmd")
 LOCAL_KINDS = ("omp", "codex", "claude", "cmd")
+METERS = ("claude", "codex", "agy")
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 HOURS_RE = re.compile(r"(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})")
 DEFAULT_SEATS = {
@@ -48,6 +49,7 @@ def read_file(path):
 def check_seat(name, entry):
     if entry.get("kind") not in KINDS:
         raise SystemExit(f"swarm config: seat '{name}' has kind {entry.get('kind')!r}; use one of {KINDS}")
+    check_meter(name, entry)
     launcher = entry.get("launcher")
     if launcher is not None and not (isinstance(launcher, list) and launcher and all(isinstance(a, str) for a in launcher)):
         raise SystemExit(f"swarm config: seats.{name}.launcher must be a non-empty list of strings, got {launcher!r}")
@@ -63,6 +65,47 @@ def check_seat(name, entry):
     capacity = entry.get("capacity", 1)
     if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 1:
         raise SystemExit(f"swarm config: seats.{name}.capacity must be a whole number of at least 1, got {capacity!r}")
+
+
+def check_meter(name, entry):
+    meter = entry.get("meter")
+    if meter is not None and not valid_meter(meter):
+        raise SystemExit(
+            f"swarm config: seats.{name}.meter must be one of {METERS}, {{command: [...]}} or {{agy: POOL}}, got {meter!r}"
+        )
+    weight = entry.get("weight", 1)
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight <= 0:
+        raise SystemExit(f"swarm config: seats.{name}.weight must be a number above 0, got {weight!r}")
+    if "account" in entry and not (isinstance(entry["account"], str) and entry["account"]):
+        raise SystemExit(f"swarm config: seats.{name}.account must be a name, got {entry['account']!r}")
+
+
+def valid_meter(meter):
+    if isinstance(meter, str):
+        return meter in METERS
+    if not isinstance(meter, dict) or len(meter) != 1:
+        return False
+    (key, value), = meter.items()
+    if key == "command":
+        return isinstance(value, list) and bool(value) and all(isinstance(part, str) for part in value)
+    return key == "agy" and isinstance(value, str)
+
+
+def parse_headroom(raw):
+    """The `headroom:` section: the usual daily pace and the free percent under which a window throttles."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SystemExit(f"swarm config: headroom must be a mapping, got {raw!r}")
+    out = {}
+    for key, low, high in (("daily_pct", 0, 100), ("floor_pct", 0, 100)):
+        value = raw.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+            raise SystemExit(f"swarm config: headroom.{key} must be a number from {low} to {high}, got {value!r}")
+        out[key] = float(value)
+    return out
 
 
 def check_pools(seats):
@@ -121,6 +164,7 @@ def load(path=None):
         "models": raw.get("models") or [],
         "roles": raw.get("roles") or {},
         "local": parse_local(raw.get("local")),
+        "headroom": parse_headroom(raw.get("headroom")),
         "unknown_score": float(raw.get("unknown_score", 0)),
         "spread_penalty": float(raw.get("spread_penalty", 10)),
         "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),

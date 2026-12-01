@@ -1,0 +1,566 @@
+"""Built-in headroom: window scores, the claude, codex and agy meters, the status-line tee and local server detection."""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from swarm import headroom
+
+try:
+    from tests.probe_server import ProbeServer
+    from tests.test_worker_e2e import SRC, URL
+except ModuleNotFoundError:
+    from probe_server import ProbeServer
+    from test_worker_e2e import SRC, URL
+
+DAY = 86400
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def window(used, left_h, length_h):
+    return {"used": used, "length_h": length_h, "left_h": left_h, "resets_at": time.time() + left_h * 3600, "rolled": False}
+
+
+class ScoreTest(unittest.TestCase):
+    """Share of the long window unused at its reset at the usual pace: free% - daily_pct * days left."""
+
+    def score(self, windows, daily=14, floor=5, **entry):
+        return headroom.score({"windows": windows, **entry}, daily, floor)
+
+    def test_the_long_window_scores_free_percent_minus_pace_times_days_left(self):
+        self.assertAlmostEqual(self.score([window(40, 72, 168)]), 60 - 14 * 3)
+
+    def test_a_seat_that_will_not_use_its_window_scores_high_and_one_running_ahead_scores_low(self):
+        self.assertGreater(self.score([window(10, 24, 168)]), 0)
+        self.assertLess(self.score([window(90, 150, 168)]), 0)
+
+    def test_a_window_under_the_floor_throttles_the_seat(self):
+        self.assertEqual(self.score([window(96, 24, 168)]), "throttled")
+        self.assertEqual(self.score([window(97, 2, 5), window(10, 100, 168)]), "throttled")
+
+    def test_short_windows_only_gate(self):
+        self.assertEqual(self.score([window(50, 2, 5)]), 0.0)
+        self.assertAlmostEqual(self.score([window(50, 2, 5), window(40, 72, 168)]), 18)
+
+    def test_a_reached_limit_throttles(self):
+        self.assertEqual(self.score([window(10, 24, 168)], limit_reached="primary"), "throttled")
+
+    def test_no_data_scores_none(self):
+        self.assertIsNone(self.score([]))
+
+    def test_the_pace_and_floor_come_from_the_arguments(self):
+        self.assertAlmostEqual(self.score([window(40, 72, 168)], daily=7), 60 - 7 * 3)
+        self.assertEqual(self.score([window(80, 72, 168)], floor=25), "throttled")
+
+    def test_a_rolled_window_counts_as_a_full_fresh_one(self):
+        rolled = {**window(0, 160, 168), "rolled": True}
+        self.assertAlmostEqual(self.score([rolled]), 100 - 14 * 7)
+
+    def test_weight_scales_good_scores_down_and_bad_scores_further_down(self):
+        self.assertEqual(headroom.weighted(20.0, 0.5), 10.0)
+        self.assertEqual(headroom.weighted(-20.0, 0.5), -40.0)
+        self.assertEqual(headroom.weighted("throttled", 0.5), "throttled")
+        self.assertIsNone(headroom.weighted(None, 0.5))
+
+
+class CliCase(unittest.TestCase):
+    """`swarm headroom` in a subprocess with a private config, state dir, home and CODEX_HOME."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.state, self.home, self.codex = (os.path.join(self.tmp, name) for name in ("state", "home", "codex"))
+        os.makedirs(self.home)
+        self.env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+        self.env.update(
+            PYTHONPATH=os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p),
+            SWARM_STATE_DIR=self.state, SWARM_HOME=self.home, CODEX_HOME=self.codex, SWARM_REDIS_URL=URL,
+            SWARM_CONFIG=os.path.join(self.tmp, "swarm.yaml"),
+        )
+
+    def use(self, text):
+        with open(self.env["SWARM_CONFIG"], "w") as f:
+            f.write(text)
+
+    def script(self, name, body, executable=True):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w") as f:
+            f.write(body)
+        os.chmod(path, os.stat(path).st_mode | (stat.S_IXUSR if executable else 0))
+        return path
+
+    def swarm(self, *args, stdin=None, env=None):
+        return subprocess.run(
+            [sys.executable, "-m", "swarm", *args], input=stdin, capture_output=True, text=True,
+            env={**self.env, **(env or {})}, timeout=60,
+        )
+
+    def seats(self):
+        res = self.swarm("--json", "headroom")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout)["seats"]
+
+    def put_claude(self, account, limits, age_s=0):
+        path = os.path.join(self.state, ".headroom", "claude", f"{account}.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(limits if isinstance(limits, str) else json.dumps({"rate_limits": limits}))
+        stamp = time.time() - age_s
+        os.utime(path, (stamp, stamp))
+
+    def limits(self, week_used=40, week_left_days=3, five_used=20):
+        now = time.time()
+        return {
+            "five_hour": {"used_percentage": five_used, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": week_used, "resets_at": now + week_left_days * DAY},
+        }
+
+
+CLAUDE = "seats:\n  claude: {kind: claude, launcher: [env, CLAUDE_CONFIG_DIR=/somewhere/.claude-work, claude]}\n"
+SECTION = "headroom: {daily_pct: 14, floor_pct: 5}\n"
+
+
+class ClaudeMeterTest(CliCase):
+    def test_the_cached_status_line_json_scores_the_account(self):
+        self.use(CLAUDE + SECTION)
+        self.put_claude("claude-work", self.limits())
+        seat = self.seats()["claude"]
+        self.assertAlmostEqual(seat["score"], 18, delta=0.5)
+        self.assertEqual(seat["meter"], "claude")
+        self.assertFalse(seat["rolled"])
+
+    def test_a_missing_cache_scores_null_and_says_so(self):
+        self.use(CLAUDE + SECTION)
+        seat = self.seats()["claude"]
+        self.assertIsNone(seat["score"])
+        self.assertIn("no status line cache", seat["note"])
+
+    def test_a_corrupt_cache_scores_null(self):
+        self.use(CLAUDE + SECTION)
+        for text in ("{not json", "[]", json.dumps({"rate_limits": "nope"}), json.dumps({"model": "x"})):
+            with self.subTest(text=text):
+                self.put_claude("claude-work", text)
+                self.assertIsNone(self.seats()["claude"]["score"])
+
+    def test_a_stale_cache_still_scores_and_shows_its_age(self):
+        self.use(CLAUDE + SECTION)
+        self.put_claude("claude-work", self.limits(), age_s=3 * 3600)
+        seat = self.seats()["claude"]
+        self.assertAlmostEqual(seat["score"], 18, delta=0.5)
+        self.assertAlmostEqual(seat["age_s"], 3 * 3600, delta=120)
+        self.assertIn("3h", self.swarm("headroom").stdout)
+
+    def test_a_passed_reset_reads_as_a_fresh_window_marked_rolled(self):
+        self.use(CLAUDE + SECTION)
+        limits = self.limits()
+        limits["seven_day"] = {"used_percentage": 90, "resets_at": time.time() - 3600}
+        self.put_claude("claude-work", limits)
+        seat = self.seats()["claude"]
+        self.assertTrue(seat["rolled"])
+        self.assertGreater(seat["score"], 0)
+        self.assertIn("rolled", self.swarm("headroom").stdout)
+
+    def test_each_config_dir_has_its_own_cache(self):
+        self.use(
+            "seats:\n  a: {kind: claude, launcher: [env, CLAUDE_CONFIG_DIR=/x/.claude-a, claude]}\n"
+            "  b: {kind: claude, launcher: [env, CLAUDE_CONFIG_DIR=/x/.claude-b, claude]}\n" + SECTION
+        )
+        self.put_claude("claude-a", self.limits(week_used=10))
+        self.put_claude("claude-b", self.limits(week_used=80))
+        seats = self.seats()
+        self.assertGreater(seats["a"]["score"], seats["b"]["score"])
+
+    def test_a_claude_seat_without_a_config_dir_reads_the_default_account(self):
+        self.use("seats:\n  claude: {kind: claude}\n" + SECTION)
+        self.put_claude("claude", self.limits())
+        self.assertIsNotNone(self.seats()["claude"]["score"])
+        self.put_claude("claude-other", self.limits())
+        other = self.swarm("--json", "headroom", env={"CLAUDE_CONFIG_DIR": "/x/.claude-other"})
+        self.assertIsNotNone(json.loads(other.stdout)["seats"]["claude"]["score"])
+
+    def test_an_account_key_names_the_cache_for_seats_that_are_not_claude(self):
+        self.use("seats:\n  omp: {kind: omp, meter: claude, account: claude-work}\n" + SECTION)
+        self.put_claude("claude-work", self.limits())
+        self.assertIsNotNone(self.seats()["omp"]["score"])
+
+    def test_the_pace_comes_from_the_headroom_section(self):
+        self.use(CLAUDE + "headroom: {daily_pct: 7}\n")
+        self.put_claude("claude-work", self.limits())
+        self.assertAlmostEqual(self.seats()["claude"]["score"], 60 - 7 * 3, delta=0.5)
+
+    def test_a_seat_weight_scales_its_score(self):
+        self.use(CLAUDE.replace("kind: claude,", "kind: claude, weight: 0.5,") + SECTION)
+        self.put_claude("claude-work", self.limits())
+        self.assertAlmostEqual(self.seats()["claude"]["score"], 9, delta=0.5)
+
+    def test_a_window_under_the_floor_is_throttled(self):
+        self.use(CLAUDE + SECTION)
+        self.put_claude("claude-work", self.limits(five_used=98))
+        self.assertEqual(self.seats()["claude"]["score"], "throttled")
+
+
+def rollout(now, primary_used=30, secondary_used=50, limit_reached=None):
+    event = {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+        "primary": {"used_percent": primary_used, "window_minutes": 300, "resets_at": int(now + 3600)},
+        "secondary": {"used_percent": secondary_used, "window_minutes": 10080, "resets_at": int(now + 3 * DAY)},
+        "rate_limit_reached_type": limit_reached,
+    }}}
+    return json.dumps(event)
+
+
+class CodexMeterTest(CliCase):
+    CONFIG = "seats:\n  codex: {kind: codex}\n" + SECTION
+
+    def put_rollout(self, lines, name="rollout-2026-12-01T10-00-00-abc.jsonl", age_s=0):
+        folder = os.path.join(self.codex, "sessions", "2026", "12", "01")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        stamp = time.time() - age_s
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def test_the_newest_rollout_rate_limits_score_the_seat(self):
+        self.use(self.CONFIG)
+        now = time.time()
+        self.put_rollout([rollout(now, secondary_used=90)], name="rollout-old.jsonl", age_s=7200)
+        self.put_rollout(["not json", '{"type": "x"}', rollout(now, secondary_used=50)], age_s=10)
+        self.assertAlmostEqual(self.seats()["codex"]["score"], 50 - 14 * 3, delta=0.5)
+
+    def test_the_last_reading_in_a_rollout_wins(self):
+        self.use(self.CONFIG)
+        now = time.time()
+        self.put_rollout([rollout(now, secondary_used=10), rollout(now, secondary_used=60), '{"type": "x"}'])
+        self.assertAlmostEqual(self.seats()["codex"]["score"], 40 - 14 * 3, delta=0.5)
+
+    def test_a_large_rollout_is_read_from_its_tail(self):
+        self.use(self.CONFIG)
+        filler = '{"type": "event_msg", "payload": {"text": "' + "x" * 4000 + '"}}'
+        self.put_rollout([filler] * 1000 + [rollout(time.time())])
+        started = time.monotonic()
+        self.assertIsNotNone(self.seats()["codex"]["score"])
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_no_sessions_or_no_rate_limits_score_null(self):
+        self.use(self.CONFIG)
+        self.assertIsNone(self.seats()["codex"]["score"])
+        self.put_rollout(['{"type": "event_msg"}', "{broken"])
+        self.assertIsNone(self.seats()["codex"]["score"])
+
+    def test_a_reached_limit_throttles(self):
+        self.use(self.CONFIG)
+        self.put_rollout([rollout(time.time(), limit_reached="primary")])
+        self.assertEqual(self.seats()["codex"]["score"], "throttled")
+
+    def test_a_passed_reset_is_rolled(self):
+        self.use(self.CONFIG)
+        self.put_rollout([rollout(time.time() - 8 * DAY, secondary_used=90)])
+        seat = self.seats()["codex"]
+        self.assertTrue(seat["rolled"])
+        self.assertGreater(seat["score"], 0)
+
+
+QUOTA = "Gemini Models\tWeekly Limit Remaining\t60%\t{week}\nGemini Models\tFive Hour Limit Remaining\t80%\t{five}\n"
+
+
+class AgyMeterTest(CliCase):
+    def fake_agy(self, body):
+        return self.script("fake-agy", "#!/bin/sh\necho x >> " + os.path.join(self.tmp, "agy-calls") + "\n" + body)
+
+    def config(self, agy):
+        return f"seats:\n  agy: {{kind: agy, command: ['{agy}']}}\n" + SECTION
+
+    def quota(self):
+        def stamp(secs):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + secs))
+
+        return QUOTA.format(week=stamp(3 * DAY), five=stamp(7200))
+
+    def calls(self):
+        path = os.path.join(self.tmp, "agy-calls")
+        return len(read(path).split()) if os.path.exists(path) else 0
+
+    def test_agy_quota_scores_the_seat_and_is_cached_for_five_minutes(self):
+        quota = self.script("quota.tsv", self.quota(), executable=False)
+        self.use(self.config(self.fake_agy(f"cat {quota}")))
+        self.assertAlmostEqual(self.seats()["agy"]["score"], 60 - 14 * 3, delta=1)
+        self.assertAlmostEqual(self.seats()["agy"]["score"], 60 - 14 * 3, delta=1)
+        self.assertEqual(self.calls(), 1)
+
+    def test_an_old_cache_is_asked_for_again(self):
+        quota = self.script("quota.tsv", self.quota(), executable=False)
+        self.use(self.config(self.fake_agy(f"cat {quota}")))
+        self.seats()
+        cache = os.path.join(self.state, ".headroom", "agy-quota.tsv")
+        stamp = time.time() - 600
+        os.utime(cache, (stamp, stamp))
+        self.seats()
+        self.assertEqual(self.calls(), 2)
+
+    def test_a_failing_agy_scores_null(self):
+        self.use(self.config(self.fake_agy("echo broken >&2; exit 3")))
+        seat = self.seats()["agy"]
+        self.assertIsNone(seat["score"])
+        self.assertIn("agy", seat["note"])
+
+    def test_a_missing_agy_scores_null(self):
+        self.use(self.config(os.path.join(self.tmp, "no-such-agy")))
+        self.assertIsNone(self.seats()["agy"]["score"])
+
+    def test_output_that_is_not_a_quota_table_scores_null(self):
+        self.use(self.config(self.fake_agy("echo hello")))
+        self.assertIsNone(self.seats()["agy"]["score"])
+
+
+class CommandMeterTest(CliCase):
+    def meter(self, name, body):
+        path = self.script(name, body, executable=False)
+        return f"meter: {{command: ['{sys.executable}', '{path}']}}"
+
+    def seat(self, name, body, extra=""):
+        return f"  {name}: {{kind: cmd, {extra}{self.meter(name + '.py', body)}}}\n"
+
+    def test_a_command_prints_a_number_null_or_throttled(self):
+        self.use(
+            "seats:\n"
+            + self.seat("num", "print(12.5)")
+            + self.seat("nul", 'print("null")')
+            + self.seat("thr", 'import json; print(json.dumps("throttled"))')
+            + SECTION
+        )
+        scores = {name: seat["score"] for name, seat in self.seats().items()}
+        self.assertEqual((scores["num"], scores["nul"], scores["thr"]), (12.5, None, "throttled"))
+
+    def test_the_last_line_counts(self):
+        self.use("seats:\n" + self.seat("s", 'print("warming up"); print(3)') + SECTION)
+        self.assertEqual(self.seats()["s"]["score"], 3.0)
+
+    def test_a_failing_or_junk_meter_scores_null_for_that_seat_only(self):
+        self.use(
+            "seats:\n"
+            + self.seat("good", "print(7)")
+            + self.seat("crash", "import sys; print(5); sys.exit(2)")
+            + self.seat("junk", 'print("lots")')
+            + f"  gone: {{kind: cmd, meter: {{command: ['{self.tmp}/missing']}}}}\n"
+            + self.seat("boolean", 'print("true")')
+            + SECTION
+        )
+        seats = self.seats()
+        self.assertEqual(seats["good"]["score"], 7.0)
+        for name in ("crash", "junk", "gone", "boolean"):
+            with self.subTest(seat=name):
+                self.assertIsNone(seats[name]["score"])
+                self.assertTrue(seats[name]["note"])
+
+    def test_a_seat_without_a_meter_has_no_score(self):
+        self.use("seats:\n  omp: {kind: omp}\n  cmd: {kind: cmd}\n" + SECTION)
+        self.assertEqual({seat["score"] for seat in self.seats().values()}, {None})
+
+    def test_scores_prints_one_json_object_for_a_picker_consumer(self):
+        self.use(
+            "seats:\n"
+            f"  a: {{kind: cmd, {self.meter('a.py', 'print(4)')}}}\n"
+            f"  b: {{kind: cmd, weight: 2, {self.meter('b.py', 'print(10)')}}}\n"
+            "  c: {kind: omp}\n" + SECTION
+        )
+        res = self.swarm("headroom", "--scores")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout.strip().splitlines()[-1]), {"a": 4.0, "b": 20.0, "c": None, "cmd": None})
+
+    def test_pick_names_the_seat_for_a_role(self):
+        self.use(
+            "seats:\n"
+            f"  low: {{kind: cmd, {self.meter('a.py', 'print(4)')}}}\n"
+            f"  high: {{kind: cmd, {self.meter('b.py', 'print(10)')}}}\n"
+            "models:\n  - {model: m, index: 55, seats: [low, high]}\nroles:\n  worker: {min: 50, max: 60}\n" + SECTION
+        )
+        res = self.swarm("headroom", "--pick", "worker")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"harness": "high", "model": "m", "effort": None})
+
+    def test_pick_without_a_band_names_the_role(self):
+        self.use("seats:\n  a: {kind: cmd}\n" + SECTION)
+        res = self.swarm("headroom", "--pick", "nobody")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("nobody", res.stderr)
+
+    def test_the_table_lists_every_seat_with_its_score_and_note(self):
+        self.use("seats:\n" + self.seat("good", "print(7)") + self.seat("junk", 'print("lots")') + SECTION)
+        text = self.swarm("headroom").stdout
+        self.assertRegex(text, r"good\s+cmd\s+command\s+7")
+        self.assertRegex(text, r"junk\s+cmd\s+command\s+-")
+
+
+class ConfigTest(CliCase):
+    def refuses(self, text, key):
+        self.use(text)
+        res = self.swarm("headroom")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(key, res.stderr + res.stdout)
+
+    def test_malformed_values_name_their_key(self):
+        for text, key in (
+            ("headroom: {daily_pct: fast}\n", "headroom.daily_pct"),
+            ("headroom: {floor_pct: 120}\n", "headroom.floor_pct"),
+            ("headroom: [14]\n", "headroom"),
+            ("seats:\n  a: {kind: cmd, meter: sometimes}\n", "seats.a.meter"),
+            ("seats:\n  a: {kind: cmd, meter: {command: []}}\n", "seats.a.meter"),
+            ("seats:\n  a: {kind: cmd, meter: {nope: 1}}\n", "seats.a.meter"),
+            ("seats:\n  a: {kind: cmd, weight: 0}\n", "seats.a.weight"),
+            ("seats:\n  a: {kind: cmd, weight: heavy}\n", "seats.a.weight"),
+            ("seats:\n  a: {kind: claude, account: 5}\n", "seats.a.account"),
+        ):
+            with self.subTest(key=key):
+                self.refuses(text, key)
+
+    def test_without_a_headroom_section_the_command_still_reads_the_meters(self):
+        self.use("seats:\n  claude: {kind: claude}\n")
+        res = self.swarm("--json", "headroom")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["daily_pct"], 14)
+
+
+class TeeTest(CliCase):
+    PAYLOAD = json.dumps({"model": "x", "rate_limits": {"seven_day": {"used_percentage": 40, "resets_at": time.time() + 3 * DAY}}})
+
+    def cache(self, account="claude"):
+        return os.path.join(self.state, ".headroom", "claude", f"{account}.json")
+
+    def printer(self, body="import sys; sys.stdout.write('LINE:' + sys.stdin.read())"):
+        return [sys.executable, self.script("line.py", body, executable=False)]
+
+    def test_it_saves_the_json_and_passes_stdin_and_output_through(self):
+        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, "LINE:" + self.PAYLOAD)
+        self.assertEqual(read(self.cache()), self.PAYLOAD)
+
+    def test_the_account_is_named_or_taken_from_the_config_dir(self):
+        self.swarm("headroom", "tee", "--account", "claude-work", "--", *self.printer(), stdin=self.PAYLOAD)
+        self.assertTrue(os.path.exists(self.cache("claude-work")))
+        self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"CLAUDE_CONFIG_DIR": "/x/.claude-other"})
+        self.assertTrue(os.path.exists(self.cache("claude-other")))
+
+    def test_a_payload_without_rate_limits_leaves_the_last_good_cache(self):
+        self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD)
+        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=json.dumps({"model": "x"}))
+        self.assertEqual(res.stdout, 'LINE:{"model": "x"}')
+        self.assertEqual(read(self.cache()), self.PAYLOAD)
+
+    def test_input_that_is_not_json_still_reaches_the_command_and_is_not_saved(self):
+        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin="plain text")
+        self.assertEqual((res.returncode, res.stdout), (0, "LINE:plain text"))
+        self.assertFalse(os.path.exists(self.cache()))
+
+    def test_a_failing_command_keeps_its_output_and_exit_code(self):
+        failing = self.printer("import sys; sys.stdout.write('partial'); sys.exit(7)")
+        res = self.swarm("headroom", "tee", "--", *failing, stdin=self.PAYLOAD)
+        self.assertEqual((res.returncode, res.stdout), (7, "partial"))
+        self.assertTrue(os.path.exists(self.cache()))
+
+    def test_a_missing_command_still_saves_and_exits_127_with_no_output(self):
+        res = self.swarm("headroom", "tee", "--", os.path.join(self.tmp, "no-such-statusline"), stdin=self.PAYLOAD)
+        self.assertEqual((res.returncode, res.stdout), (127, ""))
+        self.assertIn("no-such-statusline", res.stderr)
+        self.assertTrue(os.path.exists(self.cache()))
+
+    def test_an_unwritable_cache_never_costs_the_status_line(self):
+        blocker = os.path.join(self.tmp, "blocker")
+        open(blocker, "w").close()
+        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"SWARM_STATE_DIR": blocker})
+        self.assertEqual((res.returncode, res.stdout), (0, "LINE:" + self.PAYLOAD))
+
+    def test_it_asks_for_a_command_to_wrap(self):
+        res = self.swarm("headroom", "tee", stdin=self.PAYLOAD)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("--", res.stderr)
+
+    def test_the_command_may_take_flags_of_its_own(self):
+        res = self.swarm("headroom", "tee", "--account", "a", "--", *self.printer("import sys; print(sys.argv[1:])"), "--json", "-x", stdin=self.PAYLOAD)
+        self.assertEqual(res.stdout.strip(), "['--json', '-x']")
+
+
+class DetectTest(CliCase):
+    def models(self, *ids):
+        return json.dumps({"data": [{"id": name} for name in ids]}).encode()
+
+    def test_a_server_that_answers_v1_models_lists_its_model_ids(self):
+        server = ProbeServer(body=self.models("qwen-3-coder", "deepseek-v4"))
+        self.addCleanup(server.stop)
+        found = headroom.detect_servers([("Test server", server.server_address[1])])
+        self.assertEqual(found, [{"name": "Test server", "port": server.server_address[1], "up": True,
+                                  "models": ["qwen-3-coder", "deepseek-v4"]}])
+
+    def test_closed_ports_and_non_openai_answers_are_reported_down(self):
+        server = ProbeServer(status=404)
+        self.addCleanup(server.stop)
+        junk = ProbeServer(body=b"<html>")
+        self.addCleanup(junk.stop)
+        found = headroom.detect_servers([("Missing", server.server_address[1]), ("Junk", junk.server_address[1]), ("Closed", 9)])
+        self.assertEqual([entry["up"] for entry in found], [False, False, False])
+        self.assertEqual([entry["models"] for entry in found], [[], [], []])
+
+    def test_servers_are_asked_together_with_one_second_timeouts(self):
+        slow = [ProbeServer(delay=3) for _ in range(4)]
+        for server in slow:
+            self.addCleanup(server.stop)
+        started = time.monotonic()
+        found = headroom.detect_servers([(f"slow{n}", s.server_address[1]) for n, s in enumerate(slow)])
+        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertFalse(any(entry["up"] for entry in found))
+
+    def test_the_usual_ports_are_the_ones_the_brief_names(self):
+        self.assertEqual(
+            {(name, port) for name, port in headroom.LOCAL_SERVERS},
+            {("LM Studio", 1234), ("Ollama", 11434), ("llama.cpp", 8080), ("mlx-serve", 11234), ("oMLX", 8012), ("oMLX", 8000)},
+        )
+
+    def test_the_report_names_harnesses_config_dirs_and_the_codex_catalog(self):
+        for name in (".claude", ".claude-work", ".claude-old"):
+            os.makedirs(os.path.join(self.home, name))
+        open(os.path.join(self.home, ".claude.json"), "w").close()
+        os.makedirs(os.path.join(self.home, ".claudette"))
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir)
+        for name in ("claude", "codex"):
+            self.script(f"bin/{name}", "#!/bin/sh\n")
+        os.makedirs(self.codex)
+        open(os.path.join(self.codex, "models_cache.json"), "w").close()
+        with mock.patch.dict(os.environ, {"PATH": bindir, "CODEX_HOME": self.codex}):
+            report = headroom.detect(home=self.home, servers=[])
+        self.assertEqual(report["harnesses"], {"claude": True, "codex": True, "omp": False, "agy": False})
+        self.assertEqual(report["claude_config_dirs"], [".claude", ".claude-old", ".claude-work"])
+        self.assertEqual(report["codex"], {"home": True, "catalog": True})
+        self.assertEqual(report["local_servers"], [])
+
+    def test_the_catalog_is_absent_without_the_file(self):
+        with mock.patch.dict(os.environ, {"CODEX_HOME": self.codex}):
+            self.assertEqual(headroom.detect(home=self.home, servers=[])["codex"], {"home": False, "catalog": False})
+
+    def test_the_command_prints_the_report_as_json_without_touching_the_config(self):
+        res = self.swarm("headroom", "detect", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = json.loads(res.stdout)
+        self.assertEqual(set(report), {"harnesses", "claude_config_dirs", "codex", "local_servers"})
+        self.assertEqual(len(report["local_servers"]), len(headroom.LOCAL_SERVERS))
+        self.assertFalse(os.path.exists(self.env["SWARM_CONFIG"]))
+
+    def test_the_text_report_is_readable(self):
+        res = self.swarm("headroom", "detect")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("harnesses", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

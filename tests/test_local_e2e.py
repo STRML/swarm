@@ -11,10 +11,10 @@ from swarm import local, store
 
 try:
     from tests.probe_server import ProbeServer, closed_port_url
-    from tests.test_worker_e2e import SRC, URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import URL, SwarmE2E, redis_up
 except ModuleNotFoundError:
     from probe_server import ProbeServer, closed_port_url
-    from test_worker_e2e import SRC, URL, SwarmE2E, redis_up
+    from test_worker_e2e import URL, SwarmE2E, redis_up
 
 MODEL = "gpu-box/deepseek-v4"
 

@@ -1,0 +1,509 @@
+"""Built-in headroom: how much of each seat's quota will go unused, and `swarm headroom tee` to feed it.
+
+A seat's score is the share of its long window left unused at reset at a usual pace:
+free% - daily_pct * days left. Short windows only gate: any window with under floor_pct free makes the seat
+"throttled". A seat with no data scores null. Each seat reads a meter, chosen by `meter:` or by its kind:
+
+  claude   the status line JSON that `swarm headroom tee` cached for the seat's config directory
+  codex    the newest rate_limits in $CODEX_HOME/sessions
+  agy      `agy -p /quota`, cached for five minutes
+  command  {command: [...]} prints one JSON number, null or "throttled"
+
+Local seats (`local: true`) score by free slots instead; see swarm.local.
+"""
+import calendar
+import concurrent.futures
+import datetime
+import glob
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+from swarm import config as swarm_config
+from swarm import local, store
+
+DEFAULT_DAILY = 14.0
+DEFAULT_FLOOR = 5.0
+LONG_HOURS = 24.0
+AGY_CACHE_SECS = 300
+AGY_TIMEOUT = 20
+COMMAND_TIMEOUT = 20
+CODEX_TAIL_BYTES = 1_000_000
+CODEX_FILES = 5
+CLAUDE_WINDOWS = (("five_hour", 5.0), ("seven_day", 168.0))
+AGY_POOL = "Gemini Models"
+AGY_WINDOWS = {"Weekly Limit Remaining": 168.0, "Five Hour Limit Remaining": 5.0}
+KIND_METERS = {"claude": "claude", "codex": "codex", "agy": "agy"}
+HARNESSES = ("claude", "codex", "omp", "agy")
+DETECT_TIMEOUT = 1
+DETECT_BYTES = 1_000_000
+LOCAL_SERVERS = (
+    ("LM Studio", 1234),
+    ("Ollama", 11434),
+    ("llama.cpp", 8080),
+    ("mlx-serve", 11234),
+    ("oMLX", 8012),
+    ("oMLX", 8000),
+)
+ACCOUNT_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+# ---- scores ---------------------------------------------------------------------------------------
+
+def window(period, length_h, now=None):
+    """One window as a dict, or None. A reset that has passed rolls forward by whole windows and reads as fresh."""
+    if not isinstance(period, dict):
+        return None
+    now = time.time() if now is None else now
+    used = next((float(period[k]) for k in ("used_percentage", "used_percent", "utilization")
+                 if isinstance(period.get(k), (int, float)) and not isinstance(period.get(k), bool)), None)
+    if used is None:
+        return None
+    reset = period.get("resets_at")
+    reset = float(reset) if isinstance(reset, (int, float)) and not isinstance(reset, bool) else None
+    rolled = reset is not None and reset <= now
+    if rolled:
+        while reset <= now:
+            reset += length_h * 3600.0
+        used = 0.0
+    left_h = length_h if reset is None else (reset - now) / 3600.0
+    return {"used": used, "length_h": length_h, "left_h": left_h, "resets_at": reset, "rolled": rolled}
+
+
+def score(entry, daily, floor):
+    """Unused-at-reset of the long window (0.0 without one), "throttled", or None without data."""
+    windows = entry["windows"]
+    if not windows:
+        return None
+    if min(100.0 - w["used"] for w in windows) < floor or entry.get("limit_reached"):
+        return "throttled"
+    longs = [w for w in windows if w["length_h"] >= LONG_HOURS]
+    if not longs:
+        return 0.0
+    longest = max(longs, key=lambda w: w["length_h"])
+    left = longest["length_h"] if longest["rolled"] else longest["left_h"]
+    return (100.0 - longest["used"]) - daily / 24.0 * left
+
+
+def weighted(value, weight):
+    """A seat's priority: positive headroom scales by the weight, negative scales worse by its inverse."""
+    if not isinstance(value, (int, float)) or weight == 1:
+        return value
+    return value * weight if value >= 0 else value / weight
+
+
+# ---- meters: each returns {"windows": [...], "age_s": n, "note": "", "limit_reached": x} -------------------------
+
+def cache_dir():
+    return os.path.join(store.state_root(), ".headroom")
+
+
+def account_from_dir(path):
+    name = ACCOUNT_RE.sub("-", os.path.basename(path.rstrip("/")).lstrip("."))
+    return name or "claude"
+
+
+def claude_account(seat_cfg):
+    """The account a claude meter reads: `account:`, else the seat launcher's CLAUDE_CONFIG_DIR, else the caller's."""
+    if seat_cfg.get("account"):
+        return seat_cfg["account"]
+    for part in seat_cfg.get("launcher") or []:
+        if part.startswith("CLAUDE_CONFIG_DIR="):
+            return account_from_dir(part.partition("=")[2])
+    return account_from_dir(os.environ.get("CLAUDE_CONFIG_DIR") or "claude")
+
+
+def claude_cache_path(account):
+    return os.path.join(cache_dir(), "claude", f"{account}.json")
+
+
+def missing(note):
+    return {"windows": [], "note": note}
+
+
+def read_claude(seat_cfg, now):
+    path = claude_cache_path(claude_account(seat_cfg))
+    try:
+        age = now - os.path.getmtime(path)
+        with open(path) as f:
+            limits = json.load(f).get("rate_limits")
+    except OSError:
+        return missing(f"no status line cache at {path}; wrap your status line with `swarm headroom tee`")
+    except (ValueError, AttributeError):
+        return missing(f"unreadable status line cache {path}")
+    limits = limits if isinstance(limits, dict) else {}
+    windows = [w for key, hours in CLAUDE_WINDOWS if (w := window(limits.get(key), hours, now))]
+    return {"windows": windows, "age_s": age, "note": "" if windows else "no rate_limits in the status line cache"}
+
+
+def find(obj, key):
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        obj = list(obj.values())
+    if isinstance(obj, list):
+        for item in obj:
+            found = find(item, key)
+            if found is not None:
+                return found
+    return None
+
+
+def tail_lines(path):
+    """The lines of a file's last CODEX_TAIL_BYTES, never the whole file."""
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - CODEX_TAIL_BYTES))
+        lines = f.read().splitlines()
+    return lines[1:] if size > CODEX_TAIL_BYTES else lines
+
+
+def codex_limits(path):
+    limits = None
+    for raw in tail_lines(path):
+        if b'"rate_limits"' not in raw:
+            continue
+        try:
+            limits = find(json.loads(raw), "rate_limits") or limits
+        except ValueError:
+            continue
+    return limits
+
+
+def read_codex(now):
+    pattern = os.path.join(swarm_config.codex_home(), "sessions", "*", "*", "*", "*.jsonl")
+    for path in sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)[:CODEX_FILES]:
+        try:
+            limits = codex_limits(path)
+        except OSError:
+            continue
+        if not isinstance(limits, dict):
+            continue
+        windows = []
+        for key, default_minutes in (("primary", 300), ("secondary", 10080)):
+            period = limits.get(key)
+            minutes = period.get("window_minutes") if isinstance(period, dict) else None
+            windows.append(window(period, (minutes if isinstance(minutes, (int, float)) else default_minutes) / 60.0, now))
+        windows = [w for w in windows if w]
+        if windows:
+            return {"windows": windows, "age_s": now - os.path.getmtime(path), "note": "",
+                    "limit_reached": limits.get("rate_limit_reached_type")}
+    return missing(f"no rate_limits in recent Codex sessions under {swarm_config.codex_home()}")
+
+
+def agy_epoch(text):
+    """The reset time, or None for a window that has not started (agy prints 1970)."""
+    try:
+        return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")) or None
+    except ValueError:
+        return None
+
+
+def agy_quota_text(command, now):
+    """agy's quota table, from the cache while it is under five minutes old. "" when agy cannot say."""
+    cache = os.path.join(cache_dir(), "agy-quota.tsv")
+    try:
+        if now - os.path.getmtime(cache) < AGY_CACHE_SECS:
+            with open(cache) as f:
+                return f.read()
+    except OSError:
+        pass
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            out = subprocess.run([*command, "-p", "/quota"], cwd=folder, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=AGY_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if out.returncode or "Remaining" not in out.stdout:
+        return ""
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        with open(cache, "w") as f:
+            f.write(out.stdout)
+    except OSError:
+        pass
+    return out.stdout
+
+
+def read_agy(seat_cfg, pool, now):
+    text = agy_quota_text(list(seat_cfg.get("command") or ["agy"]), now)
+    windows = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4 or parts[0] != pool or parts[1] not in AGY_WINDOWS or not parts[2].rstrip("%").isdigit():
+            continue
+        windows.append(window(
+            {"used_percent": 100 - int(parts[2].rstrip("%")), "resets_at": agy_epoch(parts[3])}, AGY_WINDOWS[parts[1]], now
+        ))
+    return {"windows": windows, "age_s": 0, "note": "" if windows else f"`agy -p /quota` gave no {pool} windows"}
+
+
+def read_command(command):
+    """(score, note) from a meter command's last output line: a JSON number, null or "throttled"."""
+    try:
+        out = subprocess.run(list(command), capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"meter {command[0]} did not run: {type(exc).__name__}"
+    lines = out.stdout.strip().splitlines()
+    if out.returncode or not lines:
+        return None, f"meter {command[0]} exited {out.returncode}" + ("" if lines else " with no output")
+    try:
+        value = json.loads(lines[-1])
+    except ValueError:
+        return None, f"meter {command[0]} printed {lines[-1][:40]!r}, not a number, null or \"throttled\""
+    if value is None or value == "throttled" or (isinstance(value, (int, float)) and not isinstance(value, bool)):
+        return value if value is None or isinstance(value, str) else float(value), ""
+    return None, f"meter {command[0]} printed {lines[-1][:40]!r}, not a number, null or \"throttled\""
+
+
+# ---- readings ---------------------------------------------------------------------------------------
+
+def meter_of(seat_cfg):
+    """(meter name, argument) for a seat: its `meter:` key, else the meter of its kind, else none."""
+    meter = seat_cfg.get("meter") or KIND_METERS.get(seat_cfg["kind"])
+    if isinstance(meter, dict):
+        (name, argument), = meter.items()
+        return name, argument
+    return meter, None
+
+
+def settings(cfg):
+    section = cfg.get("headroom") or {}
+    return section.get("daily_pct", DEFAULT_DAILY), section.get("floor_pct", DEFAULT_FLOOR)
+
+
+def summarize(entry, meter, value, note=""):
+    windows = entry.get("windows", [])
+    return {
+        "meter": meter,
+        "score": value,
+        "rolled": any(w["rolled"] for w in windows),
+        "age_s": entry.get("age_s"),
+        "note": note or entry.get("note", ""),
+        "windows": [{k: w[k] for k in ("length_h", "used", "left_h", "rolled")} for w in windows],
+    }
+
+
+def read_cloud(cfg, name, now):
+    seat_cfg = cfg["seats"][name]
+    meter, argument = meter_of(seat_cfg)
+    daily, floor = settings(cfg)
+    if meter == "command":
+        value, note = read_command(argument)
+        return summarize({}, meter, weighted(value, seat_cfg.get("weight", 1)), note)
+    entry = {
+        "claude": lambda: read_claude(seat_cfg, now),
+        "codex": lambda: read_codex(now),
+        "agy": lambda: read_agy(seat_cfg, argument or AGY_POOL, now),
+    }.get(meter, lambda: missing("no meter configured"))()
+    return summarize(entry, meter, weighted(score(entry, daily, floor), seat_cfg.get("weight", 1)))
+
+
+def read_local(row):
+    return {**summarize({}, "local", row["score"], row["reason"]),
+            "capacity": row["capacity"], "used": row["used"], "free": row["free"]}
+
+
+def read_clouds(cfg, now):
+    """{seat: reading} for the cloud seats, read together so one slow meter does not wait on the others."""
+    names = [name for name, seat_cfg in cfg["seats"].items() if not swarm_config.is_local(seat_cfg)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names))) as executor:
+        return dict(zip(names, executor.map(lambda name: read_cloud(cfg, name, now), names)))
+
+
+def readings(cfg, r=None):
+    """{seat: reading} for every seat. Local seats need `r` to count their pool's workers."""
+    now = time.time()
+    rows = {row["seat"]: row for row in local.status(r, cfg)} if r is not None else {}
+    clouds = read_clouds(cfg, now)
+    out = {}
+    for name, seat_cfg in cfg["seats"].items():
+        if name in clouds:
+            out[name] = {"kind": seat_cfg["kind"], **clouds[name]}
+        elif name in rows:
+            out[name] = {"kind": seat_cfg["kind"], **read_local(rows[name])}
+        else:
+            out[name] = {"kind": seat_cfg["kind"], **summarize({}, "local", None, "Redis is not reachable, so free slots are unknown")}
+    return out
+
+
+def scores(cfg):
+    """{seat: score} for the cloud seats, in the format a `picker` prints. Local seats are scored by swarm.local."""
+    return {name: reading["score"] for name, reading in read_clouds(cfg, time.time()).items()}
+
+
+# ---- tee ---------------------------------------------------------------------------------------------
+
+def save_status_line(account, raw):
+    """Keep a status line JSON that carries rate_limits. Anything else, or a failed write, changes nothing."""
+    try:
+        if not isinstance((json.loads(raw) or {}).get("rate_limits"), dict):
+            return
+        path = claude_cache_path(account)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp = f"{path}.{os.getpid()}"
+        with open(temp, "wb") as f:
+            f.write(raw)
+        os.replace(temp, path)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def run_tee(args):
+    if not args.tail:
+        sys.stderr.write("swarm headroom tee: give your status line command after `--`, as in `swarm headroom tee -- cship`\n")
+        return 2
+    account = args.account or claude_account({})
+    if ACCOUNT_RE.search(account):
+        sys.stderr.write(f"swarm headroom tee: --account {account!r} may only hold letters, digits, dots, underscores and hyphens\n")
+        return 2
+    raw = sys.stdin.buffer.read()
+    save_status_line(account, raw)
+    try:
+        result = subprocess.run(args.tail, input=raw)
+    except OSError as exc:
+        sys.stderr.write(f"swarm headroom tee: cannot run {args.tail[0]}: {exc.strerror}\n")
+        return 127
+    return result.returncode if result.returncode >= 0 else 128 - result.returncode
+
+
+# ---- detect --------------------------------------------------------------------------------------------
+
+def server_models(port):
+    """Model ids from an OpenAI-style /v1/models on 127.0.0.1, or None when nothing sensible answers."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=DETECT_TIMEOUT) as response:
+            body = json.loads(response.read(DETECT_BYTES))
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, list):
+        return None
+    return [item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
+
+
+def detect_servers(servers):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(servers))) as executor:
+        found = list(executor.map(lambda server: server_models(server[1]), servers))
+    return [{"name": name, "port": port, "up": models is not None, "models": models or []}
+            for (name, port), models in zip(servers, found)]
+
+
+def claude_config_dirs(home):
+    try:
+        names = os.listdir(home)
+    except OSError:
+        return []
+    return sorted(n for n in names if (n == ".claude" or n.startswith(".claude-")) and os.path.isdir(os.path.join(home, n)))
+
+
+def detect(home=None, servers=LOCAL_SERVERS):
+    """What this machine offers, read only: harnesses on PATH, Claude config dir names, Codex files, local servers."""
+    home = home or os.environ.get("SWARM_HOME") or os.path.expanduser("~")
+    codex_home = swarm_config.codex_home()
+    return {
+        "harnesses": {name: shutil.which(name) is not None for name in HARNESSES},
+        "claude_config_dirs": claude_config_dirs(home),
+        "codex": {"home": os.path.isdir(codex_home), "catalog": os.path.isfile(os.path.join(codex_home, "models_cache.json"))},
+        "local_servers": detect_servers(list(servers)),
+    }
+
+
+def print_detect(report):
+    print("harnesses: " + ", ".join(f"{name} {'yes' if found else 'no'}" for name, found in report["harnesses"].items()))
+    print("claude config dirs: " + (", ".join(report["claude_config_dirs"]) or "none"))
+    codex = report["codex"]
+    print(f"codex: home {'yes' if codex['home'] else 'no'}, model catalog {'yes' if codex['catalog'] else 'no'}")
+    up = [server for server in report["local_servers"] if server["up"]]
+    for server in up:
+        print(f"local server: {server['name']} on port {server['port']}: {', '.join(server['models']) or 'no models listed'}")
+    if not up:
+        print("local servers: none answered on 127.0.0.1")
+
+
+# ---- the command -----------------------------------------------------------------------------------------
+
+def ago(seconds):
+    if seconds is None:
+        return "-"
+    seconds = int(seconds)
+    return f"{seconds // 60}m" if seconds < 7200 else f"{seconds // 3600}h"
+
+
+def until(hours):
+    minutes = int(hours * 60)
+    return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 48 * 60 else f"{minutes // 1440}d"
+
+
+def describe_windows(reading):
+    parts = []
+    for w in reading["windows"]:
+        label = f"{w['length_h']:g}h" if w["length_h"] < 24 else f"{round(w['length_h'] / 24)}d"
+        parts.append(f"{label} {w['used']:.0f}% used, resets {until(w['left_h'])}" + (" (rolled)" if w["rolled"] else ""))
+    return "; ".join(parts)
+
+
+def score_text(value):
+    if value is None:
+        return "-"
+    return value if isinstance(value, str) else f"{value:.0f}"
+
+
+def print_table(seats):
+    line = store.terminal_line
+    print("\t".join(("SEAT", "KIND", "METER", "SCORE", "AGE", "WINDOWS", "NOTE")))
+    for name, reading in seats.items():
+        detail = describe_windows(reading) or (f"{reading['used']}/{reading['capacity']} slots used" if "capacity" in reading else "")
+        print("\t".join(line(text) for text in (
+            name, reading["kind"], reading["meter"] or "-", score_text(reading["score"]), ago(reading["age_s"]), detail or "-",
+            reading["note"] or "-",
+        )))
+
+
+def pick(cfg, role, r):
+    """The seat a spawn with no room mode would choose for `role` right now."""
+    allowed, below = local.default_offer(cfg, role, datetime.datetime.now())
+    offered = local.scores_of(local.status(r, cfg)) if allowed and r is not None else None
+    return swarm_config.choose(cfg, role, scores(cfg), None, offered, below)
+
+
+def connect_if_local(args, cfg):
+    if not local.seat_names(cfg):
+        return None
+    try:
+        return store.connect(args.url)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def run(args):
+    if args.action == "tee":
+        return run_tee(args)
+    if args.action == "detect":
+        report = detect()
+        print(json.dumps(report)) if args.json else print_detect(report)
+        return 0
+    cfg = swarm_config.load()
+    r = connect_if_local(args, cfg)
+    if args.pick:
+        print(json.dumps(pick(cfg, args.pick, r)))
+        return 0
+    seats = readings(cfg, r)
+    if args.scores:
+        print(json.dumps({name: reading["score"] for name, reading in seats.items()}))
+        return 0
+    daily, floor = settings(cfg)
+    if args.json:
+        print(json.dumps({"daily_pct": daily, "floor_pct": floor, "seats": seats}))
+        return 0
+    print_table(seats)
+    print(f"(pace {daily:g}%/day, floor {floor:g}%; the score is the share of the long window unused at reset)")
+    return 0

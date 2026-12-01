@@ -26,7 +26,9 @@ When `swarm spawn` runs without `--harness`:
 
 1. **Role band filter:** `roles.<role>: {min, max, writes}` selects models whose numeric `index` lies inside `[min, max]`.
    Roles with `writes: true` (the default) skip read-only seats (`writes: false`).
-2. **Quota headroom:** If `picker` is configured, `swarm spawn` runs it (20s timeout) and reads the last JSON line, e.g.:
+2. **Quota headroom:** If `picker` is configured, `swarm spawn` runs it (20s timeout) and reads the last JSON line. With no
+   `picker` and a `headroom:` section, swarm computes the scores itself (see [Built-in headroom](#built-in-headroom)). The
+   picker prints, for example:
    ```json
    {"claude": 16.2, "codex": 4.0, "agy": null}
    ```
@@ -36,6 +38,66 @@ When `swarm spawn` runs without `--harness`:
    (`swarm:lock:spawn:<room>`), each live non-retired member in the room docks its seat's `pool` by `spread_penalty`
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
    member does not count its own previous seat against itself.
+
+## Built-in headroom
+
+Add a `headroom:` section and swarm scores each seat without an external script. A configured `picker` still wins.
+The `headroom` skill (linked as `swarm-headroom` by `swarm init --link-skills`) walks you through the setup.
+
+```yaml
+headroom: {daily_pct: 14, floor_pct: 5}
+seats:
+  claude: {kind: claude}                      # meter: claude, from the kind
+  claude-work:
+    kind: claude
+    launcher: [env, CLAUDE_CONFIG_DIR=/path/to/.claude-work, claude]
+    weight: 0.5                               # a shared plan: choose it last
+  omp: {kind: omp, meter: claude, account: claude-work}
+  tool: {kind: cmd, meter: {command: [my-quota-script, --seat, tool]}}
+```
+
+A seat scores the share of its long window that would go unused at reset at a usual pace: `free% - daily_pct * days
+left`. A seat that is ahead of pace scores low or below zero. A window with under `floor_pct` free makes the seat
+`throttled`. Windows shorter than a day only gate. A seat with no data scores `null`, which spawn reads as
+`unknown_score`. A `weight` scales a positive score down and a negative one further down.
+
+| Meter | Reads | Needs |
+|---|---|---|
+| `claude` | The status line JSON saved for the seat's config directory, from `CLAUDE_CONFIG_DIR` in its `launcher` or `account:` | `swarm headroom tee` in the status line |
+| `codex` | `rate_limits` in the newest rollout under `$CODEX_HOME/sessions`, read from the file's last megabyte | Nothing |
+| `agy` | `agy -p /quota`, cached for five minutes. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
+| `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
+
+Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
+seat ignores `meter` and scores by free slots. A reset that has passed reads as a fresh window and is marked `rolled`.
+A missing, unreadable or failing meter gives `null` for that seat only, with a note in the table.
+
+### Commands
+
+| Command | Shows |
+|---|---|
+| `swarm headroom` | A table of every seat: kind, meter, score, age of the reading, windows and notes. `--json` prints the same data |
+| `swarm headroom --scores` | One JSON object of seat scores, in the format a `picker` prints |
+| `swarm headroom --pick ROLE` | The seat a spawn with no room mode would take for the role right now |
+| `swarm headroom detect [--json]` | Harnesses on PATH, Claude config directory names, whether Codex has a model catalog, and which usual local servers answer |
+| `swarm headroom tee [--account NAME] -- CMD...` | Saves a status line's JSON, then runs `CMD` |
+
+`detect` only reads. It asks `/v1/models` on 127.0.0.1 at ports 1234 (LM Studio), 11434 (Ollama), 8080 (llama.cpp),
+11234 (mlx-serve) and 8012 and 8000 (oMLX), together, with one-second timeouts, and lists the model ids it gets.
+
+### Feeding the claude meter
+
+Claude Code writes the plan's rate limits into the JSON it sends to your status line command. Wrap that command in each
+account's `settings.json`:
+
+```json
+"statusLine": {"type": "command", "command": "swarm headroom tee -- <your status line command>"}
+```
+
+`tee` saves the JSON to `<state dir>/.headroom/claude/<account>.json` when it holds `rate_limits`, then runs your
+command with the same stdin and passes its output and exit code through. The account is `--account`, else the name of
+`CLAUDE_CONFIG_DIR`. A command that is missing exits `127` with no output. A cache that cannot be written, or input that
+is not JSON, never changes what your status line prints.
 
 ## Newest models
 

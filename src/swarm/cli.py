@@ -835,6 +835,12 @@ def build_parser():
     options = command("local", "show or set the room's local inference mode: prefer, only or off")
     options.add_argument("mode", nargs="?", choices=(*local.MODES, "off"), help="omit to show the mode, seats and free slots")
 
+    options = command("headroom", "show each seat's spare quota, wrap a status line (tee) or detect local servers")
+    options.add_argument("action", nargs="?", choices=("tee", "detect"), help="tee: cache a status line's rate limits; detect: read-only inventory")
+    options.add_argument("--scores", action="store_true", help="print one JSON object of seat scores, as a picker does")
+    options.add_argument("--pick", metavar="ROLE", help="print the seat a spawn would choose for this role")
+    options.add_argument("--account", help="tee: the Claude account the status line belongs to (default: from CLAUDE_CONFIG_DIR)")
+
     options = command("spawn", "pick a seat, join a member, post its brief and start its worker")
     options.add_argument("--as", dest="agent", type=store.ident, required=True, help="member id")
     options.add_argument("--harness", help="seat name from config; omit to pick by role band and quota")
@@ -893,8 +899,18 @@ DISPATCH = {
 }
 
 
+def split_tee_command(argv):
+    """`swarm headroom tee [--account A] -- CMD ARGS...`: the wrapped command keeps its own flags."""
+    if "--" in argv and "headroom" in argv[: argv.index("--")] and "tee" in argv[: argv.index("--")]:
+        cut = argv.index("--")
+        return argv[:cut], argv[cut + 1:]
+    return argv, []
+
+
 def main(argv=None):
+    argv, tail = split_tee_command(list(sys.argv[1:] if argv is None else argv))
     args = build_parser().parse_args(argv)
+    args.tail = tail
     args.room_given = args.room is not None
     args.room = args.room or store.env_room()
 
@@ -912,6 +928,9 @@ def main(argv=None):
     if args.cmd == "init":
         from swarm import setup
         return setup.run_init(args)
+    if args.cmd == "headroom":
+        from swarm import headroom
+        return headroom.run(args)
     if args.cmd == "spawn":
         from swarm import spawn
         return spawn.run_spawn(args)

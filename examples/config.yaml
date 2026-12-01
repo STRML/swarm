@@ -57,6 +57,14 @@ roles:
 #   days: [sat, sun]         # count all day, in addition to hours
 #   below: 20
 
+# Optional: let swarm score each seat's spare quota itself, with no picker script. A seat scores the
+# share of its long window unused at reset at this pace; a window under floor_pct free throttles it.
+# Each seat reads the meter of its kind: claude (status line JSON saved by `swarm headroom tee`),
+# codex (newest rollout) or agy (`agy -p /quota`). Add `meter:`, `weight:` or `account:` to a seat to change that.
+# headroom: {daily_pct: 14, floor_pct: 5}
+# A meter can also be a command printing one JSON number, null or "throttled":
+#   meter: {command: [my-quota-script, --seat, omp]}
+
 # Optional: command that prints each seat's spare quota as one JSON object, e.g.:
 #   {"claude": 16.2, "codex": 4.0, "agy": null}
 # Higher wins inside the band; "throttled" skips the seat; null uses unknown_score.
