@@ -6,6 +6,7 @@ request: `m` posts a message as `operator`, `d` (after `y`) ends the swarm. `l` 
 returns to the picker.
 """
 import argparse
+import asyncio
 import contextlib
 import functools
 import gc
@@ -21,6 +22,7 @@ import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import islice
 
 import redis
 from rich.cells import cell_len
@@ -37,11 +39,12 @@ from textual.screen import ModalScreen, Screen
 from textual.strip import Strip
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
-from swarm import hive, store
+from swarm import hive, personality, store
 from swarm.pixels import quadrants
 from swarm.settings import OPTIONS, Settings, default_path
 
-PALETTE = ["#ff7b72", "#7ee787", "#79c0ff", "#d2a8ff", "#56d4dd", "#ff9bce", "#f0883e", "#c9a27e", "#d8dee9"]
+PALETTE = ["#ff7b72", "#7ee787", "#79c0ff", "#d2a8ff", "#56d4dd", "#ff9bce", "#f0883e", "#c9a27e", "#d8dee9",
+           "#c7e25a", "#5ae2b9", "#e87de8", "#d4dd88", "#dd8891"]
 GLYPHS = "◆▲■✦⬢◗"
 GREEN, DIM, BLUE, GOLD = "#3fb950", "#8b949e", "#79c0ff", "#f2cc60"
 BG_HEX, RAIL_HEX = "#0b0e14", "#21262d"
@@ -51,6 +54,10 @@ CARD_COLUMNS = 3
 CARD_LINES = 4
 AVATAR_WIDTH = 5
 AVATAR_LOOP = 40  # frames until every avatar repeats
+FREE_CELLS = (
+    ((0, 0), (0, 4), (3, 0), (3, 4), (0, 1), (0, 3), (3, 2)),
+    ((0, 4), (0, 0), (3, 4), (3, 0), (0, 3), (0, 1), (3, 2)),
+)
 AVATAR_MIN_COLW = 24
 ANIM_INTERVAL = 0.35
 FAST_ANIM_INTERVAL = 0.09
@@ -103,7 +110,7 @@ CLAWD_HOLLOW = quadrants((".########.", ".#......#.", ".#.#..#.#.", ".#......#."
 # and keeps its body in place while its colors drift. `rest` darkens it while it waits.
 AVATARS = {
     "gemini": {
-        "colors": ("#f2cc60", "#ffd866", "#f0b429", "#ffe082"),
+        "colors": ("#f2cc60", "#f28c0d", "#f2de0d", "#e2bc8d", "#f2b50d", "#cc8833", "#e2db8d", "#f6e95a"),
         "accent": "#79c0ff",
         "working": (
             ("╲ ✧ ╱", "╭█═█╮", "╰█═█╯", " · · "),
@@ -120,7 +127,7 @@ AVATARS = {
         "dim":     ("     ", "╭█═█╮", "╰█═█╯", "     "),
     },
     "claude": {
-        "colors": ("#d97757", "#e8916f", "#cc6b49", "#f0a07c"),
+        "colors": ("#d97757", "#f24c0d", "#e2b48d", "#f48b34", "#e45344", "#e2958d", "#e9a267", "#cc7933"),
         "accent": "#f2cc60",
         "glow": "#ffe08a",
         "rest": 0.4,
@@ -129,7 +136,7 @@ AVATARS = {
         "dim": ("     ", *CLAWD_HOLLOW),
     },
     "codex": {
-        "colors": ("#10a37f", "#34d399", "#2dd4bf", "#4ade80"),
+        "colors": ("#10a37f", "#0df27a", "#77f8b5", "#8de2d5", "#20dfc0", "#33cc7c", "#8de2b6", "#0df2a4"),
         "accent": "#7ee787",
         "glow": "#5ee7ff",
         "working": (
@@ -147,7 +154,7 @@ AVATARS = {
         "dim":     ("     ", "⡤⠖⠛⠲⢤", "⡇   ⢸", "⠓⠦⣤⠴⠚"),
     },
     "deepseek": {
-        "colors": ("#58a6ff", "#4d6bfe", "#38bdf8", "#60a5fa"),
+        "colors": ("#58a6ff", "#8dc2e2", "#5a84f6", "#3393cc", "#8da3e2", "#5abcf6", "#5481d4", "#7799f8"),
         "accent": "#56d4dd",
         "working": (
             (" ╲│╱ ", "╭───╮", "█ ◉ █", "╰═══╯"),
@@ -164,7 +171,7 @@ AVATARS = {
         "dim":     ("     ", "╭───╮", "█ ─ █", "╰═══╯"),
     },
     "omp": {
-        "colors": ("#d2a8ff", "#c084fc", "#a78bfa", "#e879f9"),
+        "colors": ("#d2a8ff", "#ac5af6", "#9874dc", "#d277f8", "#a067e9", "#be74dc", "#aa8de2", "#c98de2"),
         "accent": "#56d4dd",
         "working": (
             ("  ·  ", "╭─◈─╮", "╰─○─╯", "  ·  "),
@@ -205,6 +212,7 @@ ROSTER_ROWS = 2
 HIVE_ROWS = 18
 HIVE_DETAIL_ROWS = 2
 MIN_POST_ROWS = 6
+COMPACT_POST_ROWS = 3
 MIN_MESSAGE_ROWS = 4
 DETAIL_LABEL = 14
 DETAIL_ROWS = 11
@@ -216,6 +224,8 @@ HINTS = (
 ARCHIVE_HINTS = (
     "esc back · 1-9 unit · / find · l log · c copy · t thread · z zoom · v view · ? help"
 )
+ROOM_HINTS = "esc back · 1-9 unit · / find · m msg · l log · d done · c copy · [ ] prev/next · r rooms · ? help"
+ARCHIVE_ROOM_HINTS = "esc back · 1-9 unit · / find · l log · c copy · t thread · r rooms · ? help"
 OPERATOR = "operator"
 COMPOSE_HINT = "message · tab: recipient · @name or /to a,b · enter sends · esc cancels"
 SEARCH_HINT = "search posts · enter locks · n/N next/prev · esc clears"
@@ -226,7 +236,8 @@ PULSE_BG = "on #102418"
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 SPARK_BUCKETS = 8
 BUDGET_BAR_WIDTH = 6
-PREVIEW_POSTS = 5
+PREVIEW_MIN_HEIGHT = 9
+PREVIEW_MIN_TERMINAL = 22
 ALERT_KINDS = frozenset({"question", "system", "done"})
 ERROR_STYLE = "bold #ff7b72"
 GONE_STYLE = "#f85149"
@@ -237,7 +248,7 @@ FRAME_SECONDS = 1 / 30
 BLOCKED_WHILE_COMPOSING = frozenset({
     "compose", "copy", "expand", "filter", "finish", "graph", "help", "leave", "log", "move", "move_horiz",
     "open_workspace", "page", "picker", "search", "search_next", "select_unit", "stop_worker", "thread",
-    "settings", "toggle_bell", "toggle_follow", "toggle_message", "view", "zoom",
+    "settings", "step_room", "switch_room", "toggle_bell", "toggle_follow", "toggle_message", "view", "zoom",
 })
 PICKER_HINTS = "1 live · 2 archived · / find · enter open · a archive · x clear · r refresh · , settings · ? help · q quit"
 ARCHIVE_PICKER_HINTS = "1 live · 2 archived · / find · enter view · u restore · x delete · r refresh · , settings · ? help · q quit"
@@ -277,6 +288,8 @@ PICKER_HELP = (
 BOARD_HELP = (
     ("Navigation", (
         ("esc / b", "Close overlay/search/filter, or return to room picker"),
+        ("[ / ]", "Previous / next live room when the picker is available"),
+        ("r", "Filter and open live rooms when the picker is available"),
         ("1 - 9", "Jump directly to active roster unit #1-#9 (works with log peek)"),
         ("↑↓←→ / h j k", "Move in roster grid, step posts, or scroll message/log"),
         ("tab", "Cycle active pane (roster / posts / message)"),
@@ -313,6 +326,8 @@ BOARD_HELP = (
 ARCHIVE_BOARD_HELP = (
     ("Navigation", (
         ("esc / b", "Close overlay/search/filter, or return to Archived tab"),
+        ("r", "Filter and open live rooms when the picker is available"),
+        ("[ / ]", "Previous / next room on live boards"),
         ("1 - 9", "Jump directly to roster unit #1-#9"),
         ("↑↓←→ / h j k", "Move in roster grid, step posts, or scroll message/log"),
         ("tab", "Cycle active pane (roster / posts / message)"),
@@ -395,47 +410,86 @@ def copper_line(cells, body, glow, row, frame):
     return line
 
 
+@functools.lru_cache(maxsize=256)
+def mark_style(color):
+    return Style(color=color, bold=True)
+
+
+def adorn(state, name, spec, body, status, act, rows):
+    """The sprite rows with the member's accessory on a blank cell and the emote of what it is doing on the next.
+    Returns the rows and (row, col, color) for each cell placed."""
+    who = state.person(name)
+    gear = personality.CARD_GLYPHS[state.accessory(name, len(spec["colors"]) or None)]
+    if not gear and not act:
+        return rows, ()
+    tint = GHOST if status in ("gone", "retired") else personality.accent_for(body, who.accent)
+    marks = [(gear, tint)] if gear else []
+    if act:
+        marks.append((act.action.emote, act.action.color))
+    rows, placed = list(rows), []
+    blank = [(row, col) for row, col in FREE_CELLS[who.faces] if rows[row][col] == " "]
+    for (glyph, color), (row, col) in zip(marks, blank):
+        rows[row] = rows[row][:col] + glyph + rows[row][col + 1:]
+        placed.append((row, col, color))
+    return rows, placed
+
+
 def avatar_lines(state, name, frame=0, now=None):
     """Return 4 Rich Text lines (each 5 cells wide) for a member's animated avatar."""
     info = state.info(name)
     spec = AVATARS[vendor_of(info)]
     status = state.status(name)
+    who = state.person(name)
+    act = personality.moment(who, status, now) if now is not None else None
+    step = act.pose if act else hive.STILL
     body_style = avatar_color(state, name, spec)
+    if step.glow:
+        body_style = lerp_hex(body_style, "#ffffff", 0.3)
     accent_style = spec["accent"] or body_style
-    glow = spec.get("glow")
+    glow = spec.get("glow") and lerp_hex(spec["glow"], body_style, 0.4)
     phase = member_hash(name) % 4
+    beat = personality.beat(who, frame) * (2 if step.flap else 1)
     just_posted = now is not None and (now - state.recent_speakers.get(name, 0)) < 0.7
+    if just_posted or status == "working":
+        rows = spec["working"][(beat + phase) % len(spec["working"])]
+    elif status == "waiting":
+        frames = spec["working" if step.awake else "waiting"]
+        rows = frames[((beat if step.awake else beat // 2) + phase) % len(frames)]
+    else:
+        rows = spec["dim"]
+    rows, placed = adorn(state, name, spec, body_style, status, act, rows)
     if just_posted:
-        rows = spec["working"][(frame + phase) % len(spec["working"])]
         burst = lerp_hex(GOLD, "#ffffff", 0.45)
-        return [
+        lines = [
             Text(rows[0], style=Style(color=burst, bold=True)),
             Text(rows[1], style=Style(color=body_style, bold=True)),
             Text(rows[2], style=Style(color=body_style, bold=True)),
             Text(rows[3], style=Style(color=body_style if glow else burst, bold=True)),
         ]
-    if status == "working":
-        rows = spec["working"][(frame + phase) % len(spec["working"])]
-        if glow:
-            return [Text(rows[0])] + [copper_line(rows[y], body_style, glow, y, frame + phase) for y in (1, 2, 3)]
-        breath = 0.5 + 0.5 * math.sin((frame + phase) * 0.85)
+    elif status == "working" and glow:
+        lines = [Text(rows[0])] + [copper_line(rows[y], body_style, glow, y, beat + phase) for y in (1, 2, 3)]
+    elif status == "working":
+        breath = 0.5 + 0.5 * math.sin((beat + phase) * 0.85)
         live_accent = lerp_hex(accent_style, "#ffffff", 0.28 * breath)
-        return [
+        lines = [
             Text(rows[0], style=live_accent),
             Text(rows[1], style=Style(color=body_style, bold=True)),
             Text(rows[2], style=body_style),
             Text(rows[3], style=live_accent),
         ]
-    if status == "waiting":
-        rows = spec["waiting"][((frame // 2) + phase) % len(spec["waiting"])]
+    elif status == "waiting":
         resting = lerp_hex(body_style, "#000000", spec.get("rest", 0))
-        return [
+        lines = [
             Text(rows[0], style=DIM),
             Text(rows[1], style=resting),
             Text(rows[2], style=resting),
             Text(rows[3], style=resting if glow else DIM),
         ]
-    return [Text(row, style=GHOST) for row in spec["dim"]]
+    else:
+        lines = [Text(row, style=GHOST) for row in rows]
+    for row, col, color in placed:
+        lines[row].stylize(mark_style(color), col, col + 1)
+    return lines
 
 
 def clean(value):
@@ -738,13 +792,17 @@ def highlight_query(text, query):
     return text
 
 
-def fetch_preview(r, room, archive_id=None, limit=PREVIEW_POSTS):
+def fetch_preview(r, room, archive_id=None, limit=PREVIEW_MIN_HEIGHT - 3):
     """Lightweight pipelined preview for the RoomPicker preview pane."""
     stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room)
-    title = fetch_title(r, room, archive_id=archive_id)
+    meta = store.archive_meta(archive_id) if archive_id else store.k_meta(room)
+    pipe = r.pipeline()
+    pipe.hget(meta, "title")
+    pipe.xlen(stream)
+    pipe.xrevrange(stream, count=limit)
+    title, total, recent = pipe.execute()
     members = fetch_members(r, room, archive_id=archive_id)
-    total = r.xlen(stream)
-    raw = list(reversed(r.xrevrange(stream, count=limit)))
+    raw = list(reversed(recent))
     start_seq = max(total - len(raw) + 1, 1)
     posts = [BoardState.make_post(start_seq + i, mid, flds) for i, (mid, flds) in enumerate(raw)]
     finished = False
@@ -755,7 +813,7 @@ def fetch_preview(r, room, archive_id=None, limit=PREVIEW_POSTS):
     return {
         "room": room,
         "archive_id": archive_id,
-        "title": clean(title),
+        "title": store.terminal_line(title or ""),
         "members": {clean(k): BoardState.clean_info(v) for k, v in members.items()},
         "posts": posts,
         "total": total,
@@ -777,84 +835,102 @@ def recipients_text(to, color_of, known, max_width=None):
     return out
 
 
-def preview_view(preview, width, now):
-    """Render compact mission brief + mini-roster + recent posts for RoomPicker."""
+def preview_roster(state, width):
+    badges = {"working": "●", "waiting": "◐", "gone": "✕"}
+    retired = 0
+    tokens = []
+    for name in state.roster():
+        if name not in state.members:
+            continue
+        status = store.shown_state(state.info(name).get("state"), state.info(name)["present"])
+        if status == "retired":
+            retired += 1
+            continue
+        token = Text(f"{badges.get(status, '○')} {name}", style=state.color(name))
+        token.truncate(width, overflow="ellipsis")
+        tokens.append(token)
+    if not tokens and not retired:
+        return [Text("No members yet.", style=DIM)]
+
+    def summary(hidden):
+        parts = ([f"+{hidden}"] if hidden else []) + ([f"{retired} retired"] if retired else [])
+        return Text(" · ".join(parts), style=DIM)
+
+    rows, row, cells = [], [], 0
+    for token in tokens:
+        if row and cells + 2 + token.cell_len > width:
+            if rows:
+                break
+            rows.append(row)
+            row, cells = [], 0
+        cells += (2 if row else 0) + token.cell_len
+        row.append(token)
+
+    hidden = len(tokens) - sum(map(len, rows)) - len(row)
+    tail = summary(hidden)
+    if not rows and row and tail and cells + 2 + tail.cell_len > width:
+        rows.append(row)
+        row, cells = [], 0
+    while row and tail and cells + 2 + tail.cell_len > width:
+        cells -= row.pop().cell_len + (2 if row else 0)
+        hidden += 1
+        tail = summary(hidden)
+    if tail:
+        tail.truncate(width, overflow="ellipsis")
+        row.append(tail)
+    return [Text("  ").join(line) for line in [*rows, row]]
+
+
+def preview_post(post, state, width, now):
+    row = Text(f"#{post.seq} {fmt_when(post.ms, now)} ", style=DIM)
+    row.append(post.sender, style=Style(color=state.color(post.sender), bold=True))
+    if post.to != "all":
+        row.append(" → ", style=DIM)
+        row.append_text(recipients_text(post.to, state.color, state.knows))
+    tag = kind_tag(post.kind)
+    if tag:
+        row.append("  ").append_text(tag)
+    row.truncate(width, overflow="ellipsis")
+    return row
+
+
+def preview_view(preview, width, height, now):
     if not preview:
         return Text("Select a room to preview its roster and recent posts.", style=DIM)
-    room = preview["room"]
-    title = preview["title"]
-    members = preview["members"]
-    posts = preview["posts"]
-    names = sorted(set(members) | {p.sender for p in posts}, key=lambda n: (members.get(n, {}).get("role") != "coordinator", n))
-    slot_colors = {}
-    for name in names:
-        if members.get(name, {}).get("role") != "coordinator":
-            slot_colors[name] = len(slot_colors)
+    state = BoardState(preview["room"], archive_id=preview["archive_id"])
+    state.members, state.posts = preview["members"], preview["posts"]
+    state.assign_colors()
 
-    def color_of(name):
-        if members.get(name, {}).get("role") == "coordinator":
-            return GOLD
-        idx = slot_colors.get(name)
-        if idx is None or idx >= len(PALETTE):
-            return PALETTE[member_hash(name) % len(PALETTE)]
-        return PALETTE[idx]
-
-    known_set = set(names)
-    working = [n for n in names if members.get(n, {}).get("state") == "working" and members.get(n, {}).get("present")]
-    retired = [n for n in names if members.get(n, {}).get("state") == "retired"]
-
-    head = Text()
-    head.append(clean(room), style="bold #c9d1d9")
-    if title:
-        head.append(f"  {ellipsize(title, max(width - len(room) - 38, 12))}", style=DIM)
-    spark = sparkline_text(posts)
+    head = Text(state.room, style="bold #c9d1d9")
+    if preview["title"]:
+        head.append("  " + preview["title"], style=DIM)
+    spark = sparkline_text(state.posts)
     if spark.plain:
         head.append("  ").append_text(spark)
     if preview["finished"]:
         head.append("  ✓ finished", style=f"bold {GREEN}")
-    elif working:
-        head.append(f"  ● {len(working)} working", style=f"bold {GREEN}")
-    elif preview["archive_id"]:
+    elif state.archived:
         head.append("  [archived]", style=GOLD)
+    head.truncate(width, overflow="ellipsis")
 
-    roster_line = Text("Roster: ", style=DIM)
-    if not names:
-        roster_line.append("none", style=DIM)
-    else:
-        for i, name in enumerate(names[:8]):
-            if i:
-                roster_line.append("  ")
-            info = members.get(name, {})
-            color = color_of(name)
-            if info.get("role") == "coordinator":
-                roster_line.append("♛ ", style=GOLD)
-            elif name in working:
-                roster_line.append("● ", style=GREEN)
-            else:
-                roster_line.append("○ ", style=DIM)
-            roster_line.append(name, style=DIM if name in retired else Style(color=color, bold=name in working))
-        if len(names) > 8:
-            roster_line.append(f"  +{len(names) - 8} more", style=DIM)
-
-    lines = [fit(head, width), fit(roster_line, width)]
-    if not posts:
+    lines = [head, *preview_roster(state, width)]
+    if not state.posts:
         lines.append(Text("No posts yet.", style=DIM))
-    else:
-        for post in posts:
-            row = Text()
-            row.append(f"#{post.seq} ", style=DIM)
-            row.append(f"{fmt_when(post.ms, now)} ", style=DIM)
-            row.append(post.sender, style=Style(color=color_of(post.sender), bold=True))
-            if post.to != "all":
-                row.append(" → ", style=DIM)
-                row.append_text(recipients_text(post.to, color_of, known_set.__contains__))
-            row.append("  ")
-            tag = kind_tag(post.kind)
-            if tag:
-                row.append_text(tag).append(" ")
-            first = post.body.strip().split("\n", 1)[0]
-            row.append(first, style="#c9d1d9")
-            lines.append(fit(row, width))
+    remaining = height - len(lines)
+    recent = []
+    for post in reversed(state.posts):
+        if remaining <= 0:
+            break
+        body = post.body.strip()
+        rows = [preview_post(post, state, width, now)]
+        if body:
+            for line in islice(iter_body_lines(body, width, state), min(remaining - 1, 3)):
+                line.truncate(width, overflow="ellipsis")
+                rows.append(line)
+        recent.append(rows)
+        remaining -= len(rows)
+    for rows in reversed(recent):
+        lines.extend(rows)
     return Text("\n").join(lines)
 
 
@@ -1003,9 +1079,16 @@ class BoardState:
         if self.is_coordinator(name):
             return GOLD
         index = self.colors.get(name)
-        if index is None or index >= len(PALETTE):
+        if index is None:
             return PALETTE[member_hash(name) % len(PALETTE)]
-        return PALETTE[index]
+        return PALETTE[index % len(PALETTE)]
+
+    def person(self, name):
+        return personality.person(self.room, name)
+
+    def accessory(self, name, span=None):
+        """Which accessory a member wears: distinct for members that share a tint of `span` tints."""
+        return personality.accessory(self.person(name), self.colors.get(name), span or len(PALETTE), self.is_coordinator(name))
 
     def glyph(self, name):
         index = self.colors.get(name)
@@ -1327,10 +1410,7 @@ class BoardState:
     def message_visible(self):
         return self.show_message or self.zoom or self.show_log or self.show_graph
 
-    def cycle_focus(self):
-        if self.hive_alone:
-            return
-        panes = [p for p in PANES if p != "message" or self.message_visible]
+    def cycle_focus(self, panes):
         index = panes.index(self.focus) if self.focus in panes else -1
         self.focus = panes[(index + 1) % len(panes)]
 
@@ -1427,21 +1507,27 @@ def wrap_line(raw, width, state, code):
     return out
 
 
-def body_lines(body, width, state):
-    out, fenced = [], False
-    for raw in body.split("\n"):
+def iter_body_lines(body, width, state):
+    fenced = False
+    for raw in io.StringIO(body, newline="\n"):
+        raw = raw.removesuffix("\n")
         if raw.strip().startswith("```"):
             fenced = not fenced
-            out.extend(Text(raw, style=DIM).wrap(CONSOLE, max(width, 8)))
-            continue
-        out.extend(wrap_line(raw, width, state, fenced))
-    return out
+            yield from Text(raw, style=DIM).wrap(CONSOLE, max(width, 8))
+        else:
+            yield from wrap_line(raw, width, state, fenced)
+
+
+def body_lines(body, width, state):
+    return list(iter_body_lines(body, width, state)) or [Text("")]
 
 
 def header_text(state):
     text = Text()
     text.append("Swarm archive " if state.archived else "Swarm board ", style="bold")
-    text.append(f'"{state.title or state.room}"', style="bold #c9d1d9")
+    text.append(f'"{state.room}"', style="bold #c9d1d9")
+    if state.title and state.title != state.room:
+        text.append(f" · {state.title}", style=DIM)
     text.append(f" · {plural(len(state.posts), 'post')} · ", style=DIM)
     if state.finished():
         text.append("✓ finished", style=f"bold {GREEN}").append(" · ", style=DIM)
@@ -1673,13 +1759,13 @@ def name_line(state, name, colw, show_glyph=True, slot=None):
 
 
 def runtime_text(info, width):
-    """The model, without its provider prefix when space is short, plus the harness when both fit."""
+    """The short model name, plus the seat it runs on, such as `opus-5-5 (claude-sigint)`, when both fit."""
     model, harness = info.get("model"), info.get("harness")
     if not model:
         return ellipsize(harness or "-", width)
-    short = model.rsplit("/", 1)[-1]
-    options = [f"{model} · {harness}", f"{short} · {harness}"] if harness else []
-    return next((o for o in [*options, model] if cell_len(o) <= width), ellipsize(short, width))
+    short = model.rsplit("/", 1)[-1].removeprefix("claude-")
+    full = f"{short} ({harness})" if harness else short
+    return full if cell_len(full) <= width else ellipsize(short, width)
 
 
 def card_lines(state, name, colw, selected, now, slot=None):
@@ -1752,8 +1838,9 @@ def roster_view(state, width, now):
     selected = state.member_name()
     active = state.active()
     index = (active.index(selected) if selected in active else 0) // CARD_COLUMNS
-    state.roster_top = min(state.roster_top, max(len(rows) - state.roster_rows, 0))
-    state.roster_top = keep_visible(state.roster_top, index, index, state.roster_rows)
+    if state.roster_rows:
+        top = keep_visible(state.roster_top, index, index, state.roster_rows)
+        state.roster_top = min(top, max(len(rows) - state.roster_rows, 0))
     lines = []
     for row in rows[state.roster_top:state.roster_top + state.roster_rows]:
         row = row + [blank] * (CARD_COLUMNS - len(row))
@@ -1958,6 +2045,8 @@ def posts_view(state, width, height, now):
     state.post_rows, state.line_seqs = None, []
     if not visible:
         return Text("no posts yet", style=DIM)
+    if height <= 0:
+        return Text()
     stamp_w = max(len(fmt_when(p.ms, now)) for p in (state.posts[0], state.posts[-1]))
     cell_w = min(max(natural_cell_width(p) for p in state.posts), SENDER_CELL_WIDTH)
     widths = (len(str(len(state.posts))), cell_w, stamp_w, width, now)
@@ -1968,7 +2057,8 @@ def posts_view(state, width, height, now):
         starts.append(len(state.line_seqs))
         state.line_seqs.extend([post.seq] * (1 + len(details.get(post.seq, ()))))
     ends = [*starts[1:], len(state.line_seqs)]
-    state.post_top = keep_visible(state.post_top, starts[state.sel], ends[state.sel] - 1, height)
+    top = keep_visible(state.post_top, starts[state.sel], ends[state.sel] - 1, height)
+    state.post_top = min(top, max(len(state.line_seqs) - height, 0))
     top, bottom = state.post_top, state.post_top + height
     shown = [i + 1 for i, start in enumerate(starts) if top <= start < bottom]
     if len(shown) < len(visible):
@@ -2283,9 +2373,6 @@ class Pane(Panel, can_focus=True):
             return super().render_line(y)
         return Strip(self.pixels[y]) if y < len(self.pixels) else Strip.blank(self.size.width, self.rich_style)
 
-    def on_resize(self, event):
-        self.screen.render_all()
-
     def on_click(self, event):
         self.screen.click_pane(self.id, event.get_content_offset(self))
 
@@ -2300,7 +2387,7 @@ class Pane(Panel, can_focus=True):
 
 class BoardScreen(Screen):
     DEFAULT_CSS = """
-    BoardScreen { background: #0b0e14; color: #c9d1d9; }
+    BoardScreen { background: #0b0e14; color: #c9d1d9; overflow: hidden hidden; }
     BoardScreen Rule { margin: 0; color: #21262d; }
     #top { height: auto; }
     #banner { height: 1; background: #102418; color: #7ee787; }
@@ -2308,8 +2395,7 @@ class BoardScreen(Screen):
     #detail { padding-top: 1; padding-left: 1; }
     #roster, #posts, #message { border-left: outer #21262d; }
     #roster.active-pane, #posts.active-pane, #message.active-pane { border-left: outer #58a6ff; }
-    #posts-sec { height: 2fr; }
-    #msg-sec { height: 3fr; }
+    #roster-label, #comms-bus, #posts-label, #message-label, #status, #hints { height: 1; }
     #posts, #message { height: 1fr; }
     #bottom { dock: bottom; height: auto; }
     #compose, #search { height: 1; }
@@ -2357,6 +2443,9 @@ class BoardScreen(Screen):
         Binding("s", "stop_worker", "stop"),
         Binding("d", "finish", "done"),
         Binding("b", "picker", "rooms"),
+        Binding("left_square_bracket", "step_room(-1)", "previous room", show=False),
+        Binding("right_square_bracket", "step_room(1)", "next room", show=False),
+        Binding("r", "switch_room", "switch rooms", show=False),
         Binding("question_mark", "help", "help"),
         Binding("q", "leave", "quit"),
     ]
@@ -2387,7 +2476,7 @@ class BoardScreen(Screen):
         with Vertical(id="top"):
             yield Panel(id="header")
             yield Panel(id="banner")
-            yield Rule()
+            yield Rule(id="roster-rule")
             yield Panel(id="roster-label")
             yield Pane(id="roster", rows_fit=True)
             yield Panel(id="detail")
@@ -2409,7 +2498,12 @@ class BoardScreen(Screen):
             with Vertical(id="foot"):
                 yield Rule()
                 yield Panel(id="status")
-                yield Static(Text(ARCHIVE_HINTS if self.state.archived else HINTS, style=DIM), id="hints")
+                yield Static(Text(self.board_hints(), style=DIM), id="hints")
+
+    def board_hints(self):
+        if isinstance(self.app, SwarmApp):
+            return ARCHIVE_ROOM_HINTS if self.state.archived else ROOM_HINTS
+        return ARCHIVE_HINTS if self.state.archived else HINTS
 
     def on_mount(self):
         self.query_one("#banner").display = False
@@ -2447,14 +2541,14 @@ class BoardScreen(Screen):
             with self.app.batch_update():
                 self.draw_roster(now)
                 if fast_frame or working:
-                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
-                if had_pulse or has_pulse:
+                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.app.size.width, now), layout=False)
+                if (had_pulse or has_pulse) and self.query_one("#posts-sec").display:
                     width, height = self.pane_size("posts")
-                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
+                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now), layout=False)
                 if st.finished() and (has_shimmer or (st.finished_at is not None and (now - st.finished_at) < SHIMMER_SECONDS + 0.25)):
                     self.query_one("#banner", Static).update(mission_banner(st, now))
-                if st.show_graph:
-                    self.render_message(now)
+                if st.show_graph and self.query_one("#msg-sec").display:
+                    self.render_message(*self.pane_size("message"), now)
         except NoMatches:
             return
 
@@ -2483,6 +2577,8 @@ class BoardScreen(Screen):
 
     def apply(self, snap):
         self.polling = False
+        if not self.is_current:
+            return
         was_loaded = self.state.loaded
         new_posts = self.state.ingest(snap)
         if was_loaded and self.state.bell and any(p.kind in ALERT_KINDS for p in new_posts):
@@ -2491,6 +2587,8 @@ class BoardScreen(Screen):
 
     def apply_error(self, message):
         self.polling = False
+        if not self.is_current:
+            return
         self.state.error = message
         self.render_all()
 
@@ -2506,100 +2604,143 @@ class BoardScreen(Screen):
 
     def render_panes(self):
         st, now = self.state, time.time()
+        width, height = self.app.size
+        room = max(height - 3 - int(st.typing), 0)
+        posts, message = self.query_one("#posts", Pane), self.query_one("#message", Pane)
+        posts_width = max(width - posts.styles.gutter.width, 1)
+        message_width = max(width - message.styles.gutter.width, 1)
         with self.app.batch_update():
-            self.apply_layout()
-            self.query_one("#header", Static).update(header_text(st))
-            if st.finished():
-                self.query_one("#banner", Static).update(mission_banner(st, now))
-            st.roster_rows = self.fit_roster_rows()
-            st.hive_rows = self.fit_hive_rows()
-            self.draw_roster(now)
-            self.query_one("#roster", Pane).styles.height = st.hive_rows if st.hive_shown else "auto"
-            self.query_one("#roster-label", Static).update(roster_label(st))
-            detail = hive_detail if st.hive_shown else steady_detail
-            self.query_one("#detail", Static).update(detail(st, self.pane_size("detail")[0], now))
-            self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
-            width, height = self.pane_size("posts")
-            self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
-            self.query_one("#posts-label", Static).update(posts_label(st))
-            self.render_message(now)
-            self.query_one("#status", Static).update(footer_status(st, now))
+            if not st.zoom:
+                room = self.layout_top(width, room, now)
+            post_rows, message_rows = self.split_panes(room, message_width)
+            self.apply_layout(post_rows, message_rows)
+            if not st.zoom:
+                self.draw_roster(now)
+                self.query_one("#roster-label", Static).update(roster_label(st), layout=False)
+            if post_rows:
+                self.query_one("#comms-bus", Static).update(comms_bus_view(st, width, now), layout=False)
+                posts.update(posts_view(st, posts_width, post_rows - 2, now), layout=False)
+                self.query_one("#posts-label", Static).update(posts_label(st), layout=False)
+            if message_rows:
+                self.render_message(message_width, message_rows - 2, now)
+            self.query_one("#status", Static).update(footer_status(st, now), layout=False)
 
-    def render_message(self, now):
-        width, height = self.pane_size("message")
+    def render_message(self, width, height, now):
         if self.state.show_log:
             label, body = log_view(self.state, width, height)
         elif self.state.show_graph:
             label, body = graph_view(self.state, width, height, now)
         else:
             label, body = message_view(self.state, width, height, now)
-        self.query_one("#message-label", Static).update(label)
-        self.query_one("#message", Pane).update(body)
-        self.fit_message()
+        self.query_one("#message-label", Static).update(label, layout=False)
+        self.query_one("#message", Pane).update(body, layout=False)
 
-    def outer_height(self, name):
-        widget = self.query_one(f"#{name}")
-        return widget.outer_size.height if widget.display else 0
+    def layout_top(self, width, room, now):
+        st = self.state
+        header = self.query_one("#header", Panel)
+        header.update(header_text(st), layout=False)
+        banner = int(st.finished())
+        compact_posts = 0 if st.hive_alone else COMPACT_POST_ROWS + 2
+        rule = self.query_one("#roster-rule")
+        rule.display = room >= banner + compact_posts + 3
+        chrome = banner + 1 + int(rule.display)
+        header_limit = max(room - chrome - compact_posts, 1)
+        header_rows = min(header.visual.get_height(header.styles, width), header_limit)
+        header.styles.height = header_rows
+        if banner:
+            self.query_one("#banner", Static).update(mission_banner(st, now), layout=False)
+        room = max(room - header_rows - chrome, 0)
 
-    def fit_roster_rows(self):
-        """Every roster row that fits once the other panes keep their minimum, and never fewer than ROSTER_ROWS."""
+        roster = self.query_one("#roster", Pane)
+        detail = self.query_one("#detail", Panel)
+        roster_width = max(width - roster.styles.gutter.width, 1)
+        detail_width = max(width - detail.styles.gutter.width, 1)
+        reserved = 0 if st.hive_alone else MIN_POST_ROWS + 2
+        if reserved and st.message_visible:
+            reserved += MIN_MESSAGE_ROWS + 2
+        spare = max(room - reserved, 0)
+        hive_space = max(spare - HIVE_DETAIL_ROWS, 0)
+        if not st.hive_alone:
+            hive_space = max(hive_space - 1, 0)
+        st.hive_rows = hive_space if st.hive_alone else min(max(hive_space * 3 // 5, HIVE_ROWS), hive_space)
+        scene = hive.build(st, roster_width, st.hive_rows) if st.view == "hive" else None
+        st.hive_shown = scene is not None
+        if st.hive_shown:
+            detail.update(hive_detail(st, detail_width, now), layout=False)
+            roster_rows, detail_rows = st.hive_rows, HIVE_DETAIL_ROWS
+        else:
+            detail.update(steady_detail(st, detail_width, now), layout=False)
+            detail_rows = detail.visual.get_height(detail.styles, detail_width) + detail.styles.gutter.height
+            roster_rows, detail_rows = self.fit_cards(room - compact_posts, spare, detail_rows)
+        roster.display, detail.display = roster_rows > 0, detail_rows > 0
+        roster.styles.height, detail.styles.height = roster_rows, detail_rows
+        return room - roster_rows - detail_rows
+
+    def fit_cards(self, limit, spare, detail):
         st = self.state
         total = -(-len(st.active()) // CARD_COLUMNS)
-        chrome = sum(self.outer_height(n) for n in ("header", "banner", "roster-label", "detail", "bottom")) + 1
-        posts = MIN_POST_ROWS + 2
-        message = MIN_MESSAGE_ROWS + 2 if st.message_visible else 0
-        spare = self.size.height - chrome - posts - message - len(retired_lines(st, 80))
-        return clamp(spare // (CARD_LINES + 1), min(total, ROSTER_ROWS), max(total, 1))
-
-    def fit_hive_rows(self):
-        """Rows for the hive: all that is left when it stands alone, else about half of what the other panes can spare."""
-        st = self.state
-        if st.view != "hive":
-            return 0
-        chrome = sum(self.outer_height(n) for n in ("header", "banner", "roster-label", "bottom")) + 1 + HIVE_DETAIL_ROWS
-        spare = self.size.height - chrome
-        if st.hive_alone:
-            return max(spare, 0)
-        spare -= MIN_POST_ROWS + 3 + (MIN_MESSAGE_ROWS + 2 if st.message_visible else 0)
-        return clamp(max(int(spare * 0.6), HIVE_ROWS), 0, max(spare, 0))
+        retired = int(bool(st.retired()))
+        stride = CARD_LINES + 1
+        preferred = min(total, ROSTER_ROWS)
+        preferred_height = preferred * stride - 1 + 2 * retired if preferred else 1
+        if preferred_height + detail <= spare:
+            budget = spare - detail
+            st.roster_rows = min(total, max((budget - retired) // stride, preferred))
+        else:
+            detail = 0
+            single_row = stride - 1 + 2 * retired if total else 1
+            budget = max(spare, min(single_row, limit))
+            st.roster_rows = min(preferred, max((budget + 1 - 2 * retired) // stride, 0))
+        roster = st.roster_rows * stride - 1 + 2 * retired if st.roster_rows else int(budget > 0 and (retired or not total))
+        return roster, detail
 
     def draw_roster(self, now):
-        """The hive when it is on and fits, else the cards."""
         st, pane = self.state, self.query_one("#roster", Pane)
-        width = self.pane_size("roster")[0]
-        scene = hive.build(st, width, st.hive_rows) if st.view == "hive" else None
-        st.hive_shown = scene is not None
-        if scene is None:
-            pane.update(roster_view(st, width, now))
-        else:
-            pane.draw(scene.frame(st, now))
-
-    def fit_message(self):
-        """Size the message pane to its text; posts take the rest, down to MIN_POST_ROWS. Short screens keep the CSS split.
-
-        So does browsing: a size that follows the selection moves the posts under the mouse."""
-        st, section = self.state, self.query_one("#msg-sec")
-        if st.zoom or st.show_log or st.show_graph or st.browsing:
-            section.styles.height = None
+        if not pane.display or st.zoom:
             return
-        pool = self.outer_height("posts-sec") + self.outer_height("msg-sec")
-        posts = min(len(st.visible()), MIN_POST_ROWS) + 2
-        wanted = max(st.msg_lines, MIN_MESSAGE_ROWS) + 2
-        height = min(wanted, pool - posts)
-        section.styles.height = height if height >= MIN_MESSAGE_ROWS + 2 else None
+        width = max(self.app.size.width - pane.styles.gutter.width, 1)
+        if st.hive_shown:
+            pane.draw(st.hive_scene[1].frame(st, now))
+        else:
+            pane.update(roster_view(st, width, now), layout=False)
 
-    def apply_layout(self):
+    def split_panes(self, room, message_width):
+        st = self.state
+        if st.zoom:
+            return 0, room
+        if st.hive_alone:
+            return 0, 0
+        posts_min, message_min = MIN_POST_ROWS + 2, MIN_MESSAGE_ROWS + 2
+        if not st.message_visible or room < posts_min + message_min:
+            return room, 0
+        if st.show_log or st.show_graph or st.browsing:
+            message = room - (room * 2 // 5)
+            if self.app.size.width >= 120 and self.app.size.height >= 50:
+                posts_min = COMPACT_POST_ROWS + 2
+        else:
+            post = st.selected_post()
+            message = len(message_lines(st, post, message_width)) + 2 if post is not None else message_min
+            if self.app.size.width >= 120 and self.app.size.height >= 50:
+                posts_min = min(max(len(st.visible()), 1), MIN_POST_ROWS) + 2
+        message = clamp(message, message_min, room - posts_min)
+        return room - message, message
+
+    def apply_layout(self, post_rows, message_rows):
         st = self.state
         self.query_one("#top").display = not st.zoom
         self.query_one("#banner").display = st.finished() and not st.zoom
-        self.query_one("#posts-sec").display = not st.zoom and not st.hive_alone
-        self.query_one("#msg-sec").display = st.message_visible and not st.hive_alone
+        for name, rows in (("posts-sec", post_rows), ("msg-sec", message_rows)):
+            section = self.query_one(f"#{name}")
+            section.display = rows > 0
+            section.styles.height = rows
         self.query_one("#compose").display = st.composing
         self.query_one("#search").display = st.searching
         to_label = Text("to ", style=f"bold {BLUE}")
         to_label.append_text(recipients_text(st.compose_to, st.color, st.knows) if st.compose_to != "all" else Text("all", style=f"bold {BLUE}"))
         to_label.append(" › ", style=f"bold {BLUE}")
         self.query_one("#compose-to", Static).update(to_label)
+        if post_rows and ((st.focus == "message" and not message_rows) or (st.focus == "roster" and not self.query_one("#roster").display)):
+            st.focus = "posts"
         for pane_id in PANES:
             self.query_one(f"#{pane_id}").set_class(pane_id == st.focus, "active-pane")
         target = "compose-input" if st.composing else "search-input" if st.searching else st.focus
@@ -2637,6 +2778,9 @@ class BoardScreen(Screen):
     def check_action(self, action, parameters):
         if action == "toggle_recipient":
             return self.state.composing
+        if action in ("step_room", "switch_room"):
+            if not isinstance(self.app, SwarmApp) or (action == "step_room" and self.state.archived):
+                return False
         return not (self.state.typing and action in BLOCKED_WHILE_COMPOSING)
 
     def click_pane(self, pane, offset):
@@ -2916,8 +3060,11 @@ class BoardScreen(Screen):
         if self.state.searching:
             self.action_search_next(1)
             return
-        self.state.cycle_focus()
-        self.refresh_board()
+        panes = [name for name, section in zip(PANES, ("top", "posts-sec", "msg-sec"))
+                 if self.query_one(f"#{section}").display and self.query_one(f"#{name}").display]
+        if panes:
+            self.state.cycle_focus(panes)
+            self.refresh_board()
 
     def action_move_horiz(self, delta):
         if self.state.focus == "roster":
@@ -2977,6 +3124,12 @@ class BoardScreen(Screen):
             self.app.show_picker(archived=self.state.archived)
         else:
             self.app.exit(PICKER_ARCHIVED if self.state.archived else PICKER)
+
+    def action_step_room(self, delta):
+        self.run_worker(self.app.step_room(self, delta), group="room-switch", exclusive=True)
+
+    def action_switch_room(self):
+        self.app.show_room_switcher(self)
 
     def action_help(self):
         title = "Swarm archive · help" if self.state.archived else "Swarm board · help"
@@ -3109,6 +3262,93 @@ def room_cells(row, now, working=0, unread=0, radar_frame=0):
     )
 
 
+def matching_rooms(rows, query):
+    needle = query.lower()
+    return [row for row in rows if needle in row["room"].lower() or needle in (row.get("title") or "").lower()]
+
+
+class RoomSwitchModal(ModalScreen):
+    DEFAULT_CSS = """
+    RoomSwitchModal { align: center middle; background: rgba(11, 14, 20, 0.85); }
+    #switch-box { width: 90%; max-width: 84; height: 70%; background: #0d1117; border: round #58a6ff; }
+    #switch-filter { height: 1; border: none; padding: 0 1; }
+    #switch-rooms { height: 1fr; background: #0b0e14; }
+    #switch-rooms > .datatable--header { background: #11161d; color: #8b949e; }
+    #switch-rooms > .datatable--cursor { background: #1f334d; }
+    #switch-status { height: 1; padding: 0 1; }
+    """
+    BINDINGS = [
+        Binding("up", "move(-1)", "up", priority=True, show=False),
+        Binding("down", "move(1)", "down", priority=True, show=False),
+        Binding("enter", "choose", "open", priority=True, show=False),
+        Binding("escape", "dismiss", "close", priority=True, show=False),
+    ]
+
+    def __init__(self, picker, current_room):
+        super().__init__()
+        self.picker = picker
+        self.current_room = current_room
+        self.rows = []
+        self.working = {}
+        self.filtered = []
+        self.loading = True
+
+    def compose(self):
+        with Vertical(id="switch-box"):
+            yield Input(placeholder="Filter live rooms by name or title", id="switch-filter")
+            yield DataTable(cursor_type="row", id="switch-rooms")
+            yield Static("Loading live rooms…", id="switch-status")
+
+    def on_mount(self):
+        self.query_one(DataTable).add_columns("Room", "Present", "Messages", "Last activity")
+        self.query_one(Input).focus()
+        self.run_worker(self.load_rooms())
+
+    async def load_rooms(self):
+        try:
+            self.rows, self.working = await asyncio.to_thread(self.picker.fetch_live_rooms)
+        except redis.RedisError as exc:
+            self.query_one("#switch-status", Static).update(Text(clean(f"redis: {exc}"), style=ERROR_STYLE))
+            return
+        self.loading = False
+        self.render_rooms(self.query_one(Input).value, keep=self.current_room)
+
+    def render_rooms(self, query, keep=None):
+        table = self.query_one(DataTable)
+        self.filtered = matching_rooms(self.rows, query)
+        table.clear()
+        now = time.time()
+        for index, row in enumerate(self.filtered):
+            room = row["room"]
+            name, _, messages, activity, present = self.picker.live_cells(row, now, working=self.working)
+            marker = "● " if room == self.current_room else "  "
+            name = Text(marker, style=GREEN).append_text(name)
+            name.truncate(max(self.size.width // 3, 12), overflow="ellipsis")
+            table.add_row(name, present, messages, activity, key=room)
+            if room == keep:
+                table.move_cursor(row=index)
+        self.query_one("#switch-status", Static).update(
+            Text("↑ ↓ select · enter open · esc close" if self.filtered else "No matching live rooms", style=DIM)
+        )
+
+    def on_input_changed(self, event):
+        if not self.loading:
+            self.render_rooms(event.value)
+
+    def action_move(self, delta):
+        if self.filtered:
+            table = self.query_one(DataTable)
+            table.move_cursor(row=clamp(table.cursor_row + delta, 0, len(self.filtered) - 1))
+
+    def action_choose(self):
+        if self.filtered:
+            row = self.query_one(DataTable).cursor_row
+            self.dismiss(self.filtered[row]["room"])
+
+    def on_data_table_row_selected(self, event):
+        self.dismiss(event.row_key.value)
+
+
 def archived_cells(row, now):
     title = ellipsize(store.terminal_line(row["title"]), TITLE_WIDTH)
     return (
@@ -3141,6 +3381,7 @@ class PickerScreen(Screen):
     DEFAULT_CSS = """
     PickerScreen { background: #0b0e14; color: #c9d1d9; overflow: hidden; }
     PickerScreen Rule { margin: 0; color: #21262d; }
+    PickerScreen > #header { height: 1; }
     #tabs { height: 1fr; background: #0b0e14; }
     #tabs ContentSwitcher { height: 1fr; }
     #tabs TabPane { padding: 0; height: 1fr; }
@@ -3152,13 +3393,14 @@ class PickerScreen(Screen):
     PickerScreen DataTable > .datatable--header { background: #11161d; color: #8b949e; text-style: bold; }
     PickerScreen DataTable > .datatable--cursor { background: #1f334d; }
     PickerScreen DataTable:focus > .datatable--cursor { background: #1f334d; }
-    #preview-sec { height: 9; }
     #preview { height: 1fr; padding: 0 1; border-left: outer #58a6ff; }
     #picker-search { height: 1; }
     #picker-search-label { width: auto; padding-left: 1; }
     #picker-search-input { width: 1fr; height: 1; border: none; padding: 0; }
     #bottom { dock: bottom; height: auto; }
     #foot { height: 3; }
+    #foot.searching { height: 2; }
+    #foot.searching > Rule { display: none; }
     """
     BINDINGS = [
         Binding("1", "tab('live')", "live", show=False),
@@ -3191,7 +3433,6 @@ class PickerScreen(Screen):
         self.archived = []
         self.working = {}
         self.seen_counts = {}
-        self._last_opened = None
         self.pending = None
         self.notes = ""
         self.message = ""
@@ -3205,6 +3446,7 @@ class PickerScreen(Screen):
         self._rendered = {"live": None, "archived": None}
         self._preview_key = None
         self._preview_data = None
+        self.preview_height = PREVIEW_MIN_HEIGHT
         self.radar_frame = 0
 
     @property
@@ -3259,7 +3501,7 @@ class PickerScreen(Screen):
     @property
     def showing(self):
         """Textual counts the screen under an opaque one as current, so `is_current` stays true beneath a board."""
-        return self.is_current and not isinstance(self.app.screen, BoardScreen)
+        return self.is_current and not isinstance(self.app.screen, (BoardScreen, RoomSwitchModal))
 
     def tick_radar(self):
         if not self.showing or self.show_archived or not any(self.working.values()):
@@ -3274,11 +3516,18 @@ class PickerScreen(Screen):
     def on_resize(self, event):
         self._sync_preview_visibility()
         self.render_preview()
+        if self._preview_data is None or len(self._preview_data["posts"]) < min(
+            self._preview_data["total"], self.preview_height - 3,
+        ):
+            self.request_preview()
 
     def _sync_preview_visibility(self):
         try:
-            h = self.size.height
-            self.query_one("#preview-sec").display = (h == 0 or h >= 22)
+            height = self.size.height or self.app.size.height
+            section = self.query_one("#preview-sec")
+            section.display = height >= PREVIEW_MIN_TERMINAL
+            self.preview_height = max(PREVIEW_MIN_HEIGHT, height * 2 // 5)
+            section.styles.height = self.preview_height
         except NoMatches:
             return
 
@@ -3291,8 +3540,7 @@ class PickerScreen(Screen):
         rows = self.archived if tab == "archived" else self.rooms
         if not self.filter_query:
             return rows
-        needle = self.filter_query.lower()
-        return [r for r in rows if needle in r["room"].lower() or needle in (r.get("title") or "").lower()]
+        return matching_rooms(rows, self.filter_query)
 
     def active_rows(self):
         return self.filtered_rows(self.active_tab)
@@ -3315,9 +3563,8 @@ class PickerScreen(Screen):
         swept = []
         try:
             self.sweep(swept)
-            rows = store.list_rooms(self.r)
+            rows, working = self.fetch_live_rooms()
             archived = store.list_archived(self.r)
-            working = store.working_counts(self.r)
         except redis.RedisError as exc:
             self.app.call_from_thread(self.apply_error, f"redis: {exc}", swept)
         else:
@@ -3327,6 +3574,9 @@ class PickerScreen(Screen):
         if self.sweep_due:
             store.sweep_idle(self.r, self.idle_hours, self.retain_seconds, archived=swept)
             self.sweep_due = False
+
+    def fetch_live_rooms(self):
+        return store.list_rooms(self.r), store.working_counts(self.r)
 
     def note_swept(self, swept):
         if swept:
@@ -3346,14 +3596,8 @@ class PickerScreen(Screen):
             self.archived = archived
         if working is not None:
             self.working = working
-        if first:
-            for row in rows:
-                self.seen_counts.setdefault(row["room"], row["messages"])
-        elif self._last_opened:
-            for row in rows:
-                if row["room"] == self._last_opened:
-                    self.seen_counts[row["room"]] = row["messages"]
-            self._last_opened = None
+        for row in rows:
+            self.seen_counts.setdefault(row["room"], row["messages"])
         self.render_rooms(keep_live, keep_arch)
         if first and not self._tab_touched and self._initial_tab == "live" and not self.rooms and self.archived:
             try:
@@ -3370,30 +3614,52 @@ class PickerScreen(Screen):
         self.render_header()
         self.render_status()
 
+    def live_cells(self, row, now, *, working=None, radar_frame=0):
+        room = row["room"]
+        seen = self.seen_counts.setdefault(room, row["messages"])
+        counts = self.working if working is None else working
+        return room_cells(row, now, working=counts.get(room, 0),
+                          unread=max(row["messages"] - seen, 0), radar_frame=radar_frame)
+
     def _fill_table(self, tab, rows, keep, now):
         table = self.table_for(tab)
         is_arch = tab == "archived"
         built = []
         for row in rows:
             key = self.row_id(row, archived=is_arch)
-            if is_arch:
-                cells = archived_cells(row, now)
-            else:
-                unread = max(row["messages"] - self.seen_counts.get(row["room"], row["messages"]), 0)
-                cells = room_cells(
-                    row, now, working=self.working.get(row["room"], 0), unread=unread, radar_frame=self.radar_frame,
-                )
+            cells = archived_cells(row, now) if is_arch else self.live_cells(row, now, radar_frame=self.radar_frame)
             built.append((key, cells))
         fingerprint = [(key, *(cell.plain for cell in cells)) for key, cells in built]
-        if fingerprint == self._rendered[tab]:
+        before = self._rendered[tab]
+        if fingerprint == before:
             return
         self._rendered[tab] = fingerprint
+        names = [key for key, _ in built]
+        if before is not None and names == [key for key, *_ in before]:
+            self._update_cells(table, built, before)
+        else:
+            self._rebuild(table, built, names.index(keep) if keep in names else None)
+
+    @staticmethod
+    def _update_cells(table, built, before):
+        columns = list(table.columns)
+        for (key, cells), (_, *drawn) in zip(built, before):
+            for column, cell, old in zip(columns, cells, drawn):
+                if cell.plain != old:
+                    table.update_cell(key, column, cell, update_width=True)
+
+    @staticmethod
+    def _rebuild(table, built, cursor):
+        """Textual's clear() forgets the hovered row, and the cursor it moves scrolls itself into view after a refresh."""
+        hover, scroll = table.hover_coordinate, table.scroll_y
         table.clear()
         for key, cells in built:
             table.add_row(*cells, key=key)
-        names = [key for key, _ in built]
-        if keep in names:
-            table.move_cursor(row=names.index(keep))
+        if built:
+            table.hover_coordinate = hover._replace(row=min(hover.row, len(built) - 1))
+        if cursor is not None:
+            table.move_cursor(row=cursor)
+            table.call_after_refresh(table.scroll_to, y=scroll, animate=False)
 
     def render_rooms(self, keep_live=None, keep_arch=None):
         try:
@@ -3462,11 +3728,11 @@ class PickerScreen(Screen):
             widget = self.query_one("#preview", Static)
         except NoMatches:
             return
-        width = max((widget.size.width or self.size.width or 80) - 3, 20)
-        widget.update(preview_view(self._preview_data, width, time.time()))
+        width = max(self.size.width - widget.styles.gutter.width, 1)
+        widget.update(preview_view(self._preview_data, width, self.preview_height - 1, time.time()))
 
     def request_preview(self, *, force=False):
-        if not self.showing:
+        if not self.showing or not self.query_one("#preview-sec").display:
             return
         sel = self.selected_name()
         if sel is None:
@@ -3474,19 +3740,19 @@ class PickerScreen(Screen):
             self._preview_data = None
             self.render_preview()
             return
-        key = ("archive", sel) if self.show_archived else ("live", sel)
+        key = ("archive" if self.show_archived else "live", sel, self.preview_height - 3)
         if not force and key == self._preview_key:
             return
         self._preview_key = key
         self.run_worker(lambda: self._load_preview(key), thread=True, exclusive=True, group="preview")
 
     def _load_preview(self, key):
-        kind, ident_val = key
+        kind, ident_val, limit = key
         try:
             if kind == "archive":
-                data = fetch_preview(self.r, store.archive_room_name(ident_val), archive_id=ident_val)
+                data = fetch_preview(self.r, store.archive_room_name(ident_val), archive_id=ident_val, limit=limit)
             else:
-                data = fetch_preview(self.r, ident_val)
+                data = fetch_preview(self.r, ident_val, limit=limit)
         except redis.RedisError:
             return
         self.app.call_from_thread(self._apply_preview, key, data)
@@ -3542,11 +3808,6 @@ class PickerScreen(Screen):
         if self.drop_prompt():
             return
         value = event.row_key.value
-        if not self.show_archived:
-            self._last_opened = value
-            for row in self.rooms:
-                if row["room"] == value:
-                    self.seen_counts[value] = row["messages"]
         if hasattr(self.app, "open_room"):
             if self.show_archived:
                 self.app.open_room(archive_id=value)
@@ -3564,6 +3825,7 @@ class PickerScreen(Screen):
             return
         self.searching = True
         self.query_one("#picker-search").display = True
+        self.query_one("#foot").add_class("searching")
         inp = self.query_one("#picker-search-input", Input)
         inp.value = self.filter_query
         inp.focus()
@@ -3571,6 +3833,7 @@ class PickerScreen(Screen):
     def close_search(self, *, clear=False):
         self.searching = False
         self.query_one("#picker-search").display = False
+        self.query_one("#foot").remove_class("searching")
         if clear:
             self.filter_query = ""
             self.query_one("#picker-search-input", Input).value = ""
@@ -3818,11 +4081,54 @@ class SwarmApp(App):
         )
 
     def open_room(self, room=None, archive_id=None):
-        self.push_screen(self._make_board(room, archive_id=archive_id))
-        self.set_tab_title(f"{store.archive_room_name(archive_id)} (archived)" if archive_id else room)
+        source = self.screen
+        target = self._make_board(room, archive_id=archive_id)
+        if isinstance(source, BoardScreen):
+            if source.state.room == target.state.room and source.state.archive_id == archive_id:
+                return
+            self.mark_seen(source)
+            old, new = source.state, target.state
+            new.view, new.hive_full, new.focus = old.view, old.hive_full, old.focus
+            new.bell = old.bell
+            new.set_message(old.show_message)
+            self.switch_screen(target)
+        else:
+            self.push_screen(target)
+        self.set_tab_title(f"{target.state.room} (archived)" if archive_id else target.state.room)
+
+    def mark_seen(self, board):
+        state = board.state
+        if state.loaded and not state.archived:
+            self.screen_stack[0].seen_counts[state.room] = len(state.posts)
+
+    async def step_room(self, source, delta):
+        try:
+            rows = await asyncio.to_thread(store.list_rooms, self.r)
+        except redis.RedisError as exc:
+            if self.screen is source:
+                source.say(f"redis: {exc}", ERROR_STYLE)
+            return
+        if self.screen is not source or source.state.typing:
+            return
+        names = [row["room"] for row in rows]
+        current = source.state.room
+        index = names.index(current) if current in names else (-1 if delta > 0 else len(names))
+        target = index + delta
+        if 0 <= target < len(names):
+            self.open_room(names[target])
+
+    def show_room_switcher(self, source):
+        self.mark_seen(source)
+        picker = self.screen_stack[0]
+        self.push_screen(
+            RoomSwitchModal(picker, None if source.state.archived else source.state.room),
+            lambda room: self.open_room(room) if room is not None and self.screen is source else None,
+        )
 
     def show_picker(self, archived=False):
         if len(self.screen_stack) > 1:
+            if isinstance(self.screen, BoardScreen):
+                self.mark_seen(self.screen)
             self.pop_screen()
             self.set_tab_title("swarm")
 

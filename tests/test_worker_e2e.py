@@ -143,13 +143,14 @@ class SwarmE2E(unittest.TestCase):
         self.r.delete(store.k_stream(self.room))
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def swarm(self, *args, stdin=None):
+    def swarm(self, *args, stdin=None, timeout=None):
         return subprocess.run(
             [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, *args],
             input=stdin,
             capture_output=True,
             text=True,
             env=self.env,
+            timeout=timeout,
         )
 
     def join_coordinator(self):

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from swarm import store
 try:
@@ -428,6 +429,47 @@ class InspectE2E(CliE2E):
         self.assertIn("inbox empty", self.run_swarm("inbox", "--as", "dev").stdout)
         self.assertEqual(self.run_swarm("--json", "inbox", "--as", "dev").stdout, "")
 
+    def test_inbox_peeks_the_same_capped_replay_as_poll(self):
+        direct = self.send("early brief", "--to", "@dev")
+        self.send(store.SHUTDOWN, "--to", "dev")
+        self.send("old question", "--kind", "question")
+        old_group = self.seed("old group", to="@backend")[0]
+        groups = self.seed(*(f"group {n}" for n in range(19)), to="@backend")
+        current_question = self.send("recent question", "--kind", "question")
+        store.join_member(self.r, self.room, "dev", replay=True, backlog=20, groups=("backend",))
+        live = self.send("live group", "--to", "@backend")
+        self.assertEqual(self.r.hget(store.k_member(self.room, "dev"), "backlog_floor"), old_group)
+
+        expected = [direct, *groups, current_question, live]
+        self.assertEqual(self.ids("inbox", "--as", "dev"), expected)
+        self.assertEqual(self.cursor("dev"), "0-0")
+        self.assertEqual(self.ids("poll", "--as", "dev"), expected)
+
+    def test_spawn_backlog_floor_stops_reading_after_the_cutoff(self):
+        stream = store.k_stream(self.room)
+        broadcast_rows = {20_000, *range(19_801, 20_000, 10)}
+        pipe = self.r.pipeline(transaction=False)
+        for row in range(1, 20_001):
+            to = "@backend" if row in broadcast_rows else "other"
+            pipe.xadd(stream, store.make_fields("boss", to, str(row)), id=f"{row}-0")
+        pipe.execute()
+
+        rows_read = 0
+        execute = self.r.execute_command
+
+        def count_range_rows(command, *args, **kwargs):
+            nonlocal rows_read
+            response = execute(command, *args, **kwargs)
+            if command in {"XRANGE", "XREVRANGE"}:
+                rows_read += len(response)
+            return response
+
+        with patch.object(self.r, "execute_command", side_effect=count_range_rows):
+            store.join_member(self.r, self.room, "dev", replay=True, backlog=20, groups=("backend",))
+
+        self.assertEqual(self.r.hget(store.k_member(self.room, "dev"), "backlog_floor"), "19801-0")
+        self.assertLessEqual(rows_read, 301, f"join read {rows_read} entries from a 20,000-post stream")
+
     def test_tail_and_history_read_opposite_ends_without_side_effects(self):
         self.join("dev")
         ids = self.seed("m0", "m1", "m2", "m3", "m4")
@@ -448,6 +490,13 @@ class InspectE2E(CliE2E):
         time.sleep(2)  # past the touch that starts the wait
         self.r.delete(key)  # what TTL expiry does
         self.wait_for(lambda: self.r.exists(key), timeout=5)
+
+    def test_roster_shows_the_seat_beside_the_model(self):
+        self.run_swarm("join", "--as", "w1", "--harness", "claude-sigint", "--model", "claude-opus-5-5")
+        self.run_swarm("join", "--as", "w2", "--harness", "codex")
+        self.run_swarm("join", "--as", "w3")
+        rows = {line.split("\t")[0]: line.split("\t")[3] for line in self.run_swarm("roster").stdout.splitlines()}
+        self.assertEqual(rows, {"w1": "claude-opus-5-5 (claude-sigint)", "w2": "(codex)", "w3": ""})
 
     def test_roster_tells_a_retired_member_from_a_crashed_one_after_presence_lapses(self):
         for agent, state in (("stopped", "retired"), ("crashed", "working"), ("idle", "waiting"), ("new", None)):
