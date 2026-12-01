@@ -1,5 +1,5 @@
 """Recognize fatal seat errors and persist recovery state for the affected seat or pool."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 import fcntl
 from functools import lru_cache
@@ -239,16 +239,32 @@ def find(keys):
     return max(active(keys), key=lambda item: item[1].next_probe_at, default=None)
 
 
-def write(key, mark):
-    path = key.path
+def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(asdict(mark), stream)
+            json.dump(value, stream)
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+
+
+def write(key, mark):
+    write_json(key.path, asdict(mark))
+
+
+def recovery_path(key):
+    return Path(state_root()) / ".headroom" / "codex-recovery" / key.path.name
+
+
+def codex_recovered_at(key):
+    try:
+        with recovery_path(key).open() as stream:
+            stamp = float(json.load(stream))
+            return stamp if math.isfinite(stamp) and stamp > 0 else 0
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        return 0
 
 
 @contextmanager
@@ -279,11 +295,14 @@ def record(key, mark, *, replace_before=0, retry_fatal=None, cap=MAX_DELAY):
         return mark
 
 
-def remove(key, *, expected=None):
+def remove(key, *, expected=None, recovered_at=None):
     with locked(key):
         mark = read(key)
         if mark is None or (expected is not None and mark != expected):
             return False
+        if recovered_at is not None:
+            with suppress(OSError):
+                write_json(recovery_path(key), max(recovered_at, codex_recovered_at(key)))
         key.path.unlink()
         return True
 

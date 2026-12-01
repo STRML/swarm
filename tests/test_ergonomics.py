@@ -9,6 +9,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from swarm import config as swarm_config
 from swarm import store
@@ -465,18 +466,76 @@ class InitE2E(CliE2E):
         self.assertIn("claude, codex, cmd", res.stdout)
         self.assertRegex(res.stdout, r"redis: +ok")
 
-    def test_every_detected_writer_can_be_picked_for_both_roles(self):
-        cases = {("claude",): ("claude", "claude"), ("codex",): ("codex", "codex"),
-                 ("claude", "codex", "agy"): ("codex", "agy")}
-        for binaries, (worker, verifier) in cases.items():
+    def starter_pick(self, role):
+        with mock.patch.dict(os.environ, {"SWARM_RATINGS": os.path.join(self.tmp, "no-ratings.json")}):
+            return swarm_config.choose(swarm_config.load(self.config), role, {})
+
+    def test_every_detected_writer_can_fill_the_worker_deep_and_verifier_bands(self):
+        cases = {
+            ("claude",): ("claude", "claude", "claude", "claude-opus-5-5"),
+            ("codex",): ("codex", "codex", "codex", "gpt-*-astra"),
+            ("claude", "codex", "agy"): ("codex", "codex", "codex", "gpt-*-astra"),
+        }
+        for binaries, (worker, deep, verifier, verifier_model) in cases.items():
             with self.subTest(binaries=binaries):
                 shutil.rmtree(self.bin)
                 os.makedirs(self.bin)
                 self.install(*binaries)
                 self.init("--force")
-                cfg = swarm_config.load(self.config)
-                self.assertEqual(swarm_config.choose(cfg, "worker", {})["harness"], worker)
-                self.assertEqual(swarm_config.choose(cfg, "verifier", {})["harness"], verifier)
+                self.assertEqual(self.starter_pick("worker")["harness"], worker)
+                self.assertEqual(self.starter_pick("deep")["harness"], deep)
+                chosen = self.starter_pick("verifier")
+                self.assertEqual((chosen["harness"], chosen["model"]), (verifier, verifier_model))
+
+    def test_a_lone_claude_or_codex_can_fill_verifier_lite_and_a_lone_agy_cannot(self):
+        for binary, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-*-sol")):
+            with self.subTest(binary=binary):
+                shutil.rmtree(self.bin)
+                os.makedirs(self.bin)
+                self.install(binary)
+                self.init("--force")
+                self.assertEqual(self.starter_pick("verifier-lite")["model"], model)
+        shutil.rmtree(self.bin)
+        os.makedirs(self.bin)
+        self.install("agy")
+        self.init("--force")
+        with self.assertRaises(SystemExit) as caught:
+            self.starter_pick("verifier-lite")
+        self.assertIn("48-55", str(caught.exception))
+
+    def test_all_three_harnesses_fill_verifier_lite_with_a_model_below_the_deep_band(self):
+        self.install("claude", "codex", "agy")
+        self.init()
+        self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-5"))
+
+    def test_a_lone_agy_fills_the_verifier_band_with_neon(self):
+        self.install("agy")
+        self.init()
+        self.assertEqual(self.starter_pick("verifier")["model"], "gemini-4-neon-high")
+
+    def test_a_lone_claude_or_codex_can_take_simple_work(self):
+        for binary, model in (("claude", "claude-haiku-5-5"), ("codex", "gpt-*-terra")):
+            with self.subTest(binary=binary):
+                shutil.rmtree(self.bin)
+                os.makedirs(self.bin)
+                self.install(binary)
+                self.init("--force")
+                self.assertEqual(self.starter_pick("simple")["model"], model)
+
+    def test_the_starter_has_the_five_default_roles_with_api_default_efforts_and_never_xhigh_or_max(self):
+        self.install("claude", "codex", "agy")
+        self.init()
+        cfg = swarm_config.load(self.config)
+        self.assertEqual(cfg["roles"], {
+            "simple": {"min": 24, "max": 40}, "worker": {"min": 41, "max": 55},
+            "deep": {"min": 56, "max": 62}, "verifier": {"min": 56, "max": 62, "writes": False},
+            "verifier-lite": {"min": 48, "max": 55, "writes": False},
+        })
+        efforts = {m["model"]: m.get("effort") for m in cfg["models"]}
+        self.assertEqual(efforts["claude-sonnet-5-5"], "high")
+        self.assertEqual(efforts["gpt-*-sol"], "medium")
+        self.assertNotIn("claude-fable-5-2", efforts)
+        self.assertFalse({"xhigh", "max"} & set(efforts.values()))
 
     def test_a_seat_without_a_starter_model_still_yields_a_loadable_config(self):
         self.install("omp")
@@ -651,7 +710,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         return os.path.join(home or self.home, harness, "skills", name)
 
     def assert_linked(self, harness, home=None):
-        for name, source in (("swarm", "swarm"), ("swarm-rooms", "rooms")):
+        for name, source in (("swarm", "swarm"), ("swarm-rooms", "rooms"), ("swarm-headroom", "headroom")):
             link = self.skill_link(harness, name, home)
             self.assertTrue(os.path.islink(link), link)
             self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(ROOT, "skills", source)))
@@ -660,7 +719,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         report = self.report("--link-skills")
         self.assert_linked(".claude")
         self.assertFalse(os.path.exists(os.path.join(self.home, ".gemini")))
-        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked"])
+        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked"])
 
     def test_link_skills_covers_each_harness_present_and_is_repeatable(self):
         os.makedirs(os.path.join(self.home, ".gemini"))
@@ -676,7 +735,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.write(keep, "hand written\n")
         report = self.report("--link-skills", "--force")
         self.assertEqual(self.read(keep), "hand written\n")
-        self.assertEqual([s["status"] for s in report["skills"]], ["skipped: not a symlink", "linked"])
+        self.assertEqual([s["status"] for s in report["skills"]], ["skipped: not a symlink", "linked", "linked"])
 
     def test_link_skills_replaces_a_foreign_symlink_only_with_force(self):
         other = os.path.join(self.tmp, "other-skill")

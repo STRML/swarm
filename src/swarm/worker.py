@@ -399,7 +399,7 @@ class Worker:
                 print(f"swarm worker: cannot record blocked turn: {exc}", file=sys.stderr)
             return False
         if self.turn_started_at is not None:
-            self.clear_blocks(self.turn_started_at)
+            self.clear_blocks(self.turn_started_at, recovered=result.returncode == 0)
         parsed = self.record_turn(result.stdout, resumed)
         auto_reply = not result.returncode and (self.replies_on_stdout() or not self.posted_since(head))
         if (retry or blocked_reason) and self.turn_started_at is not None and not self.current_blocks():
@@ -456,12 +456,13 @@ class Worker:
     def current_blocks(self):
         return blocks.active(self.block_keys, newer_than=self.block_cleared_before)
 
-    def clear_blocks(self, started_at):
+    def clear_blocks(self, started_at, *, recovered):
         for key in self.block_keys:
             mark = blocks.read(key)
             if mark and mark.created_at < started_at:
                 try:
-                    blocks.remove(key, expected=mark)
+                    recovered_at = started_at if recovered and mark.code == "billing" and self.seat["kind"] == "codex" else None
+                    blocks.remove(key, expected=mark, recovered_at=recovered_at)
                 except OSError:
                     self.block_cleared_before = max(self.block_cleared_before, started_at)
 
@@ -777,7 +778,7 @@ class Worker:
         reached, allowed = status
         if allowed is True and reached is None:
             with contextlib.suppress(OSError):
-                blocks.remove(key, expected=mark)
+                blocks.remove(key, expected=mark, recovered_at=time.time())
             return False
         fatal = blocks.Fatal("billing", mark.reason) if reached == CODEX_WORKSPACE_DEPLETED else None
         _, cap = self.block_timing(mark.code)

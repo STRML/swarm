@@ -42,18 +42,36 @@ seats:
   #   endpoint: "http://gpu-box.local:8080"
 
 # Models the swarm may pick, with a numeric capability score (e.g. an eval index)
-# and the seats that can run each model. `effort` is passed through to codex.
+# and the seats that can run each model. Each model is listed at its vendor's API-default effort,
+# which is also how ratings are read. `effort` is passed to codex, claude and omp seats; never use xhigh or max
+# unless you mean to pay for it. Keep each model's index inside the band of the role it should fill.
 models:
-  - {model: claude-sonnet-5-5, index: 55, seats: [claude]}
-  - {model: gpt-*-sol, index: 57, seats: [codex], effort: high}   # newest sol in Codex's catalog
-  - {model: gemini-4-neon-xhigh, index: 61, seats: [agy]}
+  - {model: gpt-*-astra, index: 61, seats: [codex], effort: medium}   # newest astra in Codex's catalog
+  - {model: gemini-4-neon-high, index: 58, seats: [agy]}
+  - {model: claude-opus-5-5, index: 56, seats: [claude], effort: medium}
+  - {model: gpt-*-sol, index: 55, seats: [codex], effort: medium}
+  - {model: claude-sonnet-5-5, index: 52, seats: [claude], effort: high}
+  - {model: gemini-4-hydrogen-high, index: 46, seats: [agy]}
+  - {model: gpt-*-terra, index: 38, seats: [codex], effort: medium}
+  - {model: claude-haiku-5-5, index: 30, seats: [claude], effort: medium}
   # - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 
 # Each role gets an intelligence band so a swarm runs at a consistent level.
-# A role with `writes: false` may use read-only seats (like `agy`).
+# A role with `writes: false` may use read-only seats (like `agy`). Name every role you spawn, and
+# every role in `local.roles` below, here: a role with no band cannot pick a seat.
 roles:
-  worker: {min: 54, max: 58}
-  verifier: {min: 57, max: 62, writes: false}
+  simple: {min: 24, max: 40}
+  worker: {min: 41, max: 55}
+  deep: {min: 56, max: 62}
+  verifier: {min: 56, max: 62, writes: false}
+  # Routine PR verification. A verifier-lite seat reads the diff and runs the tests; use `verifier` for money, security,
+  # concurrency or a disputed finding. It admits sol and sonnet and keeps the deep models out.
+  verifier-lite: {min: 48, max: 55, writes: false}
+
+# With a ratings file (`swarm ratings fetch`), a spawn docks a seat's headroom for being dearer per task than a model
+# that is about as capable. Both settings are optional; the values shown are the defaults.
+# pareto_weight: 30    # points of headroom lost per doubling of cost over the cheapest equal; 0 makes cost a tie-breaker only
+# pareto_margin: 5     # index points below which another model still counts as an equal
 
 # Local seats are headroom for simple tracks. In a room with no `swarm local` mode they compete
 # only for these roles, at these local times, or outside them when no cloud seat scores above `below`.
@@ -63,10 +81,19 @@ roles:
 #   days: [sat, sun]         # count all day, in addition to hours
 #   below: 20                # with no hours or days: local seats only when no cloud seat scores above this
 
+# Optional: let swarm score each seat's spare quota itself, with no picker script. A seat scores the
+# share of its long window unused at reset at this pace; a window under floor_pct free throttles it.
+# Each seat reads the meter of its kind: claude (status line JSON saved by `swarm headroom tee`),
+# codex (newest rollout) or agy (`agy -p /quota`). Add `meter:`, `weight:` or `account:` to a seat to change that.
+# headroom: {daily_pct: 14, floor_pct: 5}
+# A meter can also be a command printing one JSON number, null or "throttled":
+#   meter: {command: [my-quota-script, --seat, omp]}
+
 # Optional: command that prints each seat's spare quota as one JSON object, e.g.:
 #   {"claude": 16.2, "codex": 4.0, "agy": null}
-# Higher wins inside the band; "throttled" skips the seat; null uses unknown_score.
-# Without a picker, every seat scores unknown_score and the higher model index wins.
+# A seat with null competes at unknown_score. "failed", a meter that broke, is eligible but behind every other seat.
+# The higher score wins, and "throttled" skips the seat.
+# Without a picker, every seat is unknown and the higher model index wins.
 # picker: [my-quota-script, --json]
 unknown_score: 0
 

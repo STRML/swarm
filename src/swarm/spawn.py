@@ -17,25 +17,51 @@ import redis
 
 from swarm import config as swarm_config
 from swarm import blocks, local, store
+from swarm import headroom as swarm_headroom
 
 PICKER_TIMEOUT = 20
 LOCK_LIFE = 120  # a spawn's locks outlive the most it can do under them: the wait below, the picker and the probes
 LOCK_WAIT = 50  # all the locks of one spawn together, so waiting never eats into a lock's life
+SCORE_ATTEMPTS = 3
 READ = object()  # pick_seat reads the room's mode itself unless it is handed the one read under the lock
+
+
+class NeedScores(Exception):
+    """The room's mode, read under the lock, needs quota scores that were not read first. Nothing was joined."""
 
 
 class LockBusy(Exception):
     """Another spawn held a lock for longer than this one would wait. Nothing was joined."""
 
 
-def headroom(cfg):
-    if not cfg["picker"]:
-        return {}
+def picker_scores(cfg):
+    """The picker's last output line as a dict, or a failed picker: it timed out, exited non-zero or printed no JSON object."""
     try:
         out = subprocess.run(list(cfg["picker"]), capture_output=True, text=True, check=True, timeout=PICKER_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise SystemExit(f"swarm spawn: picker {cfg['picker']} took over {PICKER_TIMEOUT}s; pass --harness or fix it")
-    return json.loads(out.stdout.strip().splitlines()[-1])
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f"swarm spawn: picker {cfg['picker']} exited {exc.returncode}; pass --harness or fix it")
+    lines = out.stdout.strip().splitlines()
+    try:
+        scores = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        scores = None
+    if not isinstance(scores, dict):
+        shown = lines[-1][:40] if lines else "nothing"
+        raise SystemExit(f"swarm spawn: picker {cfg['picker']} must print a JSON object of scores as its last line, not {shown!r}")
+    return scores
+
+
+def headroom(cfg, role=None):
+    """Every score that reaches a pick, from the picker or the built-in meters, checked by one validator."""
+    if cfg["picker"]:
+        scores = picker_scores(cfg)
+    elif cfg.get("headroom") is None:
+        return {}
+    else:
+        scores = swarm_headroom.scores(cfg, swarm_headroom.seats_in_band(cfg, role))
+    return swarm_config.clean_scores(scores, sys.stderr.write)
 
 
 def room_load(r, cfg, room, agent):
@@ -53,7 +79,17 @@ def room_load(r, cfg, room, agent):
     return load
 
 
-def pick_auto(cfg, args, r, now, mode):
+def prefetch_scores(cfg, args, r):
+    """Quota scores for an automatic pick, read before any lock is taken, so a slow meter or picker never holds one.
+
+    None when this spawn names its seat, or its room is local-only, where the picker never runs. A room whose mode changes
+    before the lock is taken is handled by the caller: it leaves the locks and reads the scores again."""
+    if args.harness or local.get_mode(r, args.room) == "only":
+        return None
+    return headroom(cfg, args.role)
+
+
+def pick_auto(cfg, args, r, now, mode, scores):
     """The role band and headroom pick. Local seats join it as the room's mode and the config's hours allow."""
     skip = (args.room, args.agent)
     load = room_load(r, cfg, args.room, args.agent)
@@ -62,15 +98,15 @@ def pick_auto(cfg, args, r, now, mode):
         chosen = swarm_config.choose_local(cfg, args.role, local.scores_of(rows), args.model)
         if chosen:
             return chosen
-        chosen = swarm_config.choose(cfg, args.role, headroom(cfg), load, model_override=args.model)
+        chosen = swarm_config.choose(cfg, args.role, scores, load, model_override=args.model)
         sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
         return chosen
     allowed, below = local.default_offer(cfg, args.role, now)
     offered = local.scores_of(local.status(r, cfg, skip)) if allowed else None
-    return swarm_config.choose(cfg, args.role, headroom(cfg), load, offered, below, args.model, model_override=args.model)
+    return swarm_config.choose(cfg, args.role, scores, load, offered, below, args.model, model_override=args.model)
 
 
-def pick_seat(cfg, args, r, now=None, mode=READ):
+def pick_seat(cfg, args, r, now=None, mode=READ, scores=None):
     now = now or datetime.datetime.now()
     mode = local.get_mode(r, args.room) if mode is READ else mode
     if mode == "only":
@@ -86,7 +122,9 @@ def pick_seat(cfg, args, r, now=None, mode=READ):
     elif args.model and "*" in args.model:
         raise SystemExit(f"swarm spawn: --model '{args.model}' needs --harness, because only codex seats resolve '*'")
     else:
-        chosen = pick_auto(cfg, args, r, now, mode)
+        if scores is None:
+            raise NeedScores
+        chosen = pick_auto(cfg, args, r, now, mode, scores)
         seat = {
             "harness": chosen["harness"],
             "model": args.model or chosen["model"],
@@ -248,6 +286,22 @@ def start_worker(args, seat):
     return proc.pid, log
 
 
+def pick_and_join(cfg, args, r, now):
+    """Pick and join under the locks, so parallel spawns see each other and spread across seats. The scores come first, outside
+    every lock; if the mode read under the lock turns out to need scores that were skipped, leave the locks and read them."""
+    for _ in range(SCORE_ATTEMPTS):
+        scores = prefetch_scores(cfg, args, r)
+        try:
+            with spawn_locks(r, cfg, args, now) as mode:
+                seat = pick_seat(cfg, args, r, now, mode, scores)
+                swarm_config.seat(cfg, seat["harness"])
+                join_or_rejoin(r, args, seat)
+            return seat
+        except NeedScores:
+            continue
+    raise NeedScores
+
+
 def run_spawn(args):
     if not getattr(args, "room_given", False):
         sys.stderr.write("swarm spawn: --room is required (joining replays the room's broadcasts)\n")
@@ -258,15 +312,15 @@ def run_spawn(args):
     r = store.connect(args.url)
     now = datetime.datetime.now()
     try:
-        with spawn_locks(r, cfg, args, now) as mode:
-            seat = pick_seat(cfg, args, r, now, mode)
-            swarm_config.seat(cfg, seat["harness"])
-            join_or_rejoin(r, args, seat)
+        seat = pick_and_join(cfg, args, r, now)
     except local.Refused as exc:
         sys.stderr.write(f"swarm spawn: {exc}\n")
         return local.EXIT_REFUSED
     except LockBusy as exc:
         sys.stderr.write(f"swarm spawn: another spawn holds the lock for {exc} and did not let go within {LOCK_WAIT}s; nothing was joined, run it again\n")
+        return 1
+    except NeedScores:
+        sys.stderr.write(f"swarm spawn: the mode of room {args.room} kept changing; nothing was joined, run it again\n")
         return 1
     post_brief(r, args)
     pid, log = start_worker(args, seat)

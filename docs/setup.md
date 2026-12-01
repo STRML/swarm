@@ -116,14 +116,16 @@ prints one JSON object mapping seat names to numeric scores (`"throttled"` skips
 picker: [python3, /path/to/picker.py]
 ```
 
-See [examples/picker.py](../examples/picker.py) for a minimal working template.
+See [examples/picker.py](../examples/picker.py) for a minimal working template. Or skip the script: a `headroom:`
+section makes swarm read each seat's quota itself ([Built-in headroom](seats.md#built-in-headroom)).
 
 ## 3. Install the bundled skills
 
-The repo ships two agent skills:
+The repo ships three agent skills:
 
 - `skills/rooms` (`swarm-rooms`) - peer-to-peer room coordination and message etiquette
 - `skills/swarm` (`swarm`) - coordinator workflow for planning, worktrees, spawning, watching, and retiring
+- `skills/headroom` (`swarm-headroom`) - walks you through model preferences, local inference and quota meters
 
 Link or copy them into your harness skills directories:
 
@@ -132,11 +134,13 @@ Link or copy them into your harness skills directories:
 mkdir -p ~/.claude/skills
 ln -sfn "$PWD/skills/swarm" ~/.claude/skills/swarm
 ln -sfn "$PWD/skills/rooms" ~/.claude/skills/swarm-rooms
+ln -sfn "$PWD/skills/headroom" ~/.claude/skills/swarm-headroom
 
 # Gemini / Antigravity
 mkdir -p ~/.gemini/skills
 ln -sfn "$PWD/skills/swarm" ~/.gemini/skills/swarm
 ln -sfn "$PWD/skills/rooms" ~/.gemini/skills/swarm-rooms
+ln -sfn "$PWD/skills/headroom" ~/.gemini/skills/swarm-headroom
 ```
 
 ## 4. Add repo-room rules to each harness

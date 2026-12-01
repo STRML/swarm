@@ -20,22 +20,129 @@ in `<state_dir>/<room>/<agent>.usage` and records only the difference. When a `c
 If a resumed session fails with a missing-session error, `swarm worker` drops the stale session file and retries fresh
 with a note giving the seat a `swarm tail --room ROOM -n 20` command.
 
+## Default roles and models
+
+[examples/config.yaml](../examples/config.yaml) ships these bands, with each model at its vendor's API-default effort, which is
+also how ratings are read. Never use `xhigh` or `max` unless you mean to pay for it. `swarm init` writes the cheapest subset
+that lets any one detected harness fill the `worker`, `deep` and `verifier` bands. Claude and Codex also fill `verifier-lite`.
+
+| Role | Band | Models, by index |
+|---|---|---|
+| `simple` | 24 to 40 | `claude-haiku-5-5` 30 (claude, medium), `gpt-*-terra` 38 (codex, medium) |
+| `worker` | 41 to 55 | `gemini-4-hydrogen-high` 46 (agy, read only), `claude-sonnet-5-5` 52 (claude, high), `gpt-*-sol` 55 (codex, medium) |
+| `deep` | 56 to 62 | `claude-opus-5-5` 56 (claude, medium), `gemini-4-neon-high` 58 (agy, read only), `gpt-*-astra` 61 (codex, medium) |
+| `verifier` | 56 to 62, read only allowed | the `deep` models |
+| `verifier-lite` | 48 to 55, read only allowed | `claude-sonnet-5-5` 52, `gpt-*-sol` 55 |
+
+Use `verifier-lite` for routine PR verification and `verifier` for money, security, concurrency or a disputed finding. A
+Claude-only or Codex-only install fills `verifier-lite` with Sonnet or Sol. An agy-only install gets nothing from it:
+`gemini-4-neon-high` sits at 58 and `gemini-4-hydrogen-high` at 46, both outside 48 to 55, so that install spawns `verifier`.
+
+The `index` values are placeholders that fit the bands. Replace them with the ratings you trust. Opus sits at the floor of the
+`deep` and `verifier` bands so a Claude-only install can fill them. Name every role you spawn, and every role in `local.roles`,
+under `roles:`. A role with no band cannot pick a seat.
+
 ## Automatic seat selection
 
 When `swarm spawn` runs without `--harness`:
 
 1. **Role band filter:** `roles.<role>: {min, max, writes}` selects models whose numeric `index` lies inside `[min, max]`.
    Roles with `writes: true` (the default) skip read-only seats (`writes: false`).
-2. **Quota headroom:** If `picker` is configured, `swarm spawn` runs it (20s timeout) and reads the last JSON line, e.g.:
+2. **Quota headroom:** If `picker` is configured, `swarm spawn` runs it (20s timeout) and reads the last JSON line. With no
+   `picker` and a `headroom:` section, swarm computes the scores itself (see [Built-in headroom](#built-in-headroom)). The
+   picker prints, for example:
    ```json
    {"claude": 16.2, "codex": 4.0, "agy": null}
    ```
-   The higher score wins, after the [Pareto dock](#ratings); `"throttled"` excludes the seat; `null` uses `unknown_score` (default `0`). Ties go to the higher
-   model `index`.
+   A seat with `null` competes at `unknown_score` (default `0`), as a seat the picker cannot score counts as neutral. A seat
+   whose meter failed (`"failed"`) is the one lower tier: eligible, but behind every other seat, so no number a penalty or a
+   weight produces can lift it over one. The higher score wins, after the [Pareto dock](#ratings); `"throttled"` excludes
+   the seat. Ties go to the higher model `index`. Every score that reaches a pick, the picker's included, must be a finite
+   number that is not `true` or `false`, `"throttled"`, `"failed"` or `null`. Anything else counts as `"failed"`, with one line
+   on stderr naming the seat. A picker that times out, exits non-zero or prints something other than a JSON object as its last
+   line fails the spawn.
 3. **Pool spread penalty:** Cached quota readings do not move between rapid spawns. Under a per-room Redis lock
    (`swarm:lock:spawn:<room>`), each live non-retired member in the room docks its seat's `pool` by `spread_penalty`
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
    member does not count its own previous seat against itself.
+
+## Built-in headroom
+
+Add a `headroom:` section (a bare `headroom:` with no keys counts) and swarm scores each seat without an external script. A configured `picker` still wins.
+The `headroom` skill (linked as `swarm-headroom` by `swarm init --link-skills`) walks you through the setup.
+
+```yaml
+headroom: {daily_pct: 14, floor_pct: 5}
+seats:
+  claude: {kind: claude}                      # meter: claude, from the kind
+  claude-work:
+    kind: claude
+    launcher: [env, CLAUDE_CONFIG_DIR=/path/to/.claude-work, claude]
+    weight: 0.5                               # a shared plan: choose it last
+  omp: {kind: omp, meter: claude, account: claude-work}
+  tool: {kind: cmd, meter: {command: [my-quota-script, --seat, tool]}}
+```
+
+A seat scores the share of its long window that would go unused at reset at a usual pace: `free% - daily_pct * days
+left`. A seat that is ahead of pace scores low or below zero. A window with under `floor_pct` free makes the seat
+`throttled`. Windows shorter than a day only gate. A seat that has no data, such as a meter nobody set up, scores `null`. A meter that failed, timed out or printed junk scores
+`"failed"` with a note. Spawn scores a `null` seat at `unknown_score` and puts a `"failed"` seat behind all the others, so a failed seat stays eligible but
+picks last, and it never sets the cost line for the others. A `weight` scales a positive score down and a negative one further down.
+
+| Meter | Reads | Needs |
+|---|---|---|
+| `claude` | The status line JSON saved for the seat's config directory, from `CLAUDE_CONFIG_DIR` in its `launcher` or `account:` | `swarm headroom tee` in the status line |
+| `codex` | The newest `rate_limits` reading, by its own timestamp, across the newest rollouts under `$CODEX_HOME/sessions`, each read from its last megabyte. An out-of-credits reading throttles the seat with the note `out of credits`, and a later reading recovers it. A reached limit is judged only by the windows of the reading that reports it. A named limit (`primary` or `secondary`) stands until its own window has rolled, and with no usable window of its own it stands until a newer reading clears it. Windows borrowed from an older reading only draw the bars | Nothing |
+| `agy` | `agy -p /quota`, cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
+| `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
+
+Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
+seat ignores `meter` and scores by free slots. A reset that has passed reads as a fresh window and is marked `rolled`.
+A value a meter reports that cannot be read is a failed meter: a reset or percent that is not a finite number, a reset far
+past or far ahead, a window that is not a table, and for agy a percent that is not a number or a reset that is not a time. A
+window of no sensible length, or one with no used percent, is no data. A reset that is missing or null, or that agy prints as
+1970, is a window that has not started. A score that is not finite after the weight is applied, such as `1e308` with `weight: 2`, is a failed meter. Meters
+are read together under one 12 second deadline, and a meter that is late is a failed one: its process group is killed and its
+scratch folder removed before the read returns, so it leaves nothing behind. A hung agy holds up only seats that run the
+same agy command. A meter command gets no stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
+
+Spawn reads the scores before it takes any lock, and runs only the meters of seats that serve a model in the role's band and may take its work, so a read-only seat is not read
+for a role that writes. A slow meter or picker never holds a lock. That holds in every room mode except local-only, where the picker never
+runs. If a room's mode changes while a spawn waits, so that it needs scores it did not read, the spawn leaves the locks and
+reads them first. Load and free slots are still read under the locks. `weight` must be a finite number above 0, and
+`unknown_score` and `spread_penalty` must be finite, with `spread_penalty` not negative.
+
+### Commands
+
+| Command | Shows |
+|---|---|
+| `swarm headroom` | A table of every seat: kind, meter, score, age of the reading, windows and notes. `--json` prints the same data |
+| `swarm headroom --scores` | One JSON object of seat scores, in the format a `picker` prints |
+| `swarm headroom --pick ROLE` | The seat a spawn would take for the role now, from the same scores (a configured `picker` included), with no room load and no room mode |
+| `swarm headroom detect [--json]` | Harnesses on PATH, Claude config directory names, whether Codex has a model catalog, and which usual local servers answer |
+| `swarm headroom tee [--account NAME] -- CMD...` | Saves a status line's JSON, then runs `CMD` |
+
+`detect` only reads and does not follow redirects. It asks `/v1/models` on 127.0.0.1 at ports 1234 (LM Studio), 11434 (Ollama), 8080 (llama.cpp),
+11234 (mlx-serve) and 8012 and 8000 (oMLX), together, with one-second timeouts, and lists the model ids it gets.
+
+### Feeding the claude meter
+
+Claude Code writes the plan's rate limits into the JSON it sends to your status line command, and runs that command
+with `/bin/sh -c`. `tee` runs what it is given without a shell, so wrap the whole command as shell text: put it inside
+`sh -c '...'`, and write each single quote in it as `'\''`.
+
+```json
+"statusLine": {"type": "command", "command": "swarm headroom tee -- sh -c '<your status line command>'"}
+```
+
+Without the `sh -c`, an environment prefix (`NO_COLOR=1 cship`), a compound command (`a; b`) or `input=$(cat)` would run
+in the wrong place. A command with no shell syntax, such as `cship`, can go after `--` as it is.
+
+`tee` saves only the `rate_limits` of that JSON, readable by you alone, to `<state dir>/.headroom/claude/<account>.json`.
+Then it runs your command with the same stdin and passes its output and exit code through. A stop signal (`SIGTERM`,
+`SIGINT` or `SIGHUP`) that reaches `tee` is passed to your command. The account is `--account`, else the name of
+`CLAUDE_CONFIG_DIR`, with any leading dot dropped, so `.claude-work` is `claude-work`. A seat's `account:` is read the same way. A command that is missing exits `127` with no output. A cache that cannot be written, or input that
+is not JSON, never changes what your status line prints.
 
 ## Recover a blocked seat
 
@@ -48,14 +155,14 @@ with the same resulting pool name share their billing mark. Use different pool n
 to one seat, and plan marks apply to one model on that seat. The worker keeps pending posts until work resumes.
 
 To clear a block after restoring the account, run `swarm unblock SEAT`, where `SEAT` is the name in your
-config. This clears the seat's authentication and model marks and its billing pool mark. `swarm doctor` shows
-the reason for each mark.
+config. This clears the seat's authentication and model marks and its billing pool mark. `swarm doctor` and
+`swarm headroom` show the reason for each mark.
 
 When a retry is due and work is queued, one worker at a time can try the pending posts with its configured
 model in its existing workspace. A fatal result keeps the posts queued and doubles the delay up to the cap.
 Any other result clears older matching marks and advances the cursor as usual. An idle worker waits for work
 while the mark ages out. When a mark is overdue by more than its delay, automatic selection considers that
-seat after healthy choices.
+seat after unmarked seats, including seats whose meters failed.
 
 For a Codex billing block, the worker first asks the seat's app server whether the account allows ordinary
 usage. The check uses the seat's launcher and credentials and takes up to eight seconds. If the account
@@ -63,6 +170,8 @@ confirms depletion, the worker delays the queued turn. If the account confirms a
 definitive answer, the worker tries the queued turn. Codex billing retries start after five minutes and cap
 at 15 minutes. Other blocks start after 15 minutes and cap at two hours. Set `SWARM_BLOCK_PROBE_SECS` to
 override the initial delay. If the worker cannot save a mark, it waits locally before trying again.
+When an account check or a successful turn clears a Codex billing mark, a depletion reading from before
+that recovery no longer throttles the seat.
 
 ## Effort
 
@@ -214,7 +323,7 @@ What swarm does not enforce: what the agent does inside a turn. A shell command 
 project's `.mcp.json`, a project hook, or a subagent or an auxiliary model role (smol, slow, plan) an omp profile starts on
 a cloud model can all reach the network. A local claude seat runs with an empty user config directory, so it does not see
 your `permissions.allow` rules, user hooks, user MCP servers or memory files, and it may ask for a permission your own
-sessions already have. A `launcher` script of your own is your word too. Keep the project's tools local if you need the whole
+sessions already have. A reviewer measured a local omp seat's traffic: on a turn omp contacts model catalogs and registries (`registry.npmjs.org`, `catalog.stencil.so` and others), and it honors inherited proxy variables for its own endpoint. Swarm prevents neither. A `launcher` script of your own is your word too. Keep the project's tools local if you need the whole
 turn local.
 
 `endpoint` and `profile` are only for local seats of those kinds. The config load refuses a local seat that lacks them, and the
@@ -235,6 +344,10 @@ inside it, so keep it from calling the cloud. A cloud seat's `launcher` is uncha
 A local seat scores `100 * free / capacity`. A seat that is full or whose probe fails is excluded. Swarm computes this
 itself, so a `picker` does not need to know local seats, and `spread_penalty` does not apply to them. Presence counts:
 a worker holds its slot from `swarm spawn` until it retires or its presence expires.
+
+A free local seat scores up to 100, so it wins the roles in `local.roles` until its pool is nearly full, because cloud headroom
+rarely scores that high. `local.hours`, `local.days` and `local.below` are what limit that. `local.below` compares against the
+cloud seats' headroom before the cost dock that the ratings add.
 
 A local model may sit below the role band. For local seats the band minimum is waived and the maximum still applies.
 `writes: false` is still honored.
@@ -260,8 +373,8 @@ finds its seat is disallowed, it posts the reason and retires with exit `5`. The
 cloud workers that are still running and prints the `swarm stop` command for each.
 
 With `local.below` and neither hours nor days, every time counts as outside the window, so local seats join only
-when the cloud runs low. A cloud seat with no quota reading scores `unknown_score`. With the default of `0` it counts as not above `local.below`,
-so without a `picker`, `below` admits local seats at any hour.
+when the cloud runs low. A cloud seat with no score counts at `unknown_score` (default `0`), so without a `picker` or a meter, `below` admits local
+seats at any hour unless `unknown_score` is above it.
 
 `local.hours` are local wall clock times. A range may cross midnight, so `18:00-09:00` covers the night. The start is
 inclusive and the end is not. `local.days` count all day, in addition to the hours. A malformed value stops the config

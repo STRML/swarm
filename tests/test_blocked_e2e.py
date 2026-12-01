@@ -1,5 +1,6 @@
 """Exercise blocked seats and stalled rooms through the CLI and real Redis."""
 import json
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import shutil
@@ -1020,6 +1021,58 @@ worker.Worker.report_wake_error = report
         self.send("ordinary work after the mark ages out", "w2")
         self.wait_for(lambda: self.own_posts("w2", "auto"))
         self.resumed("w2")
+
+    def test_failed_meter_is_chosen_before_any_overdue_mark(self):
+        self.cfg["seats"]["billing-b"]["pool"] = "separate"
+        self.cfg["models"] = [
+            {"model": "expensive", "index": 56, "seats": ["billing-a"]},
+            {"model": "cheap", "index": 55, "seats": ["billing-b"]},
+        ]
+        scores = {"billing-a": 100, "billing-b": "failed"}
+        self.cfg["picker"] = [sys.executable, "-c", f"print({json.dumps(scores)!r})"]
+        self.write_config()
+        proc, _ = self.blocked()
+        proc.kill()
+        proc.wait(timeout=4)
+        path, = self.mark_files()
+        now = time.time()
+        mark = json.loads(path.read_text())
+        mark.update(created_at=now - 1200, next_probe_at=now - 500, delay=300)
+        path.write_text(json.dumps(mark))
+        result = json.loads(self.run_cli("headroom", "--pick", "worker").stdout)
+        self.assertEqual(result["harness"], "billing-b")
+
+    def test_codex_meter_drops_only_depletion_older_than_verified_recovery(self):
+        self.cfg["headroom"] = {}
+        self.cfg["seats"]["billing-b"].update(pool="separate", launcher=None)
+        self.write_config()
+        home = self.root / "codex-home"
+        self.env["CODEX_HOME"] = str(home)
+        folder = home / "sessions" / "2026" / "12" / "01"
+        folder.mkdir(parents=True)
+        rollout = folder / "rollout.jsonl"
+
+        def depleted(seconds):
+            timestamp = datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+            reading = {"rate_limit_reached_type": "workspace_owner_credits_depleted"}
+            rollout.write_text(json.dumps({"timestamp": timestamp, "payload": {"rate_limits": reading}}) + "\n")
+
+        def meter(seat):
+            return json.loads(self.run_cli("--json", "headroom").stdout)["seats"][seat]
+
+        for agent, seat, account in (("w1", "billing-a", "ready"), ("w2", "billing-b", "error")):
+            with self.subTest(account=account):
+                depleted(time.time() - 30)
+                self.blocked(agent=agent, seat=seat, SWARM_BLOCK_PROBE_SECS="2")
+                reading = meter(seat)
+                self.assertEqual(reading["score"], "throttled")
+                self.assertIn(f"blocked: {CREDITS}", reading["note"])
+                self.account_mode(account, agent)
+                self.mode("success", agent)
+                self.wait_for(lambda: self.own_posts(agent, "auto"))
+                self.assertIsNone(meter(seat)["score"])
+                depleted(time.time())
+                self.assertEqual(meter(seat)["score"], "throttled")
 
     def test_overdue_picker_respects_throttle_until_only_one_seat_remains(self):
         self.cfg["seats"]["billing-b"]["pool"] = "separate"

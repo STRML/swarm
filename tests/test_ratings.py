@@ -124,6 +124,43 @@ roles: {top: {min: 60, max: 80}}
 """
 
 
+class FailedBaselineTests(RatingsCase):
+    def setUp(self):
+        super().setUp()
+        with open(self.config, "w") as f:
+            f.write(
+                "seats: {c: {kind: claude}, d: {kind: codex}, f: {kind: cmd}}\n"
+                "models:\n  - {model: mid, index: 60, effort: max, seats: [c]}\n"
+                "  - {model: top, index: 70, effort: max, seats: [d]}\n  - {model: cheap, index: 70, effort: max, seats: [f]}\n"
+                "roles: {top: {min: 55, max: 80}}\n"
+            )
+        self.put({"models": {
+            "mid": {"max": {"index": 60, "task_usd": 1}}, "top": {"max": {"index": 70, "task_usd": 5}},
+            "cheap": {"max": {"index": 70, "task_usd": 0.1}},
+        }})
+
+    def test_a_failed_seat_never_sets_the_cost_line_for_the_seats_that_can_work(self):
+        picked = swarm_config.choose(swarm_config.load(), "top", {"c": 0, "d": 0, "f": "failed"})
+        self.assertEqual(picked["harness"], "d")
+
+    def test_a_failed_seat_does_not_dock_the_seats_that_can_work_by_its_own_price(self):
+        with open(self.config, "w") as f:
+            f.write(
+                "seats: {u: {kind: claude}, c: {kind: codex}, f: {kind: cmd}}\n"
+                "models:\n  - {model: custom, index: 60, seats: [u]}\n  - {model: lean, index: 60, effort: high, seats: [c]}\n"
+                "  - {model: pricey, index: 60, effort: high, seats: [f]}\n"
+                "roles: {worker: {min: 55, max: 65}}\n"
+            )
+        self.put({"models": {"lean": {"high": {"index": 60, "task_usd": 1.0}}, "pricey": {"high": {"index": 60, "task_usd": 16.0}}}})
+        cfg = swarm_config.load()
+        self.assertEqual(swarm_config.choose(cfg, "worker", {"u": 50, "c": 0, "f": "failed"})["harness"], "u")
+        self.assertEqual(swarm_config.choose(cfg, "worker", {"u": 50, "c": 0, "f": "throttled"})["harness"], "u")
+
+    def test_a_working_cheap_seat_does_set_the_line(self):
+        picked = swarm_config.choose(swarm_config.load(), "top", {"c": 0, "d": 0, "f": 0})
+        self.assertEqual(picked["harness"], "f")
+
+
 class PickTests(RatingsCase):
     def setUp(self):
         super().setUp()
@@ -176,9 +213,15 @@ class PickTests(RatingsCase):
         with mock.patch.object(swarm_config, "codex_catalog", return_value=["gpt-6.1-sol", "gpt-6.2-sol"]):
             self.assertEqual(self.pick({"a": 5, "b": 5})["harness"], "b")
 
-    def test_a_free_task_is_not_a_division_by_zero(self):
+    def test_a_free_task_is_the_cheapest_not_unrated_and_not_a_division_by_zero(self):
         self.put({"models": {"lean": {"max": {"index": 70, "task_usd": 0}}, "big": {"max": {"index": 70, "task_usd": 5}}}})
-        self.assertIn(self.pick({"a": 5, "b": 5})["harness"], ("a", "b"))
+        self.assertEqual(self.pick({"a": 40, "b": 0})["harness"], "b")
+        self.put({"models": {"lean": {"max": {"index": 70, "task_usd": 0}}, "big": {"max": {"index": 70, "task_usd": 0}}}})
+        self.assertEqual(self.pick({"a": 5, "b": 4})["harness"], "a")
+
+    def test_a_task_that_costs_next_to_nothing_is_priced_at_a_floor_so_the_dock_stays_finite(self):
+        self.put({"models": {"lean": {"max": {"index": 70, "task_usd": 0}}, "big": {"max": {"index": 70, "task_usd": 1e-12}}}})
+        self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "house/lean")
 
     def test_a_broken_file_warns_and_does_not_stop_the_pick(self):
         self.put("{")
