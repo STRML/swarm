@@ -68,7 +68,7 @@ class RatesCommandTests(unittest.TestCase):
         return out.getvalue()
 
     def test_a_role_lists_its_band_cheapest_first_with_unknown_prices_last(self):
-        rows = [line.split("\t") for line in self.run_rates("rates", "--role", "worker").splitlines()[2:]]
+        rows = [line.split("\t") for line in self.run_rates("rates", "--role", "worker").splitlines()[3:]]
         self.assertEqual(
             [row[0] for row in rows], ["gpu-box/deepseek-v4", "gpt-6.2-sol", "claude-sonnet-5-5", "house/secret-model"],
         )

@@ -468,7 +468,8 @@ def claude_seat(w, prompt, sid):
         w._new_sid = str(uuid.uuid4())
         session = ["--session-id", w._new_sid, "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
-    argv = list(w.seat.get("launcher") or ["claude"]) + ["-p", "--output-format", "stream-json", "--verbose", *session, *model, *flags]
+    effort = ["--effort", w.effort] if w.effort else []
+    argv = list(w.seat.get("launcher") or ["claude"]) + ["-p", "--output-format", "stream-json", "--verbose", *session, *model, *effort, *flags]
     return argv, prompt, base_env(w, sid)
 
 
@@ -484,11 +485,12 @@ def codex_seat(w, prompt, sid):
 
 def omp_seat(w, prompt, sid):
     session_dir = w.path("omp")
+    effort = ["--thinking", w.effort] if w.effort else []
     if sid:
-        return ["omp", "-p", "--mode", "json", "--session-dir", session_dir, "-c", prompt], None, base_env(w, sid)
+        return ["omp", "-p", "--mode", "json", "--session-dir", session_dir, *effort, "-c", prompt], None, base_env(w, sid)
     w._new_sid = session_dir
     model = ["--model", w.model] if w.model else []
-    argv = ["omp", "-p", "--mode", "json", "--session-dir", session_dir, *model, w.system_prompt() + "\n\n" + prompt]
+    argv = ["omp", "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort, w.system_prompt() + "\n\n" + prompt]
     return argv, None, base_env(w, sid)
 
 

@@ -37,6 +37,20 @@ When `swarm spawn` runs without `--harness`:
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
    member does not count its own previous seat against itself.
 
+## Effort
+
+`effort` on a model entry, or `spawn --effort`, reaches the seat as follows. Without it, the harness uses its own default.
+
+| Seat | Passed as |
+|---|---|
+| `claude` | `--effort` |
+| `codex` | `-c model_reasoning_effort=` |
+| `omp` | `--thinking` |
+| `agy` | Not passed. Its model ids carry the effort, as in `gemini-4-neon-xhigh` |
+| `cmd` | Not passed |
+
+A benchmark score belongs to one effort level, so give each model entry the `index` of the effort it runs at.
+
 ## Model rates
 
 `swarm rates` lists the API list prices of common models and the date they were checked. To add or correct a price, put it in
