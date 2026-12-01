@@ -670,14 +670,13 @@ def fetch_members(r, room, archive_id=None):
 
 def fetch_entries(r, room, last_id, archive_id=None):
     stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room)
+    last_id = "0-0" if last_id == "-" else last_id
     entries = []
-    while True:
-        batch = r.xrange(stream, min=last_id, max="+", count=500)
-        batch = [item for item in batch if item[0] != last_id]
-        if not batch:
-            return entries
+    while reply := r.xread({stream: last_id}, count=500):
+        [(_, batch)] = reply
         entries.extend(batch)
         last_id = batch[-1][0]
+    return entries
 
 
 def fetch(r, room, last_id, loaded, archive_id=None, *, stall_minutes=store.DEFAULT_STALL_MINUTES):
@@ -2857,7 +2856,10 @@ class BoardScreen(Screen):
 
     def publish(self, fields):
         try:
-            self.r.xadd(store.k_stream(self.state.room), fields)
+            if fields.get("kind") == "done":
+                store.finish_room(self.r, self.state.room, fields)
+            else:
+                self.r.xadd(store.k_stream(self.state.room), fields)
         except redis.RedisError as exc:
             self.say(f"redis: {exc}", ERROR_STYLE)
             return False

@@ -23,6 +23,8 @@ DEFAULT_STALL_MINUTES = 15
 STALL_ALERT_TOPIC = "stall-alert"
 SEAT_CRASH_TOPIC = "seat-crash"
 SEAT_RECOVERY_TOPIC = "seat-recovery"
+FAILURE_FIELDS = ("failure_id", "failure_at", "failure_kind", "failure_reason")
+STALL_MEMBER_FIELDS = ("role", "state", "harness", "finished_id", *FAILURE_FIELDS)
 
 # Seconds the client waits on the socket before it declares the server unreachable.
 SOCKET_TIMEOUT = 5
@@ -335,6 +337,35 @@ def make_fields(frm, to, body, kind="msg", topic="", reply_to="", *, done_report
 
 def finish_fields(frm, body):
     return make_fields(frm, "all", body, kind="done")
+
+
+def finish_room(r, room, fields):
+    member = k_member(room, fields["from"])
+    coordinator = r.hget(member, "role") == "coordinator"
+    post_id = r.xadd(k_stream(room), fields)
+    if coordinator:
+        r.hset(member, "finished_id", post_id)
+    return post_id
+
+
+RECORD_FAILURE = """
+local previous_kind = redis.call('HGET', KEYS[1], 'failure_kind')
+local previous_id = redis.call('HGET', KEYS[1], 'failure_id')
+local previous_reason = redis.call('HGET', KEYS[1], 'failure_reason')
+local same_block = ARGV[1] == 'blocked' and previous_kind == 'blocked' and previous_id
+if not same_block or previous_reason ~= ARGV[2] then
+    local post_id = redis.call('XADD', KEYS[2], '*', unpack(ARGV, 3))
+    if not same_block then
+        redis.call('HSET', KEYS[1], 'failure_id', post_id, 'failure_at', string.match(post_id, '^%d+'))
+    end
+    redis.call('HSET', KEYS[1], 'failure_kind', ARGV[1], 'failure_reason', ARGV[2])
+end
+"""
+
+
+def record_failure(pipe, room, agent, kind, reason, fields):
+    words = [word for pair in fields.items() for word in pair]
+    pipe.eval(RECORD_FAILURE, 2, k_member(room, agent), k_stream(room), kind, reason, *words)
 
 
 def fields_to_msg(msg_id, fields):
@@ -807,10 +838,10 @@ def room_state_counts(r, prefix=None, *, possible_stalls=None):
         return {}
     pipe = r.pipeline()
     for room, agent in pairs:
-        pipe.hmget(k_member(room, agent, p), "state", "doing")
+        pipe.hmget(k_member(room, agent, p), "state", "failure_kind", "failure_id")
     counts = {}
-    for (room, _), (state, doing) in zip(pairs, pipe.execute()):
-        if possible_stalls is not None and failed_state(state, doing):
+    for (room, _), (state, failure_kind, failure_id) in zip(pairs, pipe.execute()):
+        if possible_stalls is not None and failed_state(state, failure_kind, failure_id):
             possible_stalls.add(room)
         room_counts = counts.setdefault(room, {"present": 0, "working": 0, "blocked": 0})
         room_counts["present"] += 1
@@ -837,92 +868,48 @@ def stall_members(r, room, prefix):
     })
     pipe = r.pipeline()
     for name in names:
-        pipe.hmget(k_member(room, name, prefix), "role", "state", "doing", "harness")
+        pipe.hmget(k_member(room, name, prefix), STALL_MEMBER_FIELDS)
         pipe.exists(k_presence(room, name, prefix))
     result = pipe.execute()
     return {
-        name: dict(zip(("role", "state", "doing", "harness", "present"), (*result[2*i], result[2*i + 1])))
+        name: dict(zip((*STALL_MEMBER_FIELDS, "present"), (*result[2*i], result[2*i + 1])))
         for i, name in enumerate(names)
     }
 
 
-def is_stall_failure(fields):
-    if fields.get("kind") == "blocked" or fields.get("topic") == SEAT_CRASH_TOPIC:
-        return True
-    if fields.get("kind") != "system":
-        return False
-    body = fields.get("body", "")
-    name = fields.get("from", "")
-    return (
-        body.startswith("seat crashed")
-        or (body.startswith(f"{name}: seat `") and "` exited " in body)
-    )
-
-
-def failed_state(state, doing):
-    return state == "blocked" or (state == "waiting" and (doing or "").startswith("crashed (exit "))
-
-
-def stall_failures(entries, workers, members):
-    """Return the newest failure and reasons for live workers whose last relevant event failed."""
-    newest = None
-    remaining = set(workers)
-    reasons = {}
-    for sid, fields in entries:
-        name = fields.get("from")
-        if newest is None and "all" in fields.get("to", "").split(",") and ends_swarm(
-            fields_to_msg(sid, fields), members.get(name, {}).get("role"),
-        ):
-            return None, {}
-        topic = fields.get("topic")
-        if name not in remaining or topic == STALL_ALERT_TOPIC:
-            continue
-        body = fields.get("body", "")
-        if topic == SEAT_RECOVERY_TOPIC or (
-            fields.get("kind") == "system" and body.startswith(f"{name}: ") and body.rstrip().endswith(" unblocked.")
-        ):
-            remaining.remove(name)
-            continue
-        info = workers[name]
-        if is_stall_failure(fields):
-            newest = newest or sid
-            doing = info.get("doing") if info.get("state") == "blocked" else None
-            reasons[name] = doing or body or "blocked"
-            remaining.remove(name)
-        elif info.get("state") != "blocked":
-            remaining.remove(name)
-        if not remaining:
-            break
-    return newest, reasons
+def failed_state(state, failure_kind, failure_id):
+    return failure_id and (state == "blocked" or (state == "waiting" and failure_kind == "crash"))
 
 
 def stalled_room(r, room, minutes=DEFAULT_STALL_MINUTES, *, members=None, prefix=None):
-    """Return the stalled episode's latest failure ID and reasons, or None."""
+    """Return the stalled episode's latest failure ID and reasons from its live roster."""
     p = prefix or key_prefix()
     members = stall_members(r, room, p) if members is None else members
     present = {name: info for name, info in members.items() if info.get("present")}
     if any(info.get("state") == "working" for info in present.values()):
         return None
-    workers = {
+    failures = {
         name: info for name, info in present.items()
-        if info.get("role") != "coordinator" and failed_state(info.get("state"), info.get("doing"))
-        and (name != "operator" or info.get("harness"))
+        if info.get("role") != "coordinator" and (name != "operator" or info.get("harness"))
+        and failed_state(info.get("state"), info.get("failure_kind"), info.get("failure_id"))
     }
-    if not workers:
+    if not failures:
+        return None
+    latest = max(failures.values(), key=lambda info: id_key(info["failure_id"]))
+    newest = latest["failure_id"]
+    if any(info.get("finished_id") and id_key(info["finished_id"]) >= id_key(newest) for info in members.values()):
         return None
     cursors = [k_cursor(room, name, p) for name, info in members.items() if info.get("role") == "coordinator"]
     pipe = r.pipeline(transaction=False)
-    pipe.xrevrange(k_stream(room, p), count=500)
     pipe.time()
     if cursors:
         pipe.mget(cursors)
-    entries, (seconds, micros), *acknowledgements = pipe.execute()
-    newest, reasons = stall_failures(entries, workers, members)
-    if not newest or seconds * 1000 + micros // 1000 - ms_of(newest) <= minutes * 60_000:
+    (seconds, micros), *acknowledgements = pipe.execute()
+    if seconds * 1000 + micros // 1000 - int(latest["failure_at"]) <= minutes * 60_000:
         return None
     if acknowledgements and any(cursor and id_key(cursor) >= id_key(newest) for cursor in acknowledgements[0]):
         return None
-    return newest, reasons
+    return newest, {name: info["failure_reason"] for name, info in failures.items()}
 
 
 CLAIM_STALL_ALERT = """
@@ -965,13 +952,19 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
     pipe = r.pipeline()
     for name in names:
         pipe.hget(k_meta(name, p), "title")
-        pipe.xlen(k_stream(name, p))
-        pipe.xrevrange(k_stream(name, p), count=1)
-    results = pipe.execute()
+        pipe.xinfo_stream(k_stream(name, p))
+    results = pipe.execute(raise_on_error=False)
     rows = []
     for i, name in enumerate(names):
-        title, length, last = results[3 * i:3 * i + 3]
-        last_ms = ms_of(last[0][0]) if last else None
+        title, summary = results[2 * i:2 * i + 2]
+        if isinstance(title, redis.RedisError):
+            raise title
+        if isinstance(summary, redis.ResponseError) and str(summary) == "no such key":
+            summary = {}
+        if isinstance(summary, redis.RedisError):
+            raise summary
+        last = summary.get("last-entry")
+        last_ms = ms_of(last[0]) if last else None
         room_counts = counts.get(name, dict.fromkeys(("present", "working", "blocked"), 0))
         stalled = bool(
             last and name in possible_stalls and not room_counts["working"]
@@ -980,7 +973,7 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
         rows.append({
             "room": name,
             "title": title or "",
-            "messages": length,
+            "messages": summary.get("length", 0),
             "last_activity_ms": last_ms,
             "last_activity": iso_from_ms(last_ms),
             **room_counts,

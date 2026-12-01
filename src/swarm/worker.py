@@ -74,7 +74,9 @@ class Worker:
         self.key = session_key(self.harness, self.seat, args.model)
         self.block_keys = swarm_config.block_keys(cfg, args.harness, args.model)
         self.block_retry_at = 0
+        self.last_retry_at = float("-inf")
         self.block_cleared_before = 0
+        self.turn_started_at = None
         self.alert_thread = None
         self.next_stall_check = 0
         self.alert_command = cfg["alert_command"] or (MACOS_STALL_ALERT if sys.platform == "darwin" else None)
@@ -210,13 +212,14 @@ class Worker:
     def post(self, to, body, kind="msg", topic=""):
         self.r.xadd(store.k_stream(self.room), store.make_fields(self.agent, to, body, kind=kind, topic=topic))
 
-    def record_usage(self, usage):
+    def record_usage(self, usage, *, count_turn=True):
         key = store.k_member(self.room, self.agent)
         pipe = self.r.pipeline()
         pipe.hincrby(key, "tokens_in", usage["in"])
         pipe.hincrby(key, "tokens_cached", usage["cached"])
         pipe.hincrby(key, "tokens_out", usage["out"])
-        pipe.hincrby(key, "turns", 1)
+        if count_turn:
+            pipe.hincrby(key, "turns", 1)
         cost = usage["cost"]
         if cost is None:
             cost = self.estimated_cost(usage) or None
@@ -282,6 +285,8 @@ class Worker:
                     proc = subprocess.Popen(
                         argv, stdin=sin, stdout=sout, stderr=serr, env=env, cwd=self.workspace, start_new_session=True
                     )
+                    if self.turn_started_at is None:
+                        self.turn_started_at = time.time()
                 watcher.start()
                 idle = self.wait_until_idle(proc, [paths["stdout"], paths["stderr"]])
             except (SystemExit, KeyboardInterrupt):
@@ -308,11 +313,11 @@ class Worker:
             pass
         self.record_turn(stdout, self.session())
 
-    def record_turn(self, stdout, resumed, *, save=True):
+    def record_turn(self, stdout, resumed, *, save=True, count_turn=True):
         parsed = parse_output(stdout)
         if save:
             self.save_session(parsed["session"] or self.created_session())
-        self.record_usage(self.turn_usage(parsed, resumed))
+        self.record_usage(self.turn_usage(parsed, resumed), count_turn=count_turn)
         return parsed
 
     def created_session(self):
@@ -369,41 +374,41 @@ class Worker:
             return ""
 
     def wake(self, msgs, retry=None, blocked_reason=None):
-        if retry:
-            blocked_reason = retry[1].reason
+        self.turn_started_at = None
         stop = threading.Event()
-        started_at = None
         try:
             self.set_state("working", doing="")
             head = self.stream_head()
             resumed = self.session()
             threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
             prompt = self.take_cut_off_note() + self.render(msgs)
-            started_at = time.time()
             result = self.run_seat(prompt)
-        except Exception as exc:
-            if retry is None or started_at is not None:
+        except redis.RedisError as exc:
+            if retry is None or self.turn_started_at is not None:
                 raise
             with contextlib.suppress(redis.RedisError):
-                self.report_wake_error(exc)
+                self.report_wake_error(exc, keep_block=True)
             return False
         finally:
             stop.set()
         if fatal := self.fatal(result):
-            self.remember_fatal(fatal, retry, blocked_reason)
+            self.remember_fatal(fatal, retry)
             try:
-                self.record_turn(result.stdout, resumed, save=bool(resumed))
+                self.record_turn(result.stdout, resumed, save=bool(resumed), count_turn=False)
             except (OSError, ValueError, redis.RedisError) as exc:
                 print(f"swarm worker: cannot record blocked turn: {exc}", file=sys.stderr)
             return False
-        self.clear_blocks(started_at)
+        if self.turn_started_at is not None:
+            self.clear_blocks(self.turn_started_at)
         parsed = self.record_turn(result.stdout, resumed)
         auto_reply = not result.returncode and (self.replies_on_stdout() or not self.posted_since(head))
-        if blocked_reason is not None and not self.current_block():
+        if (retry or blocked_reason) and self.turn_started_at is not None and not self.current_blocks():
             self.unblocked()
         if result.returncode:
             self.report_crash(result)
-        elif auto_reply:
+        else:
+            self.r.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
+        if auto_reply:
             raw = "" if parsed["session"] else result.stdout
             body = (parsed["text"] or raw or "").strip()
             if body == store.SHUTDOWN:
@@ -418,21 +423,24 @@ class Worker:
             return blocks.classify(self.seat["kind"], result.returncode, result.stdout, result.stderr)
         return None
 
-    def remember_fatal(self, fatal, retry, blocked_reason):
+    def remember_fatal(self, fatal, retry):
         auth, billing, plan = self.block_keys
         key = {"auth": auth, "billing": billing, "plan": plan}[fatal.code]
-        previous = retry[1] if retry and retry[0] == key else None
+        previous = dict(retry or ()).get(key)
         default, cap = self.block_timing(fatal.code)
         mark = previous.after_failure(fatal, cap=cap) if previous else blocks.Mark.new(fatal, default=default, cap=cap)
         try:
-            if previous is None or not blocks.renew(key, previous, mark):
-                blocks.record(key, mark, replace_before=self.block_cleared_before)
+            mark = blocks.record(
+                key, mark, replace_before=self.block_cleared_before, retry_fatal=fatal if retry else None, cap=cap,
+            )
             saved = True
         except OSError:
             self.defer_block(mark)
             saved = False
+        found = dict(self.current_blocks())
+        found[key] = mark
         with contextlib.suppress(redis.RedisError):
-            self.announce_block(key, mark, saved=saved, repeat=blocked_reason == mark.reason)
+            self.announce_block(tuple((key, found[key]) for key in self.block_keys if key in found), saved=saved)
         with contextlib.suppress(OSError):
             with open(self.path("cut-off"), "w"):
                 pass
@@ -445,8 +453,8 @@ class Worker:
     def defer_block(self, mark):
         self.block_retry_at = time.monotonic() + mark.delay
 
-    def current_block(self):
-        return blocks.find(self.block_keys, newer_than=self.block_cleared_before)
+    def current_blocks(self):
+        return blocks.active(self.block_keys, newer_than=self.block_cleared_before)
 
     def clear_blocks(self, started_at):
         for key in self.block_keys:
@@ -473,13 +481,12 @@ class Worker:
         details = structured[-1] if structured else ""
         tail = (result.stderr or (result.stdout if not structured else "") or "").strip()[-800:]
         report = "\n".join(dict.fromkeys(filter(None, (details, tail))))
-        self.post(
-            self.coordinator,
-            f"{self.agent}: seat `{self.harness}` exited {result.returncode}.\n{report}",
-            kind="system",
-            topic=store.SEAT_CRASH_TOPIC,
-        )
-        self.set_state("waiting", doing=f"crashed (exit {result.returncode})")
+        body = f"{self.agent}: seat `{self.harness}` exited {result.returncode}.\n{report}"
+        fields = store.make_fields(self.agent, self.coordinator, body, kind="system", topic=store.SEAT_CRASH_TOPIC)
+        pipe = self.r.pipeline()
+        store.record_failure(pipe, self.room, self.agent, "crash", body, fields)
+        self.queue_state(pipe, "waiting", doing=f"crashed (exit {result.returncode})")
+        pipe.execute()
 
     def render(self, msgs):
         lines = [f"New posts for you on the swarm board (room {self.room}), oldest first:", ""]
@@ -545,16 +552,17 @@ class Worker:
     def loop(self):
         waiting_blocked = False
         while not self.should_stop():
-            self.check_stall()
-            mark = self.current_block()
-            if mark or time.monotonic() < self.block_retry_at:
+            marks = self.current_blocks()
+            if marks or time.monotonic() < self.block_retry_at:
                 waiting_blocked = True
                 try:
                     if exit_code := self.refuse_if_not_local():
                         return exit_code
-                    stopped, pending = self.wait_blocked(mark)
+                    stopped, pending = self.wait_blocked(marks)
+                    if not stopped:
+                        self.check_stall()
                     if pending and not self.should_stop():
-                        self.retry_blocked(*mark, *pending)
+                        self.retry_blocked(marks, *pending)
                 except redis.RedisError:
                     stopped = None
                 if stopped:
@@ -563,7 +571,7 @@ class Worker:
                 continue
             try:
                 blocked_reason = self.ready_state()
-                if blocked_reason is not None and (exit_code := self.refuse_if_not_local()):
+                if blocked_reason and (exit_code := self.refuse_if_not_local()):
                     return exit_code
             except redis.RedisError:
                 if not waiting_blocked:
@@ -571,6 +579,7 @@ class Worker:
                 time.sleep(min(1, self.wait_secs))
                 continue
             waiting_blocked = False
+            self.check_stall()
             if finished := self.wait_ready(blocked_reason):
                 return self.retire(finished)
         with contextlib.suppress(redis.RedisError):
@@ -637,22 +646,20 @@ class Worker:
         return False
 
     def ready_state(self):
-        state, doing = self.r.hmget(store.k_member(self.room, self.agent), "state", "doing")
+        member = store.k_member(self.room, self.agent)
+        state, failure_kind = self.r.hmget(member, "state", "failure_kind")
         if state == "blocked":
-            if self.block_keys:
-                return doing or ""
             self.set_state("waiting", doing="")
-            return None
-        if state != "waiting":
+        elif state != "waiting":
             self.set_state("waiting")
-        return None
+        return failure_kind == "blocked" and bool(self.block_keys)
 
     def wait_ready(self, blocked_reason):
         msgs, cursor = self.wait()
         if stopped := next((m for m in reversed(msgs) if self.ends_swarm(m)), None):
             self.commit(cursor)
             return stopped
-        if msgs and not self.current_block() and self.wake_safely(msgs, blocked_reason=blocked_reason):
+        if msgs and not self.current_blocks() and self.wake_safely(msgs, blocked_reason=blocked_reason):
             self.commit(cursor)
         return None
 
@@ -663,6 +670,7 @@ class Worker:
             kind="system", topic=store.SEAT_RECOVERY_TOPIC,
         )
         pipe.xadd(store.k_stream(self.room), fields)
+        pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
         self.queue_state(pipe, "waiting", doing="")
         pipe.execute()
 
@@ -690,13 +698,21 @@ class Worker:
             return controls[-1]
         return None
 
-    def wait_blocked(self, found):
-        if found:
-            self.announce_block(*found)
+    def retry_due(self, marks):
+        if not marks:
+            return False
+        now = time.time()
+        shortest_delay = min(mark.delay for _, mark in marks)
+        due = max(self.block_retry_at, self.last_retry_at + shortest_delay)
+        return time.monotonic() >= due and all(now >= mark.next_probe_at for _, mark in marks)
+
+    def wait_blocked(self, marks):
+        if marks and time.monotonic() >= self.block_retry_at:
+            self.announce_block(marks)
         store.touch_presence(self.r, self.room, self.agent)
         if stopped := self.blocked_stop():
             return stopped, None
-        if found and time.time() >= found[1].next_probe_at and time.monotonic() >= self.block_retry_at:
+        if self.retry_due(marks):
             msgs, cursor = self.blocked_mail(lambda msg: msg["kind"] != ECHO or store.is_stop(msg))
             if stopped := next((m for m in reversed(msgs) if store.is_stop(m) and self.ends_swarm(m)), None):
                 self.commit(cursor)
@@ -705,37 +721,44 @@ class Worker:
                 return None, (msgs, cursor)
         return None, None
 
-    def announce_block(self, key, mark, *, saved=True, repeat=False):
+    def announce_block(self, marks, *, saved=True):
         member = store.k_member(self.room, self.agent)
-        state, doing = self.r.hmget(member, "state", "doing")
-        if (state, doing) == ("blocked", mark.reason):
+        reason = "\n".join(dict.fromkeys(mark.reason for _, mark in marks))
+        state, doing, failure_id = self.r.hmget(member, "state", "doing", "failure_id")
+        if (state, doing) == ("blocked", reason) and failure_id:
             return
+        descriptions = "; ".join(f"{mark.code}, {key.description}" for key, mark in marks)
+        retry = store.iso_from_ms(int(max(mark.next_probe_at for _, mark in marks) * 1000))
+        body = f"{self.agent}: {self.harness} blocked ({descriptions}). {reason}"
+        if not saved:
+            body += " The block mark was not saved."
+        body += f" Next retry at {retry}. To retry manually, run swarm unblock {self.harness}."
+        fields = store.make_fields(self.agent, self.coordinator, body, kind="blocked")
         pipe = self.r.pipeline()
-        if not repeat:
-            retry = store.iso_from_ms(int(mark.next_probe_at * 1000))
-            body = f"{self.agent}: {self.harness} blocked ({mark.code}, {key.description}). {mark.reason}"
-            if not saved:
-                body += " The block mark was not saved."
-            body += f" Next retry at {retry}. To retry manually, run swarm unblock {self.harness}."
-            pipe.xadd(store.k_stream(self.room), store.make_fields(self.agent, self.coordinator, body, kind="blocked"))
-        self.queue_state(pipe, "blocked", doing=mark.reason)
+        store.record_failure(pipe, self.room, self.agent, "blocked", reason, fields)
+        self.queue_state(pipe, "blocked", doing=reason)
         pipe.execute()
 
-    def retry_blocked(self, key, mark, msgs, cursor):
+    def retry_blocked(self, marks, msgs, cursor):
         with contextlib.ExitStack() as stack:
-            try:
-                acquired = stack.enter_context(blocks.locked(key, "retry", blocking=False))
-            except OSError:
-                self.defer_block(mark)
+            for key, mark in marks:
+                try:
+                    acquired = stack.enter_context(blocks.locked(key, "retry", blocking=False))
+                except OSError:
+                    self.defer_block(mark)
+                    return
+                if not acquired:
+                    return
+            if self.current_blocks() != marks or not self.retry_due(marks):
                 return
-            if not acquired or self.current_block() != (key, mark):
-                return
-            if mark.code == "billing" and self.seat["kind"] == "codex":
-                if self.account_defers_retry(key, mark):
+            if self.seat["kind"] == "codex":
+                billing = next(((key, mark) for key, mark in marks if mark.code == "billing"), None)
+                if billing and self.account_defers_retry(*billing):
                     return
             if self.should_stop():
                 return
-            if self.wake_safely(msgs, retry=(key, mark)):
+            self.last_retry_at = time.monotonic()
+            if self.wake_safely(msgs, retry=marks):
                 self.commit(cursor)
 
     def account_defers_retry(self, key, mark):
@@ -771,11 +794,15 @@ class Worker:
         try:
             return self.wake(msgs, retry, blocked_reason)
         except Exception as exc:
-            self.report_wake_error(exc)
+            self.report_wake_error(exc, keep_block=bool(retry) and self.turn_started_at is None)
             return True
 
-    def report_wake_error(self, exc):
-        self.report_crash(failed([], 1, f"swarm worker error: {type(exc).__name__}: {exc}"))
+    def report_wake_error(self, exc, *, keep_block=False):
+        reason = f"swarm worker error: {type(exc).__name__}: {exc}"
+        if keep_block:
+            self.post(self.coordinator, f"{self.agent}: {reason}", kind="system")
+        else:
+            self.report_crash(failed([], 1, reason))
 
 
 @contextlib.contextmanager

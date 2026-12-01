@@ -228,12 +228,15 @@ def read(key):
     return None
 
 
-def find(keys, *, newer_than=0):
-    active = (
+def active(keys, *, newer_than=0):
+    return tuple(
         (key, mark) for key in keys
         if (mark := read(key)) and mark.created_at >= newer_than and not mark.overdue()
     )
-    return max(active, key=lambda item: item[1].next_probe_at, default=None)
+
+
+def find(keys):
+    return max(active(keys), key=lambda item: item[1].next_probe_at, default=None)
 
 
 def write(key, mark):
@@ -265,11 +268,15 @@ def locked(key, purpose="mark", *, blocking=True):
         os.close(fd)
 
 
-def record(key, mark, *, replace_before=0):
+def record(key, mark, *, replace_before=0, retry_fatal=None, cap=MAX_DELAY):
     with locked(key):
         previous = read(key)
-        if previous is None or previous.created_at < replace_before or previous.overdue():
-            write(key, mark)
+        if previous and previous.created_at >= replace_before and not previous.overdue():
+            if retry_fatal is None:
+                return previous
+            mark = previous.after_failure(retry_fatal, cap=cap)
+        write(key, mark)
+        return mark
 
 
 def remove(key, *, expected=None):

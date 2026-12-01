@@ -193,7 +193,7 @@ def join_or_rejoin(r, args, seat):
         r.hset(member, mapping={k: v for k, v in fields.items() if v})
         r.hdel(member, "verified")
         if previous_seat != seat["harness"]:
-            r.hdel(member, "doing")
+            r.hdel(member, "doing", *store.FAILURE_FIELDS)
         if not seat["model"]:
             r.hdel(store.k_member(args.room, args.agent), "model")
         if args.group:

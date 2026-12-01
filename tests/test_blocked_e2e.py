@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from swarm import store
+from swarm import blocks, store
 from tests.fake_blocked_seat import CREDITS, RESET, STALE
 from tests.test_worker_e2e import SwarmE2E, URL, redis_up
 
@@ -419,6 +419,20 @@ class BillingWorkerE2E(BlockedRoom):
         self.wait_for(lambda: self.own_posts("w2", "auto"))
         self.assertEqual([call["agent"] for call in self.seat_calls()], ["w1", "w2"])
 
+    def test_idle_worker_waits_without_a_recovery_post_after_manual_unblock(self):
+        proc, _ = self.blocked()
+        proc.kill()
+        proc.wait(timeout=4)
+        self.launch("w2", "billing-b")
+        self.wait_for(lambda: self.member("w2").get("state") == "blocked")
+        self.run_cli("unblock", "billing-b")
+        self.wait_for(lambda: self.member("w2").get("state") == "waiting")
+        self.assertEqual(self.own_posts("w2", "system"), [])
+        self.mode("success", "w2")
+        self.send("first wake since unblock", "w2")
+        self.wait_for(lambda: self.own_posts("w2", "auto"))
+        self.resumed("w2")
+
     def test_manual_unblock_removes_pool_mark_and_resumes_pending_work(self):
         self.blocked()
         self.send("pending manual recovery")
@@ -616,7 +630,8 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_fatal_retries_double_delay_up_to_the_cap(self):
         self.env["SWARM_BLOCK_PROBE_SECS"] = "1"
-        _, body = self.blocked()
+        proc, body = self.blocked()
+        failure_id = self.member()["failure_id"]
         self.assertRegex(body.lower(), r"(?:next )?retry.*(?:\d|utc)")
         self.mode("clean")
         self.mode("clean", "w1")
@@ -628,13 +643,21 @@ class BillingWorkerE2E(BlockedRoom):
         path, = self.mark_files()
         self.wait_for(lambda: json.loads(path.read_text())["delay"] == 8)
         capped = json.loads(path.read_text())
-        capped.update(delay=500, next_probe_at=time.time() + 0.5)
+        now = time.time()
+        capped.update(delay=500, created_at=now - 1, next_probe_at=now - 0.1)
         staged = path.with_suffix(".fixture")
         staged.write_text(json.dumps(capped))
         staged.chmod(0o600)
         staged.replace(path)
+        self.two_wait_slices()
+        self.assertEqual(len(self.seat_calls()), 4)
+        proc.kill()
+        proc.wait(timeout=4)
+        self.launch(rejoin=False)
         self.wait_for(lambda: len(self.seat_calls()) >= 5)
         self.wait_for(lambda: json.loads(path.read_text())["delay"] == 900)
+        self.assertEqual(self.member()["failure_id"], failure_id)
+        self.assertEqual(len(self.own_posts(kind="blocked")), 1)
 
     def test_unsaved_mark_retries_queued_work(self):
         self.marks.parent.mkdir()
@@ -725,6 +748,7 @@ class BillingWorkerE2E(BlockedRoom):
     def test_first_fatal_creates_no_session_and_nonfatal_retry_commits(self):
         self.blocked("claude-auth", seat="claude-code")
         self.assertFalse((Path(self.env["SWARM_STATE_DIR"]) / self.room / "w1.claude-code.session").exists())
+        self.assertEqual(int(self.member().get("turns", "0")), 0)
         first = self.r.xrange(store.k_stream(self.room))[0][0]
         self.assertTrue(self.cursor() is None or store.id_key(self.cursor()) < store.id_key(first))
         self.mode("runtime", "w1")
@@ -733,6 +757,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.wait_for(lambda: any("exited 1" in p["body"] for p in self.own_posts(kind="system")))
         self.wait_for(lambda: self.cursor() and store.id_key(self.cursor()) >= store.id_key(first))
         self.assertEqual(len(self.seat_calls()), 2)
+        self.assertNotIn("Your earlier session is not available.", self.seat_calls()[-1]["prompt"])
         self.mode("success", "w1")
         self.send("retry with new evidence")
         self.wait_for(lambda: self.own_posts(kind="auto"))
@@ -808,6 +833,76 @@ worker.Worker.set_state = guarded
         finally:
             self.marks.chmod(0o700)
 
+    def test_overlapping_marks_wait_together_and_renew_the_fatal_scope(self):
+        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="10")
+        auth_path, = self.mark_files()
+        now = time.time()
+        auth = json.loads(auth_path.read_text())
+        auth.update(next_probe_at=now - 0.1, created_at=now - 2, delay=8)
+        pool = dict(auth, code="billing", reason=CREDITS, next_probe_at=now + 1.5)
+        pool_path = auth_path.parent / "pool-claude-sigint.json"
+        pool_path.write_text(json.dumps(pool))
+        auth_path.write_text(json.dumps(auth))
+        self.refresh_cycle()
+        self.assertEqual(len(self.seat_calls()), 1)
+        self.wait_for(lambda: len(self.seat_calls()) >= 2)
+        self.refresh_cycle()
+        self.assertEqual(len(self.seat_calls()), 2)
+        self.assertEqual(json.loads(auth_path.read_text())["delay"], 16)
+        self.assertEqual(json.loads(pool_path.read_text())["delay"], 8)
+        notices = self.own_posts(kind="blocked")
+        self.assertEqual(len(notices), 2)
+        self.assertIn("Not logged in", notices[-1]["body"])
+        self.assertIn(CREDITS, notices[-1]["body"])
+
+    def test_redis_error_in_seat_preparation_preserves_blocked_posts_until_launch(self):
+        fault = self.root / "redis-in-seat"
+        attempted = self.root / "redis-attempted"
+        patch = f"""import redis
+from pathlib import Path
+original = worker.Worker.has_earlier_turns
+def earlier(self):
+    if Path({str(fault)!r}).exists():
+        Path({str(attempted)!r}).touch()
+        raise redis.ConnectionError('injected Redis error in seat preparation')
+    return original(self)
+worker.Worker.has_earlier_turns = earlier
+"""
+        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
+        first = self.r.xrange(store.k_stream(self.room))[0][0]
+        fault.touch()
+        self.wait_for(attempted.exists)
+        self.refresh_cycle()
+        self.assertEqual(len(self.seat_calls()), 1)
+        self.assertTrue(self.cursor() is None or store.id_key(self.cursor()) < store.id_key(first))
+        self.mode("success", "w1")
+        fault.unlink()
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        self.assertIn("finish the assigned work", self.seat_calls()[-1]["prompt"])
+
+    def test_non_redis_error_before_blocked_retry_reports_once_and_commits(self):
+        patch = """original = worker.Worker.set_state
+starts = 0
+def guarded(self, state, doing=None):
+    global starts
+    if state == 'working':
+        starts += 1
+        if starts > 1:
+            raise ValueError('injected retry preflight error')
+    return original(self, state, doing)
+worker.Worker.set_state = guarded
+"""
+        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
+        first = self.r.xrange(store.k_stream(self.room))[0][0]
+        def errors():
+            return [p for p in self.own_posts(kind="system") if "injected retry preflight error" in p["body"]]
+
+        self.wait_for(errors)
+        self.wait_for(lambda: self.cursor() and store.id_key(self.cursor()) >= store.id_key(first))
+        self.two_wait_slices()
+        self.assertEqual(len(errors()), 1)
+        self.assertEqual(len(self.seat_calls()), 1)
+
     def test_blocked_retry_preserves_queued_posts_on_preflight_redis_errors(self):
         fault = self.root / "redis-fault"
         attempted = self.root / "redis-attempted"
@@ -853,11 +948,11 @@ def head(self):
         Path({str(attempted)!r}).touch()
         raise redis.TimeoutError('injected disconnect before retry ran')
     return original_head(self)
-def report(self, result):
+def report(self, exc, *, keep_block=False):
     raise redis.ConnectionError('redis remains down')
 worker.Worker.wake = wake
 worker.Worker.stream_head = head
-worker.Worker.report_crash = report
+worker.Worker.report_wake_error = report
 """
         proc, _ = self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
         self.mode("success", "w1")
@@ -919,7 +1014,7 @@ worker.Worker.report_crash = report
         self.wait_for(lambda: self.own_posts("w2", "blocked"))
         mark = json.loads(self.mark_files()[0].read_text())
         self.wait_for(lambda: time.time() > mark["next_probe_at"] + mark["delay"])
-        self.refresh_cycle("w2")
+        self.wait_for(lambda: self.member("w2")["state"] == "waiting")
         self.assertEqual(len(self.seat_calls()), 1)
         self.assertEqual(self.own_posts("w2", "system"), [])
         self.send("ordinary work after the mark ages out", "w2")
@@ -995,17 +1090,24 @@ class StalledRoomE2E(BlockedRoom):
     def seed_episode(self, *, coord_read=False, other_state="blocked"):
         self.run_cli("join", "--as", "w1", "--role", "worker")
         self.run_cli("join", "--as", "w2", "--role", "worker")
-        self.r.hset(store.k_member(self.room, "w1"), mapping={"state": "waiting", "doing": "crashed (exit 1)"})
-        self.r.hset(
-            store.k_member(self.room, "w2"),
-            mapping={"state": other_state, "doing": "Workspace is out of credits"},
-        )
+        reason = "Workspace is out of credits"
+        self.cfg["seats"]["billing-b"]["pool"] = "w2-credit"
+        self.write_config()
+        with mock.patch.dict(os.environ, SWARM_STATE_DIR=self.env["SWARM_STATE_DIR"]):
+            blocks.record(blocks.Key("pool", "w2-credit"), blocks.Mark.new(blocks.Fatal("billing", reason)))
         stream = store.k_stream(self.room)
-        old = int(time.time() * 1000) - 16 * 60_000
-        self.r.xadd(stream, store.make_fields("w1", "coord", "seat crashed", kind="system"), id=f"{old}-0")
-        latest = self.r.xadd(
-            stream, store.make_fields("w2", "coord", "billing blocked", kind="blocked"), id=f"{old}-1",
-        )
+        seconds, micros = self.r.time()
+        old = seconds * 1000 + micros // 1000 - 16 * 60_000
+        first = self.r.xadd(stream, store.make_fields("w1", "coord", "seat crashed", kind="system"), id=f"{old}-0")
+        latest = self.r.xadd(stream, store.make_fields("w2", "coord", reason, kind="blocked"), id=f"{old}-1")
+        self.r.hset(store.k_member(self.room, "w1"), mapping={
+            "state": "waiting", "doing": "crashed (exit 1)", "failure_kind": "crash",
+            "failure_id": first, "failure_at": old, "failure_reason": "seat crashed",
+        })
+        self.r.hset(store.k_member(self.room, "w2"), mapping={
+            "state": other_state, "doing": reason, "failure_kind": "blocked",
+            "failure_id": latest, "failure_at": old, "failure_reason": reason,
+        })
         if coord_read:
             self.run_cli("poll", "--as", "coord")
         else:
@@ -1072,48 +1174,30 @@ class StalledRoomE2E(BlockedRoom):
         self.assertTrue(self.room_row().get("stalled", False))
         self.wait_for(self.alerts)
 
-    def test_stall_stream_reads_are_bounded_and_skipped_for_healthy_rosters(self):
+    def test_old_failure_survives_5000_posts_and_polls_never_range_the_stream(self):
         from swarm import board
 
-        self.seed_episode()
-        store.join_member(self.r, self.room, "silent", role="worker")
+        newest = self.seed_episode()
         stream = store.k_stream(self.room)
-        tail = self.r.xrevrange(stream, count=1)[0][0]
         with self.r.pipeline(transaction=False) as pipe:
-            for i in range(620):
-                pipe.xadd(stream, store.make_fields("nobody", "coord", "other activity"), id=f"{store.ms_of(tail)}-{i + 2}")
-            pipe.execute()
-        last = self.r.xrevrange(stream, count=1)[0][0]
-        self.r.xadd(stream, store.make_fields("w2", "coord", "billing blocked", kind="blocked"), id=f"{last.split('-')[0]}-999")
-
-        counts = []
+            for _ in range(5000):
+                pipe.xadd(stream, store.make_fields("nobody", "coord", "other traffic"))
+            last = pipe.execute()[-1]
         pipeline = type(self.r.pipeline())
-        direct_reverse = self.r.xrevrange
-        piped_reverse = pipeline.xrevrange
-
-        def direct(*args, **kwargs):
-            counts.append(kwargs["count"])
-            return direct_reverse(*args, **kwargs)
-
-        def piped(this, *args, **kwargs):
-            counts.append(kwargs["count"])
-            return piped_reverse(this, *args, **kwargs)
-
-        def poll():
-            return board.fetch(self.r, self.room, f"{store.ms_of(tail)}-999", 623)
-
-        with mock.patch.object(self.r, "xrevrange", side_effect=direct), mock.patch.object(pipeline, "xrevrange", piped):
-            self.assertTrue(poll().stalled)
-            self.assertLessEqual(sum(counts), 500)
-            self.assertEqual(len(counts), 1)
-            counts.clear()
-            self.r.hset(store.k_member(self.room, "w2"), "state", "working")
-            self.assertFalse(poll().stalled)
-            self.assertEqual(counts, [])
-            for name in ("w1", "w2"):
-                self.r.hset(store.k_member(self.room, name), mapping={"state": "waiting", "doing": ""})
-            self.assertFalse(poll().stalled)
-            self.assertEqual(counts, [])
+        with (
+            mock.patch.object(self.r, "xrange", side_effect=AssertionError("board polled with XRANGE")),
+            mock.patch.object(self.r, "xrevrange", side_effect=AssertionError("polled with XREVRANGE")),
+            mock.patch.object(pipeline, "xrange", side_effect=AssertionError("pipelined XRANGE")),
+            mock.patch.object(pipeline, "xrevrange", side_effect=AssertionError("pipelined XREVRANGE")),
+        ):
+            self.assertEqual(store.stalled_room(self.r, self.room)[0], newest)
+            self.assertTrue(board.fetch(self.r, self.room, last, 5002).stalled)
+            rows, _ = board.PickerScreen(self.r).fetch_live_rooms()
+            self.assertTrue(next(row for row in rows if row["room"] == self.room)["stalled"])
+        self.start_watchers()
+        self.wait_for(self.alerts)
+        self.two_wait_slices()
+        self.assertEqual(len(self.alerts()), 1)
 
     def test_display_surfaces_fall_back_to_default_for_broken_config(self):
         from swarm import board
@@ -1141,16 +1225,18 @@ class StalledRoomE2E(BlockedRoom):
 
     def test_recovery_posts_do_not_start_a_stall_episode(self):
         self.seed_episode()
-        stream = store.k_stream(self.room)
-        last_id = self.r.xrevrange(stream, count=1)[0][0]
-        seq = int(last_id.split("-")[1]) + 1
-        for offset, name in enumerate(("w1", "w2")):
-            self.r.hset(store.k_member(self.room, name), "state", "waiting")
-            self.r.xadd(
-                stream, store.make_fields(name, "coord", f"{name}: billing-a unblocked.", kind="system"),
-                id=f"{store.ms_of(last_id)}-{seq + offset}",
-            )
-        self.assertFalse(self.room_row().get("stalled", False))
+        self.r.delete(store.k_presence(self.room, "w1"))
+        self.run_cli("unblock", "billing-b")
+        self.mode("success", "w2")
+        self.launch("w2", "billing-b", rejoin=False)
+        self.wait_for(lambda: self.member("w2")["state"] == "waiting")
+        self.assertFalse(self.room_row()["stalled"])
+        self.assertEqual(self.own_posts("w2", "system"), [])
+        self.send("check the recovered seat", "w2")
+        self.resumed("w2")
+        self.wait_for(lambda: self.own_posts("w2", "auto"))
+        self.assertFalse(self.room_row()["stalled"])
+        self.assertEqual(self.alerts(), [])
 
     def test_failure_age_uses_redis_time_when_the_local_clock_is_wrong(self):
         self.seed_episode()

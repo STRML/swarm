@@ -126,7 +126,7 @@ def cmd_done(r, args):
             "so workers will not retire; pass --from <coordinator id>",
             file=sys.stderr,
         )
-    receipt = r.xadd(store.k_stream(args.room), store.finish_fields(args.frm, body or DONE_SUMMARY))
+    receipt = store.finish_room(r, args.room, store.finish_fields(args.frm, body or DONE_SUMMARY))
     store.touch_presence(r, args.room, args.frm)
     print(
         json.dumps({"id": receipt, "room": args.room, "kind": "done"})
