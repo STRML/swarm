@@ -675,7 +675,7 @@ class SnapshotTest(unittest.TestCase):
 
     def test_snapshot_says_when_it_is_truncated(self):
         text = worker.truncate("z" * (worker.SNAPSHOT_LIMIT + 10))
-        self.assertIn("snapshot truncated: 10 more characters", text)
+        self.assertIn("snapshot truncated: 10 more bytes", text)
 
 
 if __name__ == "__main__":

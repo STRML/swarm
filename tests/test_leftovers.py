@@ -212,6 +212,25 @@ class AgyReadOnlySeatTest(unittest.TestCase):
         self.assertNotIn("--model", argv)
         self.assertNotIn("-m", argv)
 
+    def seat_body(self, name, data):
+        ws = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, ws, True)
+        with open(os.path.join(ws, name), "wb") as f:
+            f.write(data)
+        argv, _, _ = worker.agy_seat(self.fake_worker(workspace=ws, command=[sys.executable, "-c", "pass"]), "review this", "")
+        subprocess.run(argv, check=True, timeout=30)
+        return argv[-1]
+
+    def test_an_untracked_binary_file_does_not_stop_the_turn(self):
+        body = self.seat_body("image.png", b"PNG" + bytes(2) + b"after")
+        self.assertIn("review this", body)
+        self.assertIn("after", body)
+
+    def test_a_large_multibyte_snapshot_is_cut_to_fit_one_argument(self):
+        body = self.seat_body("text.md", (chr(0x4E2D) * 70_000).encode())
+        self.assertIn("review this", body)
+        self.assertIn("snapshot truncated", body)
+
     def test_agy_seat_refuses_text_too_large_for_one_argv_with_clear_message(self):
         huge = "x" * 200_000
         for writes in (False, True):

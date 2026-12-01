@@ -578,7 +578,7 @@ def omp_seat(w, prompt, sid):
 
 
 def agy_prompt(text):
-    argument = f"--print={text}"
+    argument = f"--print={text}".replace(chr(0), "?")
     size = len(argument.encode("utf-8"))
     if size > AGY_ARGV_LIMIT:
         raise ValueError(f"agy prompt is too large for one command-line argument ({size} bytes; limit {AGY_ARGV_LIMIT} bytes)")
@@ -661,7 +661,7 @@ def committed_work(workspace):
 
 
 def workspace_snapshot(workspace):
-    """Committed work since base, uncommitted diff, and untracked files, capped at SNAPSHOT_LIMIT."""
+    """Committed work since base, uncommitted diff, and untracked files, capped at SNAPSHOT_LIMIT bytes."""
     if not workspace or not os.path.isdir(workspace):
         return ""
     parts = [f"===== workspace {workspace} =====", committed_work(workspace)]
@@ -675,10 +675,11 @@ def workspace_snapshot(workspace):
 
 
 def truncate(text):
-    if len(text) <= SNAPSHOT_LIMIT:
+    data = text.encode("utf-8", "replace")
+    if len(data) <= SNAPSHOT_LIMIT:
         return text
-    cut = len(text) - SNAPSHOT_LIMIT
-    return text[:SNAPSHOT_LIMIT] + f"\n===== snapshot truncated: {cut} more characters not shown =====\n"
+    cut = len(data) - SNAPSHOT_LIMIT
+    return data[:SNAPSHOT_LIMIT].decode("utf-8", "ignore") + f"\n===== snapshot truncated: {cut} more bytes not shown =====\n"
 
 
 def file_block(workspace, name):
