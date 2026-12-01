@@ -784,7 +784,7 @@ def cheapest_first(row):
 
 
 def rate_notes(row):
-    if row["rated"] is not None and row["index"] is not None and row["rated"] != row["index"]:
+    if row["rated"] is not None and row["index"] is not None and round(row["rated"]) != round(row["index"]):
         yield f"config says {row['index']:g}, rated {row['rated']:g}"
     if row["beaten_by"]:
         yield f"beaten by {row['beaten_by']}"
@@ -968,6 +968,8 @@ def build_parser():
     options.add_argument("--bell", action="store_true", help="ring terminal bell on questions, worker alerts, and done")
     options = command("rates", "list model prices per token, lowest first (no Redis needed)")
     options.add_argument("--role", help="only models in this role's band")
+    options = command("ratings", "fetch benchmark ratings into your private ratings file (no Redis needed)")
+    options.add_argument("action", choices=("fetch",))
     command("doctor", "check Redis connectivity, config file and seat binaries")
     options = command("init", "write a starter config for the harnesses found on PATH")
     options.add_argument("--force", action="store_true", help="overwrite an existing config")
@@ -1015,6 +1017,9 @@ def main(argv=None):
             args.cmd = "rooms"
             args.archived = False
 
+    if args.cmd == "ratings":
+        from swarm import ratings_fetch
+        return ratings_fetch.run(swarm_config.load())
     if args.cmd == "rates":
         return cmd_rates(args)
     if args.cmd == "doctor":
