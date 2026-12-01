@@ -613,6 +613,20 @@ class InspectE2E(CliE2E):
         self.r.delete(key)  # what TTL expiry does
         self.wait_for(lambda: self.r.exists(key), timeout=5)
 
+    def test_the_redis_url_goes_before_the_verb(self):
+        for args in (
+            ("send", "--from", "a", "--url", URL, "hi"), ("send", "--url=" + URL, "--from", "a", "hi"),
+            ("send", "--from", "a", "--u", URL, "hi"), ("poll", "--as", "a", "--ur", URL), ("wait", "--as", "a", "--url", URL),
+            ("tail", "--url", URL), ("roster", "--url", URL), ("state", "--as", "a", "working", "--url", URL),
+        ):
+            with self.subTest(args=args):
+                res = self.cli(*args, SWARM_ROOM=self.room)
+                self.assertEqual(res.returncode, 2, res.stdout)
+                self.assertIn("unrecognized arguments", res.stderr)
+        self.assertEqual(self.r.xlen(store.k_stream(self.room)), 0)
+        self.assertEqual(self.cli("--url", URL, "send", "--room", self.room, "--from", "a", "hi").returncode, 0)
+        self.assertEqual(self.r.xlen(store.k_stream(self.room)), 1)
+
     def test_roster_shows_the_seat_beside_the_model(self):
         self.run_swarm("join", "--as", "w1", "--harness", "claude-sigint", "--model", "claude-opus-5-5")
         self.run_swarm("join", "--as", "w2", "--harness", "codex")
@@ -816,8 +830,8 @@ print(json.dumps({"decision": "prompt" if args[args.index("swarm") + 1] == "tail
         other = f"{self.room}-b"  # differs from SWARM_ROOM, so a dropped --room is visible
         flags = ("--room", other, "--json")
         placements = {
-            "before": lambda command: (*flags, *command),
-            "after": lambda command: (*command, *flags),
+            "before": lambda command: ("--url", URL, *flags, *command),
+            "after": lambda command: ("--url", URL, *command, *flags),
         }
         for name, place in placements.items():
             with self.subTest(name):
