@@ -272,7 +272,7 @@ class SeatOutputTest(unittest.TestCase):
         out = worker.parse_output(json.dumps(line))
         self.assertEqual(
             (out["in"], out["cached"], out["out"], out["session"], out["text"]),
-            (4308, 17558, 11, "conv-123", "shipped\n"),
+            (21866, 17558, 11, "conv-123", "shipped\n"),
         )
         w = types.SimpleNamespace(
             agent="hydro",

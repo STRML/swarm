@@ -183,7 +183,10 @@ RUNNING_TOTAL_SEAT = textwrap.dedent("""\
     count = os.environ["FAKE_LOG"] + ".count"
     turn = int(open(count).read()) + 1 if os.path.exists(count) else 1
     open(count, "w").write(str(turn))
-    if "codex" in sys.argv[0]:
+    if "agy" in sys.argv[0]:
+        print(json.dumps({"conversation_id": "sess-1", "status": "SUCCESS", "response": "done", "num_turns": turn, "usage": {
+            "input_tokens": 1000 + 50 * turn, "cache_read_tokens": 3000 * (turn - 1), "output_tokens": 10 * turn}}))
+    elif "codex" in sys.argv[0]:
         print(json.dumps({"type": "thread.started", "thread_id": "sess-1"}))
         print(json.dumps({"type": "turn.completed", "usage": {
             "input_tokens": 1000 * turn, "cached_input_tokens": 900 * turn, "output_tokens": 10 * turn}}))
@@ -201,12 +204,12 @@ RUNNING_TOTAL_SEAT = textwrap.dedent("""\
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class RunningTotalUsageE2E(SwarmE2E):
     def start(self, kind):
-        seat = os.path.join(self.tmp, "codex" if kind == "codex" else "fake_claude")
+        seat = os.path.join(self.tmp, "fake_claude" if kind == "claude" else kind)
         with open(seat, "w") as f:
             f.write(f"#!{sys.executable}\n" + RUNNING_TOTAL_SEAT)
         os.chmod(seat, 0o755)
         with open(self.env["SWARM_CONFIG"], "w") as f:
-            json.dump({"seats": {"fake": {"kind": kind, "launcher": [seat], "models": {}}}}, f)
+            json.dump({"seats": {"fake": {"kind": kind, "launcher": [seat], "command": [seat], "writes": True, "models": {}}}}, f)
         env = dict(self.env, PATH=self.tmp + os.pathsep + os.environ["PATH"])
         self.join_coordinator()
         self.swarm("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "fake")
@@ -265,6 +268,15 @@ class RunningTotalUsageE2E(SwarmE2E):
             self.assertEqual(
                 (member["tokens_in"], member["tokens_cached"], member["tokens_out"]),
                 (str(100 * number), str(900 * number), str(10 * number)),
+            )
+
+    def test_agy_tokens_are_the_conversation_total_with_cache_reads_apart_from_input(self):
+        self.start("agy")
+        for number in (1, 2, 3):
+            member = self.take_turn(number)
+            self.assertEqual(
+                (member["tokens_in"], member["tokens_cached"], member["tokens_out"]),
+                (str(1000 + 50 * number), str(3000 * (number - 1)), str(10 * number)),
             )
 
     def test_a_session_resumed_without_a_baseline_adds_only_later_turns(self):

@@ -14,7 +14,7 @@ one directly.
 | `agy` | Prompt + workspace diff and untracked files (60 KB cap) | Fresh snapshot each wake | Read-only (`writes: false` by default); worker posts stdout |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
 
-Claude reports cost, and Codex reports tokens, as a running total for the session. `swarm worker` saves the last total
+Claude reports cost, and Codex and agy report tokens, as a running total for the session. `swarm worker` saves the last total
 in `<state_dir>/<room>/<agent>.usage` and records only the difference. When a `cmd` seat prints several `total_cost_usd` lines in one turn, the last one counts.
 
 If a resumed session fails with a missing-session error, `swarm worker` drops the stale session file and retries fresh
