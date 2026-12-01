@@ -68,88 +68,69 @@ def check_seat(name, entry):
         raise SystemExit(f"swarm config: seats.{name}.capacity must be a whole number of at least 1, got {capacity!r}")
 
 
-ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
-ENDPOINT_VARS = {"claude": "ANTHROPIC_BASE_URL", "codex": "OPENAI_BASE_URL"}
+ENDPOINT_ENV = {"claude": "ANTHROPIC_BASE_URL", "codex": "OPENAI_BASE_URL"}
+HARNESS_KINDS = ("claude", "codex", "omp")
+WRAPPERS = frozenset((
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "env", "nohup", "caffeinate", "nice", "ionice", "time",
+    "timeout", "stdbuf", "exec", "command", "setsid", "script", "xargs", "sudo", "doas", "unbuffer", "arch", "chroot",
+))
 
 
-def launcher_words(launcher):
-    """A launcher's words, with any word that holds spaces split shell-style, so `env -S "a b"` and `sh -c "a b"` show
-    a and b. `--split-string=a` and `-Sa` are read as the word a."""
-    words = []
-    for word in launcher:
-        if word.startswith("--split-string="):
-            word = word[len("--split-string="):]
-        elif word.startswith("-S") and len(word) > 2:
-            word = word[2:]
-        try:
-            words += shlex.split(word) if any(c.isspace() for c in word) else [word]
-        except ValueError:
-            words.append(word)
-    return words
+def check_local_launcher(name, entry):
+    """A local seat's optional launcher is one word naming the user's own wrapper script or binary, never a shell or a
+    program that runs another command, whose arguments swarm could not check."""
+    launcher = entry.get("launcher")
+    if launcher is None:
+        return
+    word = launcher[0] if len(launcher) == 1 else ""
+    if len(launcher) != 1 or not word or any(c.isspace() for c in word) or os.path.basename(word) in WRAPPERS:
+        raise SystemExit(
+            f"swarm config: seats.{name}.launcher on a local {entry['kind']} seat must be exactly one word with no spaces, "
+            f"naming your own wrapper script or the {entry['kind']} binary, and not a shell or a wrapper such as env, nohup or sh; "
+            f"got {launcher!r}. Swarm sets the endpoint or profile itself: drop the launcher, or put the rest in your script"
+        )
 
 
-def parse_launcher(launcher):
-    """(VAR=value words, binary, arguments) of a launcher: its first word after `env`, its options and assignments."""
-    words, assignments, i = launcher_words(launcher), [], 0
-    if words and os.path.basename(words[0]) == "env":
-        i = 1
-        while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
-            if not words[i].startswith("-"):
-                assignments.append(words[i])
-            i += 2 if words[i] in ENV_OPTIONS_WITH_VALUE else 1
-    return assignments, (words[i] if i < len(words) else None), words[i + 1:]
+def check_local_harness(name, entry, models):
+    """A local claude, codex or omp seat says where its server is, and swarm points the harness there itself.
+
+    claude and codex declare `endpoint`, which swarm sets as ANTHROPIC_BASE_URL or OPENAI_BASE_URL in the seat's environment
+    after everything inherited. omp declares `profile`, which swarm passes as --profile, and serves only models named
+    <provider>/<model>. Nothing in a launcher can undo that."""
+    kind = entry["kind"]
+    check_local_launcher(name, entry)
+    if kind in ENDPOINT_ENV:
+        endpoint = entry.get("endpoint")
+        if not (isinstance(endpoint, str) and endpoint.startswith(("http://", "https://")) and len(endpoint) > 8):
+            raise SystemExit(
+                f"swarm config: seats.{name} is a local {kind} seat, so it needs seats.{name}.endpoint, the http or https URL "
+                f"of your server; swarm sets {ENDPOINT_ENV[kind]} to it. Got {endpoint!r}"
+            )
+        return
+    profile = entry.get("profile")
+    if not (isinstance(profile, str) and profile and not any(c.isspace() for c in profile)):
+        raise SystemExit(
+            f"swarm config: seats.{name} is a local omp seat, so it needs seats.{name}.profile, the name of an omp profile whose "
+            f"providers are all local; swarm passes it as --profile. Got {profile!r}"
+        )
+    served = [m["model"] for m in models if name in (m.get("seats") or [])]
+    if not served or not all("/" in model for model in served):
+        raise SystemExit(
+            f"swarm config: seats.{name} is a local omp seat, so every model it serves must be named <provider>/<model> from "
+            f"a local provider (found {served or 'none'}) and it must serve at least one"
+        )
 
 
-def endpoint_set(endpoint, words):
-    """Whether the launcher's words, applied in order the way `env` applies them, leave `endpoint` set to something.
-
-    `VAR=` empties it and `-u VAR`, `--unset VAR` or `--unset=VAR` removes it, so a later one cancels an earlier value."""
-    pointed = False
-    for i, word in enumerate(words):
-        if word.startswith(endpoint + "="):
-            pointed = bool(word[len(endpoint) + 1:])
-        elif word in ("-u", "--unset") and words[i + 1:i + 2] == [endpoint] or word == f"--unset={endpoint}":
-            pointed = False
-    return pointed
-
-
-def reaches_cloud(kind, launcher):
-    """Whether a launcher can still run the harness's own cloud binary.
-
-    A word that is the binary's name, wherever it sits (behind env, nohup, nice, sh -c and the like), needs something that
-    points it elsewhere: for claude an ANTHROPIC_BASE_URL assignment, for codex an OPENAI_BASE_URL assignment or an
-    argument after it, for omp an argument after it. An empty assignment or a later unset does not count. A wrapper
-    script with another name is the user's word."""
-    if not launcher:
-        return True
-    words = launcher_words(launcher)
-    endpoint = ENDPOINT_VARS.get(kind)
-    pointed = bool(endpoint) and endpoint_set(endpoint, words)
-    for i, word in enumerate(words):
-        if os.path.basename(word) == kind and not pointed and (kind == "claude" or not words[i + 1:]):
-            return True
-    return False
-
-
-def check_launchers(seats, models):
-    """A local seat must not be able to run the cloud harness: its launcher (or an omp model prefix) names the endpoint."""
+def check_local_keys(seats, models):
     for name, entry in seats.items():
-        kind = entry["kind"]
-        if not (is_local(entry) and kind in ("claude", "codex", "omp") and reaches_cloud(kind, entry.get("launcher"))):
-            continue
-        if kind != "omp":
-            hint = f"{ENDPOINT_VARS[kind]}=..." if kind in ENDPOINT_VARS else "SOME_BASE_URL=..."
-            raise SystemExit(
-                f"swarm config: seats.{name} is a local {kind} seat whose launcher still reaches the cloud {kind}; "
-                f"set seats.{name}.launcher to a command that points it at your endpoint, such as [env, {hint}, {kind}]"
-            )
-        served = [m["model"] for m in models if name in (m.get("seats") or [])]
-        if not served or not all("/" in model for model in served):
-            raise SystemExit(
-                f"swarm config: seats.{name} is a local omp seat whose launcher still reaches the cloud omp, so it needs "
-                f"models named <provider>/<model> from a local provider (found {served or 'none'}); or set "
-                f"seats.{name}.launcher to an omp profile with local providers only"
-            )
+        local_harness = is_local(entry) and entry["kind"] in HARNESS_KINDS
+        for key, kinds in (("endpoint", ("claude", "codex")), ("profile", ("omp",))):
+            if key in entry and not (local_harness and entry["kind"] in kinds):
+                raise SystemExit(
+                    f"swarm config: seats.{name}.{key} is only for a local {' or '.join(kinds)} seat (local: true)"
+                )
+        if local_harness:
+            check_local_harness(name, entry, models)
 
 
 def check_pools(seats):
@@ -202,7 +183,7 @@ def load(path=None):
     for name, entry in seats.items():
         check_seat(name, entry)
     check_pools(seats)
-    check_launchers(seats, raw.get("models") or [])
+    check_local_keys(seats, raw.get("models") or [])
     return {
         "seats": seats,
         "picker": raw.get("picker"),

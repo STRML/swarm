@@ -34,7 +34,7 @@ def load(text):
 BASE = """
 seats:
   cloud: {kind: cmd}
-  gpu: {kind: omp, launcher: [omp, --profile, local], local: true, pool: gpu-box, capacity: 4, probe: "http://gpu-box.local:8080/health"}
+  gpu: {kind: omp, profile: local, local: true, pool: gpu-box, capacity: 4, probe: "http://gpu-box.local:8080/health"}
 models:
   - {model: cloud-1, index: 55, seats: [cloud]}
   - {model: gpu-box/deepseek-v4, index: 48, seats: [gpu]}
@@ -86,94 +86,63 @@ class LocalConfigTest(unittest.TestCase):
             ("capacity: 4", "capacity: true", "seats.gpu.capacity"),
             ('probe: "http://gpu-box.local:8080/health"', "probe: 8080", "seats.gpu.probe"),
             ('probe: "http://gpu-box.local:8080/health"', "probe: file:///etc/passwd", "seats.gpu.probe"),
-            ("launcher: [omp, --profile, local]", "launcher: omp", "seats.gpu.launcher"),
-            ("launcher: [omp, --profile, local]", "launcher: []", "seats.gpu.launcher"),
+            ("cloud: {kind: cmd}", "cloud: {kind: cmd, launcher: omp}", "seats.cloud.launcher"),
+            ("cloud: {kind: cmd}", "cloud: {kind: cmd, launcher: []}", "seats.cloud.launcher"),
             ("local: true", "local: yes please", "seats.gpu.local"),
             ("kind: omp", "kind: agy", "seats.gpu"),
         ):
             with self.subTest(new=new):
                 self.refuses(BASE.replace(old, new), key)
 
-    def test_a_local_claude_or_codex_seat_needs_a_launcher_that_is_not_the_bare_binary(self):
+    def refuses_seat(self, text, *words):
+        with self.assertRaises(SystemExit) as caught:
+            load(text)
+        message = str(caught.exception)
+        self.assertIn("seats.edge", message)
+        for word in words:
+            self.assertIn(word, message)
+
+    def test_a_local_claude_or_codex_seat_declares_its_endpoint_and_swarm_sets_the_variable_itself(self):
         for kind in ("claude", "codex"):
-            for launcher in ("", ", launcher: [%s]" % kind):
+            with self.subTest(kind=kind):
+                self.refuses_seat(f"seats:\n  edge: {{kind: {kind}, local: true}}\n", "endpoint")
+                for bad in ("8080", "ftp://gpu-box.local", "gpu-box.local:8080", "''"):
+                    self.refuses_seat(f"seats:\n  edge: {{kind: {kind}, local: true, endpoint: {bad}}}\n", "endpoint")
+                ok = load(f"seats:\n  edge: {{kind: {kind}, local: true, endpoint: 'http://gpu-box.local:8080'}}\n")
+                self.assertEqual(ok["seats"]["edge"]["endpoint"], "http://gpu-box.local:8080")
+
+    def test_a_local_omp_seat_declares_its_profile_and_serves_only_provider_named_models(self):
+        seat = "seats:\n  edge: {kind: omp, local: true%s}\nmodels:\n  - {model: %s, index: 48, seats: [edge]}\n"
+        self.refuses_seat(seat % ("", "gpu-box/deepseek-v4"), "profile")
+        self.refuses_seat(seat % (", profile: ''", "gpu-box/deepseek-v4"), "profile")
+        self.refuses_seat(seat % (", profile: 'a b'", "gpu-box/deepseek-v4"), "profile")
+        self.refuses_seat(seat % (", profile: local", "deepseek-v4"), "provider")
+        self.refuses_seat("seats:\n  edge: {kind: omp, local: true, profile: local}\n", "provider")
+        self.assertIn("edge", load(seat % (", profile: local", "gpu-box/deepseek-v4"))["seats"])
+
+    def test_a_local_launcher_is_one_word_that_is_not_a_shell_or_a_wrapper(self):
+        base = "http://gpu-box.local:8080"
+        for launcher in ("[env]", "[/usr/bin/env]", "[nohup]", "[caffeinate]", "[sh]", "[/bin/bash]", "[zsh]", "[nice]", "[stdbuf]",
+                         "[env, X=1]", "[my-claude, --flag]", "['my claude']", "[]", "my-claude", "['']"):
+            with self.subTest(launcher=launcher):
+                self.refuses_seat(f"seats:\n  edge: {{kind: claude, local: true, endpoint: '{base}', launcher: {launcher}}}\n", "launcher")
+        for kind, extra in (("claude", f"endpoint: '{base}'"), ("codex", f"endpoint: '{base}'"), ("omp", "profile: local")):
+            for launcher in ("[/opt/bin/my-wrapper]", f"[{kind}]", f"[/opt/bin/{kind}]"):
                 with self.subTest(kind=kind, launcher=launcher):
-                    text = f"seats:\n  edge: {{kind: {kind}, local: true{launcher}}}\n"
-                    with self.assertRaises(SystemExit) as caught:
-                        load(text)
-                    self.assertIn("seats.edge", str(caught.exception))
-                    self.assertIn("launcher", str(caught.exception))
-        ok = "seats:\n  edge: {kind: claude, local: true, launcher: [env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]}\n"
-        self.assertTrue(swarm_config.is_local(load(ok)["seats"]["edge"]))
+                    models = "models:\n  - {model: gpu-box/m, index: 1, seats: [edge]}\n" if kind == "omp" else ""
+                    text = f"seats:\n  edge: {{kind: {kind}, local: true, {extra}, launcher: {launcher}}}\n{models}"
+                    self.assertIn("edge", load(text)["seats"])
 
-    def test_a_launcher_that_still_reaches_the_cloud_binary_is_refused(self):
-        refused = (
-            ("claude", "[env, claude]"), ("claude", "[/usr/bin/env, claude]"), ("claude", "[/usr/local/bin/claude]"),
-            ("claude", "[env, SOME=1, claude]"), ("claude", "[claude, --settings, local.json]"),
-            ("claude", "[env, -S, claude]"), ("claude", "[env, -S, 'claude --verbose']"), ("claude", "[env, '--split-string=claude -p']"),
-            ("claude", "[nohup, claude]"), ("claude", "[nice, -n, 5, claude]"), ("claude", "[exec, claude]"),
-            ("claude", "[command, claude]"), ("claude", "[time, claude]"), ("claude", "[stdbuf, -oL, claude]"),
-            ("claude", "[caffeinate, -i, claude]"), ("claude", "[sh, -c, 'claude -p']"), ("claude", "[my-wrapper, --engine, claude]"),
-            ("codex", "[env, codex]"), ("codex", "[/opt/bin/codex]"), ("codex", "[/usr/bin/env, codex]"), ("codex", "[env, -S, codex]"),
-            ("codex", "[nohup, codex]"), ("codex", "[stdbuf, -oL, codex]"), ("codex", "[sh, -c, codex]"), ("codex", "[time, nice, codex]"),
-            ("omp", "[env, omp]"), ("omp", "[nohup, omp]"), ("omp", "[/usr/bin/env, -S, omp]"),
-        )
-        base = "http://gpu-box.local:8080"
-        allowed = (
-            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, claude]"),
-            ("claude", f"[env, -u, X, ANTHROPIC_BASE_URL={base}, /opt/bin/claude]"),
-            ("claude", f"[nohup, env, ANTHROPIC_BASE_URL={base}, claude]"),
-            ("claude", f"[sh, -c, 'ANTHROPIC_BASE_URL={base} claude -p']"),
-            ("claude", f"[env, -S, 'ANTHROPIC_BASE_URL={base} claude']"),
-            ("claude", "[local-claude.sh]"), ("claude", "[/opt/bin/claude-local]"),
-            ("codex", f"[env, OPENAI_BASE_URL={base}/v1, codex]"), ("codex", "[codex, -c, model_provider=local]"),
-            ("codex", "[/opt/bin/codex, --profile, local]"), ("codex", "[nice, codex, --profile, local]"),
-            ("codex", "[sh, -c, 'codex -c model_provider=local']"), ("codex", "[env, -S, 'codex --profile local']"),
-            ("omp", "[omp, --profile, local]"), ("omp", "[/opt/bin/omp, --profile, local]"), ("omp", "[time, omp, --profile, local]"),
-        )
-        for kind, launcher in refused:
-            with self.subTest(refused=launcher), self.assertRaises(SystemExit) as caught:
-                load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")
-            self.assertIn("seats.edge", str(caught.exception))
-        for kind, launcher in allowed:
-            with self.subTest(allowed=launcher):
-                self.assertIn("edge", load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")["seats"])
+    def test_endpoint_and_profile_belong_to_local_claude_codex_and_omp_seats_only(self):
+        for line in ("kind: claude, endpoint: 'http://x'", "kind: omp, profile: local", "kind: cmd, endpoint: 'http://x'",
+                     "kind: cmd, local: true, profile: local"):
+            with self.subTest(line=line):
+                self.refuses_seat(f"seats:\n  edge: {{{line}}}\n", "only")
 
-    def test_an_emptied_or_later_unset_endpoint_variable_does_not_point_anywhere(self):
-        base = "http://gpu-box.local:8080"
-        refused = (
-            ("claude", "[env, 'ANTHROPIC_BASE_URL=', claude]"),
-            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, -u, ANTHROPIC_BASE_URL, claude]"),
-            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, --unset, ANTHROPIC_BASE_URL, claude]"),
-            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, --unset=ANTHROPIC_BASE_URL, claude]"),
-            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, ANTHROPIC_BASE_URL=, claude]"),
-            ("codex", f"[env, OPENAI_BASE_URL={base}/v1, -u, OPENAI_BASE_URL, codex]"),
-            ("codex", "[env, 'OPENAI_BASE_URL=', codex]"),
-        )
-        allowed = (
-            ("claude", f"[env, -u, ANTHROPIC_BASE_URL, ANTHROPIC_BASE_URL={base}, claude]"),
-            ("claude", f"[env, ANTHROPIC_BASE_URL=, ANTHROPIC_BASE_URL={base}, claude]"),
-            ("claude", f"[env, -u, SOMETHING_ELSE, ANTHROPIC_BASE_URL={base}, claude]"),
-        )
-        for kind, launcher in refused:
-            with self.subTest(refused=launcher), self.assertRaises(SystemExit):
-                load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")
-        for kind, launcher in allowed:
-            with self.subTest(allowed=launcher):
-                self.assertIn("edge", load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")["seats"])
-
-    def test_a_local_omp_seat_needs_a_launcher_or_models_with_a_provider_prefix(self):
-        seat = "seats:\n  edge: {kind: omp, local: true}\nmodels:\n  - {model: %s, index: 48, seats: [edge]}\n"
-        for model in ("deepseek-v4", "gpt-5"):
-            with self.subTest(model=model), self.assertRaises(SystemExit) as caught:
-                load(seat % model)
-            self.assertIn("seats.edge", str(caught.exception))
-        with self.assertRaises(SystemExit):
-            load("seats:\n  edge: {kind: omp, local: true}\n")
-        with self.assertRaises(SystemExit):
-            load("seats:\n  edge: {kind: omp, local: true, launcher: [omp]}\nmodels:\n  - {model: m, index: 1, seats: [edge]}\n")
-        self.assertIn("edge", load(seat % "gpu-box/deepseek-v4")["seats"])
-        self.assertIn("edge", load(seat.replace("local: true", "local: true, launcher: [omp, --profile, local]") % "deepseek-v4")["seats"])
+    def test_a_local_cmd_seat_and_cloud_seats_with_their_own_launchers_are_unchanged(self):
+        self.assertIn("edge", load("seats:\n  edge: {kind: cmd, local: true}\n")["seats"])
+        text = "seats:\n  work: {kind: claude, launcher: [env, CLAUDE_CONFIG_DIR=/x/.claude-work, claude]}\n"
+        self.assertEqual(load(text)["seats"]["work"]["launcher"][0], "env")
 
     def test_seats_sharing_a_pool_agree_on_its_capacity(self):
         text = BASE.replace(
@@ -357,6 +326,20 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(self.server.hits, 1)
 
 
+class PickOnlyModelTest(unittest.TestCase):
+    def test_an_explicit_model_that_matched_a_wildcard_entry_is_kept(self):
+        cfg = load(
+            "seats:\n  gpu: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n  - {model: 'gpu-*-deep', index: 48, seats: [gpu], effort: high}\n"
+            "roles:\n  worker: {min: 40, max: 60}\n"
+        )
+        rows = [{"seat": "gpu", "score": 100.0, "reason": "", "models": ["gpu-*-deep"]}]
+        args = types.SimpleNamespace(room="r", harness=None, model="gpu-6.2-deep", role="worker", effort=None)
+        self.assertEqual(local.pick_only(cfg, args, rows)["model"], "gpu-6.2-deep")
+        args.model = None
+        self.assertEqual(local.pick_only(cfg, args, rows)["model"], "gpu-*-deep")
+
+
 class ProbeDeadlineTest(unittest.TestCase):
     def test_a_name_that_never_resolves_cannot_hold_the_probe_past_its_deadline(self):
         started = time.monotonic()
@@ -368,18 +351,6 @@ class ProbeDeadlineTest(unittest.TestCase):
 
 
 class SeatBinaryTest(unittest.TestCase):
-    def test_a_launcher_is_split_into_assignments_binary_and_arguments(self):
-        self.assertEqual(
-            swarm_config.parse_launcher(["env", "-u", "A", "X=1", "/opt/omp", "--profile", "p"]),
-            (["X=1"], "/opt/omp", ["--profile", "p"]),
-        )
-        self.assertEqual(swarm_config.parse_launcher(["codex"]), ([], "codex", []))
-
-    def test_env_by_path_and_split_strings_are_read_like_plain_words(self):
-        self.assertEqual(swarm_config.parse_launcher(["/usr/bin/env", "X=1", "omp"]), (["X=1"], "omp", []))
-        self.assertEqual(swarm_config.parse_launcher(["env", "-S", "Y=2 omp --profile p"]), (["Y=2"], "omp", ["--profile", "p"]))
-        self.assertEqual(swarm_config.parse_launcher(["env", "--split-string=omp -x"]), ([], "omp", ["-x"]))
-
     def test_the_binary_is_the_first_word_after_env_its_options_and_assignments(self):
         for launcher, expected in (
             (["env", "X=1", "omp", "--profile", "p"], "omp"),
@@ -399,38 +370,79 @@ class SeatBinaryTest(unittest.TestCase):
 
 
 class LauncherTest(unittest.TestCase):
-    """omp and codex seats take a launcher, as claude does."""
+    """What a worker runs for omp, codex and claude seats."""
 
-    def worker(self, seat):
+    def worker(self, seat, model="m", effort="high"):
         return types.SimpleNamespace(
-            seat=seat, model="m", effort="high", agent="w1", room="r", url="redis://x", path=lambda name: f"/tmp/{name}",
-            system_prompt=lambda: "SYS", claude_flags=[],
+            seat=seat, model=model, effort=effort, agent="w1", room="r", url="redis://x", path=lambda name: f"/tmp/{name}",
+            system_prompt=lambda: "SYS", claude_flags=[], harness="seat", key="seat",
         )
 
-    def test_omp_launcher_leads_the_command(self):
-        argv, _, _ = worker.omp_seat(self.worker({"kind": "omp", "launcher": ["omp", "--profile", "local"]}), "hi", "")
-        self.assertEqual(argv[:5], ["omp", "--profile", "local", "-p", "--mode"])
+    def test_a_local_omp_seat_gets_its_profile_from_swarm_on_a_first_wake_and_a_resume(self):
+        seat = {"kind": "omp", "local": True, "profile": "local"}
+        first, _, _ = worker.omp_seat(self.worker(seat), "hi", "")
+        resumed, _, _ = worker.omp_seat(self.worker(seat), "hi", "sid")
+        self.assertEqual(first[:5], ["omp", "--profile", "local", "-p", "--mode"])
+        self.assertEqual(resumed[:4], ["omp", "--profile", "local", "-p"])
+        self.assertIn("-c", resumed)
+        self.assertEqual(resumed[resumed.index("--model") + 1], "m")
 
-    def test_omp_resume_keeps_the_launcher(self):
-        argv, _, _ = worker.omp_seat(self.worker({"kind": "omp", "launcher": ["omp", "--profile", "local"]}), "hi", "sid")
-        self.assertEqual(argv[:4], ["omp", "--profile", "local", "-p"])
-        self.assertIn("-c", argv)
+    def test_a_one_word_launcher_replaces_the_binary_and_the_profile_still_follows(self):
+        seat = {"kind": "omp", "local": True, "profile": "local", "launcher": ["/opt/bin/my-omp"]}
+        argv, _, _ = worker.omp_seat(self.worker(seat), "hi", "")
+        self.assertEqual(argv[:3], ["/opt/bin/my-omp", "--profile", "local"])
 
-    def test_omp_names_its_model_on_a_resume_too(self):
-        argv, _, _ = worker.omp_seat(self.worker({"kind": "omp"}), "hi", "sid")
-        self.assertEqual(argv[argv.index("--model") + 1], "m")
-        self.assertLess(argv.index("--model"), argv.index("-c"))
+    def test_a_cloud_omp_seat_gets_no_profile_and_keeps_its_launcher_words(self):
+        argv, _, _ = worker.omp_seat(self.worker({"kind": "omp", "launcher": ["omp", "--profile", "work"]}), "hi", "")
+        self.assertEqual(argv[:5], ["omp", "--profile", "work", "-p", "--mode"])
+        self.assertEqual(argv.count("--profile"), 1)
 
-    def test_codex_launcher_leads_the_command_on_a_first_wake_and_a_resume(self):
-        seat = {"kind": "codex", "launcher": ["env", "OPENAI_BASE_URL=http://gpu-box.local:8080/v1", "codex"]}
+    def test_swarm_sets_the_endpoint_variable_last_so_nothing_inherited_wins(self):
+        for kind, variable, seat_fn in (("claude", "ANTHROPIC_BASE_URL", worker.claude_seat), ("codex", "OPENAI_BASE_URL", worker.codex_seat)):
+            with self.subTest(kind=kind), mock.patch.dict(os.environ, {variable: "https://cloud.example/v1"}):
+                seat = {"kind": kind, "local": True, "endpoint": "http://gpu-box.local:8080"}
+                _, _, env = seat_fn(self.worker(seat), "hi", "")
+                self.assertEqual(env[variable], "http://gpu-box.local:8080")
+
+    def test_a_cloud_seat_keeps_whatever_endpoint_the_environment_has(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "https://proxy.example"}):
+            _, _, env = worker.claude_seat(self.worker({"kind": "claude"}), "hi", "")
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://proxy.example")
+
+    def test_codex_launcher_words_lead_the_command_for_a_cloud_seat(self):
+        seat = {"kind": "codex", "launcher": ["env", "X=1", "codex"]}
         first, _, _ = worker.codex_seat(self.worker(seat), "hi", "")
         resumed, _, _ = worker.codex_seat(self.worker(seat), "hi", "sid")
-        self.assertEqual(first[:4], ["env", "OPENAI_BASE_URL=http://gpu-box.local:8080/v1", "codex", "exec"])
-        self.assertEqual(resumed[:5], ["env", "OPENAI_BASE_URL=http://gpu-box.local:8080/v1", "codex", "exec", "resume"])
+        self.assertEqual(first[:4], ["env", "X=1", "codex", "exec"])
+        self.assertEqual(resumed[:5], ["env", "X=1", "codex", "exec", "resume"])
 
     def test_without_a_launcher_the_commands_are_unchanged(self):
         self.assertEqual(worker.omp_seat(self.worker({"kind": "omp"}), "hi", "")[0][:3], ["omp", "-p", "--mode"])
         self.assertEqual(worker.codex_seat(self.worker({"kind": "codex"}), "hi", "")[0][:2], ["codex", "exec"])
+
+    def test_session_files_and_the_omp_directory_are_keyed_by_seat_and_for_a_local_seat_by_model(self):
+        cloud, other = {"kind": "omp"}, {"kind": "omp"}
+        local_seat = {"kind": "omp", "local": True, "profile": "local"}
+        keys = {
+            "cloud": worker.session_key("cloud", cloud, "anthropic/sonnet"),
+            "cloud-other-model": worker.session_key("cloud", cloud, "anthropic/opus"),
+            "other-seat": worker.session_key("other", other, "anthropic/sonnet"),
+            "local-a": worker.session_key("gpu", local_seat, "gpu-box/a"),
+            "local-b": worker.session_key("gpu", local_seat, "gpu-box/b"),
+        }
+        self.assertEqual(keys["cloud"], keys["cloud-other-model"])
+        self.assertEqual(len({keys["cloud"], keys["other-seat"], keys["local-a"], keys["local-b"]}), 4)
+        self.assertEqual(keys["local-a"], worker.session_key("gpu", local_seat, "gpu-box/a"))
+        self.assertTrue(all(key.replace("-", "").replace("_", "").replace(".", "").isalnum() for key in keys.values()))
+
+    def test_a_foreign_omp_session_directory_is_never_looked_at(self):
+        dirs = set()
+        for harness, seat, model in (("cloud", {"kind": "omp"}, "m"), ("gpu", {"kind": "omp", "local": True, "profile": "p"}, "gpu-box/a"),
+                                     ("gpu", {"kind": "omp", "local": True, "profile": "p"}, "gpu-box/b")):
+            w = self.worker(seat, model=model)
+            w.key = worker.session_key(harness, seat, model)
+            dirs.add(worker.omp_seat(w, "hi", "")[0][worker.omp_seat(w, "hi", "")[0].index("--session-dir") + 1])
+        self.assertEqual(len(dirs), 3)
 
 
 if __name__ == "__main__":

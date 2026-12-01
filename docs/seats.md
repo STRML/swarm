@@ -130,11 +130,15 @@ llama.cpp, LM Studio or Ollama. Local seats are headroom that costs no quota. Us
 seats:
   omp-local:
     kind: omp
-    launcher: [omp, --profile, local]
     local: true
+    profile: local          # swarm passes --profile local; every provider in it must be local
     pool: gpu-box
     capacity: 16
     probe: "http://gpu-box.local:8080/health"
+  claude-local:
+    kind: claude
+    local: true
+    endpoint: "http://gpu-box.local:8080"   # swarm sets ANTHROPIC_BASE_URL to this itself
 models:
   - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 local:
@@ -144,21 +148,25 @@ local:
   below: 20
 ```
 
-Any seat kind except `agy` can be local. `omp`, `codex` and `claude` seats take a `launcher`, the command prefix that
-reaches the local endpoint. A claude seat uses `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]`.
+Any seat kind except `agy` can be local. A local `claude`, `codex` or `omp` seat says where its server is, and swarm points
+the harness there itself, so nothing in a launcher or in the environment the worker inherited can send it back to the
+cloud:
 
-A launcher that still reaches the cloud binary would defeat local-only, so the config load refuses a local `claude`,
-`codex` or `omp` seat whose launcher does. Swarm reads the launcher's words, splits a word that holds spaces
-(`env -S "..."`, `sh -c "..."`) and looks for the binary's name anywhere in it, behind `env`, `nohup`, `nice`, `sh -c`
-and similar, so `[env, claude]`, `[/usr/bin/env, claude]` and `[nohup, codex]` count as bare.
+| Kind | Declare | Swarm does |
+|---|---|---|
+| `claude` | `endpoint: URL` (http or https) | Sets `ANTHROPIC_BASE_URL` to it in the seat's environment, after everything inherited |
+| `codex` | `endpoint: URL` (http or https) | Sets `OPENAI_BASE_URL` to it the same way |
+| `omp` | `profile: NAME` | Adds `--profile NAME`. Every model the seat serves must be named `<provider>/<model>`, as in `gpu-box/deepseek-v4` |
+| `cmd` | nothing | Nothing. A `cmd` seat is your own command and your own word |
 
-| Kind | The launcher must |
-|---|---|
-| `claude` | Set `ANTHROPIC_BASE_URL`, as in `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]` |
-| `codex` | Set `OPENAI_BASE_URL`, or add an argument after the binary, such as `[codex, -c, model_provider=local]` |
-| `omp` | Add an argument after the binary, such as `[omp, --profile, local]`. A bare `omp` passes only when every model it serves is named `<provider>/<model>`, as in `gpu-box/deepseek-v4`, so omp resolves a provider |
+`endpoint` and `profile` are only for local seats of those kinds. The config load refuses a local seat that lacks them, and the
+error names the seat and the fix.
 
-An empty `ANTHROPIC_BASE_URL=` or a later `env -u ANTHROPIC_BASE_URL` leaves the endpoint unset, so it does not count. A wrapper script with another name is your word: swarm cannot see inside it. The error names the seat.
+`launcher` is optional on these seats. It must be exactly one word with no spaces: the path of your own wrapper script, or
+the harness binary. It cannot be a shell or a program that runs another command, such as `env`, `nohup`, `caffeinate`,
+`sh` or `bash`, because swarm cannot check what those run. A wrapper script of your own is your word: swarm cannot see
+inside it, so keep it from calling the cloud. A cloud seat's `launcher` is unchanged and may have several words, such as
+`[env, CLAUDE_CONFIG_DIR=..., claude]`.
 
 | Seat key | Meaning |
 |---|---|
@@ -184,7 +192,7 @@ command prints the mode, each local seat with its used and free slots, and the p
 | `prefer` | Any role takes the best local seat that is up and free. With none, swarm picks a cloud seat as usual and says so on stderr | Used as given, but a local seat must be up and free |
 | `only` | Only local seats. The picker never runs | Must be a local seat that is up and free, with a `--model` the config lists for it |
 
-A named local seat that is full or down also exits `5` in any mode. In an `only` room, `swarm spawn` exits `5` before it joins anyone or posts a brief when no local seat qualifies. A
+A spawn that cannot take a room or pool lock within 50 seconds exits `1` and joins nobody. A named local seat that is full or down also exits `5` in any mode. In an `only` room, `swarm spawn` exits `5` before it joins anyone or posts a brief when no local seat qualifies. A
 missing or unlisted `--model` is refused too, because a harness default could be a cloud model. The message names the
 pool and its counts, or the allowed models. A spawn with `--role coordinator` follows the same rules, since every spawn
 starts a worker. Your own open coordinator session is not a spawn and is not affected.
@@ -203,10 +211,10 @@ load with the key named. A mode in Redis that this version does not know counts 
 
 Archiving a room keeps its mode, `swarm unarchive` restores it and `swarm clear` drops it.
 
-A worker keeps the session it resumes in `<state dir>/<room>/<agent>.session`, with the harness and model that began it
-beside it. When a worker starts it drops a session made on another seat, and for a local seat a session made with
-another model or with no record, so a member respawned on a local seat never resumes an old cloud conversation. A cloud
-seat keeps a session with no record. `omp` is also given `--model` when it resumes.
+A worker keeps the session it resumes in `<state dir>/<room>/<agent>.<seat>.session`, and an omp worker keeps its sessions in
+`<agent>.<seat>.omp/`. For a local seat the name also carries a short hash of the model. A conversation made on another seat,
+or for a local seat on another model, is in a different file, so it is never looked at, and a member respawned on a local seat
+cannot resume an old cloud conversation. `omp` is also given `--model` when it resumes.
 
 ### What swarm does not control
 

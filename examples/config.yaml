@@ -24,16 +24,22 @@ seats:
   agy:
     kind: agy
     command: [agy]
-  # A seat on your own hardware. Any kind but agy works; omp, codex and claude take a launcher.
-  # Use a dedicated omp profile whose providers are all local: swarm cannot see what a harness
-  # starts inside a turn. docs/seats.md describes local seats and the `swarm local` modes.
+  # A seat on your own hardware: `local: true` on a claude, codex, omp or cmd seat. A local claude or codex seat
+  # declares `endpoint`, and swarm sets ANTHROPIC_BASE_URL or OPENAI_BASE_URL to it itself. A local omp seat declares
+  # `profile` (an omp profile whose providers are all local), swarm adds --profile, and its models are named
+  # <provider>/<model>. `launcher` is optional there and must be one word, your own wrapper script.
+  # docs/seats.md describes local seats and the `swarm local` modes.
   # omp-local:
   #   kind: omp
-  #   launcher: [omp, --profile, local]
   #   local: true
+  #   profile: local
   #   pool: gpu-box        # seats on one machine share a pool
   #   capacity: 16         # live workers the pool allows across all rooms
   #   probe: "http://gpu-box.local:8080/health"
+  # claude-local:
+  #   kind: claude
+  #   local: true
+  #   endpoint: "http://gpu-box.local:8080"
 
 # Models the swarm may pick, with a numeric capability score (e.g. an eval index)
 # and the seats that can run each model. `effort` is passed through to codex.

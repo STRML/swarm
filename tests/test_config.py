@@ -276,7 +276,7 @@ class SeatOutputTest(unittest.TestCase):
                     w = types.SimpleNamespace(
                         agent="a", room="r", coordinator="coordinator", seat={"kind": "x"}, model="m", effort=effort,
                         workspace=None, claude_flags=["--permission-mode", "acceptEdits"], system_prompt=lambda: "sys",
-                        path=lambda name: f"/state/{name}",
+                        path=lambda name: f"/state/{name}", key="seat",
                     )
                     argv, _, _ = seat(w, "go", sid)
                     self.assertEqual(argv[argv.index(flag) + 1] if effort else flag in argv, effort or False, (seat, effort, sid))

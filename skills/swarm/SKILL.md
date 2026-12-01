@@ -47,9 +47,9 @@ When `only` is set while cloud workers run, `swarm local` lists them and leaves 
 them with `swarm stop` only when they say so. A spawn that exits `5` joined nobody. Read its stderr, then free a slot,
 fix the probe, or ask the user whether to turn the mode off.
 
-A local `omp` seat may start subagents on a cloud model from its profile's role map. Swarm enforces the seat and model
-it starts, not what a harness does inside a turn. If `local-only` matters, check that the seat's profile has only local
-providers.
+A local `omp` seat declares a `profile`, and swarm passes it as `--profile`. The harness may still start subagents on a
+cloud model from that profile's role map. Swarm enforces the seat and model it starts, not what a harness does inside a
+turn. If `local-only` matters, check that the profile has only local providers.
 
 ### Model rates
 

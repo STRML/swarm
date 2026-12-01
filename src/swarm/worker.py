@@ -8,9 +8,11 @@ Exit 0 on __SHUTDOWN__, coordinator `--kind done`, or stop file; exit 3 when thi
 """
 import contextlib
 import glob
+import hashlib
 import importlib.resources
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -60,6 +62,7 @@ class Worker:
         self.harness = args.harness
         self.cfg = cfg
         self.seat = swarm_config.seat(cfg, args.harness)
+        self.key = session_key(self.harness, self.seat, args.model)
         self.claude_flags = cfg["claude_flags"]
         self.rates = cfg["rates"]
         self.model = args.model
@@ -98,41 +101,25 @@ class Worker:
         except FileNotFoundError:
             pass
 
+    def session_path(self):
+        return self.path(f"{self.key}.session")
+
     def session(self):
         try:
-            return open(self.path("session")).read().strip()
+            return open(self.session_path()).read().strip()
         except FileNotFoundError:
             return ""
 
     def save_session(self, sid):
         if sid:
-            with open(self.path("session"), "w") as f:
+            with open(self.session_path(), "w") as f:
                 f.write(sid)
-            with open(self.path("session.made-by"), "w") as f:
-                json.dump({"harness": self.harness, "model": self.model}, f)
 
     def drop_session(self):
-        for name in ("session", "session.made-by"):
-            try:
-                os.remove(self.path(name))
-            except FileNotFoundError:
-                pass
-
-    def drop_foreign_session(self):
-        """Start fresh when the saved session was made on another seat, or for a local seat on another model.
-
-        A session resumes with the harness and model it began with, so a member respawned on a local seat must not pick
-        up a cloud conversation. A session with no record is kept on a cloud seat and dropped on a local one."""
-        if not self.session():
-            return
         try:
-            made = json.loads(read_text(self.path("session.made-by")))
-        except (OSError, ValueError):
-            made = None
-        local_seat = swarm_config.is_local(self.seat)
-        same = isinstance(made, dict) and made.get("harness") == self.harness and (not local_seat or made.get("model") == self.model)
-        if not same and (made is not None or local_seat):
-            self.drop_session()
+            os.remove(self.session_path())
+        except FileNotFoundError:
+            pass
 
     def session_totals(self):
         try:
@@ -407,13 +394,9 @@ class Worker:
     def run(self):
         self.lock()
         try:
-            return self.refuse_if_not_local() or self.start()
+            return self.refuse_if_not_local() or self.loop()
         finally:
             self.unlock()
-
-    def start(self):
-        self.drop_foreign_session()
-        return self.loop()
 
     def refuse_if_not_local(self):
         """In a local-only room a worker whose seat or model is not local retires at once, with a post saying why."""
@@ -492,7 +475,19 @@ def base_env(w, sid):
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",
     )
+    variable = swarm_config.ENDPOINT_ENV.get(w.seat["kind"])
+    if variable and swarm_config.is_local(w.seat):
+        env[variable] = w.seat["endpoint"]  # last, so nothing inherited can point the harness back at the cloud
     return env
+
+
+def session_key(harness, seat, model):
+    """What a session belongs to: its seat, and for a local seat its model too. Session files and the omp session
+    directory carry it in their names, so a conversation made on another seat is never looked at, let alone resumed."""
+    key = re.sub(r"[^A-Za-z0-9._-]", "_", harness)
+    if swarm_config.is_local(seat):
+        key += "-" + hashlib.sha1((model or "").encode()).hexdigest()[:10]
+    return key
 
 
 def launcher(w, default):
@@ -524,14 +519,15 @@ def codex_seat(w, prompt, sid):
 
 
 def omp_seat(w, prompt, sid):
-    session_dir = w.path("omp")
+    session_dir = w.path(f"{w.key}.omp")
     effort = ["--thinking", w.effort] if w.effort else []
-    if sid:
-        model = ["--model", w.model] if w.model else []
-        return [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort, "-c", prompt], None, base_env(w, sid)
-    w._new_sid = session_dir
+    profile = ["--profile", w.seat["profile"]] if swarm_config.is_local(w.seat) else []
     model = ["--model", w.model] if w.model else []
-    argv = [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort, w.system_prompt() + "\n\n" + prompt]
+    head = [*launcher(w, "omp"), *profile, "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort]
+    if sid:
+        return [*head, "-c", prompt], None, base_env(w, sid)
+    w._new_sid = session_dir
+    argv = [*head, w.system_prompt() + "\n\n" + prompt]
     return argv, None, base_env(w, sid)
 
 
