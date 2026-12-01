@@ -7,6 +7,7 @@ returns to the picker.
 """
 import argparse
 import contextlib
+import functools
 import gc
 import io
 import math
@@ -46,11 +47,13 @@ UNFOCUSED_BG = "on #11161d"
 CARD_COLUMNS = 3
 CARD_LINES = 4
 AVATAR_WIDTH = 5
+AVATAR_LOOP = 40  # frames until every avatar repeats
 AVATAR_MIN_COLW = 24
 ANIM_INTERVAL = 0.35
 FAST_ANIM_INTERVAL = 0.09
 BEAM_SECONDS = 1.4
 SHIMMER_SECONDS = 1.6
+TAB_ICON = "🐝"
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 RADAR_GLYPHS = ("●", "◉")
 SPARK_HEAT = ("#388bfd", "#56d4dd", "#7ee787", "#f2cc60")
@@ -60,7 +63,8 @@ DOING_STYLE = "italic #8b949e"
 #   gemini/agy -> little bee, claude -> Clawd mascot, codex/gpt -> hexagon with a spinning pair,
 #   deepseek -> spouting whale, omp/glm/kimi -> pulsing orbital node, generic -> diamond.
 # Each vendor has a palette of distinct tints so parallel workers of the same vendor look distinct,
-# brisk working frames, and calm half-speed sleeping frames (`z`/`Z`). A `tall` body fills rows 2 to 4 in one color.
+# brisk working frames, and calm half-speed sleeping frames (`z`/`Z`). A vendor with a `glow` fills rows 2 to 4
+# and stays still while its colors drift.
 AVATARS = {
     "gemini": {
         "colors": ("#f2cc60", "#ffd866", "#f0b429", "#ffe082"),
@@ -82,24 +86,27 @@ AVATARS = {
     "claude": {
         "colors": ("#d97757", "#e8916f", "#cc6b49", "#f0a07c"),
         "accent": "#f2cc60",
+        "glow": "#ffe08a",
         "working": (
-            ("  ✦  ", "▐▛▀▜▌", "▐███▌", " ▘ ▝ "),
-            ("▐▛▀▜▌", "▐███▌", " ▘ ▝ ", "  ·  "),
-            ("  ✧  ", "▐▛─▜▌", "▐███▌", " ▘ ▝ "),
-            ("  ·  ", "▐▛▀▜▌", "▐███▌", "▘   ▝"),
+            *[("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇")] * 3,
+            ("     ", "⢰⡿⣿⢿⡆", "⢾⣿⣿⣿⡷", "⠸⠹⠉⠏⠇"),
+            ("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇"),
+            *[("     ", "⢰⢻⡟⣿⡆", "⢾⣾⣷⣿⡷", "⠸⠹⠉⠏⠇")] * 2,
+            ("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇"),
+            *[("     ", "⢰⣿⢻⡟⡆", "⢾⣿⣾⣷⡷", "⠸⠹⠉⠏⠇")] * 2,
         ),
         "waiting": (
-            ("   z ", "▐▛─▜▌", "▐███▌", " ▘ ▝ "),
-            ("  zZ ", "▐▛─▜▌", "▐███▌", " ▘ ▝ "),
-            ("   Z ", "▐▛─▜▌", "▐███▌", " ▘ ▝ "),
-            ("   · ", "▐▛─▜▌", "▐███▌", " ▘ ▝ "),
+            ("   z ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
+            ("  zZ ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
+            ("   Z ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
+            ("   · ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
         ),
-        "dim":     ("     ", "▐▛─▜▌", "▐███▌", " ▘ ▝ "),
+        "dim":     ("     ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
     },
     "codex": {
         "colors": ("#10a37f", "#34d399", "#2dd4bf", "#4ade80"),
         "accent": "#7ee787",
-        "tall": True,
+        "glow": "#5ee7ff",
         "working": (
             ("     ", "⡤⠖⣿⠲⢤", "⡇   ⢸", "⠓⠦⣿⠴⠚"),
             ("     ", "⡤⠖⠛⣲⢤", "⡇⣀ ⠉⢸", "⠓⠯⣤⠴⠚"),
@@ -340,6 +347,21 @@ def avatar_color(state, name, spec):
     return colors[slot % len(colors)]
 
 
+@functools.lru_cache(maxsize=8192)
+def copper(body, glow, row, col, frame):
+    """The color of one sprite cell: two slow waves that shade `body` and lift it toward `glow`, as Amiga copper bars do."""
+    turn = math.tau * frame / AVATAR_LOOP
+    wave = (math.sin(2 * turn - 0.9 * row - 0.45 * col) + math.sin(turn + 0.7 * col - 0.5 * row)) / 2
+    return lerp_hex(body, glow, 0.8 * wave) if wave > 0 else lerp_hex(body, "#000000", -0.45 * wave)
+
+
+def copper_line(cells, body, glow, row, frame):
+    line = Text()
+    for col, cell in enumerate(cells):
+        line.append(cell, style=copper(body, glow, row, col, frame % AVATAR_LOOP))
+    return line
+
+
 def avatar_lines(state, name, frame=0, now=None):
     """Return 4 Rich Text lines (each 5 cells wide) for a member's animated avatar."""
     info = state.info(name)
@@ -347,6 +369,7 @@ def avatar_lines(state, name, frame=0, now=None):
     status = state.status(name)
     body_style = avatar_color(state, name, spec)
     accent_style = spec["accent"] or body_style
+    glow = spec.get("glow")
     phase = member_hash(name) % 4
     just_posted = now is not None and (now - state.recent_speakers.get(name, 0)) < 0.7
     if just_posted:
@@ -356,17 +379,19 @@ def avatar_lines(state, name, frame=0, now=None):
             Text(rows[0], style=Style(color=burst, bold=True)),
             Text(rows[1], style=Style(color=body_style, bold=True)),
             Text(rows[2], style=Style(color=body_style, bold=True)),
-            Text(rows[3], style=Style(color=body_style if spec.get("tall") else burst, bold=True)),
+            Text(rows[3], style=Style(color=body_style if glow else burst, bold=True)),
         ]
     if status == "working":
         rows = spec["working"][(frame + phase) % len(spec["working"])]
+        if glow:
+            return [Text(rows[0])] + [copper_line(rows[y], body_style, glow, y, frame + phase) for y in (1, 2, 3)]
         breath = 0.5 + 0.5 * math.sin((frame + phase) * 0.85)
         live_accent = lerp_hex(accent_style, "#ffffff", 0.28 * breath)
         return [
             Text(rows[0], style=live_accent),
-            Text(rows[1], style=Style(color=body_style, bold=not spec.get("tall"))),
+            Text(rows[1], style=Style(color=body_style, bold=True)),
             Text(rows[2], style=body_style),
-            Text(rows[3], style=body_style if spec.get("tall") else live_accent),
+            Text(rows[3], style=live_accent),
         ]
     if status == "waiting":
         rows = spec["waiting"][((frame // 2) + phase) % len(spec["waiting"])]
@@ -374,7 +399,7 @@ def avatar_lines(state, name, frame=0, now=None):
             Text(rows[0], style=DIM),
             Text(rows[1], style=body_style),
             Text(rows[2], style=body_style),
-            Text(rows[3], style=body_style if spec.get("tall") else DIM),
+            Text(rows[3], style=body_style if glow else DIM),
         ]
     return [Text(row, style=DIM) for row in spec["dim"]]
 
@@ -2244,7 +2269,7 @@ class BoardScreen(Screen):
         if not fast_frame and not working and not waiting:
             return
         if step_avatar:
-            self.state.frame = (self.state.frame + 1) % 40
+            self.state.frame = (self.state.frame + 1) % AVATAR_LOOP
         try:
             st = self.state
             with self.app.batch_update():
@@ -3536,10 +3561,18 @@ class SwarmApp(App):
         return self._make_picker(show_archived=self._init_archived or self._init_archive_id is not None)
 
     def on_mount(self):
-        if self._init_archive_id is not None:
-            self.push_screen(self._make_board(None, archive_id=self._init_archive_id))
-        elif self._init_room is not None:
-            self.push_screen(self._make_board(self._init_room))
+        if self._init_archive_id is not None or self._init_room is not None:
+            self.open_room(self._init_room, archive_id=self._init_archive_id)
+        else:
+            self.set_tab_title("swarm")
+
+    def set_tab_title(self, text):
+        self.write_terminal(f"\x1b]2;{TAB_ICON} {store.terminal_line(text)}\x07")
+
+    def write_terminal(self, sequence):
+        if self._driver and not self.is_headless:
+            self._driver.write(sequence)
+            self._driver.flush()
 
     def _make_picker(self, show_archived=False):
         return PickerScreen(
@@ -3555,10 +3588,12 @@ class SwarmApp(App):
 
     def open_room(self, room=None, archive_id=None):
         self.push_screen(self._make_board(room, archive_id=archive_id))
+        self.set_tab_title(f"{store.archive_room_name(archive_id)} (archived)" if archive_id else room)
 
     def show_picker(self, archived=False):
         if len(self.screen_stack) > 1:
             self.pop_screen()
+            self.set_tab_title("swarm")
 
     async def on_event(self, event):
         if isinstance(event, events.Key) and self.screen_stack and isinstance(self.screen, BoardScreen) and self.screen.handle_pending_key(event):
@@ -3592,5 +3627,21 @@ def run_board(args):
     room = args.room if (getattr(args, "room_given", False) and not archive_id) else None
     gc.collect()
     gc.freeze()
-    browse(r, room, args.url, archive_id=archive_id, start_archived=start_archived, bell=bell)
+    with saved_tab_title():
+        browse(r, room, args.url, archive_id=archive_id, start_archived=start_archived, bell=bell)
     return 0
+
+
+@contextlib.contextmanager
+def saved_tab_title():
+    """Have the terminal remember its title and put it back on exit."""
+    if not sys.stdout.isatty():
+        yield
+        return
+    sys.stdout.write("\x1b[22;2t")
+    sys.stdout.flush()
+    try:
+        yield
+    finally:
+        sys.stdout.write("\x1b]2;\x07\x1b[23;2t")
+        sys.stdout.flush()
