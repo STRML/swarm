@@ -103,6 +103,17 @@ class WindowTest(unittest.TestCase):
                 self.assertIsNone(headroom.window(period, length, now))
                 self.assertLess(time.monotonic() - started, 1)
 
+    def test_a_reset_that_is_present_but_unusable_makes_the_window_no_data(self):
+        for reset in (float("nan"), float("inf"), float("-inf"), True, False, "1900000000", [1], {"a": 1}, b"1"):
+            with self.subTest(reset=reset):
+                self.assertIsNone(headroom.window(self.period(resets_at=reset), 168))
+
+    def test_a_missing_or_null_reset_is_still_a_window_that_has_not_started(self):
+        for period in ({"used_percentage": 40}, {"used_percentage": 40, "resets_at": None}):
+            with self.subTest(period=period):
+                found = headroom.window(period, 168)
+                self.assertEqual((found["left_h"], found["resets_at"]), (168, None))
+
     def test_used_percent_is_kept_inside_zero_to_a_hundred(self):
         self.assertEqual(headroom.window(self.period(used_percentage=250), 168)["used"], 100.0)
         self.assertEqual(headroom.window(self.period(used_percentage=-30), 168)["used"], 0.0)
@@ -256,6 +267,13 @@ class ClaudeMeterTest(CliCase):
         self.put_claude("claude-work", '{"rate_limits": {"seven_day": {"used_percentage": NaN, "resets_at": Infinity}}}')
         self.assertIsNone(self.seats()["claude"]["score"])
 
+    def test_a_cache_whose_reset_is_not_a_usable_number_scores_null_whatever_else_it_says(self):
+        self.use(CLAUDE + SECTION)
+        for reset in ("Infinity", "NaN", '"soon"', "true", "[1]", "1e999"):
+            with self.subTest(reset=reset):
+                self.put_claude("claude-work", '{"rate_limits": {"seven_day": {"used_percentage": 0, "resets_at": %s}}}' % reset)
+                self.assertIsNone(self.seats()["claude"]["score"])
+
     def test_the_pace_comes_from_the_headroom_section(self):
         self.use(CLAUDE + "headroom: {daily_pct: 7}\n")
         self.put_claude("claude-work", self.limits())
@@ -386,6 +404,29 @@ class CodexMeterTest(CliCase):
         self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", limits)], 10)
         self.assertEqual(self.seats()["codex"]["score"], "throttled")
 
+    def test_a_codex_reset_that_is_not_a_usable_number_leaves_no_window(self):
+        self.use(self.CONFIG)
+        event = json.loads(rollout(time.time()))
+        for key in ("primary", "secondary"):
+            event["payload"]["rate_limits"][key]["resets_at"] = "soon"
+        self.put_rollout([json.dumps(event)])
+        self.assertIsNone(self.seats()["codex"]["score"])
+
+    def test_a_reached_limit_with_no_windows_throttles(self):
+        self.use(self.CONFIG)
+        for reached in ("primary", "secondary", "rate_limit_reached"):
+            with self.subTest(reached=reached):
+                limits = {"primary": None, "secondary": None, "rate_limit_reached_type": reached}
+                self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", limits)], 10)
+                seat = self.seats()["codex"]
+                self.assertEqual(seat["score"], "throttled")
+                self.assertIn(reached, seat["note"])
+
+    def test_no_windows_and_no_reached_limit_is_still_no_data(self):
+        self.use(self.CONFIG)
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", {"primary": None, "secondary": None})], 10)
+        self.assertIsNone(self.seats()["codex"]["score"])
+
     def test_a_reached_limit_throttles(self):
         self.use(self.CONFIG)
         self.put_rollout([rollout(time.time(), limit_reached="primary")])
@@ -482,6 +523,40 @@ class AgyMeterTest(CliCase):
         headroom.read_clouds(self.cfg(), time.time())
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.calls(), 1)
+
+    def hung_agy(self, name):
+        pids, cwds = os.path.join(self.tmp, f"{name}-pid"), os.path.join(self.tmp, f"{name}-cwd")
+        return self.script(name, f"#!/bin/sh\necho $$ > {pids}\npwd > {cwds}\nexec sleep 30\n"), pids, cwds
+
+    def assert_left_nothing(self, pids, cwds):
+        pid = int(read(pids))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertFalse(os.path.exists(read(cwds).strip()))
+
+    def test_a_hung_agy_does_not_hold_up_a_different_agy_command(self):
+        hung, pids, cwds = self.hung_agy("agy-hung")
+        quota = self.script("quota.tsv", self.quota(), executable=False)
+        good = self.script("agy-good", f"#!/bin/sh\ncat {quota}\n")
+        self.use(f"seats:\n  hung: {{kind: agy, command: ['{hung}']}}\n  good: {{kind: agy, command: ['{good}']}}\n" + SECTION)
+        self.inproc(AGY_TIMEOUT=30, METER_DEADLINE=4)
+        started = time.monotonic()
+        readings = headroom.read_clouds(self.cfg(), time.time())
+        self.assertLess(time.monotonic() - started, 9)
+        self.assertTrue(math.isfinite(readings["good"]["score"]), readings["good"])
+        self.assertEqual(readings["hung"]["score"], FAILED)
+        self.assertIn("did not answer", readings["hung"]["note"])
+        self.assert_left_nothing(pids, cwds)
+
+    def test_a_meter_that_misses_the_deadline_leaves_no_process_and_no_folder_behind(self):
+        hung, pids, cwds = self.hung_agy("agy-hung")
+        self.use(self.config(hung))
+        self.inproc(AGY_TIMEOUT=30, METER_DEADLINE=1)
+        started = time.monotonic()
+        readings = headroom.read_clouds(self.cfg(), time.time())
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertEqual(readings["agy"]["score"], FAILED)
+        self.assert_left_nothing(pids, cwds)
 
     def test_the_quota_cache_is_keyed_by_the_command_so_two_agys_never_share_one(self):
         first = self.script("quota-a.tsv", self.quota(), executable=False)

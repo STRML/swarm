@@ -89,16 +89,17 @@ picks last, and it never sets the cost line for the others. A `weight` scales a 
 | Meter | Reads | Needs |
 |---|---|---|
 | `claude` | The status line JSON saved for the seat's config directory, from `CLAUDE_CONFIG_DIR` in its `launcher` or `account:` | `swarm headroom tee` in the status line |
-| `codex` | The newest `rate_limits` reading, by its own timestamp, across the newest rollouts under `$CODEX_HOME/sessions`, each read from its last megabyte. An out-of-credits reading throttles the seat with the note `out of credits`, and a later reading recovers it. A reached limit stops counting once its window has rolled | Nothing |
+| `codex` | The newest `rate_limits` reading, by its own timestamp, across the newest rollouts under `$CODEX_HOME/sessions`, each read from its last megabyte. An out-of-credits reading throttles the seat with the note `out of credits`, and a later reading recovers it. A reached limit stops counting once its window has rolled, and a reached limit with no windows throttles the seat | Nothing |
 | `agy` | `agy -p /quota`, cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
 | `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
 
 Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
 seat ignores `meter` and scores by free slots. A reset that has passed reads as a fresh window and is marked `rolled`.
-A reset that is far past or far ahead, a window of no sensible length and a percent that is not a finite number are no
-data. A score that is not finite after the weight is applied, such as `1e308` with `weight: 2`, is a failed meter. Meters
-are read together under one 12 second deadline, and a meter that is late is a failed one. A meter command gets no
-stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
+A reset that is present but is not a finite number, one that is far past or far ahead, a window of no sensible length and a
+percent that is not a finite number are no data. A reset that is missing or null is a window that has not started. A score that is not finite after the weight is applied, such as `1e308` with `weight: 2`, is a failed meter. Meters
+are read together under one 12 second deadline, and a meter that is late is a failed one: its process group is killed and its
+scratch folder removed before the read returns, so it leaves nothing behind. A hung agy holds up only seats that run the
+same agy command. A meter command gets no stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
 
 Spawn reads the scores before it takes any lock, and runs only the meters of seats that serve a model in the role's band,
 so a slow meter or picker never holds a lock. That holds in every room mode except local-only, where the picker never

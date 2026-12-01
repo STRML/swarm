@@ -143,6 +143,19 @@ class FailedBaselineTests(RatingsCase):
         picked = swarm_config.choose(swarm_config.load(), "top", {"c": 0, "d": 0, "f": "failed"})
         self.assertEqual(picked["harness"], "d")
 
+    def test_a_failed_seat_does_not_dock_the_seats_that_can_work_by_its_own_price(self):
+        with open(self.config, "w") as f:
+            f.write(
+                "seats: {u: {kind: claude}, c: {kind: codex}, f: {kind: cmd}}\n"
+                "models:\n  - {model: custom, index: 60, seats: [u]}\n  - {model: lean, index: 60, effort: high, seats: [c]}\n"
+                "  - {model: pricey, index: 60, effort: high, seats: [f]}\n"
+                "roles: {worker: {min: 55, max: 65}}\n"
+            )
+        self.put({"models": {"lean": {"high": {"index": 60, "task_usd": 1.0}}, "pricey": {"high": {"index": 60, "task_usd": 16.0}}}})
+        cfg = swarm_config.load()
+        self.assertEqual(swarm_config.choose(cfg, "worker", {"u": 50, "c": 0, "f": "failed"})["harness"], "u")
+        self.assertEqual(swarm_config.choose(cfg, "worker", {"u": 50, "c": 0, "f": "throttled"})["harness"], "u")
+
     def test_a_working_cheap_seat_does_set_the_line(self):
         picked = swarm_config.choose(swarm_config.load(), "top", {"c": 0, "d": 0, "f": 0})
         self.assertEqual(picked["harness"], "f")

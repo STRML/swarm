@@ -66,7 +66,10 @@ LOCAL_SERVERS = (
     ("oMLX", 8000),
 )
 ACCOUNT_RE = re.compile(r"[^A-Za-z0-9._-]")
-AGY_LOCK = threading.Lock()
+AGY_LOCKS = {}
+LIVE_PROCS = set()
+REGISTRY_LOCK = threading.Lock()
+LATE_JOIN_SECS = 3
 
 
 # ---- scores ---------------------------------------------------------------------------------------
@@ -79,12 +82,16 @@ def finite(value):
 def window(period, length_h, now=None):
     """One window as a dict, or None. A reset that has passed rolls forward by whole windows and reads as fresh.
 
-    A window of no sensible length, an absurd reset or a used percent that is not a finite number is no data."""
+    A window of no sensible length, a reset that is present but is not a finite number or is absurd, or a used percent that is
+    not a finite number is no data. A reset that is missing or null is a window that has not started."""
     if not isinstance(period, dict) or not finite(length_h) or not MIN_WINDOW_HOURS <= length_h <= MAX_WINDOW_HOURS:
         return None
     now = time.time() if now is None else now
     used = next((float(period[k]) for k in ("used_percentage", "used_percent", "utilization") if finite(period.get(k))), None)
-    reset = float(period["resets_at"]) if finite(period.get("resets_at")) else None
+    given = period.get("resets_at")
+    if given is not None and not finite(given):
+        return None
+    reset = None if given is None else float(given)
     if used is None or (reset is not None and abs(reset - now) > MAX_RESET_SKEW_SECS):
         return None
     used = min(max(used, 0.0), 100.0)
@@ -261,7 +268,8 @@ def read_codex(now):
         return {**entry, "note": "out of credits", "throttled": True}
     if limit_is_current(reached, named):
         entry["limit_reached"] = reached
-    if not entry["windows"]:
+        entry["note"] = f"rate limit reached ({reached})"
+    if not entry["windows"] and not entry.get("limit_reached"):
         return missing(f"no usable windows in the newest Codex rate_limits under {swarm_config.codex_home()}")
     return entry
 
@@ -279,15 +287,37 @@ def run_bounded(argv, timeout, **options):
     pipes open cannot outlive it. Raises subprocess.TimeoutExpired, or OSError when it cannot start."""
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             encoding="utf-8", errors="replace", start_new_session=True, **options)
+    with REGISTRY_LOCK:
+        LIVE_PROCS.add(proc)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        kill_group(proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.communicate(timeout=2)
         raise
+    finally:
+        with REGISTRY_LOCK:
+            LIVE_PROCS.discard(proc)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def kill_group(proc):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def kill_live():
+    """Kill every meter command still running, so one that missed the deadline leaves no process behind."""
+    with REGISTRY_LOCK:
+        procs = list(LIVE_PROCS)
+    for proc in procs:
+        kill_group(proc)
+
+
+def agy_lock(command):
+    with REGISTRY_LOCK:
+        return AGY_LOCKS.setdefault(tuple(command), threading.Lock())
 
 
 def agy_cache_paths(command):
@@ -299,10 +329,10 @@ def agy_cache_paths(command):
 def agy_quota_text(command, now):
     """(agy's quota table, age in seconds) from the cache while it is under five minutes old, else asked for again.
 
-    One thread asks at a time, so several agy seats start one `agy` between them, and a failure is remembered for
+    One thread asks at a time for each command, so several seats that run one agy start one `agy` between them, and a failure is remembered for
     AGY_FAIL_SECS so a hung agy does not make every seat and every run wait. ("", 0) when agy cannot say."""
     cache, failed = agy_cache_paths(command)
-    with AGY_LOCK:
+    with agy_lock(command):
         age = now - mtime(cache)
         if age < AGY_CACHE_SECS:
             with contextlib.suppress(OSError):
@@ -477,8 +507,13 @@ def read_clouds(cfg, now, seats=None):
     deadline = time.monotonic() + METER_DEADLINE
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
+    behind = [name for name, thread in zip(names, threads) if thread.is_alive()]
+    if behind:
+        kill_live()
+        for thread in threads:
+            thread.join(LATE_JOIN_SECS)
     late = f"meter did not answer within {METER_DEADLINE}s"
-    return {name: results.get(name) or failed_reading(meter_of(cfg["seats"][name])[0], late) for name in names}
+    return {name: failed_reading(meter_of(cfg["seats"][name])[0], late) if name in behind else results[name] for name in names}
 
 
 def readings(cfg, r=None):

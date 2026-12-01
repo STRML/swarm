@@ -81,12 +81,14 @@ Ask whether the user runs models on their own hardware. If yes, ask these, one a
 4. Which model, and how good is it compared with the cloud models? That is its `index`.
 5. How many workers can it serve at once? That is `capacity`.
 6. Which harness reaches it? A `claude` or `codex` seat declares `endpoint: <the URL>`, and swarm points the harness there itself,
-   with a private config directory, a dummy key and none of the user's cloud variables. An endpoint on a vendor host is refused. An `omp` seat declares `profile: <name>`, a profile whose providers are all local, and
+   with a private config directory, a dummy key and none of the user's cloud variables. An endpoint on a vendor host is refused. Tell the user that a local claude seat does not see their `permissions.allow` rules, and that a project `.mcp.json` is not blocked. An `omp` seat declares `profile: <name>`, a profile whose providers are all local, and
    swarm passes `--profile`; its model is named `<provider>/<model>`. A `cmd` seat is the user's own command. A `launcher` is
    optional and must be one word, the user's own wrapper script, never `env`, `nohup` or a shell.
 
-Warn about omp: a local omp seat may start its own subagents on a cloud model from its profile's role map. Swarm
-enforces the seat and model it starts, not what a harness does inside a turn. The profile needs local providers only.
+Warn about omp: a local omp seat may start its own subagents or auxiliary roles (smol, slow, plan) on a cloud model from its
+profile. Swarm enforces the seat and model it starts, not what a harness does inside a turn. The profile needs local
+providers only. Swarm refuses a model named on a cloud provider omp ships, such as `anthropic/` or `openai/`, and removes
+the provider keys omp reads from the seat's environment.
 
 Then ask when they like to use it, and write the matching config:
 

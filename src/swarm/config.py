@@ -407,7 +407,7 @@ def prefer_pareto(cfg, found):
     if not rated:
         return [(*c, float("-inf")) for c in found]
     docks = [cost_dock(cfg, rating, rated) if rating else None for rating in by_candidate]
-    worst = max(dock for dock in docks if dock is not None)
+    worst = max((dock for dock, c in zip(docks, found) if dock is not None and c[4] != FAILED), default=0.0)
     return [
         (score - (worst if dock is None else dock), index, name, model, tier, -rating.task_usd if rating else float("-inf"))
         for (score, index, name, model, tier), dock, rating in zip(found, docks, by_candidate)
