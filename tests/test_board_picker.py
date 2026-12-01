@@ -101,6 +101,36 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 [["swarm-new", "Epic 62", "3", "1m ago", "2"], ["swarm-old", "Epic 61", "5", "1d ago", "0"]],
             )
 
+    async def test_a_refresh_keeps_the_hovered_row_and_the_scroll_position(self):
+        for i in range(80):
+            seed(self.r, f"swarm-{i:02}", age_ms=(i + 2) * HOUR_MS)
+        app = self.make_app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await self.load(app, pilot)
+            table = app.active_table()
+            table.scroll_to(y=20, animate=False)
+            await pilot.pause()
+            await pilot.hover(table, offset=(5, 6))
+            hovered, scroll, selected = table.hover_row, table.scroll_y, app.selected_name()
+            self.assertGreater(hovered, 20)
+
+            async def refresh(change):
+                seed(self.r, *change[:1], **change[1])
+                await self.load(app, pilot)
+                await pilot.pause()
+                self.assertEqual((table.hover_row, table.scroll_y, app.selected_name()), (hovered, scroll, selected))
+                self.assertTrue(table._show_hover_cursor)
+
+            rows = cell_text(app)
+            self.r.set(store.k_presence("swarm-new", "late"), "now", ex=90)
+            await self.load(app, pilot)
+            self.assertEqual(cell_text(app), [[*rows[0][:4], "3"], *rows[1:]])
+            self.assertEqual((table.hover_row, table.scroll_y), (hovered, scroll))
+            await refresh(("swarm-40", {"age_ms": 0}))
+            self.assertEqual(cell_text(app)[0][0], "swarm-40")
+            await refresh(("swarm-brand-new", {"age_ms": 0}))
+            self.assertEqual(table.row_count, 83)
+
     async def test_enter_opens_selected_room(self):
         app = self.make_app()
         async with app.run_test(size=SIZE) as pilot:
