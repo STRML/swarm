@@ -54,7 +54,7 @@ def main():
     folder, kind, *argv = sys.argv[1:]
     folder = Path(folder)
     agent = os.environ.get("SWARM_AGENT") or os.environ.get("FAKE_ACCOUNT_AGENT", "")
-    if kind == "codex" and argv == ["app-server"]:
+    if kind == "codex" and argv[-1:] == ["app-server"]:
         return account_check(folder, kind, agent, argv)
     mode_file = folder / f"{agent}.mode"
     mode = (mode_file if mode_file.exists() else folder / "mode").read_text().strip()

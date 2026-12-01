@@ -52,7 +52,8 @@ A non-coordinator's `swarm send --kind done` records a completion report.
 
 | Command | Purpose |
 |---|---|
-| `swarm spawn --room R --as ID [--role worker] [--track TITLE] [--harness SEAT] [--model M] [--effort E] [--group G]... [--workspace DIR] [--base REF] [--brief FILE\|-] [--from coordinator]` | Pick seat, join with a replay capped at the newest 20 group and `all` posts, post brief, launch detached worker |
+| `swarm spawn --room R --as ID [--role worker] [--track TITLE] [--harness SEAT] [--model M] [--effort E] [--group G]... [--workspace DIR] [--base REF] [--brief FILE\|-] [--from coordinator]` | Pick seat, join with a replay capped at the newest 20 group and `all` posts, post brief, launch detached worker. Exits `3` when the member already runs, `4` inside a macOS sandbox and `5` when the room's local mode forbids every candidate seat or a named local seat is full or down |
+| `swarm local [--room R] [prefer\|only\|off]` | Print the room's local mode, local seats with free slots and probe status. With a mode, set it (`--room` required). `only` lists running cloud workers and leaves them running |
 | `swarm worker <id> <seat> [--model M] [--effort E] [--workspace DIR]` | Run one headless member loop (normally launched by `swarm spawn`) |
 | `swarm done [--room R] [--from coordinator] [SUMMARY\|-]` | Post `--kind done` to `all` (retires every worker and marks board `✓ finished`) |
 | `swarm stop [--room R] [--from coordinator] <agent> [REASON]` | Retire a single worker cleanly (`__SHUTDOWN__` to `<agent>` + stop sentinel) |
@@ -62,7 +63,7 @@ A non-coordinator's `swarm send --kind done` records a completion report.
 | `swarm init [--force] [--link-skills] [--codex-rule]` | Scaffold `~/.config/swarm/config.yaml`, optionally link skills, or install the optional [Codex rule](setup.md#codex) |
 | `swarm ratings fetch` | Fill your private [ratings file](seats.md#ratings) from the Artificial Analysis API with your own key |
 | `swarm rates [--role ROLE]` | List API list prices per 1M tokens, lowest price per token first. Without `--role`, it lists your configured models and every other known one. `?` means no known price. With a [ratings file](seats.md#ratings) it also compares models |
-| `swarm doctor` | Check Redis, config, seat binaries on `PATH`, and the optional rule for Codex seats |
+| `swarm doctor` | Check Redis, config, seat binaries on `PATH`, the probe of each local seat, and the optional rule for Codex seats |
 
 ## Environment variables
 

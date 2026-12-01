@@ -2,17 +2,30 @@
 
 Exits 3 when that member's worker is already running; a member whose worker died is respawned with its
 cursor kept. Exits 4 before joining anyone when run inside a macOS sandbox (children cannot drop Seatbelt).
+Exits 5 before joining anyone when the room's local mode forbids every seat the spawn could use.
 """
+import contextlib
 import ctypes
+import datetime
 import json
 import os
 import subprocess
 import sys
+import time
+
+import redis
 
 from swarm import config as swarm_config
-from swarm import blocks, store
+from swarm import blocks, local, store
 
-PICKER_TIMEOUT = 20  # safely under the 60s spawn lock timeout
+PICKER_TIMEOUT = 20
+LOCK_LIFE = 120  # a spawn's locks outlive the most it can do under them: the wait below, the picker and the probes
+LOCK_WAIT = 50  # all the locks of one spawn together, so waiting never eats into a lock's life
+READ = object()  # pick_seat reads the room's mode itself unless it is handed the one read under the lock
+
+
+class LockBusy(Exception):
+    """Another spawn held a lock for longer than this one would wait. Nothing was joined."""
 
 
 def headroom(cfg):
@@ -40,17 +53,31 @@ def room_load(r, cfg, room, agent):
     return load
 
 
-def pick_seat(cfg, args, r, scores=None):
-    if args.harness:
-        swarm_config.seat(cfg, args.harness)
+def pick_auto(cfg, args, r, now, mode):
+    """The role band and headroom pick. Local seats join it as the room's mode and the config's hours allow."""
+    skip = (args.room, args.agent)
+    load = room_load(r, cfg, args.room, args.agent)
+    if mode == "prefer":
+        rows = local.status(r, cfg, skip)
+        chosen = swarm_config.choose_local(cfg, args.role, local.scores_of(rows), args.model)
+        if chosen:
+            return chosen
+        chosen = swarm_config.choose(cfg, args.role, headroom(cfg), load, model_override=args.model)
+        sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
+        return chosen
+    allowed, below = local.default_offer(cfg, args.role, now)
+    offered = local.scores_of(local.status(r, cfg, skip)) if allowed else None
+    return swarm_config.choose(cfg, args.role, headroom(cfg), load, offered, below, args.model, model_override=args.model)
+
+
+def pick_seat(cfg, args, r, now=None, mode=READ):
+    now = now or datetime.datetime.now()
+    mode = local.get_mode(r, args.room) if mode is READ else mode
+    if mode == "only":
+        seat = local.pick_only(cfg, args, local.status(r, cfg, skip=(args.room, args.agent)))
+    elif args.harness:
+        local.check_named(r, cfg, args)
         entry = {} if args.model else swarm_config.band_model(cfg, args.role, args.harness)
-        model = swarm_config.resolve_model(cfg, args.harness, args.model or entry.get("model"))
-        if found := blocks.find(swarm_config.block_keys(cfg, args.harness, model)):
-            key, mark = found
-            raise SystemExit(
-                f"swarm spawn: {key.description} blocked: {mark.reason}. "
-                f"To retry manually, run swarm unblock {args.harness}."
-            )
         seat = {
             "harness": args.harness,
             "model": args.model or entry.get("model"),
@@ -59,16 +86,49 @@ def pick_seat(cfg, args, r, scores=None):
     elif args.model and "*" in args.model:
         raise SystemExit(f"swarm spawn: --model '{args.model}' needs --harness, because only codex seats resolve '*'")
     else:
-        chosen = swarm_config.choose(
-            cfg, args.role, headroom(cfg) if scores is None else scores,
-            room_load(r, cfg, args.room, args.agent), model_override=args.model,
-        )
+        chosen = pick_auto(cfg, args, r, now, mode)
         seat = {
             "harness": chosen["harness"],
             "model": args.model or chosen["model"],
             "effort": args.effort or chosen["effort"],
         }
-    return {**seat, "model": swarm_config.resolve_model(cfg, seat["harness"], seat["model"])}
+    model = swarm_config.resolve_model(cfg, seat["harness"], seat["model"])
+    if args.harness:
+        if found := blocks.find(swarm_config.block_keys(cfg, args.harness, model)):
+            key, mark = found
+            raise SystemExit(
+                f"swarm spawn: {key.description} blocked: {mark.reason}. "
+                f"To retry manually, run swarm unblock {args.harness}."
+            )
+    return {**seat, "model": model}
+
+
+@contextlib.contextmanager
+def held(r, key, deadline, label):
+    """One lock, waited for until the shared deadline. A lock that expired by the time it is released is not an error:
+    the work under it is done, and failing here would leave a joined member with no worker."""
+    lock = r.lock(key, timeout=LOCK_LIFE)
+    if not lock.acquire(blocking_timeout=max(0.05, deadline - time.monotonic())):
+        raise LockBusy(label)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(redis.exceptions.LockError):
+            lock.release()
+
+
+@contextlib.contextmanager
+def spawn_locks(r, cfg, args, now):
+    """The room's spawn lock, then the room's mode read once inside it, then one lock per local pool in name order, so two
+    rooms cannot both take a last slot. Yields the mode. A spawn that cannot end on a local seat leaves the pools alone."""
+    deadline = time.monotonic() + LOCK_WAIT
+    with held(r, store.k_spawn_lock(args.room), deadline, f"room {args.room}"):
+        mode = local.get_mode(r, args.room)
+        pools = local.pools(cfg) if local.may_pick(cfg, args, mode, now) else []
+        with contextlib.ExitStack() as stack:
+            for pool in pools:
+                stack.enter_context(held(r, store.k_pool_lock(pool), deadline, f"pool {pool}"))
+            yield mode
 
 
 def state_dir(room):
@@ -126,9 +186,14 @@ def join_or_rejoin(r, args, seat):
             "model": seat["model"],
             "workspace": args.workspace,
             "replay_floor": last[0][0] if last else "0-0",
+            "state": "waiting",
         }
-        r.hset(store.k_member(args.room, args.agent), mapping={k: v for k, v in fields.items() if v})
-        r.hdel(store.k_member(args.room, args.agent), "verified")
+        member = store.k_member(args.room, args.agent)
+        previous_seat = r.hget(member, "harness")
+        r.hset(member, mapping={k: v for k, v in fields.items() if v})
+        r.hdel(member, "verified")
+        if previous_seat != seat["harness"]:
+            r.hdel(member, "doing")
         if not seat["model"]:
             r.hdel(store.k_member(args.room, args.agent), "model")
         if args.group:
@@ -191,12 +256,18 @@ def run_spawn(args):
     refuse_if_running(args.room, args.agent)
     cfg = swarm_config.load()
     r = store.connect(args.url)
-    scores = None if args.harness else headroom(cfg)
-    # Pick and join under one per-room lock so parallel spawns see each other and spread across seats.
-    with r.lock(store.k_spawn_lock(args.room), timeout=60, blocking_timeout=60):
-        seat = pick_seat(cfg, args, r, scores)
-        swarm_config.seat(cfg, seat["harness"])
-        join_or_rejoin(r, args, seat)
+    now = datetime.datetime.now()
+    try:
+        with spawn_locks(r, cfg, args, now) as mode:
+            seat = pick_seat(cfg, args, r, now, mode)
+            swarm_config.seat(cfg, seat["harness"])
+            join_or_rejoin(r, args, seat)
+    except local.Refused as exc:
+        sys.stderr.write(f"swarm spawn: {exc}\n")
+        return local.EXIT_REFUSED
+    except LockBusy as exc:
+        sys.stderr.write(f"swarm spawn: another spawn holds the lock for {exc} and did not let go within {LOCK_WAIT}s; nothing was joined, run it again\n")
+        return 1
     post_brief(r, args)
     pid, log = start_worker(args, seat)
     print(json.dumps({

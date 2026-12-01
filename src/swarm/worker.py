@@ -8,9 +8,11 @@ Exit 0 on __SHUTDOWN__, coordinator `--kind done`, or stop file; exit 3 when thi
 """
 import contextlib
 import glob
+import hashlib
 import importlib.resources
 import json
 import os
+import re
 import select
 import shlex
 import signal
@@ -24,7 +26,7 @@ import uuid
 import redis
 
 from swarm import config as swarm_config
-from swarm import blocks, rates, store
+from swarm import blocks, isolate, local, rates, store
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -69,6 +71,7 @@ class Worker:
         self.agent = args.agent
         self.harness = args.harness
         self.seat = swarm_config.seat(cfg, args.harness)
+        self.key = session_key(self.harness, self.seat, args.model)
         self.block_keys = swarm_config.block_keys(cfg, args.harness, args.model)
         self.block_retry_at = 0
         self.block_cleared_before = 0
@@ -114,20 +117,23 @@ class Worker:
         except FileNotFoundError:
             pass
 
+    def session_path(self):
+        return self.path(f"{self.key}.session")
+
     def session(self):
         try:
-            return open(self.path("session")).read().strip()
+            return open(self.session_path()).read().strip()
         except FileNotFoundError:
             return ""
 
     def save_session(self, sid):
         if sid:
-            with open(self.path("session"), "w") as f:
+            with open(self.session_path(), "w") as f:
                 f.write(sid)
 
     def drop_session(self):
         try:
-            os.remove(self.path("session"))
+            os.remove(self.session_path())
         except FileNotFoundError:
             pass
 
@@ -235,13 +241,20 @@ class Worker:
             with contextlib.suppress(redis.RedisError):
                 store.touch_presence(self.r, self.room, self.agent)
 
+    def catch_up_note(self, reason):
+        return f"{reason} Run `swarm tail --room {self.room} -n 20` to catch up.\n\n"
+
+    def has_earlier_turns(self):
+        return int(self.r.hget(store.k_member(self.room, self.agent), "turns") or 0) > 0
+
     def run_seat(self, prompt):
         sid = self.session()
+        if not sid and self.has_earlier_turns():
+            prompt = self.catch_up_note("Your earlier session is not available.") + prompt
         result = self.invoke(prompt, sid)
         if result.returncode and sid and not self.fatal(result) and resume_failed(result.stderr):
             self.drop_session()
-            note = f"Previous session unavailable. Run `swarm tail --room {self.room} -n 20` to catch up.\n\n"
-            result = self.invoke(note + prompt, "")
+            result = self.invoke(self.catch_up_note("Previous session unavailable.") + prompt, "")
         return result
 
     def invoke(self, prompt, sid):
@@ -304,7 +317,7 @@ class Worker:
 
     def created_session(self):
         if self.seat["kind"] == "omp":
-            folder = self.path("omp")
+            folder = self.path(f"{self.key}.omp")
             if next(glob.iglob(os.path.join(folder, "**", "*.jsonl"), recursive=True), None):
                 return folder
         return ""
@@ -342,10 +355,13 @@ class Worker:
             if self.record_model(out_path):
                 delay = MODEL_RECHECK_SECS
 
+    def codex_home(self):
+        return isolate.codex_home(self) if isolated(self.seat) and self.seat["kind"] == "codex" else swarm_config.codex_home()
+
     def record_model(self, out_path):
         """Label the card. A failure here must not cost the turn its result."""
         try:
-            model = observed_model(out_path)
+            model = observed_model(out_path, self.codex_home())
             if model:
                 self.r.hset(store.k_member(self.room, self.agent), "model", model)
             return model
@@ -398,7 +414,9 @@ class Worker:
         return True
 
     def fatal(self, result):
-        return blocks.classify(self.seat["kind"], result.returncode, result.stdout, result.stderr)
+        if self.block_keys:
+            return blocks.classify(self.seat["kind"], result.returncode, result.stdout, result.stderr)
+        return None
 
     def remember_fatal(self, fatal, retry, blocked_reason):
         auth, billing, plan = self.block_keys
@@ -496,12 +514,23 @@ class Worker:
     def run(self):
         self.lock()
         try:
-            return self.loop()
+            return self.refuse_if_not_local() or self.loop()
         finally:
             self.alert_cancelled.set()
             if self.alert_thread:
                 self.alert_thread.join(timeout=CHILD_CLEANUP_TIMEOUT + 1)
             self.unlock()
+
+    def refuse_if_not_local(self):
+        """In a local-only room a worker whose seat or model is not local retires at once, with a post saying why."""
+        if local.get_mode(self.r, self.room) != "only":
+            return None
+        problem = local.only_violation(self.cfg, self.room, self.harness, self.model)
+        if not problem:
+            return None
+        self.post(self.coordinator, f"{self.agent}: did not start. {problem}", kind="system")
+        self.set_state("retired", doing="refused: the room is local-only")
+        return local.EXIT_REFUSED
 
     def stop_reason(self):
         for name in (f"stop-{self.agent}", "stop-all"):
@@ -521,6 +550,8 @@ class Worker:
             if mark or time.monotonic() < self.block_retry_at:
                 waiting_blocked = True
                 try:
+                    if exit_code := self.refuse_if_not_local():
+                        return exit_code
                     stopped, pending = self.wait_blocked(mark)
                     if pending and not self.should_stop():
                         self.retry_blocked(*mark, *pending)
@@ -532,6 +563,8 @@ class Worker:
                 continue
             try:
                 blocked_reason = self.ready_state()
+                if blocked_reason is not None and (exit_code := self.refuse_if_not_local()):
+                    return exit_code
             except redis.RedisError:
                 if not waiting_blocked:
                     raise
@@ -606,7 +639,10 @@ class Worker:
     def ready_state(self):
         state, doing = self.r.hmget(store.k_member(self.room, self.agent), "state", "doing")
         if state == "blocked":
-            return doing or ""
+            if self.block_keys:
+                return doing or ""
+            self.set_state("waiting", doing="")
+            return None
         if state != "waiting":
             self.set_state("waiting")
         return None
@@ -703,10 +739,11 @@ class Worker:
                 self.commit(cursor)
 
     def account_defers_retry(self, key, mark):
-        argv = [*seat_launcher(self, "codex"), "app-server"]
         try:
+            launch, env = codex_launch(self, "")
+            env = {name: value for name, value in env.items() if not name.startswith("SWARM_")}
             with isolated_process(
-                argv, cwd=tempfile.gettempdir(), env=codex_account_env(self), stdin=subprocess.PIPE,
+                [*launch, "app-server"], cwd=tempfile.gettempdir(), env=env, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             ) as proc:
                 status = read_codex_usage(proc)
@@ -818,6 +855,8 @@ def base_env(w, sid):
     # Strip terminal-multiplexer shims and env vars so headless seats don't inherit interactive hooks.
     path = os.pathsep.join(p for p in raw_path.split(os.pathsep) if p and "/cmux-cli-shims" not in p)
     env = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
+    if isolated(w.seat):
+        env = isolate.clean_env(env, w.seat["kind"])
     env.update(
         SWARM_AGENT=w.agent,
         SWARM_SESSION=sid,
@@ -830,53 +869,86 @@ def base_env(w, sid):
     return env
 
 
-def without_swarm_env(env):
-    return {name: value for name, value in env.items() if not name.startswith("SWARM_")}
+def isolated(seat):
+    return swarm_config.is_local(seat) and seat["kind"] in swarm_config.HARNESS_KINDS
 
 
-def codex_account_env(w):
-    return without_swarm_env(base_env(w, ""))
+def session_key(harness, seat, model):
+    """What a session belongs to: its seat, and for a local seat its model too. Session files and the omp session
+    directory carry it in their names, so a conversation made on another seat is never looked at, let alone resumed."""
+    key = re.sub(r"[^A-Za-z0-9._-]", "_", harness)
+    if swarm_config.is_local(seat):
+        key += "-" + hashlib.sha1((model or "").encode()).hexdigest()[:10]
+    return key
 
 
-def seat_launcher(w, kind):
-    return list(w.seat.get("launcher") or [kind])
+def launcher(w, default):
+    """The seat's command prefix: its `launcher`, such as [env, ANTHROPIC_BASE_URL=..., claude], else the bare binary."""
+    words = list(w.seat.get("launcher") or [default])
+    isolate.refuse_terminator(words, "the seat's launcher")
+    return words
 
 
 def claude_seat(w, prompt, sid):
     flags = shlex.split(os.environ["SWARM_CLAUDE_FLAGS"]) if "SWARM_CLAUDE_FLAGS" in os.environ else w.claude_flags
+    isolate.refuse_terminator(flags, "SWARM_CLAUDE_FLAGS" if "SWARM_CLAUDE_FLAGS" in os.environ else "claude_flags")
     if sid:
         session = ["--resume", sid]
     else:
         session = ["--session-id", str(uuid.uuid4()), "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
     effort = ["--effort", w.effort] if w.effort else []
-    argv = seat_launcher(w, "claude") + ["-p", "--output-format", "stream-json", "--verbose", *session, *model, *effort, *flags]
-    return argv, prompt, base_env(w, sid)
+    env = base_env(w, sid)
+    tail = []
+    if isolated(w.seat):
+        endpoint = w.seat["endpoint"]
+        flags, user = isolate.split_settings(flags)
+        tail = ["--settings", json.dumps(isolate.merge_settings(user, isolate.claude_settings_env(endpoint)))]
+        env.update(isolate.claude_process_env(endpoint), CLAUDE_CONFIG_DIR=isolate.claude_home(w))
+        isolate.exempt_from_proxy(env, isolate.endpoint_host(endpoint))
+    argv = [*launcher(w, "claude"), "-p", "--output-format", "stream-json", "--verbose", *flags, *session, *model, *effort, *tail]
+    return argv, prompt, env
+
+
+def codex_launch(w, sid):
+    env = base_env(w, sid)
+    head = launcher(w, "codex")
+    if isolated(w.seat):
+        env["CODEX_HOME"] = isolate.prepare_codex_home(w)
+        head += isolate.codex_flags(w.seat["endpoint"])
+        isolate.exempt_from_proxy(env, isolate.endpoint_host(w.seat["endpoint"]))
+    return head, env
 
 
 def codex_seat(w, prompt, sid):
-    launch = seat_launcher(w, "codex")
+    head, env = codex_launch(w, sid)
     model = ["-m", w.model] if w.model else []
     effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
     if sid:
-        argv = [*launch, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"]
-        return argv, prompt, base_env(w, sid)
-    argv = [*launch, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
-    return argv, w.system_prompt() + "\n\n" + prompt, base_env(w, sid)
+        return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"], prompt, env
+    argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
+    return argv, w.system_prompt() + "\n\n" + prompt, env
 
 
 def omp_seat(w, prompt, sid):
-    session_dir = w.path("omp")
+    if swarm_config.is_local(w.seat):
+        problem = isolate.omp_model_problem(w.model)
+        if problem:
+            raise SystemExit(f"a local omp seat's model {w.model!r} {problem}")
+    session_dir = w.path(f"{w.key}.omp")
     effort = ["--thinking", w.effort] if w.effort else []
-    if sid:
-        return ["omp", "-p", "--mode", "json", "--session-dir", session_dir, *effort, "-c", prompt], None, base_env(w, sid)
+    profile = ["--profile", w.seat["profile"]] if swarm_config.is_local(w.seat) else []
     model = ["--model", w.model] if w.model else []
-    argv = ["omp", "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort, w.system_prompt() + "\n\n" + prompt]
+    head = [*launcher(w, "omp"), *profile, "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort]
+    if sid:
+        return [*head, "-c", prompt], None, base_env(w, sid)
+    argv = [*head, w.system_prompt() + "\n\n" + prompt]
     return argv, None, base_env(w, sid)
 
 
 def agy_seat(w, prompt, sid):
     cmd = list(w.seat.get("command") or ["agy"])
+    isolate.refuse_terminator(cmd, "the seat's command")
     if swarm_config.writes(w.seat):
         model = ["--model", w.model] if w.model else []
         resume = ["--resume", sid] if sid else []
@@ -1050,32 +1122,32 @@ def read_text(path):
         return f.read()
 
 
-def observed_model(out_path):
+def observed_model(out_path, codex_home):
     """The model a seat reports running: Claude's init event, omp's assistant messages, or Codex's session file."""
     model = ""
     with open(out_path, errors="replace") as lines:
         for obj in json_lines(lines):
-            model = reported_model(obj) or model
+            model = reported_model(obj, codex_home) or model
     return model
 
 
-def reported_model(obj):
+def reported_model(obj, codex_home):
     kind = obj.get("type")
     if kind == "system" and obj.get("subtype") == "init":
         return obj.get("model")
     if kind == "thread.started":
-        return codex_session_model(obj.get("thread_id"))
+        return codex_session_model(obj.get("thread_id"), codex_home)
     message = obj.get("message") or {}
     if kind in ("message_start", "turn_end") and message.get("role") == "assistant":
         return message.get("model")
     return None
 
 
-def codex_session_model(thread_id):
+def codex_session_model(thread_id, home=None):
     """Codex's --json stream names no model; its session file records one per turn."""
     if not thread_id:
         return None
-    pattern = os.path.join(glob.escape(swarm_config.codex_home()), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(thread_id)}.jsonl")
+    pattern = os.path.join(glob.escape(home or swarm_config.codex_home()), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(thread_id)}.jsonl")
     model = None
     for path in glob.glob(pattern):
         model = last_turn_model(path) or model

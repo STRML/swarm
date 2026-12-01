@@ -157,6 +157,10 @@ def k_spawn_lock(room, prefix=None):
     return _key("lock", "spawn", room, prefix=prefix)
 
 
+def k_pool_lock(pool, prefix=None):
+    return _key("lock", "pool", pool, prefix=prefix)
+
+
 def archive_prefix(prefix=None):
     """Leading text of every archived key; the archive id and the original key follow it."""
     return _key("archived", "", prefix=prefix)

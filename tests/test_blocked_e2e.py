@@ -161,6 +161,58 @@ class BlockedRoom(SwarmE2E):
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class BillingWorkerE2E(BlockedRoom):
+    def add_local_codex(self):
+        self.cfg["seats"]["on-box"] = {
+            "kind": "codex", "local": True, "endpoint": "http://127.0.0.1:12345",
+            "pool": "cloud-credit",
+        }
+        self.cfg["models"][0]["seats"].append("on-box")
+        self.write_config()
+
+    def test_local_codex_credit_errors_are_ordinary_crashes_without_account_checks(self):
+        self.add_local_codex()
+        _, post = self.start_failure(seat="on-box", SWARM_BLOCK_PROBE_SECS="0.5")
+        self.assertEqual(post["kind"], "system", post["body"])
+        self.assertIn(CREDITS, post["body"])
+        self.mode("success", "w1")
+        self.send("unrelated work following a local crash")
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        self.assertEqual(self.own_posts(kind="blocked"), [])
+        self.assertEqual(self.mark_files(), [])
+        self.assertEqual(self.account_checks(), [])
+        self.assertEqual(len(self.seat_calls()), 2)
+
+    def test_blocked_cloud_worker_retires_when_room_switches_to_local_only(self):
+        self.add_local_codex()
+        proc, _ = self.blocked(SWARM_BLOCK_PROBE_SECS="30")
+        self.run_cli("local", "only")
+        self.assertEqual(proc.wait(timeout=5), 5)
+        self.assertEqual(self.member()["state"], "retired")
+        self.assertTrue(any("local-only" in p["body"] for p in self.own_posts(kind="system")))
+        self.assertEqual(len(self.seat_calls()), 1)
+        self.assertEqual(self.account_checks(), [])
+        self.assertEqual(len(self.mark_files()), 1)
+
+    def test_local_respawn_uses_queued_work_despite_the_former_cloud_pool_mark(self):
+        self.add_local_codex()
+        proc, _ = self.blocked()
+        proc.kill()
+        proc.wait(timeout=4)
+        before, = self.mark_files()
+        self.mode("success", "w1")
+        self.run_cli("local", "only")
+        self.assertEqual(self.spawn("w1")["harness"], "on-box")
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        self.assertEqual(len(self.own_posts(kind="blocked")), 1)
+        self.assertEqual(self.own_posts(kind="system"), [])
+        self.assertIn("finish the assigned work", self.seat_calls()[-1]["prompt"])
+        self.assertEqual(self.seat_calls()[-1]["session"], "")
+        self.assertEqual(self.mark_files(), [before])
+        report = json.loads(self.run_cli("--json", "doctor").stdout)
+        self.assertEqual(report["seats"]["on-box"]["endpoint"], "http://127.0.0.1:12345")
+        self.assertNotIn("blocked", report["seats"]["on-box"])
+        self.assertIn("blocked", report["seats"]["billing-a"])
+
     def test_codex_billing_reports_jsonl_with_or_without_stale_stderr(self):
         for agent, seat, mode in (("w1", "billing-a", "noisy"), ("w2", "billing-b", "clean")):
             with self.subTest(mode=mode):
@@ -672,7 +724,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_first_fatal_creates_no_session_and_nonfatal_retry_commits(self):
         self.blocked("claude-auth", seat="claude-code")
-        self.assertFalse((Path(self.env["SWARM_STATE_DIR"]) / self.room / "w1.session").exists())
+        self.assertFalse((Path(self.env["SWARM_STATE_DIR"]) / self.room / "w1.claude-code.session").exists())
         first = self.r.xrange(store.k_stream(self.room))[0][0]
         self.assertTrue(self.cursor() is None or store.id_key(self.cursor()) < store.id_key(first))
         self.mode("runtime", "w1")
