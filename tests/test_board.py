@@ -1081,6 +1081,56 @@ class MouseTests(BoardCase):
         empty.move_post(1)
         self.assertEqual((empty.sel, empty.follow), (0, False))
 
+    async def test_a_burst_of_wheel_events_renders_a_few_times_and_ends_on_the_right_row(self):
+        for i in range(10, 80):
+            self.post(i, "w1", "all", f"post {i}")
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            with mock.patch.object(app.board, "render_panes", wraps=app.board.render_panes) as drawn:
+                for _ in range(40):
+                    app.board.wheel_pane("posts", -1)
+                await pilot.pause(0.2)
+                self.assertLessEqual(drawn.call_count, 3)
+            self.assertEqual(app.state.sel, 33)
+            selected = next(row for row in text_of(app.query_one("#posts")).split("\n") if row.startswith("> "))
+            self.assertIn("#34 ", selected)
+
+    async def test_scrolling_a_message_wraps_it_once(self):
+        self.post(9, "w1", "all", "\n".join(f"row {i}" for i in range(80)))
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            with mock.patch.object(board, "body_lines", wraps=board.body_lines) as wrapped:
+                for _ in range(5):
+                    app.state.scroll_message(3)
+                    app.render_all()
+                self.assertEqual(wrapped.call_count, 0)
+                self.assertTrue(text_of(app.query_one("#message")).startswith("row 15\n"))
+                await pilot.resize_terminal(70, 50)
+                await pilot.pause(0.1)
+                self.assertGreater(wrapped.call_count, 0)
+
+    async def test_the_wrapped_message_follows_members_search_and_selection(self):
+        self.post(9, "w1", "all", "ask @newcomer about the needle")
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            before = app.query_one("#message").content
+            self.member("newcomer", role="worker", state="working")
+            await self.load(app, pilot)
+            self.assertNotEqual(app.query_one("#message").content.spans, before.spans)
+            plain = app.query_one("#message").content.spans
+            app.state.search_query = "needle"
+            app.render_all()
+            self.assertNotEqual(app.query_one("#message").content.spans, plain)
+            app.state.search_query = ""
+            app.render_all()
+            self.assertEqual(app.query_one("#message").content.spans, plain)
+            app.state.select_post(1)
+            app.render_all()
+            self.assertIn("Working on", text_of(app.query_one("#message")))
+
     async def test_moving_past_the_end_of_an_isolated_thread_does_not_follow(self):
         self.r.xadd(
             store.k_stream(ROOM),
