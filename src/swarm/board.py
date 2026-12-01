@@ -171,6 +171,8 @@ MIN_RECIPIENT_WIDTH = 4
 ROSTER_ROWS = 2
 MIN_POST_ROWS = 6
 MIN_MESSAGE_ROWS = 4
+DETAIL_LABEL = 14
+DETAIL_ROWS = 11
 EXPANDED_CAP = 20
 PAGE_FALLBACK = 10
 HINTS = (
@@ -1067,6 +1069,11 @@ class BoardState:
         visible = self.visible()
         return visible[self.sel] if visible else None
 
+    @property
+    def browsing(self):
+        """Reading back through a live room, rather than following its newest post."""
+        return not self.follow and not self.archived
+
     def roster(self):
         members, count, names = self.roster_cache
         if members is not self.members or count != len(self.posts):
@@ -1665,7 +1672,18 @@ def retired_lines(state, width):
 
 
 def detail_field(label, value):
-    return Text(f"{label:<14}", style=DIM).append(value or "-")
+    return Text(f"{label:<{DETAIL_LABEL}}", style=DIM).append(value or "-")
+
+
+def steady_detail(state, width, now):
+    """The selected member's detail. While browsing, one row a field and always DETAIL_ROWS, so nothing below moves."""
+    shown = detail_view(state, width, now)
+    if not state.browsing:
+        return shown
+    rows = [row for row in shown.split("\n", allow_blank=True) if row.plain[:DETAIL_LABEL].strip()][:DETAIL_ROWS]
+    for row in rows:
+        row.truncate(max(width, 1), overflow="ellipsis")
+    return Text("\n").join(rows + [Text("")] * (DETAIL_ROWS - len(rows)))
 
 
 def detail_view(state, width, now):
@@ -1724,7 +1742,7 @@ def usage_detail(info):
 
 
 def wrapped_field(label, value, width):
-    pieces = textwrap.wrap(value or "-", max(width - 14, 10), break_long_words=True, break_on_hyphens=False) or ["-"]
+    pieces = textwrap.wrap(value or "-", max(width - DETAIL_LABEL, 10), break_long_words=True, break_on_hyphens=False) or ["-"]
     return [detail_field(label if i == 0 else "", piece) for i, piece in enumerate(pieces)]
 
 
@@ -2298,7 +2316,7 @@ class BoardScreen(Screen):
             self.query_one("#roster-label", Static).update(roster_label(st))
             st.roster_rows = self.fit_roster_rows()
             self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
-            self.query_one("#detail", Static).update(detail_view(st, self.pane_size("detail")[0], now))
+            self.query_one("#detail", Static).update(steady_detail(st, self.pane_size("detail")[0], now))
             self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
             width, height = self.pane_size("posts")
             self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
@@ -2333,9 +2351,11 @@ class BoardScreen(Screen):
         return clamp(spare // (CARD_LINES + 1), min(total, ROSTER_ROWS), max(total, 1))
 
     def fit_message(self):
-        """Size the message pane to its text; posts take the rest, down to MIN_POST_ROWS. Short screens keep the CSS split."""
+        """Size the message pane to its text; posts take the rest, down to MIN_POST_ROWS. Short screens keep the CSS split.
+
+        So does browsing: a size that follows the selection moves the posts under the mouse."""
         st, section = self.state, self.query_one("#msg-sec")
-        if st.zoom or st.show_log or st.show_graph:
+        if st.zoom or st.show_log or st.show_graph or st.browsing:
             section.styles.height = None
             return
         pool = self.outer_height("posts-sec") + self.outer_height("msg-sec")
