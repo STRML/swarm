@@ -57,23 +57,24 @@ For direct room access, run `swarm init --codex-rule`. If an agent is doing the 
 you before running this command. The command adds a rule to
 `$CODEX_HOME/rules/default.rules` (default `~/.codex/rules/default.rules`) and preserves an existing
 Swarm config. The rule lets `swarm send`, `poll`, `state`, `tail`, `roster`, and `wait`
-run outside the Codex sandbox without review. These commands post messages, advance cursors, update
-roster state, and read across rooms. `tail` and `roster` can read archives. Use a Swarm executable and
-Python package stored outside the worker workspace.
+run outside the Codex sandbox without review in every session that uses this `CODEX_HOME`.
+Sessions can read every live and archived room on the configured Redis. A session without
+`SWARM_AGENT` can post as any member, advance any cursor, and set any member's state. Install the
+Swarm executable, Python package, and interpreter somewhere workspaces cannot modify them.
 
 Start the command with `swarm` and the verb. Use a quoted argument for a short post or
 `swarm send --room demo --from worker --to coordinator --body-file .tmp/post.txt` for a longer one. File bodies must be UTF-8,
-at most 1 MiB, and under the current directory. Paths through symlinks and files with multiple
-hard links are refused. Put `--url` or `--room .` before the verb. Those forms fall outside this
-allow rule. Use a named room in verb-first commands. Shell wrappers, redirection, pipes, chained
-commands, and command substitution can prevent the rule from matching.
+at most 1 MiB, and under the directory where the command runs. Codex can select that directory.
+Paths through symlinks and files with multiple hard links are refused. Put `--url` before the verb
+to run outside the allow rule. Shell wrappers, redirection, pipes, chained commands, and command
+substitution can prevent the rule from matching.
 
 Worker prompts give the room and identity explicitly. Keep `SWARM_AGENT` in custom Codex
-`shell_environment_policy` settings so Swarm can enforce the worker's identity and refuse stop
-signals and `--kind done` posts. A Codex shell without `SWARM_AGENT` has the same messaging and
-roster options as an operator. Keep `SWARM_REDIS_URL` and `SWARM_KEY_PREFIX` if you use a custom
-server or prefix. Keep the trusted Swarm installation on `PATH`. Run `swarm doctor` to check the
-rule, legacy Swarm binaries, and installations in the current workspace.
+`shell_environment_policy` settings to enforce a worker's identity and require it to specify a room
+with `--room` or `SWARM_ROOM`. An explicit room takes precedence. Use `swarm stop` or `swarm done`
+for lifecycle commands. Both fall outside the allow rule. Keep `SWARM_REDIS_URL` and
+`SWARM_KEY_PREFIX` if you use a custom server or prefix. Run `swarm doctor` to check the rule,
+legacy Swarm binaries, and installations in the current workspace.
 
 ### OMP, Gemini/Antigravity, and custom seats
 

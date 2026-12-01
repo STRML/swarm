@@ -69,7 +69,7 @@ class RoomDotE2E(CliE2E):
         repo = self.repo(self.room)
         worktree = os.path.join(self.tmp, "elsewhere")
         self.git(repo, "worktree", "add", "-q", worktree, "-b", "side")
-        res = self.at(worktree, "--room", ".", "send", "--from", "a", "--json", "from the worktree")
+        res = self.at(worktree, "send", "--room", ".", "--from", "a", "--json", "from the worktree")
         self.assertEqual(json.loads(res.stdout)["room"], self.room)
         self.assertEqual([m["body"] for m in self.stored()], ["from the worktree"])
 
@@ -89,9 +89,8 @@ class RoomDotE2E(CliE2E):
 
     def test_swarm_room_environment_dot_resolves_too(self):
         repo = self.repo(self.room)
-        self.sent_room(repo, "--room", ".")
-        result = self.at(repo, "history", "--json", SWARM_ROOM=".")
-        self.assertEqual(json.loads(result.stdout)["body"], "hi")
+        result = self.at(repo, "send", "--from", "w1", "--json", "hi", SWARM_ROOM=".", SWARM_AGENT="w1")
+        self.assertEqual(json.loads(result.stdout)["room"], self.room)
 
     def test_unsafe_swarm_room_environment_exits_2_and_touches_no_file_or_stream(self):
         state = os.path.join(self.tmp, "outer", "state")
@@ -523,7 +522,9 @@ class InitE2E(CliE2E):
         res = self.init("--codex-rule")
         line, = (line for line in res.stdout.splitlines() if str(self.rules) in line)
         self.assertIn("without review", line)
-        self.assertIn("reads across rooms and archives", line)
+        self.assertIn("every live and archived room", line)
+        self.assertIn("every Codex session", line)
+        self.assertIn("without SWARM_AGENT", line)
         self.assertEqual(
             self.rules.read_text(),
             'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait"]], decision="allow")\n',

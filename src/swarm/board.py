@@ -311,7 +311,7 @@ BOARD_HELP = (
         ("l", "Toggle live worker log peek for selected member"),
         ("g", "Toggle tactical comms map (agent-to-agent flow graph)"),
         ("s then y", "Stop selected worker (__SHUTDOWN__ + stop sentinel)"),
-        ("d then y", "Finish swarm (--kind done to all)"),
+        ("d then y", "Finish swarm (swarm done)"),
         ("c", "Copy selected post body (or member workspace path) to clipboard"),
         ("o", "Open selected member's workspace directory"),
         ("a", "Toggle alert bell (rings on questions, crashes, and done)"),
@@ -605,6 +605,10 @@ class Post:
     body: str
     kind: str = "msg"
     reply_to: str = ""
+    done_report: bool = False
+
+    def ends_swarm(self, sender_role):
+        return store.ends_swarm({"body": self.body, "kind": self.kind, "done_report": self.done_report}, sender_role)
 
 
 @dataclass
@@ -809,7 +813,7 @@ def fetch_preview(r, room, archive_id=None, limit=PREVIEW_MIN_HEIGHT - 3):
     if posts:
         last = posts[-1]
         to_all = "all" in last.to.split(",")
-        finished = to_all and store.ends_swarm({"body": last.body, "kind": last.kind}, members.get(last.sender, {}).get("role"))
+        finished = to_all and last.ends_swarm(members.get(last.sender, {}).get("role"))
     return {
         "room": room,
         "archive_id": archive_id,
@@ -1059,6 +1063,7 @@ class BoardState:
             clean(msg["body"]),
             clean(msg["kind"]),
             clean(msg.get("reply_to", "")),
+            msg.get("done_report", False),
         )
 
     @staticmethod
@@ -1254,7 +1259,7 @@ class BoardState:
             return False
         last = self.posts[-1]
         to_everyone = "all" in last.to.split(",")
-        return to_everyone and store.ends_swarm({"body": last.body, "kind": last.kind}, self.info(last.sender).get("role"))
+        return to_everyone and last.ends_swarm(self.info(last.sender).get("role"))
 
     def status(self, name):
         info = self.info(name)
@@ -2173,7 +2178,7 @@ def message_view(state, width, height, now):
 def footer_status(state, now):
     if state.pending_finish:
         return Text(
-            f'Finish swarm "{clean(state.room)}" (--kind done to all)? press y to confirm, esc cancels',
+            f'Finish swarm "{clean(state.room)}" (swarm done)? press y to confirm, esc cancels',
             style=f"bold {GOLD}",
         )
     if state.pending_stop:
@@ -2945,8 +2950,8 @@ class BoardScreen(Screen):
             self.say("cancelled")
             return
         sender = self.state.coordinator_name()
-        if self.publish(store.make_fields(sender, "all", "Finished from board.", kind="done")):
-            self.say(f"posted --kind done to all as {sender}")
+        if self.publish(store.finish_fields(sender, "Finished from board.")):
+            self.say(f"finished swarm as {sender}")
             self.poll()
 
     def action_stop_worker(self):

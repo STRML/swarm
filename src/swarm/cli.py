@@ -83,8 +83,12 @@ def cmd_send(r, args):
     if args.kind in store.WORKER_KINDS:
         print(f"swarm send: --kind {args.kind} is reserved for swarm worker's own posts", file=sys.stderr)
         return 2
-    if getattr(args, "worker_agent", None) is not None and store.is_stop({"body": body, "kind": args.kind}):
-        print("swarm send: workers cannot send stop signals", file=sys.stderr)
+    if body == store.SHUTDOWN:
+        print("swarm send: use swarm stop to stop a member", file=sys.stderr)
+        return 2
+    done_report = args.kind == "done"
+    if done_report and r.hget(store.k_member(args.room, args.frm), "role") == "coordinator":
+        print("swarm send: use swarm done to finish the swarm", file=sys.stderr)
         return 2
     receipt = _post(
         r,
@@ -95,6 +99,7 @@ def cmd_send(r, args):
         kind=args.kind,
         topic=args.topic or "",
         reply_to=args.reply_to or "",
+        done_report=done_report,
     )
     for mention in store.unknown_mentions(r, args.room, args.to):
         print(
@@ -121,7 +126,8 @@ def cmd_done(r, args):
             "so workers will not retire; pass --from <coordinator id>",
             file=sys.stderr,
         )
-    receipt = _post(r, args.room, args.frm, "all", body or DONE_SUMMARY, kind="done")
+    receipt = r.xadd(store.k_stream(args.room), store.finish_fields(args.frm, body or DONE_SUMMARY))
+    store.touch_presence(r, args.room, args.frm)
     print(
         json.dumps({"id": receipt, "room": args.room, "kind": "done"})
         if args.json else f"sent {receipt} to room={args.room} to=all (done)"
@@ -768,6 +774,8 @@ def cmd_doctor(args):
         if report["codex_rule"] != codex_rule.MISSING and codex_rule.legacy_swarm(swarm_binary):
             report["codex_rule"] = "unsafe: upgrade swarm"
         report["warnings"] = codex_rule.workspace_warnings(swarm_binary)
+        if report["codex_rule"] != codex_rule.MISSING:
+            report["codex_rule_scope"] = codex_rule.SCOPE
 
     if args.json:
         print(json.dumps(report, indent=2))
@@ -785,6 +793,8 @@ def cmd_doctor(args):
                 print(f"  {name:<12} ({s['kind']:<6})  {status}")
         if "codex_rule" in report:
             print(f"codex rule: {report['codex_rule']}")
+        if "codex_rule_scope" in report:
+            print(report["codex_rule_scope"])
         for warning in report.get("warnings", ()):
             print(f"warning: {warning}")
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
@@ -897,8 +907,8 @@ def build_parser():
 
     def command(name, help_text, *, agent=False, topic=False, aliases=()):
         options = commands.add_parser(name, aliases=aliases, parents=[shared], help=help_text, allow_abbrev=False)
-        room_type = store.named_room_arg if name in codex_rule.VERBS else store.room_arg
-        options.add_argument("--room", type=room_type, default=argparse.SUPPRESS, help="room name")
+        options.add_argument("--room", type=store.room_arg, default=argparse.SUPPRESS,
+                             help="room name, or . for this git repository's name")
         if agent:
             options.add_argument("--as", dest="as_agent", type=store.ident, required=True, help="your agent id")
         if topic:
@@ -1076,14 +1086,13 @@ def _uses_room(args):
 
 
 def _worker_scope_error(args):
-    if args.worker_agent is None or args.cmd not in ("send", "poll", "wait", "state"):
+    if args.worker_agent is None or args.cmd not in codex_rule.VERBS:
         return None
-    identity = args.frm if args.cmd == "send" else args.as_agent
+    if not args.room_given and not os.environ.get("SWARM_ROOM"):
+        return "workers need --room or SWARM_ROOM"
+    identity = args.frm if args.cmd == "send" else getattr(args, "as_agent", args.worker_agent)
     if identity != args.worker_agent:
         return "worker identity must match SWARM_AGENT"
-    worker_room = os.environ.get("SWARM_ROOM")
-    if worker_room and worker_room != store.REPO_ROOM and args.room != worker_room:
-        return "worker room must match SWARM_ROOM"
     return None
 
 
@@ -1098,12 +1107,12 @@ def main(argv=None):
             args.cmd = "rooms"
             args.archived = False
 
-    if not args.room_given and _uses_room(args):
-        args.room = store.env_room(named_only=args.cmd in codex_rule.VERBS)
     args.worker_agent = os.environ.get("SWARM_AGENT")
     if error := _worker_scope_error(args):
         print(f"swarm {args.cmd}: {error}", file=sys.stderr)
         return 2
+    if not args.room_given and _uses_room(args):
+        args.room = store.env_room()
 
     if args.cmd == "ratings":
         from swarm import ratings_fetch

@@ -19,11 +19,12 @@ plan ─▶ room + title ─▶ worktrees ─▶ spawn members ─▶ watch + an
 
 Run `swarm doctor` before starting a new installation. If a Codex seat needs the optional
 `swarm init --codex-rule`, ask the user before running it. The rule lets `send`, `poll`, `state`,
-`tail`, `roster`, and `wait` run outside the Codex sandbox without review. This permits messaging,
-cursor and roster updates, and reads across rooms and archives. File posts are limited to 1 MiB
-under the current directory. A Redis URL override must come before the verb, outside the allow rule.
-Use a Swarm executable and package stored outside the worker workspace. Keep `SWARM_AGENT` in
-the Codex tool shell so worker commands enforce identity and refuse stop signals.
+`tail`, `roster`, and `wait` run outside the Codex sandbox without review in every session using
+that `CODEX_HOME`. All live and archived rooms on the configured Redis can be read. Without
+`SWARM_AGENT`, a session can post as any member, move any cursor, and set any member's state.
+File posts can read up to 1 MiB below the directory where the command runs. Use a Swarm executable,
+package, and interpreter that workspaces cannot modify. Keep `SWARM_AGENT` in worker shells.
+Use `swarm stop` or `swarm done` for lifecycle commands outside the allow rule.
 
 ## 1. Plan
 

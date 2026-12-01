@@ -16,6 +16,15 @@ RULE = f'prefix_rule(pattern=["swarm", {json.dumps(VERBS)}], decision="allow")'.
 MISSING = "missing (swarm init --codex-rule)"
 MAX_RULE_BYTES = 1024 * 1024
 MAX_RULE_FILES = 64
+SCOPE = (
+    "The rule covers every Codex session using this CODEX_HOME. It allows swarm "
+    f"{', '.join(VERBS)} outside the sandbox without review. "
+    "A session without SWARM_AGENT can post as any member, move any cursor, and set any member's state "
+    "on the configured Redis. Sessions can read every live and archived room. "
+    "File posts read up to 1 MiB under the directory where the command runs. "
+    "Use a Swarm executable, package, and interpreter that workspaces cannot modify. "
+    "Use swarm stop or swarm done for lifecycle commands, which are outside this rule."
+)
 
 
 def rules_path():
@@ -111,12 +120,7 @@ def install():
         # Lock the directory, which keeps its inode across atomic replacements.
         fcntl.flock(directory, fcntl.LOCK_EX)
         action = _append_rule(directory, target.name)
-    return (
-        f"{action} {path}. Allows swarm {', '.join(VERBS)} outside the Codex sandbox without review. "
-        "This grants messaging, cursor and roster changes, and reads across rooms and archives on the configured Redis. "
-        "File posts can read up to 1 MiB under the current directory. "
-        "Workers cannot use send to stop members or speak for others. Use a trusted Swarm installation."
-    )
+    return f"{action} {path}. {SCOPE}"
 
 
 def _policy_check(binary, *args):

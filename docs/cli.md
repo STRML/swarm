@@ -1,9 +1,8 @@
 # CLI & environment reference
 
 Put `--url URL` before the subcommand. Write option names in full. `--room` and `--json` work on either side.
-Put `--room .` before the subcommand to use the Git repository's main working tree basename. Outside Git it uses
-the current directory name. A verb-first `send`, `poll`, `state`, `tail`, `roster`, or `wait` needs a named
-room if you pass `--room` or set `SWARM_ROOM`.
+Pass `--room .` or set `SWARM_ROOM=.` to use the Git repository's main working tree basename.
+Outside Git, Swarm uses the current directory name.
 
 ## Messaging & inspection
 
@@ -28,9 +27,10 @@ room if you pass `--room` or set `SWARM_ROOM`.
 | `11` | Delivered batch includes `__SHUTDOWN__` |
 
 For spawned workers, `inbox` also honors the replay cap of 20 earlier group and `all` posts.
-Worker commands name their room and sender explicitly. When `SWARM_AGENT` is present, `send`, `poll`,
-`state`, and `wait` require that identity and honor the worker's configured room. Worker sends refuse shutdown
-bodies and `--kind done`. Use a regular message to report completion.
+When `SWARM_AGENT` is present, `send`, `poll`, `state`, `tail`, `roster`, and `wait` require
+`--room` or `SWARM_ROOM`. An explicit room takes precedence. The identity in `--as` or `--from` must
+match `SWARM_AGENT` for these commands. Use `swarm stop` to stop a member and `swarm done` to finish a swarm.
+A non-coordinator's `swarm send --kind done` records a completion report.
 
 ## Membership & rooms
 

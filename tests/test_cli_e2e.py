@@ -232,16 +232,38 @@ class SendE2E(CliE2E):
                 self.assertIn(error, result.stderr)
                 self.assertEqual(self.stored(), [])
 
+    def test_operator_send_refuses_stop_signals_and_coordinator_completion(self):
+        self.join("coordinator", "--role", "coordinator")
+        for argv, stdin, guidance in (
+            (("send", "--from", "worker", store.SHUTDOWN), "", "swarm stop"),
+            (("send", "--from", "worker", "-"), f" {store.SHUTDOWN}\n", "swarm stop"),
+            (("send", "--from", "coordinator", "--kind", "done", "finished"), "", "swarm done"),
+        ):
+            with self.subTest(argv=argv):
+                result = self.cli(*argv, stdin=stdin)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(guidance, result.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_worker_verbs_require_a_room_without_falling_back_to_main(self):
+        for argv in (
+            ("send", "--from", "worker", "fixture"), ("poll", "--as", "worker"),
+            ("state", "--as", "worker", "waiting"), ("tail",), ("roster",),
+            ("wait", "--as", "worker", "--timeout", "0"),
+        ):
+            with self.subTest(argv=argv):
+                result = self.cli("--url", DEAD_URL, *argv, SWARM_AGENT="worker", SWARM_ROOM="")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("SWARM_ROOM", result.stderr)
+
     def test_worker_send_cannot_stop_members_or_spoof_a_sender(self):
         self.join("coordinator", "--role", "coordinator")
         cases = (
             (("--from", "verifier", "--kind", "verdict", "PASS"), "", "SWARM_AGENT"),
             (("--from", "coordinator", "--kind", "done", "finished"), "", "SWARM_AGENT"),
-            (("--from", "worker", "--kind", "done", "finished"), "", "stop"),
             (("--from", "worker", "--to", "coordinator", store.SHUTDOWN), "", "stop"),
             (("--from", "worker", "--reply-to", "1-0", "-"), f"  {store.SHUTDOWN}\n", "stop"),
             (("--from", "worker"), store.SHUTDOWN, "stop"),
-            (("--from", "worker", "--room", self.room + "-elsewhere", "hello"), "", "SWARM_ROOM"),
         )
         for args, stdin, reason in cases:
             with self.subTest(args=args):
@@ -260,8 +282,8 @@ class SendE2E(CliE2E):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("stop", result.stderr)
         self.assertEqual(self.stored(), [])
-        self.assertEqual(self.stored(self.room + "-elsewhere"), [])
-        good = self.cli("send", "--from", "verifier", "--kind", "verdict", "PASS", SWARM_AGENT="verifier")
+        good = self.cli("send", "--room", self.room, "--from", "verifier", "--kind", "verdict", "PASS",
+                        SWARM_AGENT="verifier", SWARM_ROOM=self.room + "-profile-override")
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertEqual([(row["from"], row["kind"]) for row in self.stored()], [("verifier", "verdict")])
 
@@ -273,7 +295,6 @@ class SendE2E(CliE2E):
             (("poll", "--as=coordinator"), "SWARM_AGENT"),
             (("wait", "--as", "coordinator", "--timeout", "1"), "SWARM_AGENT"),
             (("state", "--as", "coordinator", "retired"), "SWARM_AGENT"),
-            (("state", "--as", "worker", "--room", self.room + "-elsewhere", "retired"), "SWARM_ROOM"),
         ):
             with self.subTest(args=args):
                 result = self.cli(*args, SWARM_AGENT="worker")
@@ -418,7 +439,8 @@ class PollWaitE2E(CliE2E):
         }
         for index, name in enumerate(commands):
             self.join(f"w{index}")
-        stop = self.send(store.SHUTDOWN, "--topic", "ui", "--reply-to", "2-0")
+        stop = self.r.xadd(store.k_stream(self.room),
+                           store.make_fields("boss", "all", store.SHUTDOWN, topic="ui", reply_to="2-0"))
         for index, (name, command) in enumerate(commands.items()):
             with self.subTest(name):
                 self.assertEqual(self.ids(*command, "--as", f"w{index}", rc=11), [stop])
@@ -426,14 +448,14 @@ class PollWaitE2E(CliE2E):
     def test_shutdown_wakes_a_blocked_filtered_wait(self):
         waiter = self.start("wait", "--as", "w1", "--timeout", "60", "--topic", "api")
         self.wait_until(lambda: self.present("w1"), "wait to register presence")
-        self.send(store.SHUTDOWN)
+        self.seed(store.SHUTDOWN)
         rc, out = self.finish(waiter)
         self.assertEqual(rc, 11)
         self.assertIn(store.SHUTDOWN, out)
 
     def test_shutdown_for_another_agent_is_not_delivered(self):
         self.join("w1")
-        self.send(store.SHUTDOWN, "--to", "w2")
+        self.run_swarm("stop", "w2")
         self.run_swarm("poll", "--as", "w1", rc=10)
 
 
@@ -553,7 +575,7 @@ class InspectE2E(CliE2E):
 
     def test_inbox_peeks_the_same_capped_replay_as_poll(self):
         direct = self.send("early brief", "--to", "@dev")
-        self.send(store.SHUTDOWN, "--to", "dev")
+        self.run_swarm("stop", "dev")
         self.send("old question", "--kind", "question")
         old_group = self.seed("old group", to="@backend")[0]
         groups = self.seed(*(f"group {n}" for n in range(19)), to="@backend")
@@ -754,13 +776,6 @@ class DoctorAndFlagsE2E(CliE2E):
         report = json.loads(result.stdout)
         self.assertEqual(report["codex_rule"], "unsafe: upgrade swarm")
         self.assertIn("workspace", " ".join(report["warnings"]))
-
-    def test_policy_verbs_refuse_dot_room_without_running_git(self):
-        for args, env in ((("tail", "--room", "."), {}), (("roster",), {"SWARM_ROOM": "."})):
-            with self.subTest(args=args):
-                result = self.cli(*args, **env)
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("room", result.stderr)
 
     def doctor(self, *argv, rc=0, **env):
         res = self.cli(*argv, **env)

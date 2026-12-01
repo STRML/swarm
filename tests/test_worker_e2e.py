@@ -479,7 +479,7 @@ class SwarmWorkerE2E(SwarmE2E):
 
     def test_shutdown_stops_the_worker(self):
         p = self.start_worker()
-        self.swarm("send", "--from", "coord", "--to", "all", "__SHUTDOWN__")
+        self.swarm("stop", "w1", "--from", "coord")
         self.assertEqual(p.wait(timeout=15), 0)
 
     def system_post(self):
@@ -617,6 +617,17 @@ class SwarmWorkerE2E(SwarmE2E):
         self.system_post()
         self.wait_for(lambda: not pid_alive(child))
 
+    def test_worker_done_report_remains_a_report_after_coordinator_promotion(self):
+        self.swarm("join", "--as", "w9", "--role", "worker")
+        report = self.swarm("send", "--from", "w9", "--kind", "done", "report")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.swarm("join", "--as", "w9", "--role", "coordinator")
+        worker = self.start_worker(SWARM_COORDINATOR="coord")
+        self.swarm("send", "--from", "coord", "--to", "w1", "keep working")
+        self.wait_for(lambda: self.member().get("turns") == "1" or worker.poll() is not None, timeout=6)
+        self.assertIsNone(worker.poll())
+        self.assertIn("report", self.seat_calls()[0]["prompt"])
+
     def test_done_from_a_non_coordinator_does_not_retire(self):
         p = self.start_worker(SWARM_COORDINATOR="coord")
         self.swarm("send", "--from", "w9", "--to", "all", "--kind", "done", "I declare victory")
@@ -626,7 +637,7 @@ class SwarmWorkerE2E(SwarmE2E):
 
     def test_replayed_done_from_an_earlier_swarm_is_skipped(self):
         self.join_coordinator()
-        self.swarm("send", "--from", "coord", "--to", "all", "--kind", "done", "old swarm over")
+        self.swarm("done", "--from", "coord", "old swarm over")
         self.swarm("send", "--from", "coord", "--to", "@w1", "new brief")
         p = self.start_worker(SWARM_COORDINATOR="coord")
         self.wait_for(lambda: self.member().get("turns") == "1")
@@ -635,7 +646,7 @@ class SwarmWorkerE2E(SwarmE2E):
 
     def test_done_post_retires_the_worker(self):
         p = self.start_worker(SWARM_COORDINATOR="coord")
-        self.swarm("send", "--from", "coord", "--to", "all", "--kind", "done", "Epic shipped: PR 63")
+        self.swarm("done", "--from", "coord", "Epic shipped: PR 63")
         self.assertEqual(p.wait(timeout=15), 0)
         self.assertEqual(self.member()["state"], "retired")
         self.assertEqual(self.member()["doing"], "Epic shipped: PR 63")
