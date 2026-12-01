@@ -41,6 +41,20 @@ class FatalSeatErrors(unittest.TestCase):
                 fatal = self.classify(kind, 1, event)
                 self.assertEqual((fatal.code, fatal.reason), (code, message))
 
+    def test_a_signed_out_agy_blocks_its_seat_and_a_quota_that_resets_does_not(self):
+        def result(**fields):
+            return {"conversation_id": "", "response": "", "num_turns": 0, **fields}
+
+        signed_out = "authentication failed or timed out"
+        fatal = self.classify("agy", 1, result(status="ERROR", error=signed_out, finished_reason="error"))
+        self.assertEqual((fatal.code, fatal.reason), ("auth", signed_out))
+        self.assertIsNone(self.classify("agy", 1, result(
+            status="ERROR", error="Third-party quota reached. Please switch to Gemini models or upgrade your subscription to "
+            "increase your limits. Resets in 2h9m34s.",
+        )))
+        self.assertIsNone(self.classify("agy", 1, result(status="SUCCESS", response=signed_out, error=signed_out)))
+        self.assertIsNone(self.classify("agy", 1, result(status="ERROR", error=None), stderr=signed_out))
+
     def test_success_and_transient_structured_errors_cannot_block(self):
         self.assertIsNone(self.classify("codex", 0, {"type": "error", "message": CREDITS}))
         for reason in (RESET, "Rate limit exceeded. Resets in 45 minutes.", "connection reset"):
