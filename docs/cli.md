@@ -26,6 +26,8 @@ to the current directory name outside git.
 | `10` | No new messages (empty `poll` or `wait` timeout) |
 | `11` | Delivered batch includes `__SHUTDOWN__` |
 
+For spawned workers, `inbox` also honors the replay cap of 20 earlier group and `all` posts.
+
 ## Membership & rooms
 
 | Command | Purpose |
