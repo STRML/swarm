@@ -115,27 +115,70 @@ class TableTests(RatingsCase):
         self.assertNotIn("beaten by", text)
 
 
-class PickTests(RatingsCase):
-    def pick(self, scores):
-        return swarm_config.choose(swarm_config.load(), "top", scores)
+PICK_CONFIG = """
+seats: {a: {kind: claude}, b: {kind: codex}}
+models:
+  - {model: big, index: 70, effort: max, seats: [a]}
+  - {model: house/lean, index: 70, effort: max, seats: [b]}
+roles: {top: {min: 60, max: 80}}
+"""
 
-    def test_equal_headroom_and_index_goes_to_the_cheaper_task(self):
+
+class PickTests(RatingsCase):
+    def setUp(self):
+        super().setUp()
+        self.rewrite("", "")
+
+    def pick(self, scores, load=None):
+        return swarm_config.choose(swarm_config.load(), "top", scores, load)
+
+    def rewrite(self, old, new):
+        with open(self.config, "w") as f:
+            f.write(PICK_CONFIG.replace(old, new) if old else PICK_CONFIG)
+
+    def test_a_model_on_the_line_wins_over_more_headroom_elsewhere(self):
+        self.assertEqual(self.pick({"a": 40, "b": 0})["model"], "house/lean")
+
+    def test_each_doubling_of_cost_is_worth_the_weight(self):
+        # big costs 5 times lean: log2(5) * 30 = 69.7 points.
+        self.assertEqual(self.pick({"a": 69, "b": 0})["harness"], "b")
+        self.assertEqual(self.pick({"a": 70, "b": 0})["harness"], "a")
+
+    def test_live_members_still_push_work_off_the_line(self):
+        self.assertEqual(self.pick({"a": 0, "b": 0}, {"b": 6})["harness"], "b")
+        self.assertEqual(self.pick({"a": 0, "b": 0}, {"b": 7})["harness"], "a")
+
+    def test_a_throttled_seat_takes_its_model_off_the_line(self):
+        self.assertEqual(self.pick({"a": -30, "b": "throttled"})["harness"], "a")
+
+    def test_a_dearer_model_is_on_the_line_only_when_it_is_clearly_more_capable(self):
+        for index, wins in ((76, "big"), (75, "house/lean")):
+            self.put({"models": {"big": {"max": {"index": index, "task_usd": 10}}, "lean": {"max": {"index": 70, "task_usd": 2}}}})
+            self.assertEqual(self.pick({"a": 1, "b": 0})["model"], wins, index)
+
+    def test_an_unrated_model_gains_nothing_by_being_unrated(self):
+        self.rewrite("roles:", "  - {model: unknown, index: 70, effort: max, seats: [a]}\nroles:")
+        self.assertEqual(self.pick({"a": 40, "b": 0})["model"], "house/lean")
+
+    def test_weight_zero_turns_it_off_and_leaves_the_tie_breaker(self):
+        self.rewrite("roles:", "pareto_weight: 0\nroles:")
+        self.assertEqual(self.pick({"a": 6, "b": 5})["harness"], "a")
         self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "house/lean")
 
-    def test_headroom_still_comes_first(self):
+    def test_without_ratings_headroom_decides_as_before(self):
+        os.remove(self.path)
         self.assertEqual(self.pick({"a": 6, "b": 5})["harness"], "a")
-
-    def test_a_higher_index_beats_a_cheaper_task(self):
-        with open(self.config, "w") as f:
-            f.write(CONFIG.replace("{model: house/lean, index: 70", "{model: house/lean, index: 69"))
         self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "big")
 
     def test_a_star_model_is_priced_as_the_model_it_resolves_to(self):
-        with open(self.config, "w") as f:
-            f.write(CONFIG.replace("house/lean", "gpt-*-sol"))
+        self.rewrite("house/lean", "gpt-*-sol")
         self.put({"models": {"gpt-6.2-sol": {"max": {"index": 70, "task_usd": 1}}, "big": {"max": {"index": 70, "task_usd": 5}}}})
         with mock.patch.object(swarm_config, "codex_catalog", return_value=["gpt-6.1-sol", "gpt-6.2-sol"]):
             self.assertEqual(self.pick({"a": 5, "b": 5})["harness"], "b")
+
+    def test_a_free_task_is_not_a_division_by_zero(self):
+        self.put({"models": {"lean": {"max": {"index": 70, "task_usd": 0}}, "big": {"max": {"index": 70, "task_usd": 5}}}})
+        self.assertIn(self.pick({"a": 5, "b": 5})["harness"], ("a", "b"))
 
     def test_a_broken_file_warns_and_does_not_stop_the_pick(self):
         self.put("{")
@@ -143,12 +186,6 @@ class PickTests(RatingsCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "big")
         self.assertIn("picking without ratings", err.getvalue())
-
-    def test_a_known_cost_beats_an_unknown_one(self):
-        os.remove(self.path)
-        self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "big")
-        self.put({"models": {"lean": {"max": {"index": 70, "task_usd": 2}}}})
-        self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "house/lean")
 
 
 if __name__ == "__main__":

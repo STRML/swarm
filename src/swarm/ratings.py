@@ -68,7 +68,7 @@ def load(path=None):
 
 
 def load_or_warn():
-    """Ratings only break ties in a seat pick, so a broken file must not stop it."""
+    """Ratings only steer a seat pick, so a broken file must not stop it."""
     try:
         return load()
     except SystemExit as exc:
