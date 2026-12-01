@@ -13,6 +13,8 @@ from rich.color import Color
 from rich.segment import Segment
 from rich.style import Style
 
+from swarm import personality
+
 S3 = math.sqrt(3)
 BG, CELL, EDGE = (11, 14, 20), (18, 23, 33), (42, 50, 64)
 HONEY, PICKED = (58, 42, 14), (31, 51, 77)
@@ -56,6 +58,32 @@ MINI_FLAP = (
     *MINI[2:],
 )
 CROWN = ("y.y.y", "yyryy")
+# Art stamped on a bee: (x, y, rows). `.` leaves the pixel alone; g and G are accent colors, m the marking color.
+GEAR = {
+    "halo": (1, 0, ("yyyy",)),
+    "specs": (2, 5, ("ggg", "g.g", "g.g", "ggg")),
+    "beanie": (2, 2, (".y..", ".ggg", "gggg")),
+    "bobbles": (1, 0, ("g.g", "g.g")),
+    "scarf": (3, 8, ("gggg", "gG")),
+    "bow": (1, 2, ("gGg",)),
+    "flag": (12, 3, ("gga", "..a", "..a")),
+}
+MINI_GEAR = {
+    "halo": (0, 1, ("yyy",)),
+    "specs": (1, 3, ("g.g",)),
+    "beanie": (1, 1, (".y.", "ggg")),
+    "bobbles": (1, 1, ("g.g",)),
+    "scarf": (1, 5, ("ggg",)),
+    "bow": (0, 1, ("gG",)),
+    "flag": (7, 0, ("gg", ".h")),
+}
+MARKINGS = {
+    "saddle": ((7, 5), (8, 5), (7, 6), (8, 6)),
+    "freckles": ((4, 5), (5, 7), (11, 5), (12, 7), (10, 9)),
+    "belly": ((7, 8), (8, 8), (7, 9), (8, 9), (10, 8), (11, 8)),
+}
+MINI_MARKINGS = {"saddle": ((5, 3), (5, 4)), "freckles": ((1, 4), (5, 2)), "belly": ((5, 5), (1, 5))}
+STILL = personality.pose("")
 STATUS_ORDER = {"working": 0, "waiting": 1, "gone": 2, "retired": 3}
 
 
@@ -82,12 +110,14 @@ def rgb(color):
     return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
 
 
-@functools.lru_cache(maxsize=256)
-def palette(color, mood):
-    """Sprite colors for a member color. mood: working, waiting, gone, retired or posted."""
+@functools.lru_cache(maxsize=512)
+def palette(color, mood, accent="#ffd866"):
+    """Sprite colors for a member color and its accent. mood: working, waiting, gone, retired or posted."""
     body = rgb(color)
+    trim = rgb(accent)
     if mood in ("gone", "retired"):
         body = mix(BG, GHOST, 0.9)
+        trim = mix(trim, GHOST, 0.8)
     if mood == "waiting":
         body = mix(body, BG, 0.4)
     if mood == "posted":
@@ -99,7 +129,29 @@ def palette(color, mood):
         "b": body, "h": mix(body, (255, 255, 255), 0.45), "d": shade, "s": (24, 18, 28), "e": (10, 8, 14),
         "a": mix(shade, BG, 0.55), "t": mix(shade, BG, 0.35), "p": mix(body, (255, 120, 150), 0.5),
         "w": mix(wing, BG, 0.35), "W": wing, "y": (255, 226, 130), "r": (236, 84, 96),
+        "g": trim, "G": mix(trim, (255, 255, 255), 0.4), "m": mix(trim, body, 0.2),
     }
+
+
+@functools.lru_cache(maxsize=1024)
+def dressed(mini, flap, mark, accessory, mirror):
+    """The bee rows with a marking and an accessory stamped on, mirrored when it faces right."""
+    rows = (MINI_FLAP if flap else MINI) if mini else (BEE_FLAP if flap else BEE)
+    grid = [list(row) for row in rows]
+    kind = personality.MARKS[mark]
+    if kind == "banded":
+        points = [(x, y) for y, row in enumerate(rows) for x, key in enumerate(row) if key == "s"]
+    else:
+        points = (MINI_MARKINGS if mini else MARKINGS).get(kind, ())
+    for x, y in points:
+        if grid[y][x] in "bhds":
+            grid[y][x] = "m"
+    left, top, art = (MINI_GEAR if mini else GEAR).get(personality.ACCESSORIES[accessory], (0, 0, ()))
+    for dy, line in enumerate(art):
+        for dx, key in enumerate(line):
+            if key != ".":
+                grid[top + dy][left + dx] = key
+    return tuple("".join(row)[::-1] if mirror else "".join(row) for row in grid)
 
 
 # ---- canvas ----------------------------------------------------------------
@@ -401,23 +453,38 @@ class Hive:
         return spot.x, spot.y + (3 if spot.mini else 6)
 
     def draw_bee(self, canvas, state, spot, now):
-        status = state.status(spot.name)
-        posted = now - state.recent_speakers.get(spot.name, 0) < 0.7
-        colors = palette(state.color(spot.name), "posted" if posted else status)
-        phase = sum(map(ord, spot.name))
-        busy = status == "working"
-        flap = busy and ((state.frame + phase) // 2) % 2
-        rows = (MINI_FLAP if flap else MINI) if spot.mini else (BEE_FLAP if flap else BEE)
+        name = spot.name
+        status = state.status(name)
+        who = state.person(name)
+        act = personality.moment(who, status, now)
+        step = act.pose if act else STILL
+        shown = "working" if status == "waiting" and step.awake else status
+        glow = now - state.recent_speakers.get(name, 0) < 0.7 or step.glow
+        color = state.color(name)
+        colors = palette(color, "posted" if glow else shown, personality.accent_for(color, who.accent))
+        busy = shown == "working"
+        if busy and personality.blinking(who, now):
+            colors = {**colors, "e": colors["b"]}
+        phase = sum(map(ord, name))
+        crowned = name == self.queen
+        flap = bool(step.flap and state.frame % 2 or busy and (personality.beat(who, state.frame) + phase) // 2 % 2)
+        mirror = bool(who.faces and not crowned) != step.flip
+        mark, gear = (0, 0) if crowned else (who.mark, state.accessory(name))
+        rows = dressed(spot.mini, flap, mark, gear, mirror)
         half = len(rows[0]) // 2
-        if spot.name == self.selected:
+        if name == self.selected:
             for y in range(spot.y - 1, spot.y + len(rows) + 1):
                 for x in range(spot.x - half - 1, spot.x + half + 2):
                     canvas.blend(x, y, PICKED, 0.7)
+        raised = status in personality.COLUMNS and (step.up or personality.raised(who, now))
+        top = spot.y + (0 if spot.mini else 1 - raised)
         sheen = math.tau * (2 * state.frame + phase) / LOOP if busy else None
-        canvas.sprite(rows, colors, spot.x - half, spot.y, sheen)
-        if spot.name == self.queen:
-            canvas.sprite(CROWN, colors, spot.x - half + 2, spot.y + 1)
-        self.draw_badge(canvas, state, spot, status)
+        canvas.sprite(rows, colors, spot.x - half, top, sheen)
+        if crowned:
+            canvas.sprite(CROWN, colors, spot.x - half + (len(rows[0]) - 7 if mirror else 2), top + 1)
+        if act and not spot.mini:
+            canvas.label(spot.x + (-6 if mirror else 6) + 0.5, spot.y // 2, act.action.emote, rgb(act.action.color), True)
+        self.draw_badge(canvas, state, spot, shown)
 
     @staticmethod
     def draw_badge(canvas, state, spot, status):
