@@ -22,17 +22,20 @@ with a note telling the seat to read `swarm --room <R> tail -n 20`.
 
 ## Default roles and models
 
-[examples/config.yaml](../examples/config.yaml) ships these bands. `swarm init` writes the cheapest subset that lets
-any one detected harness fill the `worker`, `deep` and `verifier` bands.
+[examples/config.yaml](../examples/config.yaml) ships these bands, with each model at its vendor's API-default effort, which is
+also how ratings are read. Never use `xhigh` or `max` unless you mean to pay for it. `swarm init` writes the cheapest subset
+that lets any one detected harness fill the `worker`, `deep` and `verifier` bands.
 
 | Role | Band | Models, by index |
 |---|---|---|
-| `simple` | 51 to 54 | `gpt-*-terra` 51 (codex), `gemini-4-hydrogen-xhigh` 54 (agy, read only) |
-| `worker` | 54 to 58 | `claude-sonnet-5-5` 55 (claude), `gpt-*-sol` 57 (codex) |
-| `deep` | 59 to 62 | `claude-opus-5-5` 59, `claude-fable-5-2` 62 (claude), `gpt-*-astra` 62 (codex) |
-| `verifier` | 59 to 62, read only allowed | the `deep` models, `gemini-4-carbon-high` 60 and `gemini-4-neon-xhigh` 61 (agy) |
+| `simple` | 24 to 40 | `claude-haiku-5-5` 30 (claude, medium), `gpt-*-terra` 38 (codex, medium) |
+| `worker` | 41 to 55 | `gemini-4-hydrogen-high` 46 (agy, read only), `claude-sonnet-5-5` 52 (claude, high), `gpt-*-sol` 55 (codex, medium) |
+| `deep` | 56 to 62 | `claude-opus-5-5` 56 (claude, medium), `gemini-4-neon-high` 58 (agy, read only), `gpt-*-astra` 61 (codex, medium) |
+| `verifier` | 56 to 62, read only allowed | the `deep` models |
 
-Name every role you spawn, and every role in `local.roles`, under `roles:`. A role with no band cannot pick a seat.
+The `index` values are placeholders that fit the bands. Replace them with the ratings you trust. Opus sits at the floor of the
+`deep` and `verifier` bands so a Claude-only install can fill them. Name every role you spawn, and every role in `local.roles`,
+under `roles:`. A role with no band cannot pick a seat.
 
 ## Automatic seat selection
 
@@ -257,6 +260,10 @@ An empty `ANTHROPIC_BASE_URL=` or a later `env -u ANTHROPIC_BASE_URL` leaves the
 A local seat scores `100 * free / capacity`. A seat that is full or whose probe fails is excluded. Swarm computes this
 itself, so a `picker` does not need to know local seats, and `spread_penalty` does not apply to them. Presence counts:
 a worker holds its slot from `swarm spawn` until it retires or its presence expires.
+
+A free local seat scores up to 100, so it wins the roles in `local.roles` until its pool is nearly full, because cloud headroom
+rarely scores that high. `local.hours`, `local.days` and `local.below` are what limit that. `local.below` compares against the
+cloud seats' headroom before the cost dock that the ratings add.
 
 A local model may sit below the role band. For local seats the band minimum is waived and the maximum still applies.
 `writes: false` is still honored.

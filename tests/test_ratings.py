@@ -176,9 +176,15 @@ class PickTests(RatingsCase):
         with mock.patch.object(swarm_config, "codex_catalog", return_value=["gpt-6.1-sol", "gpt-6.2-sol"]):
             self.assertEqual(self.pick({"a": 5, "b": 5})["harness"], "b")
 
-    def test_a_free_task_is_not_a_division_by_zero(self):
+    def test_a_free_task_is_the_cheapest_not_unrated_and_not_a_division_by_zero(self):
         self.put({"models": {"lean": {"max": {"index": 70, "task_usd": 0}}, "big": {"max": {"index": 70, "task_usd": 5}}}})
-        self.assertIn(self.pick({"a": 5, "b": 5})["harness"], ("a", "b"))
+        self.assertEqual(self.pick({"a": 40, "b": 0})["harness"], "b")
+        self.put({"models": {"lean": {"max": {"index": 70, "task_usd": 0}}, "big": {"max": {"index": 70, "task_usd": 0}}}})
+        self.assertEqual(self.pick({"a": 5, "b": 4})["harness"], "a")
+
+    def test_a_task_that_costs_next_to_nothing_is_priced_at_a_floor_so_the_dock_stays_finite(self):
+        self.put({"models": {"lean": {"max": {"index": 70, "task_usd": 0}}, "big": {"max": {"index": 70, "task_usd": 1e-12}}}})
+        self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "house/lean")
 
     def test_a_broken_file_warns_and_does_not_stop_the_pick(self):
         self.put("{")

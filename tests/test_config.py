@@ -141,22 +141,30 @@ class ExampleConfigTest(unittest.TestCase):
 
     def setUp(self):
         self.cfg = swarm_config.load(self.PATH)
+        patch = mock.patch.dict(os.environ, {"SWARM_RATINGS": os.path.join(tempfile.gettempdir(), "swarm-no-ratings.json")})
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_it_has_the_four_default_roles(self):
         self.assertEqual(self.cfg["roles"], {
-            "simple": {"min": 51, "max": 54}, "worker": {"min": 54, "max": 58},
-            "deep": {"min": 59, "max": 62}, "verifier": {"min": 59, "max": 62, "writes": False},
+            "simple": {"min": 24, "max": 40}, "worker": {"min": 41, "max": 55},
+            "deep": {"min": 56, "max": 62}, "verifier": {"min": 56, "max": 62, "writes": False},
         })
 
-    def test_it_lists_the_default_models_with_their_indexes(self):
+    def test_it_lists_the_default_models_at_their_api_default_effort(self):
         models = {m["model"]: (m["index"], m["seats"], m.get("effort")) for m in self.cfg["models"]}
         self.assertEqual(models, {
-            "gpt-*-astra": (62, ["codex"], "xhigh"), "claude-fable-5-2": (62, ["claude"], None),
-            "gemini-4-neon-xhigh": (61, ["agy"], None), "gemini-4-carbon-high": (60, ["agy"], None),
-            "claude-opus-5-5": (59, ["claude"], None), "gpt-*-sol": (57, ["codex"], "high"),
-            "claude-sonnet-5-5": (55, ["claude"], None), "gemini-4-hydrogen-xhigh": (54, ["agy"], None),
-            "gpt-*-terra": (51, ["codex"], "high"),
+            "gpt-*-astra": (61, ["codex"], "medium"), "gemini-4-neon-high": (58, ["agy"], None),
+            "claude-opus-5-5": (56, ["claude"], "medium"), "gpt-*-sol": (55, ["codex"], "medium"),
+            "claude-sonnet-5-5": (52, ["claude"], "high"), "gemini-4-hydrogen-high": (46, ["agy"], None),
+            "gpt-*-terra": (38, ["codex"], "medium"), "claude-haiku-5-5": (30, ["claude"], "medium"),
         })
+
+    def test_every_model_sits_in_a_band_and_none_asks_for_xhigh_or_max(self):
+        for model in self.cfg["models"]:
+            with self.subTest(model=model["model"]):
+                self.assertTrue(any(b["min"] <= model["index"] <= b["max"] for b in self.cfg["roles"].values()))
+                self.assertNotIn(model.get("effort"), ("xhigh", "max"))
 
     def test_every_role_has_a_seat_to_fill_it(self):
         for role in self.cfg["roles"]:
@@ -165,6 +173,38 @@ class ExampleConfigTest(unittest.TestCase):
 
     def test_simple_work_stays_off_read_only_seats(self):
         self.assertNotIn(swarm_config.choose(self.cfg, "simple", {})["harness"], ("agy",))
+
+    def test_the_pareto_settings_are_shown_as_comments(self):
+        with open(self.PATH) as f:
+            text = f.read()
+        self.assertIn("# pareto_weight:", text)
+        self.assertIn("# pareto_margin:", text)
+
+
+class ParetoSettingsTest(unittest.TestCase):
+    def load(self, line):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "config.yaml")
+            with open(path, "w") as f:
+                f.write(f"seats:\n  a: {{kind: cmd}}\n{line}\n")
+            return swarm_config.load(path)
+
+    def test_a_good_value_is_kept_as_a_float(self):
+        for key in ("pareto_weight", "pareto_margin"):
+            with self.subTest(key=key):
+                self.assertEqual(self.load(f"{key}: 0")[key], 0.0)
+                self.assertEqual(self.load(f"{key}: 12.5")[key], 12.5)
+
+    def test_the_defaults_stay_as_they_were(self):
+        cfg = self.load("")
+        self.assertEqual((cfg["pareto_weight"], cfg["pareto_margin"]), (30.0, 5.0))
+
+    def test_a_value_that_is_not_a_finite_non_negative_number_names_its_key(self):
+        for key in ("pareto_weight", "pareto_margin"):
+            for value in ("heavy", "-1", ".nan", ".inf", "-.inf", "true", "[1]", "null"):
+                with self.subTest(key=key, value=value), self.assertRaises(SystemExit) as caught:
+                    self.load(f"{key}: {value}")
+                self.assertIn(key, str(caught.exception))
 
 
 class HarnessBandTest(unittest.TestCase):

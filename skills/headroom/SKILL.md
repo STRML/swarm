@@ -12,7 +12,7 @@ Headroom lets `swarm spawn` pick the seat whose quota would otherwise go unused,
 user wants it. You write the config with the user, one question at a time, and check it before you stop.
 
 ```
-detect ─▶ models per role ─▶ local inference ─▶ meters ─▶ write config ─▶ show diff ─▶ check
+detect ─▶ ratings and models per role ─▶ local inference ─▶ meters ─▶ write config ─▶ show diff ─▶ check
 ```
 
 Rules for the whole walkthrough:
@@ -37,23 +37,37 @@ swarm doctor
 which usual local ports answer `/v1/models` on 127.0.0.1 with their model ids. `swarm doctor` shows where the config
 lives. If there is no config yet, run `swarm init` and edit the file it writes.
 
-## 2. Model preferences
+## 2. Ratings, then model preferences
 
-Ask which models each role should use, one role at a time. For each role, offer the defaults from
-`examples/config.yaml` first and keep them unless the user names another. The `index` is a capability score. A role
-only gets models inside its band, so a swarm runs at one level.
+Start with ratings, because they show which models are worth their cost. Swarm ships none, since publishers restrict
+redistribution. Offer `swarm ratings fetch` first (see [docs/seats.md](../../docs/seats.md#ratings)):
 
-| Role | Band | Writes | Default models (index, seat) |
+1. Tell the user to make a free API key at artificialanalysis.ai. They store it themselves. Never ask for the key in chat,
+   and never write it to a file you create.
+2. It is read from `AA_API_KEY`, or from a command in the config: `ratings_key_command: [<their secret tool>, get, <name>]`.
+   Help them write that line. Then run `swarm ratings fetch` and `swarm rates`.
+3. If they want no key, read the public comparison pages together with them and write the ratings file by hand
+   (`~/.config/swarm/ratings.json`), as the docs describe. Say that the numbers are theirs to keep, not to publish.
+
+Then ask which models each role should use, one role at a time. Offer the defaults from `examples/config.yaml` first and
+keep them unless the user names another. List each model at its vendor's API-default effort, which is how the ratings are
+read, and offer that effort first. Never offer `xhigh` or `max`: they cost several times as much for a few index points.
+With ratings in, go through each vendor the user has and offer the model and effort pairs that no cheaper pair of that
+vendor matches (`swarm rates` marks the others `beaten by`), and place each pair in the band its rating fits.
+
+The `index` is a capability score. A role only gets models inside its band, so a swarm runs at one level.
+
+| Role | Band | Writes | Default models (index, seat, effort) |
 |---|---|---|---|
-| `simple` | 51 to 54 | yes | `gpt-*-terra` (51, codex), `gemini-4-hydrogen-xhigh` (54, agy, read only) |
-| `worker` | 54 to 58 | yes | `claude-sonnet-5-5` (55, claude), `gpt-*-sol` (57, codex, effort high) |
-| `deep` | 59 to 62 | yes | `claude-opus-5-5` (59, claude), `claude-fable-5-2` (62, claude), `gpt-*-astra` (62, codex, effort xhigh) |
-| `verifier` | 59 to 62 | read only allowed | the `deep` models plus `gemini-4-carbon-high` (60, agy) and `gemini-4-neon-xhigh` (61, agy) |
+| `simple` | 24 to 40 | yes | `claude-haiku-5-5` (30, claude, medium), `gpt-*-terra` (38, codex, medium) |
+| `worker` | 41 to 55 | yes | `gemini-4-hydrogen-high` (46, agy, read only), `claude-sonnet-5-5` (52, claude, high), `gpt-*-sol` (55, codex, medium) |
+| `deep` | 56 to 62 | yes | `claude-opus-5-5` (56, claude, medium), `gemini-4-neon-high` (58, agy, read only), `gpt-*-astra` (61, codex, medium) |
+| `verifier` | 56 to 62 | read only allowed | the `deep` models |
 
-A model can serve several roles when its index sits in more than one band. Each `models:` entry names the seats that
-run it. Say which models each seat's harness needs, and drop the ones the user does not have. If a role ends up with
-no model from the user's seats, tell them: a role with no model cannot pick a seat, and `local.roles` may only name
-roles that have a band. Local models may sit below a band, because the band minimum is waived for them.
+Each `models:` entry names the seats that run it. Drop the models the user does not have. A Claude-only user fills `deep` and
+`verifier` with Opus, which sits at the floor of those bands. If a role ends up with no model from the user's seats, tell
+them: a role with no model cannot pick a seat, and `local.roles` may only name roles that have a band. Local models may sit
+below a band, because the band minimum is waived for them.
 
 ## 3. Local inference
 

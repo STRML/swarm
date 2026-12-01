@@ -258,10 +258,17 @@ def load(path=None):
         "ratings_key_command": key_command(raw.get("ratings_key_command")),
         "unknown_score": float(raw.get("unknown_score", 0)),
         "spread_penalty": float(raw.get("spread_penalty", 10)),
-        "pareto_weight": float(raw.get("pareto_weight", 30)),
-        "pareto_margin": float(raw.get("pareto_margin", 5)),
+        "pareto_weight": non_negative(raw, "pareto_weight", 30),
+        "pareto_margin": non_negative(raw, "pareto_margin", 5),
         "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),
     }
+
+
+def non_negative(raw, key, default):
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise SystemExit(f"swarm config: {key} must be a finite number of at least 0, got {value!r}")
+    return float(value)
 
 
 def is_local(seat_cfg):
@@ -341,14 +348,17 @@ def role_band(cfg, role):
     return band
 
 
+PRICE_FLOOR = 0.001  # USD per task: below it a price is rounding, and a task that costs nothing is the cheapest
+
+
 def rating_of(cfg, known, seat_name, entry):
-    """The rating of a candidate, or None when it has no score or no cost per task."""
+    """The rating of a candidate, or None when it has no score or no cost per task. A cost of 0 is a real, cheapest cost."""
     try:
         model = resolve_model(cfg, seat_name, entry["model"])
     except SystemExit:
         model = entry["model"]
     rating = ratings.lookup(known, model, entry.get("effort"))
-    return rating if rating and rating.task_usd else None
+    return rating if rating and rating.task_usd is not None else None
 
 
 def cost_dock(cfg, rating, rated):
@@ -356,8 +366,8 @@ def cost_dock(cfg, rating, rated):
 
     A score within `pareto_margin` counts as as capable, so a few points cannot justify several times the cost."""
     floor = round(rating.index) - cfg.get("pareto_margin", 0)
-    cheapest = min(other.task_usd for other in rated if round(other.index) >= floor)
-    return cfg.get("pareto_weight", 0) * math.log2(rating.task_usd / cheapest)
+    cheapest = max(min(other.task_usd for other in rated if round(other.index) >= floor), PRICE_FLOOR)
+    return cfg.get("pareto_weight", 0) * math.log2(max(rating.task_usd, PRICE_FLOOR) / cheapest)
 
 
 def prefer_pareto(cfg, found):
