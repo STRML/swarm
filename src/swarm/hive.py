@@ -20,6 +20,8 @@ BG, CELL, EDGE = (11, 14, 20), (18, 23, 33), (42, 50, 64)
 HONEY, PICKED = (58, 42, 14), (31, 51, 77)
 TITLE, MUTED, GOLD, RED, GREEN = (230, 237, 243), (139, 148, 158), (242, 204, 96), (248, 81, 73), (126, 231, 135)
 GHOST = (89, 96, 106)
+BLOCKED_GLYPH = "⊘"
+BLOCKED_HEX = "#f0883e"
 MIN_RADIUS = 10
 LOOP = 40  # frames until the colors repeat; matches the board's AVATAR_LOOP
 BEAM_SECONDS = 1.4
@@ -84,7 +86,7 @@ MARKINGS = {
 }
 MINI_MARKINGS = {"saddle": ((5, 3), (5, 4)), "freckles": ((1, 4), (5, 2)), "belly": ((5, 5), (1, 5))}
 STILL = personality.pose("")
-STATUS_ORDER = {"working": 0, "waiting": 1, "gone": 2, "retired": 3}
+STATUS_ORDER = {"working": 0, "blocked": 1, "waiting": 2, "gone": 3, "retired": 4}
 
 
 class Track(NamedTuple):
@@ -112,12 +114,15 @@ def rgb(color):
 
 @functools.lru_cache(maxsize=512)
 def palette(color, mood, accent="#ffd866"):
-    """Sprite colors for a member color and its accent. mood: working, waiting, gone, retired or posted."""
+    """Sprite colors for a member color, accent, and current mood."""
     body = rgb(color)
     trim = rgb(accent)
     if mood in ("gone", "retired"):
         body = mix(BG, GHOST, 0.9)
         trim = mix(trim, GHOST, 0.8)
+    if mood == "blocked":
+        body = rgb(BLOCKED_HEX)
+        trim = mix(BG, body, 0.6)
     if mood == "waiting":
         body = mix(body, BG, 0.4)
     if mood == "posted":
@@ -129,7 +134,7 @@ def palette(color, mood, accent="#ffd866"):
         "b": body, "h": mix(body, (255, 255, 255), 0.45), "d": shade, "s": (24, 18, 28), "e": (10, 8, 14),
         "a": mix(shade, BG, 0.55), "t": mix(shade, BG, 0.35), "p": mix(body, (255, 120, 150), 0.5),
         "w": mix(wing, BG, 0.35), "W": wing, "y": (255, 226, 130), "r": (236, 84, 96),
-        "g": trim, "G": mix(trim, (255, 255, 255), 0.4), "m": mix(trim, body, 0.2),
+        "g": trim, "G": trim if mood == "blocked" else mix(trim, (255, 255, 255), 0.4), "m": mix(trim, body, 0.2),
     }
 
 
@@ -459,7 +464,7 @@ class Hive:
         act = personality.moment(who, status, now)
         step = act.pose if act else STILL
         shown = "working" if status == "waiting" and step.awake else status
-        glow = now - state.recent_speakers.get(name, 0) < 0.7 or step.glow
+        glow = status != "blocked" and (now - state.recent_speakers.get(name, 0) < 0.7 or step.glow)
         color = state.color(name)
         colors = palette(color, "posted" if glow else shown, personality.accent_for(color, who.accent))
         busy = shown == "working"
@@ -476,7 +481,7 @@ class Hive:
             for y in range(spot.y - 1, spot.y + len(rows) + 1):
                 for x in range(spot.x - half - 1, spot.x + half + 2):
                     canvas.blend(x, y, PICKED, 0.7)
-        raised = status in personality.COLUMNS and (step.up or personality.raised(who, now))
+        raised = personality.COLUMNS.get(status) is not None and (step.up or personality.raised(who, now))
         top = spot.y + (0 if spot.mini else 1 - raised)
         sheen = math.tau * (2 * state.frame + phase) / LOOP if busy else None
         canvas.sprite(rows, colors, spot.x - half, top, sheen)
@@ -489,7 +494,10 @@ class Hive:
     @staticmethod
     def draw_badge(canvas, state, spot, status):
         """A mark over the stinger for members that are done, asleep or gone."""
-        mark = ("✓", GREEN) if state.verified(spot.name) else {"gone": ("✕", RED), "waiting": ("z", MUTED)}.get(status)
+        badges = {"gone": ("✕", RED), "waiting": ("z", MUTED), "blocked": (BLOCKED_GLYPH, rgb(BLOCKED_HEX))}
+        mark = badges.get(status)
+        if status != "blocked" and state.verified(spot.name):
+            mark = ("✓", GREEN)
         if mark:
             canvas.label(spot.x + (4 if spot.mini else 6) + 0.5, spot.y // 2 + (0 if spot.mini else 1), mark[0], mark[1], True)
 

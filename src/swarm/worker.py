@@ -13,6 +13,7 @@ import importlib.resources
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -25,7 +26,7 @@ import uuid
 import redis
 
 from swarm import config as swarm_config
-from swarm import isolate, local, rates, store
+from swarm import blocks, isolate, local, rates, store
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -42,6 +43,14 @@ MODEL_POLL_SECS = 1
 MODEL_RECHECK_SECS = 15
 EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 STOP_GRACE_SECS = 5
+ACCOUNT_READ_TIMEOUT = 8
+STALL_ALERT_TIMEOUT = 10
+MACOS_STALL_ALERT = (
+    "/usr/bin/osascript", "-e",
+    'on run argv\ndisplay notification (item 1 of argv) with title "Swarm stalled"\nend run',
+)
+CHILD_CLEANUP_TIMEOUT = 4
+CODEX_WORKSPACE_DEPLETED = "workspace_owner_credits_depleted"
 CUT_OFF_NOTE = (
     "Your last turn on these posts was cut off when your worker was stopped. Check what you already did "
     "(commits, pushes, posts) before you repeat any of it.\n\n"
@@ -58,11 +67,21 @@ def default_worker_prompt():
 
 class Worker:
     def __init__(self, args, cfg):
+        self.cfg = cfg
         self.agent = args.agent
         self.harness = args.harness
-        self.cfg = cfg
         self.seat = swarm_config.seat(cfg, args.harness)
         self.key = session_key(self.harness, self.seat, args.model)
+        self.block_keys = swarm_config.block_keys(cfg, args.harness, args.model)
+        self.block_retry_at = 0
+        self.recovery_pending = False
+        self.last_retry_at = float("-inf")
+        self.block_cleared_before = 0
+        self.turn_started_at = None
+        self.alert_thread = None
+        self.next_stall_check = 0
+        self.alert_command = cfg["alert_command"] or (MACOS_STALL_ALERT if sys.platform == "darwin" else None)
+        self.alert_cancelled = threading.Event()
         self.claude_flags = cfg["claude_flags"]
         self.rates = cfg["rates"]
         self.model = args.model
@@ -73,7 +92,7 @@ class Worker:
         self.r = store.connect(self.url)
         self.state_dir = os.path.join(store.state_root(), self.room)
         self.coordinator = os.environ.get("SWARM_COORDINATOR", "coordinator")
-        self.wait_secs = float(os.environ.get("SWARM_WAIT_SECS", "60"))
+        self.wait_secs = max(0.05, float(os.environ.get("SWARM_WAIT_SECS", "60")))
         self.heartbeat_secs = float(os.environ.get("SWARM_HEARTBEAT_SECS", "30"))
         self.seat_timeout = float(os.environ.get("SWARM_SEAT_TIMEOUT", "7200"))
         os.makedirs(self.state_dir, exist_ok=True)
@@ -157,11 +176,19 @@ class Worker:
     # ---- store ---------------------------------------------------------------
 
     def set_state(self, state, doing=None):
-        fields = {"state": state, "state_at": store.now_iso()}
+        pipe = self.r.pipeline()
+        if state in ("waiting", "retired"):
+            pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
+        self.queue_state(pipe, state, doing)
+        pipe.execute()
+
+    def queue_state(self, pipe, state, doing):
+        now = store.now_iso()
+        fields = {"state": state, "state_at": now}
         if doing is not None:
             fields["doing"] = doing
-        self.r.hset(store.k_member(self.room, self.agent), mapping=fields)
-        store.touch_presence(self.r, self.room, self.agent)
+        pipe.hset(store.k_member(self.room, self.agent), mapping=fields)
+        pipe.set(store.k_presence(self.room, self.agent), now, ex=store.PRESENCE_TTL)
 
     def wait(self):
         """Return (posts for this member, cursor to commit once handled).
@@ -173,7 +200,7 @@ class Worker:
         while time.monotonic() < deadline:
             store.touch_presence(self.r, self.room, self.agent)
             delivered, last_seen = store.read_from_cursor(
-                self.r, self.room, self.agent, block_ms=store.BLOCK_CHUNK_MS
+                self.r, self.room, self.agent, block_ms=store.BLOCK_CHUNK_MS,
             )
             delivered = [m for m in delivered if m["kind"] != ECHO or store.is_stop(m)]
             if delivered:
@@ -185,16 +212,17 @@ class Worker:
     def commit(self, cursor):
         self.r.set(store.k_cursor(self.room, self.agent), cursor)
 
-    def post(self, to, body, kind="msg"):
-        self.r.xadd(store.k_stream(self.room), store.make_fields(self.agent, to, body, kind=kind))
+    def post(self, to, body, kind="msg", topic=""):
+        self.r.xadd(store.k_stream(self.room), store.make_fields(self.agent, to, body, kind=kind, topic=topic))
 
-    def record_usage(self, usage):
+    def record_usage(self, usage, *, count_turn=True):
         key = store.k_member(self.room, self.agent)
         pipe = self.r.pipeline()
         pipe.hincrby(key, "tokens_in", usage["in"])
         pipe.hincrby(key, "tokens_cached", usage["cached"])
         pipe.hincrby(key, "tokens_out", usage["out"])
-        pipe.hincrby(key, "turns", 1)
+        if count_turn:
+            pipe.hincrby(key, "turns", 1)
         cost = usage["cost"]
         if cost is None:
             cost = self.estimated_cost(usage) or None
@@ -230,7 +258,7 @@ class Worker:
         if not sid and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + prompt
         result = self.invoke(prompt, sid)
-        if result.returncode and sid and resume_failed(result.stderr):
+        if result.returncode and sid and not self.fatal(result) and resume_failed(result.stderr):
             self.drop_session()
             result = self.invoke(self.catch_up_note("Previous session unavailable.") + prompt, "")
         return result
@@ -260,6 +288,8 @@ class Worker:
                     proc = subprocess.Popen(
                         argv, stdin=sin, stdout=sout, stderr=serr, env=env, cwd=self.workspace, start_new_session=True
                     )
+                    if self.turn_started_at is None:
+                        self.turn_started_at = time.time()
                 watcher.start()
                 idle = self.wait_until_idle(proc, [paths["stdout"], paths["stderr"]])
             except (SystemExit, KeyboardInterrupt):
@@ -286,11 +316,19 @@ class Worker:
             pass
         self.record_turn(stdout, self.session())
 
-    def record_turn(self, stdout, resumed):
+    def record_turn(self, stdout, resumed, *, save=True, count_turn=True):
         parsed = parse_output(stdout)
-        self.save_session(parsed["session"] or self.session_after_first_wake())
-        self.record_usage(self.turn_usage(parsed, resumed))
+        if save:
+            self.save_session(parsed["session"] or self.created_session())
+        self.record_usage(self.turn_usage(parsed, resumed), count_turn=count_turn)
         return parsed
+
+    def created_session(self):
+        if self.seat["kind"] == "omp":
+            folder = self.path(f"{self.key}.omp")
+            if next(glob.iglob(os.path.join(folder, "**", "*.jsonl"), recursive=True), None):
+                return folder
+        return ""
 
     def take_cut_off_note(self):
         try:
@@ -338,20 +376,43 @@ class Worker:
         except (redis.RedisError, OSError, AttributeError, TypeError):
             return ""
 
-    def wake(self, msgs):
-        self.set_state("working", doing="")
-        head = self.stream_head()
-        resumed = self.session()
+    def wake(self, msgs, retry=None, blocked_reason=None):
+        self.turn_started_at = None
         stop = threading.Event()
-        threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
         try:
-            result = self.run_seat(self.take_cut_off_note() + self.render(msgs))
+            self.set_state("working", doing="")
+            if retry is None and not (blocked_reason and self.block_retry_at):
+                self.r.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
+            head = self.stream_head()
+            resumed = self.session()
+            threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
+            prompt = self.take_cut_off_note() + self.render(msgs)
+            result = self.run_seat(prompt)
+        except redis.RedisError as exc:
+            if retry is None or self.turn_started_at is not None:
+                raise
+            with contextlib.suppress(redis.RedisError):
+                self.report_wake_error(exc, keep_block=True)
+            return False
         finally:
             stop.set()
+        if fatal := self.fatal(result):
+            self.remember_fatal(fatal, retry)
+            try:
+                self.record_turn(result.stdout, resumed, save=bool(resumed), count_turn=False)
+            except (OSError, ValueError, redis.RedisError) as exc:
+                print(f"swarm worker: cannot record blocked turn: {exc}", file=sys.stderr)
+            return False
+        if self.turn_started_at is not None:
+            self.clear_blocks(self.turn_started_at, recovered=result.returncode == 0)
         parsed = self.record_turn(result.stdout, resumed)
+        auto_reply = not result.returncode and (self.replies_on_stdout() or not self.posted_since(head))
+        if (retry or blocked_reason) and self.turn_started_at is not None and not self.current_blocks():
+            self.unblocked()
         if result.returncode:
             self.report_crash(result)
-        elif self.replies_on_stdout() or not self.posted_since(head):
+            return True
+        if auto_reply:
             raw = "" if parsed["session"] else result.stdout
             body = (parsed["text"] or raw or "").strip()
             if body == store.SHUTDOWN:
@@ -359,6 +420,55 @@ class Worker:
             if not is_silent_reply(body):
                 self.post(senders(msgs), body or "(no output)", kind=auto_kind(msgs))
         self.set_state("waiting")
+        return True
+
+    def fatal(self, result):
+        if self.block_keys:
+            return blocks.classify(self.seat["kind"], result.returncode, result.stdout, result.stderr)
+        return None
+
+    def remember_fatal(self, fatal, retry):
+        auth, billing, plan = self.block_keys
+        key = {"auth": auth, "billing": billing, "plan": plan}[fatal.code]
+        previous = dict(retry or ()).get(key)
+        default, cap = self.block_timing(fatal.code)
+        mark = previous.after_failure(fatal, cap=cap) if previous else blocks.Mark.new(fatal, default=default, cap=cap)
+        try:
+            mark = blocks.record(
+                key, mark, replace_before=self.block_cleared_before, retry_fatal=fatal if retry else None, cap=cap,
+            )
+            saved = True
+        except OSError:
+            self.defer_block(mark)
+            saved = False
+        found = dict(self.current_blocks())
+        found[key] = mark
+        with contextlib.suppress(redis.RedisError):
+            self.announce_block(tuple((key, found[key]) for key in self.block_keys if key in found), saved=saved)
+        with contextlib.suppress(OSError):
+            with open(self.path("cut-off"), "w"):
+                pass
+
+    def block_timing(self, code):
+        if code == "billing" and self.seat["kind"] == "codex":
+            return blocks.CODEX_BILLING_DELAY, blocks.CODEX_BILLING_MAX_DELAY
+        return blocks.INITIAL_DELAY, blocks.MAX_DELAY
+
+    def defer_block(self, mark):
+        self.block_retry_at = time.monotonic() + mark.delay
+
+    def current_blocks(self):
+        return blocks.active(self.block_keys, newer_than=self.block_cleared_before)
+
+    def clear_blocks(self, started_at, *, recovered):
+        for key in self.block_keys:
+            mark = blocks.read(key)
+            if mark and mark.created_at < started_at:
+                try:
+                    recovered_at = started_at if recovered and mark.code == "billing" and self.seat["kind"] == "codex" else None
+                    blocks.remove(key, expected=mark, recovered_at=recovered_at)
+                except OSError:
+                    self.block_cleared_before = max(self.block_cleared_before, started_at)
 
     def stream_head(self):
         last = self.r.xrevrange(store.k_stream(self.room), count=1)
@@ -368,20 +478,20 @@ class Worker:
         entries = self.r.xrange(store.k_stream(self.room), f"({head}", "+")
         return any(fields.get("from") == self.agent for _, fields in entries)
 
-    def session_after_first_wake(self):
-        return self.session() or getattr(self, "_new_sid", "")
-
     def replies_on_stdout(self):
         return (self.seat["kind"] == "agy" and not swarm_config.writes(self.seat)) or os.environ.get("SWARM_SEAT_REPLY") == "stdout"
 
     def report_crash(self, result):
-        tail = (result.stderr or result.stdout or "").strip()[-800:]
-        self.post(
-            self.coordinator,
-            f"{self.agent}: seat `{self.harness}` exited {result.returncode}.\n{tail}",
-            kind="system",
-        )
-        self.set_state("waiting", doing=f"crashed (exit {result.returncode})")
+        structured = blocks.structured_errors(self.seat["kind"], result.stdout)
+        details = structured[-1] if structured else ""
+        tail = (result.stderr or (result.stdout if not structured else "") or "").strip()[-800:]
+        report = "\n".join(dict.fromkeys(filter(None, (details, tail))))
+        body = f"{self.agent}: seat `{self.harness}` exited {result.returncode}.\n{report}"
+        fields = store.make_fields(self.agent, self.coordinator, body, kind="system", topic=store.SEAT_CRASH_TOPIC)
+        pipe = self.r.pipeline()
+        store.record_failure(pipe, self.room, self.agent, "crash", body, fields)
+        self.queue_state(pipe, "waiting", doing=f"crashed (exit {result.returncode})")
+        pipe.execute()
 
     def render(self, msgs):
         lines = [f"New posts for you on the swarm board (room {self.room}), oldest first:", ""]
@@ -418,6 +528,9 @@ class Worker:
         try:
             return self.refuse_if_not_local() or self.loop()
         finally:
+            self.alert_cancelled.set()
+            if self.alert_thread:
+                self.alert_thread.join(timeout=CHILD_CLEANUP_TIMEOUT + 1)
             self.unlock()
 
     def refuse_if_not_local(self):
@@ -442,29 +555,321 @@ class Worker:
         return "stopped"
 
     def loop(self):
-        self.set_state("waiting")
+        waiting_blocked = False
         while not self.should_stop():
-            msgs, cursor = self.wait()
-            finished = [m for m in msgs if self.ends_swarm(m)]
-            if finished:
-                self.commit(cursor)
-                first_line = (finished[-1]["body"].strip().splitlines() or [""])[0][:200]
-                self.set_state("retired", doing=first_line)
-                return 0
-            if msgs:
-                self.wake_safely(msgs)
-                self.commit(cursor)
-        self.set_state("retired", doing=self.stop_reason())
+            marks = self.current_blocks()
+            if marks or time.monotonic() < self.block_retry_at:
+                waiting_blocked = True
+                try:
+                    if exit_code := self.refuse_if_not_local():
+                        return exit_code
+                    stopped, pending = self.wait_blocked(marks)
+                    if not stopped:
+                        self.check_stall()
+                    if pending and not self.should_stop():
+                        self.retry_blocked(marks, *pending)
+                except redis.RedisError:
+                    stopped = None
+                if stopped:
+                    return self.retire(stopped)
+                time.sleep(min(1, self.wait_secs))
+                continue
+            try:
+                blocked_reason = self.ready_state()
+                if blocked_reason and (exit_code := self.refuse_if_not_local()):
+                    return exit_code
+            except redis.RedisError:
+                if not waiting_blocked:
+                    raise
+                time.sleep(min(1, self.wait_secs))
+                continue
+            waiting_blocked = False
+            self.check_stall()
+            if finished := self.wait_ready(blocked_reason):
+                return self.retire(finished)
+        with contextlib.suppress(redis.RedisError):
+            if waiting_blocked or self.r.hget(store.k_member(self.room, self.agent), "state") == "blocked":
+                self.blocked_stop()
+        with contextlib.suppress(redis.RedisError):
+            self.set_state("retired", doing=self.stop_reason())
         return 0
+
+    def check_stall(self):
+        now = time.monotonic()
+        if not self.alert_command or now < self.next_stall_check or (self.alert_thread and self.alert_thread.is_alive()):
+            return
+        self.next_stall_check = now + self.wait_secs
+        try:
+            episode = store.stalled_room(self.r, self.room, self.cfg["stall_minutes"])
+            if not episode or not store.claim_stall_alert(self.r, self.room, episode[0]):
+                return
+        except redis.RedisError:
+            return
+        latest, reasons = episode
+        lines = [f"Swarm room {self.room} stalled after a worker failure at {store.iso_from_ms(store.ms_of(latest))}."]
+        for agent, reason in sorted(reasons.items()):
+            lines.append(f"{agent}: {store.terminal_text(reason).strip()[:400]}")
+        self.alert_thread = threading.Thread(target=self.send_stall_alert, args=("\n".join(lines),))
+        self.alert_thread.start()
+
+    def send_stall_alert(self, message):
+        command = self.alert_command
+        env = dict(os.environ, SWARM_ALERT_TEXT=message)
+        argv = (*command, message) if command is MACOS_STALL_ALERT else command
+        try:
+            with isolated_process(
+                argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ) as proc:
+                if not self.wait_for_alert(proc, message):
+                    return
+                if not proc.returncode:
+                    return
+                detail = f"exited {proc.returncode}"
+        except FileNotFoundError:
+            detail = f"missing command {command[0]}"
+        except subprocess.TimeoutExpired:
+            detail = f"timeout after {STALL_ALERT_TIMEOUT} seconds"
+        except Exception as exc:
+            detail = str(exc)
+        body = f"{self.agent}: stall alert command failed ({detail})."
+        fields = store.make_fields(self.agent, self.coordinator, body, kind="system", topic=store.STALL_ALERT_TOPIC)
+        with contextlib.suppress(redis.RedisError):
+            self.r.xadd(store.k_stream(self.room), fields)
+
+    def wait_for_alert(self, proc, message):
+        deadline = time.monotonic() + STALL_ALERT_TIMEOUT
+        payload = message.encode()
+        while not self.alert_cancelled.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, STALL_ALERT_TIMEOUT)
+            try:
+                proc.communicate(payload, timeout=min(remaining, 0.1))
+                return True
+            except subprocess.TimeoutExpired:
+                payload = None
+        return False
+
+    def ready_state(self):
+        state = self.r.hget(store.k_member(self.room, self.agent), "state")
+        if state == "blocked":
+            self.recovery_pending = bool(self.block_keys)
+            if not self.block_retry_at:
+                self.set_state("waiting", doing="")
+        elif state != "waiting":
+            self.set_state("waiting")
+        return self.recovery_pending
+
+    def wait_ready(self, blocked_reason):
+        msgs, cursor = self.wait()
+        if stopped := next((m for m in reversed(msgs) if self.ends_swarm(m)), None):
+            self.commit(cursor)
+            return stopped
+        if msgs and not self.current_blocks() and self.wake_safely(msgs, blocked_reason=blocked_reason):
+            self.commit(cursor)
+        if not msgs and blocked_reason and self.block_retry_at:
+            self.set_state("waiting", doing="")
+            self.block_retry_at = 0
+        return None
+
+    def unblocked(self):
+        pipe = self.r.pipeline()
+        fields = store.make_fields(
+            self.agent, self.coordinator, f"{self.agent}: {self.harness} unblocked.",
+            kind="system", topic=store.SEAT_RECOVERY_TOPIC,
+        )
+        pipe.xadd(store.k_stream(self.room), fields)
+        pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
+        self.queue_state(pipe, "waiting", doing="")
+        pipe.execute()
+        self.recovery_pending = False
+        self.block_retry_at = 0
+
+    def retire(self, finished):
+        first_line = (finished["body"].strip().splitlines() or [""])[0][:200]
+        self.set_state("retired", doing=first_line)
+        return 0
+
+    def blocked_mail(self, matches):
+        """Page through the current inbox without advancing the saved cursor."""
+        cursor = self.r.get(store.k_cursor(self.room, self.agent)) or "0-0"
+        head = store.id_key(self.stream_head())
+        while store.id_key(cursor) < head:
+            msgs, seen = store.read_from_cursor(self.r, self.room, self.agent, cursor=cursor)
+            msgs = [msg for msg in msgs if matches(msg)]
+            if msgs or not seen:
+                return msgs, seen
+            cursor = seen
+        return [], None
+
+    def blocked_stop(self):
+        controls, cursor = self.blocked_mail(lambda msg: store.is_stop(msg) and self.ends_swarm(msg))
+        if controls:
+            self.commit(cursor)
+            return controls[-1]
+        return None
+
+    def retry_due(self, marks):
+        if not marks:
+            return False
+        now = time.time()
+        shortest_delay = min(mark.delay for _, mark in marks)
+        due = max(self.block_retry_at, self.last_retry_at + shortest_delay)
+        return time.monotonic() >= due and all(now >= mark.next_probe_at for _, mark in marks)
+
+    def wait_blocked(self, marks):
+        if marks and time.monotonic() >= self.block_retry_at:
+            self.announce_block(marks)
+        store.touch_presence(self.r, self.room, self.agent)
+        if stopped := self.blocked_stop():
+            return stopped, None
+        if self.retry_due(marks):
+            msgs, cursor = self.blocked_mail(lambda msg: msg["kind"] != ECHO or store.is_stop(msg))
+            if stopped := next((m for m in reversed(msgs) if store.is_stop(m) and self.ends_swarm(m)), None):
+                self.commit(cursor)
+                return stopped, None
+            if msgs:
+                return None, (msgs, cursor)
+        return None, None
+
+    def announce_block(self, marks, *, saved=True):
+        member = store.k_member(self.room, self.agent)
+        reason = "\n".join(dict.fromkeys(mark.reason for _, mark in marks))
+        state, doing, failure_id = self.r.hmget(member, "state", "doing", "failure_id")
+        if (state, doing) == ("blocked", reason) and failure_id:
+            return
+        descriptions = "; ".join(f"{mark.code}, {key.description}" for key, mark in marks)
+        retry = store.iso_from_ms(int(max(mark.next_probe_at for _, mark in marks) * 1000))
+        body = f"{self.agent}: {self.harness} blocked ({descriptions}). {reason}"
+        if not saved:
+            body += " The block mark was not saved."
+        body += f" Next retry at {retry}. To retry manually, run swarm unblock {self.harness}."
+        fields = store.make_fields(self.agent, self.coordinator, body, kind="blocked")
+        pipe = self.r.pipeline()
+        store.record_failure(pipe, self.room, self.agent, "blocked", reason, fields)
+        self.queue_state(pipe, "blocked", doing=reason)
+        pipe.execute()
+
+    def retry_blocked(self, marks, msgs, cursor):
+        with contextlib.ExitStack() as stack:
+            for key, mark in marks:
+                try:
+                    acquired = stack.enter_context(blocks.locked(key, "retry", blocking=False))
+                except OSError:
+                    self.defer_block(mark)
+                    return
+                if not acquired:
+                    return
+            if self.current_blocks() != marks or not self.retry_due(marks):
+                return
+            if self.seat["kind"] == "codex":
+                billing = next(((key, mark) for key, mark in marks if mark.code == "billing"), None)
+                if billing and self.account_defers_retry(*billing):
+                    return
+            if self.should_stop():
+                return
+            self.last_retry_at = time.monotonic()
+            if self.wake_safely(msgs, retry=marks):
+                self.commit(cursor)
+
+    def account_defers_retry(self, key, mark):
+        try:
+            launch, env = codex_launch(self, "")
+            env = {name: value for name, value in env.items() if not name.startswith("SWARM_")}
+            with isolated_process(
+                [*launch, "app-server"], cwd=tempfile.gettempdir(), env=env, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ) as proc:
+                status = read_codex_usage(proc)
+        except Exception:
+            return False
+        if status is None:
+            return False
+        reached, allowed = status
+        if allowed is True and reached is None:
+            with contextlib.suppress(OSError):
+                blocks.remove(key, expected=mark, recovered_at=time.time())
+            return False
+        fatal = blocks.Fatal("billing", mark.reason) if reached == CODEX_WORKSPACE_DEPLETED else None
+        _, cap = self.block_timing(mark.code)
+        try:
+            blocks.renew(key, mark, mark.after_failure(fatal, cap=cap))
+        except OSError:
+            self.defer_block(mark)
+        return True
 
     def ends_swarm(self, msg):
         return store.ends_swarm(msg, self.r.hget(store.k_member(self.room, msg["from"]), "role"))
 
-    def wake_safely(self, msgs):
+    def wake_safely(self, msgs, retry=None, blocked_reason=None):
         try:
-            self.wake(msgs)
+            return self.wake(msgs, retry, blocked_reason)
         except Exception as exc:
-            self.report_crash(failed([], 1, f"swarm worker error: {type(exc).__name__}: {exc}"))
+            self.report_wake_error(exc, keep_block=bool(retry) and self.turn_started_at is None)
+            return True
+
+    def report_wake_error(self, exc, *, keep_block=False):
+        reason = f"swarm worker error: {type(exc).__name__}: {exc}"
+        if keep_block:
+            self.post(self.coordinator, f"{self.agent}: {reason}", kind="system")
+        else:
+            self.report_crash(failed([], 1, reason))
+
+
+@contextlib.contextmanager
+def isolated_process(argv, **options):
+    proc = subprocess.Popen(argv, start_new_session=True, **options)
+    try:
+        yield proc
+    finally:
+        signal_group(proc, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=CHILD_CLEANUP_TIMEOUT)
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+
+def codex_account_messages(stream):
+    deadline = time.monotonic() + ACCOUNT_READ_TIMEOUT
+    buf = b""
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not select.select([stream], [], [], min(0.1, remaining))[0]:
+            continue
+        chunk = os.read(stream.fileno(), 16384)
+        if not chunk:
+            break
+        *lines, buf = (buf + chunk).split(b"\n")
+        if len(buf) > 1_048_576:
+            break
+        yield from json_lines(line.decode(errors="replace") for line in lines)
+
+
+def read_codex_usage(proc):
+    replies = codex_account_messages(proc.stdout)
+
+    def send(*requests):
+        proc.stdin.write("".join(json.dumps(request) + "\n" for request in requests).encode())
+        proc.stdin.flush()
+
+    send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "swarm", "version": "1"}}})
+    initialized = next((reply for reply in replies if reply.get("id") == 1), {})
+    if "result" not in initialized or "error" in initialized:
+        return None
+    send({"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"})
+    reply = next((reply for reply in replies if reply.get("id") == 2), {})
+    result = blocks.object_or_empty(reply.get("result"))
+    limits = blocks.object_or_empty(result.get("rateLimits"))
+    reached = limits.get("rateLimitReachedType")
+    allowed = result.get("ordinaryUsageAllowed")
+    if "error" in reply or "rateLimitReachedType" not in limits:
+        return None
+    if reached == CODEX_WORKSPACE_DEPLETED:
+        return reached, allowed
+    if type(allowed) is bool and (reached is None or isinstance(reached, str)):
+        return reached, allowed
+    return None
 
 
 def auto_kind(msgs):
@@ -528,8 +933,7 @@ def claude_seat(w, prompt, sid):
     if sid:
         session = ["--resume", sid]
     else:
-        w._new_sid = str(uuid.uuid4())
-        session = ["--session-id", w._new_sid, "--append-system-prompt", w.system_prompt()]
+        session = ["--session-id", str(uuid.uuid4()), "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
     effort = ["--effort", w.effort] if w.effort else []
     env = base_env(w, sid)
@@ -544,15 +948,20 @@ def claude_seat(w, prompt, sid):
     return argv, prompt, env
 
 
-def codex_seat(w, prompt, sid):
-    model = ["-m", w.model] if w.model else []
-    effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
+def codex_launch(w, sid):
     env = base_env(w, sid)
     head = launcher(w, "codex")
     if isolated(w.seat):
         env["CODEX_HOME"] = isolate.prepare_codex_home(w)
         head += isolate.codex_flags(w.seat["endpoint"])
         isolate.exempt_from_proxy(env, isolate.endpoint_host(w.seat["endpoint"]))
+    return head, env
+
+
+def codex_seat(w, prompt, sid):
+    head, env = codex_launch(w, sid)
+    model = ["-m", w.model] if w.model else []
+    effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
     if sid:
         return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"], prompt, env
     argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
@@ -571,7 +980,6 @@ def omp_seat(w, prompt, sid):
     head = [*launcher(w, "omp"), *profile, "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort]
     if sid:
         return [*head, "-c", prompt], None, base_env(w, sid)
-    w._new_sid = session_dir
     argv = [*head, w.system_prompt() + "\n\n" + prompt]
     return argv, None, base_env(w, sid)
 
@@ -683,7 +1091,7 @@ def json_lines(lines):
         if line.startswith("{"):
             try:
                 yield json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
 
 

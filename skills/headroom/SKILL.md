@@ -103,8 +103,8 @@ Explain the room modes once: `prefer` takes a free local seat for any role, and 
 
 ## 4. Meters
 
-Each cloud seat reads a meter. Readings older than `headroom.refresh_minutes` (default `10`; set `0` to turn automatic
-live reads off) are refreshed live at zero tokens and cached under `<state dir>/.headroom/` (mode `0600`, shared across
+Each cloud seat reads a meter. Readings older than `headroom.refresh_minutes` (default `10`; set `0` to disable
+live reads, including explicit refreshes) are refreshed live at zero tokens and cached under `<state dir>/.headroom/` (mode `0600`, shared across
 processes, one refresher at a time). Ask how the user wants each seat read:
 
 - A `claude` seat reads the newer of the status line JSON (`swarm headroom tee`) and a live `<launcher> -p /usage` read
@@ -125,7 +125,7 @@ processes, one refresher at a time). Ask how the user wants each seat read:
 Ask about the pace and refresh cadence too. `headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 10}` means a seat is
 expected to use 14 percent of its long window per day, a window with under 5 percent free is throttled, and readings older
 than 10 minutes refresh live. Keep those unless the user has a reason. Mention `swarm headroom refresh [--if-older MINUTES]`
-if they prefer a timer or worker hook to keep the cache warm (which works even with `refresh_minutes: 0`).
+if they prefer a timer or worker hook to keep the cache warm.
 A `weight` below 1 on a seat, such as a shared team plan, makes it the last choice.
 
 ## 5. Write and show the diff

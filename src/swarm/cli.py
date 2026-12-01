@@ -10,7 +10,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
-from swarm import __version__, codex_rule, local, rates, ratings, store
+from swarm import __version__, blocks, codex_rule, local, rates, ratings, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
@@ -126,7 +126,7 @@ def cmd_done(r, args):
             "so workers will not retire; pass --from <coordinator id>",
             file=sys.stderr,
         )
-    receipt = r.xadd(store.k_stream(args.room), store.finish_fields(args.frm, body or DONE_SUMMARY))
+    receipt = store.finish_room(r, args.room, store.finish_fields(args.frm, body or DONE_SUMMARY))
     store.touch_presence(r, args.room, args.frm)
     print(
         json.dumps({"id": receipt, "room": args.room, "kind": "done"})
@@ -351,7 +351,12 @@ def cmd_state(r, args):
     fields = {"state": args.state, "state_at": store.now_iso()}
     if args.doing is not None:
         fields["doing"] = args.doing
-    r.hset(store.k_member(args.room, args.as_agent), mapping=fields)
+    member = store.k_member(args.room, args.as_agent)
+    pipe = r.pipeline()
+    pipe.hset(member, mapping=fields)
+    if args.state != "blocked":
+        pipe.hdel(member, *store.FAILURE_FIELDS)
+    pipe.execute()
     store.touch_presence(r, args.room, args.as_agent)
     return 0
 
@@ -401,9 +406,14 @@ def cmd_roster(r, args):
         roster = store.list_archived_roster(r, archive)
     else:
         roster = store.list_roster(r, args.room)
+    stalled = not archive and bool(store.stalled_room(
+        r, args.room, swarm_config.stall_minutes(), members={member["agent"]: member for member in roster},
+    ))
     if args.json:
-        print(json.dumps(roster))
+        print(json.dumps([dict(member, stalled=True) for member in roster] if stalled else roster))
         return 0
+    if stalled:
+        print("Room stalled")
     for m in roster:
         state = store.shown_state(m.get("state"), m["present"])
         groups = ",".join("@" + g for g in m["groups"])
@@ -445,8 +455,8 @@ def cmd_rooms(r, args):
         columns = ("archive_id", "title", "messages", "archived", "expires")
     else:
         report_swept(store.sweep_idle(r, store.archive_idle_hours(), store.archive_retain_seconds()))
-        rows = store.list_rooms(r)
-        columns = ("room", "title", "messages", "last_activity", "present")
+        rows = store.list_rooms(r, stall_minutes=swarm_config.stall_minutes())
+        columns = ("room", "title", "messages", "last_activity", "present", "working", "blocked", "status")
     if args.json:
         print(json.dumps(rows))
         return 0
@@ -455,7 +465,8 @@ def cmd_rooms(r, args):
         return 0
     print("\t".join(c.upper() for c in columns))
     for row in rows:
-        print("\t".join(store.terminal_line(str(row[c]) or "-") for c in columns))
+        values = dict(row, status="stalled" if row.get("stalled") else "-")
+        print("\t".join(store.terminal_line(str(values[c]) or "-") for c in columns))
     return 0
 
 
@@ -750,6 +761,30 @@ def seat_binary(seat_cfg):
     return cmd[0] if cmd else None
 
 
+def cmd_unblock(args):
+    cfg = swarm_config.load()
+    seat = swarm_config.seat(cfg, args.seat)
+    removed = []
+    try:
+        for key in swarm_config.block_inventory(cfg, args.seat):
+            recovered_at = time.time() if seat["kind"] == "codex" and key.scope == "pool" else None
+            if (recovered_at is not None or blocks.read(key) is not None) and blocks.remove(key, recovered_at=recovered_at):
+                record = {"scope": key.scope, "name": key.name}
+                if key.scope == "plan":
+                    record["model"] = key.partition
+                removed.append(record)
+    except OSError as exc:
+        print(f"swarm unblock: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"seat": args.seat, "removed": removed}))
+    elif removed:
+        print("Removed block for " + ", ".join(f"{mark['scope']} {mark['name']}" for mark in removed))
+    else:
+        print(f"No block mark for {args.seat}.")
+    return 0
+
+
 def cmd_doctor(args):
     report = {
         "redis": {"url": args.url, "ok": False},
@@ -770,11 +805,20 @@ def cmd_doctor(args):
     try:
         cfg = swarm_config.load(cfg_path)
         report["config"]["ok"] = True
+        marked = swarm_config.blocks_for(cfg)
         for name, entry in sorted(cfg["seats"].items()):
             binary = seat_binary(entry)
             found = shutil.which(binary) if binary else None
             report["seats"][name] = {"kind": entry["kind"], "binary": binary, "found": bool(found), "path": found}
             report["seats"][name].update({key: entry[key] for key in ("endpoint", "profile") if key in entry})
+            if name in marked:
+                report["seats"][name]["blocked"] = [
+                    {
+                        "scope": key.scope, "name": key.name, "reason": mark.reason,
+                        **({"model": key.partition} if key.scope == "plan" else {}),
+                    }
+                    for key, mark in marked[name]
+                ]
         for name, (up, reason) in local.probe_all(cfg).items():
             if cfg["seats"][name].get("probe"):
                 report["seats"][name]["probe"] = {"up": up, "reason": reason}
@@ -807,6 +851,10 @@ def cmd_doctor(args):
                 probe = f"  probe {'up' if s['probe']['up'] else 'down (' + s['probe']['reason'] + ')'}" if "probe" in s else ""
                 target = f"  endpoint {s['endpoint']}" if "endpoint" in s else f"  profile {s['profile']}" if "profile" in s else ""
                 print(f"  {name:<12} ({s['kind']:<6})  {status}{target}{probe}")
+                for mark in s.get("blocked", ()):
+                    reason = store.terminal_line(mark["reason"])
+                    target = blocks.Key(mark["scope"], mark["name"], mark.get("model", "")).description
+                    print(f"    Blocked ({target}). {reason} Run swarm unblock {name} to retry.")
         if "codex_rule" in report:
             print(f"codex rule: {report['codex_rule']}")
         if "codex_rule_scope" in report:
@@ -1008,8 +1056,8 @@ def build_parser():
         options.add_argument(f"--{field}", help=f"record this member's {field} for the roster")
     command("agents", "list agents currently present in a room")
 
-    options = command("state", "set your roster state: working, waiting or retired", agent=True)
-    options.add_argument("state", choices=("working", "waiting", "retired"))
+    options = command("state", "set your roster state: working, waiting, blocked, or retired", agent=True)
+    options.add_argument("state", choices=("working", "waiting", "blocked", "retired"))
     options.add_argument("--doing", help="one line on what you are doing now, shown on the board")
     options = command("verify", "mark a member's work as verified, so its track counts it as done")
     options.add_argument("agent", type=store.ident, help="member id")
@@ -1023,6 +1071,7 @@ def build_parser():
     options = command("roster", "list members with role, model, state, groups and presence")
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
 
+    command("unblock", "remove the seat and quota pool block marks").add_argument("seat")
     options = command("local", "show or set the room's local inference mode: prefer, only or off")
     options.add_argument("mode", nargs="?", choices=(*local.MODES, "off"), help="omit to show the mode, seats and free slots")
 
@@ -1175,6 +1224,8 @@ def main(argv=None):
         return cmd_rates(args)
     if args.cmd == "doctor":
         return cmd_doctor(args)
+    if args.cmd == "unblock":
+        return cmd_unblock(args)
     if args.cmd in ("logs", "log"):
         return cmd_logs(args)
     if args.cmd == "init":

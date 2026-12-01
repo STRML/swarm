@@ -16,8 +16,8 @@ import time
 import redis
 
 from swarm import config as swarm_config
+from swarm import blocks, local, store
 from swarm import headroom as swarm_headroom
-from swarm import local, store
 
 PICKER_TIMEOUT = 20
 LOCK_LIFE = 120  # a spawn's locks outlive the most it can do under them: the wait below, the picker and the probes
@@ -98,12 +98,12 @@ def pick_auto(cfg, args, r, now, mode, scores):
         chosen = swarm_config.choose_local(cfg, args.role, local.scores_of(rows), args.model)
         if chosen:
             return chosen
-        chosen = swarm_config.choose(cfg, args.role, scores, load)
+        chosen = swarm_config.choose(cfg, args.role, scores, load, model_override=args.model)
         sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
         return chosen
     allowed, below = local.default_offer(cfg, args.role, now)
     offered = local.scores_of(local.status(r, cfg, skip)) if allowed else None
-    return swarm_config.choose(cfg, args.role, scores, load, offered, below, args.model)
+    return swarm_config.choose(cfg, args.role, scores, load, offered, below, args.model, model_override=args.model)
 
 
 def pick_seat(cfg, args, r, now=None, mode=READ, scores=None):
@@ -130,7 +130,15 @@ def pick_seat(cfg, args, r, now=None, mode=READ, scores=None):
             "model": args.model or chosen["model"],
             "effort": args.effort or chosen["effort"],
         }
-    return {**seat, "model": swarm_config.resolve_model(cfg, seat["harness"], seat["model"])}
+    model = swarm_config.resolve_model(cfg, seat["harness"], seat["model"])
+    if args.harness:
+        if found := blocks.find(swarm_config.block_keys(cfg, args.harness, model)):
+            key, mark = found
+            raise SystemExit(
+                f"swarm spawn: {key.description} blocked: {mark.reason}. "
+                f"To retry manually, run swarm unblock {args.harness}."
+            )
+    return {**seat, "model": model}
 
 
 @contextlib.contextmanager
@@ -218,8 +226,14 @@ def join_or_rejoin(r, args, seat):
             "replay_floor": last[0][0] if last else "0-0",
             "state": "waiting",
         }
-        r.hset(store.k_member(args.room, args.agent), mapping={k: v for k, v in fields.items() if v})
-        r.hdel(store.k_member(args.room, args.agent), "verified")
+        member = store.k_member(args.room, args.agent)
+        previous_seat, failure_id = r.hmget(member, "harness", "failure_id")
+        pipe = r.pipeline()
+        pipe.hset(member, mapping={k: v for k, v in fields.items() if v})
+        pipe.hdel(member, "verified", *store.FAILURE_FIELDS)
+        if failure_id or previous_seat != seat["harness"]:
+            pipe.hdel(member, "doing")
+        pipe.execute()
         if not seat["model"]:
             r.hdel(store.k_member(args.room, args.agent), "model")
         if args.group:

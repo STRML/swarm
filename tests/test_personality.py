@@ -183,7 +183,7 @@ class RareActionTests(unittest.TestCase):
         self.assertNotIn("♥", working)
 
     def test_gone_and_retired_members_never_act(self):
-        for status in ("gone", "retired", "unknown"):
+        for status in ("blocked", "gone", "retired", "unknown"):
             for name in NAMES[:10]:
                 who = personality.person("hour", name)
                 self.assertFalse(any(personality.moment(who, status, 1_700_000_000 + i * 1.7) for i in range(2000)))
@@ -282,13 +282,34 @@ class DrawingTests(unittest.TestCase):
             self.assertEqual(len(cards), 1, state)
 
     def test_cards_stay_four_lines_of_five_cells_in_every_state_and_pose(self):
-        for status in ("working", "waiting", "gone", "retired"):
+        for status in ("working", "waiting", "blocked", "gone", "retired"):
             st = crowd(16, status=status)
             for name in st.active():
                 for i in range(120):
                     lines = board.avatar_lines(st, name, i % board.AVATAR_LOOP, now=1_700_000_000 + i * 0.7)
                     self.assertEqual(len(lines), board.CARD_LINES)
                     self.assertEqual({cell_len(line.plain) for line in lines}, {board.AVATAR_WIDTH}, (name, status))
+
+    def test_blocked_sprite_is_warm_and_ignores_post_glow_in_cards_and_hive(self):
+        now = 1_700_000_000.0
+        st = crowd(8, status="blocked", track=lambda i: "T")
+        st.members["boss"].update(state="gone", present=False)
+        scene = hive.build(st, 118, 44)
+
+        def card(name, frame):
+            return [line.plain + str(line.spans) + str(line.style) for line in board.avatar_lines(st, name, frame, now)]
+
+        unlit_card = card("m00", 0)
+        unlit_hive = scene.frame(st, now)
+        st.recent_speakers["m00"] = now - 0.1
+        st.frame = 3
+        self.assertEqual(card("m00", 3), unlit_card)
+        self.assertEqual(scene.frame(st, now), unlit_hive)
+        self.assertIn(hive.BLOCKED_HEX, "".join(unlit_card))
+
+        for state in ("waiting", "gone"):
+            st.members["m00"]["state"] = state
+            self.assertNotEqual(card("m00", 0), unlit_card)
 
     def test_an_accessory_shows_on_the_card_and_in_the_hive(self):
         st = crowd(8, track=lambda i: "T")
@@ -326,6 +347,8 @@ class QuietBoardTests(BoardCase):
         for view in ("cards", "hive"):
             retired = {name: "retired" for name in ("coordinator", "w1", "verifier")}
             self.assertEqual(await self.repaints(view, retired), 0, view)
+            blocked = {name: "blocked" for name in ("coordinator", "w1", "verifier")}
+            self.assertEqual(await self.repaints(view, blocked), 0, view)
             waiting = {name: "waiting" for name in ("coordinator", "w1", "verifier")}
             self.assertEqual(await self.repaints(view, waiting), 20, view)
 

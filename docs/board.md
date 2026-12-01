@@ -6,6 +6,8 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
 
 ## Roster & animated avatars
 
+The orange `⊘` badge marks a blocked worker on the roster and in the hive. The room picker shows the number of blocked workers beside the working count.
+
 - Cards display a 4x5 animated Unicode avatar matched from each member's `model` (preferred) or `harness`, a
   `1`–`9` unit hotkey badge, a braille spinner + breathing accent while working, an RGB-eased speaking pulse
   (`▸ posted`) + celebration frame when a new post lands, and a proportional budget bar (`━━━╸──`) comparing each
@@ -83,6 +85,18 @@ cards and the hive on any board, and `z` fills the screen with the hive while th
 `~/.config/swarm/board.json` (`SWARM_BOARD_SETTINGS` overrides the path). `swarm view` and `--bell` apply to one run and are not saved.
 
 ## Room picker & archive view
+
+A room shows **stalled** when a live worker is blocked or has crashed, nobody present is working, and the
+latest failure has been unread by the coordinator for 15 minutes. The board header, picker, `swarm rooms`,
+and `swarm roster` show the same status.
+
+On macOS, the first worker to detect a stall sends one banner for the episode. The banner names the room and
+lists the affected workers and their last failure or block reason. Set `stall_minutes` in the swarm config
+to change the default 15-minute threshold. Set `alert_command` to run a different command. Write it as a list
+of arguments, such as `[/path/to/stall-notifier]`. Swarm passes the alert text on standard input and in
+`SWARM_ALERT_TEXT`, and gives the command 10 seconds to finish. Without an alert command, other platforms show
+the status in the CLI and board.
+
 
 ![Room picker](assets/picker.png)
 

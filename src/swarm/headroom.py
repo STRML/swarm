@@ -34,7 +34,7 @@ import time
 import urllib.request
 
 from swarm import config as swarm_config
-from swarm import local, store, usage_live
+from swarm import blocks, local, store, usage_live
 
 DEFAULT_DAILY = 14.0
 DEFAULT_FLOOR = 5.0
@@ -399,7 +399,7 @@ def limit_is_current(reached, own):
     return not (own and all(w["rolled"] for w in own.values()))
 
 
-def read_codex(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None):
+def read_codex(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None, recovered_at=0):
     """The newest reading by its own timestamp across the newest rollouts and any saved live read, not by file time: a
     resumed older rollout must not hide a newer one. A reading older than refresh_minutes is refreshed live via
     `codex app-server`. An out-of-credits or ordinaryUsageAllowed=false reading throttles the seat whatever older
@@ -464,6 +464,10 @@ def read_codex(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, dead
         "refresh_status": refresh_status,
     }
     if "credits_depleted" in reached:
+        if recovered_at > latest_ts:
+            return {**entry, "windows": [], "note": join_notes(
+                "credit access recovered; waiting for an updated Codex reading", refresh_note,
+            )}
         return {**entry, "note": join_notes("out of credits", refresh_note), "throttled": True}
     if ordinary_blocked:
         reason = f"ordinary usage not allowed ({reached})" if reached else "ordinary usage not allowed"
@@ -475,9 +479,13 @@ def read_codex(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, dead
         entry["note"] = join_notes(f"rate limit reached ({reached})", refresh_note)
     else:
         entry["note"] = refresh_note
+    if latest_source == "live" and latest.get("ordinary_usage_allowed") is True and not own:
+        earlier = (reading[4] for reading in readings[:-1])
+        if any("credits_depleted" in str(limits.get("rate_limit_reached_type") or "") for limits in earlier):
+            entry["windows"] = []
     if not entry["windows"] and not entry.get("limit_reached"):
         note = f"no usable windows in the newest Codex rate_limits under {home}"
-        return {**missing(join_notes(note, refresh_note)), "refresh_status": refresh_status}
+        return {**entry, "note": join_notes(note, refresh_note)}
     return entry
 
 
@@ -717,6 +725,8 @@ def read_cloud(
     meter, argument = meter_of(seat_cfg)
     daily, floor = settings(cfg)
     weight = seat_cfg.get("weight", 1)
+    if not refresh_seconds(cfg):
+        allow_live, force = False, False
     if meter == "command":
         if include_status:
             return summarize({}, meter, None, "command meter is not cached", status="skipped")
@@ -730,6 +740,7 @@ def read_cloud(
         "codex": lambda: read_codex(
             seat_cfg, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
             deadline=deadline, force=force, started_at=started_at,
+            recovered_at=blocks.codex_recovered_at(blocks.Key("pool", swarm_config.pool(cfg, name))),
         ),
         "agy": lambda: read_agy(
             seat_cfg, argument or AGY_POOL, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
@@ -1036,6 +1047,13 @@ def print_table(seats):
         )))
 
 
+def show_blocks(cfg, rows):
+    for name, marks in swarm_config.blocks_for(cfg).items():
+        if name in rows:
+            reasons = "; ".join(dict.fromkeys(mark.reason for _, mark in marks))
+            rows[name]["note"] = join_notes(f"blocked: {reasons}", rows[name]["note"])
+
+
 def run_refresh(args):
     if_older = getattr(args, "if_older", None)
     if if_older is not None and (not finite(if_older) or if_older < 0):
@@ -1043,6 +1061,7 @@ def run_refresh(args):
         return 2
     cfg = swarm_config.load()
     rows = refresh_clouds(cfg, if_older=if_older)
+    show_blocks(cfg, rows)
     if args.json:
         print(json.dumps(rows))
         return 0
@@ -1090,6 +1109,7 @@ def run(args):
     if args.scores:
         print(json.dumps(flatten_scores(seats)))
         return 0
+    show_blocks(cfg, seats)
     daily, floor = settings(cfg)
     if args.json:
         print(json.dumps({"daily_pct": daily, "floor_pct": floor, "refresh_minutes": refresh_minutes(cfg), "seats": seats}))
