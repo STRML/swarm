@@ -97,7 +97,7 @@ class HeadroomSpawnE2E(SwarmE2E):
         server = ProbeServer()
         self.addCleanup(server.stop)
         self.use(
-            f"seats:\n  gpu: {{kind: cmd, local: true, capacity: 4, probe: '{server.url}'}}\n"
+            f"seats:\n  gpu: {{kind: cmd, local: true, pool: gpu-{self.room}, capacity: 4, probe: '{server.url}'}}\n"
             f"  cloud: {{kind: cmd, {self.meter('cloud', 6)}}}\n" + SECTION
         )
         res = subprocess.run(

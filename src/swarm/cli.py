@@ -662,11 +662,23 @@ def cmd_logs(args):
 
 # ---- doctor ----------------------------------------------------------------
 
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir", "-S", "--split-string")
+
+
+def launcher_binary(launcher):
+    """The program a launcher runs: its first word, after `env`, its options and any VAR=value words."""
+    words, i = list(launcher), 0
+    if words[0] == "env":
+        i = 1
+        while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
+            i += 2 if words[i] in ENV_OPTIONS_WITH_VALUE else 1
+    return words[i] if i < len(words) else None
+
+
 def seat_binary(seat_cfg):
     kind = seat_cfg["kind"]
     if kind in ("claude", "omp", "codex"):
-        launcher = seat_cfg.get("launcher") or [kind]
-        return launcher[-1] if launcher[0] == "env" else launcher[0]
+        return launcher_binary(seat_cfg.get("launcher") or [kind])
     cmd = seat_cfg.get("command") or ([kind] if kind == "agy" else [])
     return cmd[0] if cmd else None
 

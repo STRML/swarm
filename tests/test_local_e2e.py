@@ -1,13 +1,17 @@
 """End-to-end: local seats and the room's local mode, against a real Redis (db 15), fake seats and a local probe server."""
+import contextlib
+import io
 import json
 import os
 import signal
 import subprocess
 import sys
+import types
 import unittest
 from datetime import datetime, timedelta
+from unittest import mock
 
-from swarm import local, store
+from swarm import local, spawn, store
 
 try:
     from tests.probe_server import ProbeServer, closed_port_url
@@ -29,6 +33,7 @@ class LocalE2E(SwarmE2E):
     def setUp(self):
         super().setUp()
         self.room_b = self.room + "-b"
+        self.pool = f"gpu-{self.room}"
         self.pids = []
         self.server = ProbeServer()
         self.marker = os.path.join(self.tmp, "picker-ran")
@@ -47,7 +52,7 @@ class LocalE2E(SwarmE2E):
         seats = "  cloud: {kind: cmd}\n"
         models = "  - {model: cloud-1, index: 55, seats: [cloud]}\n"
         if local_seat:
-            seats += f"  gpu: {{kind: cmd, local: true, pool: gpu-box, capacity: {capacity}, probe: '{probe}'}}\n"
+            seats += f"  gpu: {{kind: cmd, local: true, pool: {self.pool}, capacity: {capacity}, probe: '{probe}'}}\n"
             models += f"  - {{model: {MODEL}, index: 48, seats: [gpu]}}\n"
         text = (
             f"seats:\n{seats}models:\n{models}"
@@ -144,7 +149,7 @@ class LocalE2E(SwarmE2E):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.pids.append(json.loads(res.stdout)["pid"])
         self.assertEqual(json.loads(res.stdout)["harness"], "cloud")
-        self.assertIn("gpu-box", res.stderr)
+        self.assertIn(self.pool, res.stderr)
         self.assertIn("1/1", res.stderr)
 
     def test_only_exits_5_when_the_pool_is_full(self):
@@ -153,7 +158,7 @@ class LocalE2E(SwarmE2E):
         self.run_swarm("local", "only", room=self.room_b)
         res = self.spawn("--as", "b1", room=self.room_b)
         self.assertEqual(res.returncode, 5)
-        self.assertIn("gpu-box", res.stderr)
+        self.assertIn(self.pool, res.stderr)
         self.assertIn("1/1", res.stderr)
         self.assertFalse(self.has_member("b1", self.room_b))
 
@@ -212,7 +217,7 @@ class LocalE2E(SwarmE2E):
 
     def test_a_spawn_that_cannot_use_a_local_seat_does_not_wait_for_the_pool_locks(self):
         self.use(self.config())
-        with self.r.lock(store.k_pool_lock("gpu-box"), timeout=60):
+        with self.r.lock(store.k_pool_lock(self.pool), timeout=60):
             self.spawn_ok("--as", "c1", "--harness", "cloud", "--model", "cloud-1")
             self.spawn_ok("--as", "c2", "--role", "worker")
 
@@ -224,6 +229,39 @@ class LocalE2E(SwarmE2E):
         self.wait_for(lambda: subprocess.run(["kill", "-0", str(first["pid"])], capture_output=True).returncode)
         again = self.spawn_ok("--as", "w1")
         self.assertEqual(again["harness"], "gpu")
+
+    def test_respawning_a_retired_member_holds_its_slot_before_the_worker_starts(self):
+        self.use(self.config(capacity=1))
+        self.fill_the_pool()
+        self.run_swarm("stop", "a1", "done")
+        self.wait_for(lambda: self.member("a1").get("state") == "retired")
+        self.assertEqual(self.seat_row(self.room_b)["free"], 1)
+        args = types.SimpleNamespace(room=self.room, agent="a1", role="worker", workspace=None, group=None)
+        with mock.patch.dict(os.environ, {"SWARM_STATE_DIR": os.path.join(self.tmp, "state")}):
+            spawn.join_or_rejoin(self.r, args, {"harness": "gpu", "model": MODEL, "effort": None})
+        self.assertEqual(self.member("a1")["state"], "waiting")
+        self.assertEqual(self.seat_row(self.room_b)["free"], 0)
+
+    def test_a_spawn_reads_the_clock_once(self):
+        self.use(self.config(section="local: {roles: [simple]}\n"))
+        reads = []
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                reads.append(1)
+                return super().now(tz)
+
+        args = types.SimpleNamespace(
+            url=URL, room=self.room, room_given=True, agent="s1", harness=None, model=None, effort=None, role="simple",
+            group=None, workspace=None, brief=None, frm="coordinator", base=None,
+        )
+        env = {"SWARM_STATE_DIR": os.path.join(self.tmp, "state"), "SWARM_CONFIG": self.env["SWARM_CONFIG"]}
+        with mock.patch.dict(os.environ, env), mock.patch.object(spawn, "refuse_if_sandboxed"), \
+                mock.patch.object(spawn, "start_worker", return_value=(0, "log")), \
+                mock.patch.object(spawn.datetime, "datetime", Clock), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(spawn.run_spawn(args), 0)
+        self.assertEqual(len(reads), 1)
 
     def test_a_retired_member_frees_its_slot(self):
         self.use(self.config(capacity=1))
@@ -377,12 +415,12 @@ class LocalE2E(SwarmE2E):
         row = self.seat_row()
         self.assertEqual(
             {k: row[k] for k in ("seat", "pool", "capacity", "used", "free", "up", "models")},
-            {"seat": "gpu", "pool": "gpu-box", "capacity": 3, "used": 1, "free": 2, "up": True, "models": [MODEL]},
+            {"seat": "gpu", "pool": self.pool, "capacity": 3, "used": 1, "free": 2, "up": True, "models": [MODEL]},
         )
         self.assertAlmostEqual(row["score"], 100 * 2 / 3)
         text = self.run_swarm("local").stdout
         self.assertIn("1/3", text)
-        self.assertIn("gpu-box", text)
+        self.assertIn(self.pool, text)
 
     def test_local_with_no_local_seats_says_so(self):
         self.use(self.config(local_seat=False))

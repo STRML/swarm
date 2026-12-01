@@ -138,6 +138,11 @@ local:
 Any seat kind except `agy` can be local. `omp`, `codex` and `claude` seats take a `launcher`, the command prefix that
 reaches the local endpoint. A claude seat uses `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]`.
 
+A bare `claude`, `codex` or `omp` would call the cloud, so the config load refuses a local seat of those kinds that
+could. A local `claude` or `codex` seat needs a `launcher` other than the bare binary. A local `omp` seat needs a
+`launcher` too, such as an omp profile, or every model it serves must be named `<provider>/<model>`, as in
+`gpu-box/deepseek-v4`, so omp resolves a provider. The error names the seat.
+
 | Seat key | Meaning |
 |---|---|
 | `pool` | Seats that share one machine name the same pool. Defaults to the seat name |

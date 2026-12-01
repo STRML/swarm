@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 import sys
+import threading
 import urllib.error
 import urllib.request
 
@@ -83,16 +84,27 @@ def failure_reason(exc):
     return str(cause) or type(cause).__name__
 
 
-def probe(url):
-    """(up, why not): up when the URL answers 2xx within PROBE_TIMEOUT. Proxy settings are ignored."""
+def probe_once(url):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(url, timeout=PROBE_TIMEOUT):
+        with opener.open(url, timeout=PROBE_TIMEOUT - 0.2):
             return True, ""
     except urllib.error.HTTPError as exc:
         return False, f"HTTP {exc.code}"
     except (OSError, http.client.HTTPException, ValueError) as exc:
         return False, failure_reason(exc)
+
+
+def probe(url):
+    """(up, why not): up when the URL answers 2xx within PROBE_TIMEOUT seconds, name lookup included.
+
+    The lookup has no timeout of its own, so the request runs in a thread that is given up on at the deadline.
+    Proxy settings are ignored."""
+    answer = []
+    thread = threading.Thread(target=lambda: answer.append(probe_once(url)), daemon=True)
+    thread.start()
+    thread.join(PROBE_TIMEOUT)
+    return answer[0] if answer else (False, f"timed out after {PROBE_TIMEOUT}s")
 
 
 def probe_all(cfg):
