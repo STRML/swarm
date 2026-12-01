@@ -12,7 +12,7 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   worker's share of total tokens/cost:
   - **Gemini / `agy`:** buzzing bee
   - **Claude:** Clawd mascot
-  - **Codex / GPT:** rotating hex-knot
+  - **Codex / GPT:** hexagon with a spinning pair
   - **DeepSeek:** spouting whale
   - **OMP / GLM / Kimi:** pulsing orbital node
   - **Other:** diamond

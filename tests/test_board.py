@@ -1471,6 +1471,23 @@ class HudAndControlsTests(BoardCase):
 
 class PureHelperTests(unittest.TestCase):
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+    def test_the_codex_hexagon_keeps_its_outline_and_one_color_while_it_animates(self):
+        def dots(rows):
+            return [[ord(ch) - 0x2800 if ch != " " else 0 for ch in row] for row in rows]
+
+        outline = dots(board.AVATARS["codex"]["dim"][1:])
+        for frame in board.AVATARS["codex"]["working"] + board.AVATARS["codex"]["waiting"]:
+            for row, kept in zip(dots(frame[1:]), outline):
+                self.assertEqual([cell & keep for cell, keep in zip(row, kept)], kept)
+        st = board.BoardState("r")
+        for state in ("working", "waiting"):
+            st.members = {"c": {"harness": "codex", "state": state, "present": True}}
+            st.assign_colors()
+            lines = board.avatar_lines(st, "c", 0)[1:]
+            colors = {getattr(line.style, "color", None) and line.style.color.name or str(line.style) for line in lines}
+            self.assertEqual(len(colors), 1, (state, colors))
+
+    @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
     def test_vendor_detection_and_avatar_cell_widths(self):
         from rich.cells import cell_len
         cases = [
