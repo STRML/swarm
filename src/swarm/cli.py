@@ -223,21 +223,14 @@ def _inbox_line(message):
 def cmd_inbox(r, args):
     room, agent = args.room, args.as_agent
     store.touch_presence(r, room, agent)
-    offset = r.get(store.k_cursor(room, agent)) or "0-0"
     limit = 1000
-    streams = r.xread({store.k_stream(room): offset}, count=limit)
-    entries = streams[0][1] if streams else ()
-    groups = r.smembers(store.k_groups(room, agent))
+    messages, _, examined = store.read_cursor_batch(r, room, agent, count=limit)
+    visible = [
+        message for message in messages
+        if message["from"] != agent and (message["to"] != "all" or message["kind"] == "question")
+    ]
 
-    visible = []
-    for entry in entries:
-        message = store.fields_to_msg(*entry)
-        if message["from"] == agent or (message["to"] == "all" and message["kind"] != "question"):
-            continue
-        if store.addressed_to(message["to"], agent, groups):
-            visible.append(message)
-
-    if len(entries) == limit:
+    if examined == limit:
         print(f"swarm inbox: showing the oldest {limit} unread; more remain - poll to advance", file=sys.stderr)
     if not args.json and not visible:
         print("(inbox empty - no unread directed messages or questions)")
@@ -358,9 +351,10 @@ def cmd_roster(r, args):
     for m in roster:
         state = store.shown_state(m.get("state"), m["present"])
         groups = ",".join("@" + g for g in m["groups"])
+        runtime = " ".join(filter(None, (m.get("model"), f"({m['harness']})" if m.get("harness") else "")))
         print(
             f"{store.terminal_line(m['agent'])}\t{state}\t{store.terminal_line(m.get('role', ''))}\t"
-            f"{store.terminal_line(m.get('model', ''))}\t{store.terminal_line(groups)}"
+            f"{store.terminal_line(runtime)}\t{store.terminal_line(groups)}"
         )
     return 0
 

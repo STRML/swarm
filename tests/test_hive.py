@@ -196,11 +196,31 @@ class HiveBoardTests(BoardCase):
             self.assertTrue(text_of(app.query_one("#roster-label")).startswith("Roster"))
 
     async def test_a_short_window_keeps_the_cards_and_says_so(self):
+        for i in range(2, 9):
+            self.member(f"w{i}", role="worker", state="working")
         app = self.make(view="hive")
         async with app.run_test(size=(80, 24)) as pilot:
             await self.load(app, pilot)
             self.assertIn("window too small for the hive", text_of(app.query_one("#roster-label")))
             self.assertIn("● working", roster_of(app))
+            for height in (24, 28, 30):
+                with self.subTest(height=height):
+                    await pilot.resize_terminal(80, height)
+                    await pilot.pause()
+                    self.assert_panes_above_footer(app)
+
+    async def test_full_hive_fits_above_the_footer_with_or_without_a_log(self):
+        for i in range(2, 9):
+            self.member(f"w{i}", role="worker", state="working")
+        app = self.make(hive_full=True, view="hive")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await self.load(app, pilot)
+            self.assert_panes_above_footer(app)
+            self.assertFalse(app.query_one("#posts-sec").display)
+            await pilot.press("l")
+            await pilot.pause()
+            self.assert_panes_above_footer(app)
+            self.assertGreater(app.query_one("#message").region.height, 0)
 
     async def test_the_full_hive_fills_the_screen_and_esc_brings_the_posts_back(self):
         app = self.make(hive_full=True, view="hive")

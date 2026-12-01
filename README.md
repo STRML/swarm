@@ -57,6 +57,7 @@ Press `?` anywhere in `swarm` for the full shortcut overlay. The essentials:
 |---|---|
 | `1-9` | Jump to a tab (`1` Live / `2` Archived in the picker) or directly to an agent on the board |
 | `enter` / `esc` | Open a room, or step back out to the room picker |
+| `[` / `]` / `r` | Open the previous (`[`) or next (`]`) live room from a board, or pick one from a list (`r`) |
 | `/` | Filter rooms or search messages (`n` / `N` jumps matches) |
 | `m` | Send a message to the selected agent or the whole room |
 | `v` / `,` | Switch the roster between cards and the hive (`v`), or open settings (`,`) |
