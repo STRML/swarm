@@ -14,6 +14,7 @@ except ImportError:  # pragma: no cover
     fakeredis = None
 
 from swarm import board, store
+from swarm.pixels import QUADRANTS
 
 ROOM = "swarm-test"
 SIZE = (120, 50)
@@ -1469,9 +1470,19 @@ class HudAndControlsTests(BoardCase):
             self.assertTrue(text_of(app.query_one("#message-label")).startswith("Message · "))
 
 
+def bits(rows):
+    """The bitmap behind quadrant block rows, as `#` and `.` strings."""
+    out = []
+    for row in rows:
+        cells = [QUADRANTS.index(ch) for ch in row]
+        for top in (1, 4):
+            out.append("".join("#" if cell & bit else "." for cell in cells for bit in (top, top * 2)))
+    return out
+
+
 class PureHelperTests(unittest.TestCase):
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
-    def test_codex_and_claude_sprites_stay_still_while_they_animate(self):
+    def test_codex_outline_and_claude_body_stay_in_place_while_they_animate(self):
         def dots(rows):
             return [[ord(ch) - 0x2800 if ch != " " else 0 for ch in row] for row in rows]
 
@@ -1479,12 +1490,46 @@ class PureHelperTests(unittest.TestCase):
         for frame in board.AVATARS["codex"]["working"] + board.AVATARS["codex"]["waiting"]:
             for row, kept in zip(dots(frame[1:]), outline):
                 self.assertEqual([cell & keep for cell, keep in zip(row, kept)], kept)
+        for frame in board.AVATARS["claude"]["working"]:
+            bitmap = bits(frame[1:])
+            self.assertEqual([row[1:9] for row in (bitmap[0], bitmap[2], bitmap[3])], ["#" * 8] * 3)
+
+    @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+    def test_claude_is_filled_moves_while_working_and_looks_different_in_each_state(self):
         clawd = board.AVATARS["claude"]
-        still = {
-            (frame[1][0], frame[1][4], frame[2][0], frame[2][4], frame[3])
-            for frame in (*clawd["working"], *clawd["waiting"], clawd["dim"])
+        self.assertGreaterEqual(len(set(clawd["working"])), 6)
+        for rows in zip(*(bits(frame[1:]) for frame in clawd["working"])):
+            self.assertLessEqual(len(set(rows)), 4)
+        filled = {
+            state: "".join(bits(rows[1:])).count("#")
+            for state, rows in (("working", clawd["working"][0]), ("waiting", clawd["waiting"][0]), ("dim", clawd["dim"]))
         }
-        self.assertEqual(len(still), 1)
+        self.assertGreater(filled["working"], 1.4 * filled["dim"])
+        self.assertGreater(filled["waiting"], 1.2 * filled["dim"])
+        st = board.BoardState("r")
+        st.members = {
+            name: {"model": "claude-opus-5-5", "state": state, "present": present}
+            for name, state, present in (("w", "working", True), ("z", "waiting", True), ("g", "working", False))
+        }
+        st.colors = {"w": 0, "z": 0, "g": 0}
+        tints = {name: {str(t.style) for t in board.avatar_lines(st, name, 0)[1:]} for name in ("z", "g")}
+        self.assertEqual(tints["g"], {board.GHOST})
+        self.assertNotIn(clawd["colors"][0], tints["z"])
+
+    @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
+    def test_a_gone_card_has_a_gray_name_and_a_red_cross(self):
+        st = board.BoardState("r")
+        st.members = {
+            "here": {"model": "claude-opus-5-5", "state": "working", "present": True},
+            "away": {"model": "claude-opus-5-5", "state": "working", "present": False},
+        }
+        st.assign_colors()
+        status = board.status_text(st, "away", 100)
+        self.assertEqual((status.plain, str(status.style)), ("✕ gone", board.GONE_STYLE))
+        names = {n: {str(span.style) for span in board.name_line(st, n, 30).spans} for n in ("here", "away")}
+        self.assertTrue(any(board.DIM in style for style in names["away"]))
+        self.assertFalse(any(st.color("away") in style for style in names["away"]))
+        self.assertTrue(any(st.color("here") in style for style in names["here"]))
 
     @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
     def test_sprite_colors_drift_in_small_steps_and_loop(self):

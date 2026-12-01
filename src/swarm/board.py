@@ -37,6 +37,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
 from swarm import store
+from swarm.pixels import quadrants
 
 PALETTE = ["#ff7b72", "#7ee787", "#79c0ff", "#d2a8ff", "#56d4dd", "#ff9bce", "#f0883e", "#c9a27e", "#d8dee9"]
 GLYPHS = "◆▲■✦⬢◗"
@@ -54,17 +55,50 @@ FAST_ANIM_INTERVAL = 0.09
 BEAM_SECONDS = 1.4
 SHIMMER_SECONDS = 1.6
 TAB_ICON = "🐝"
+GHOST = "#59606a"
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 RADAR_GLYPHS = ("●", "◉")
 SPARK_HEAT = ("#388bfd", "#56d4dd", "#7ee787", "#f2cc60")
 DOING_STYLE = "italic #8b949e"
+
+CLAWD_EYES = {
+    "ahead": ".##.##.##.",
+    "left":  ".#.##.###.",
+    "right": ".###.##.#.",
+    "shut":  ".########.",
+}
+CLAWD_ARMS = {
+    "level": (".########.", "##########", ".########."),
+    "left":  ("#########.", "##########", ".########."),
+    "right": (".#########", "##########", ".########."),
+}
+CLAWD_LEGS = ("..#....#..", ".#......#.")
+
+
+def clawd(eyes, arms, step):
+    """One Clawd frame. The body never moves: the eyes look around, an arm lifts and the legs take turns."""
+    above, level, below = CLAWD_ARMS[arms]
+    eye_row = "".join("#" if arm == "#" and edge in (0, 9) else eye for edge, (eye, arm) in enumerate(zip(CLAWD_EYES[eyes], above)))
+    feet = (".#.#..#.#.", CLAWD_LEGS[step])
+    return ("     ", *quadrants((".########.", eye_row, level, below, *feet)))
+
+
+CLAWD_WORKING = tuple(
+    clawd(eyes, arms, (frame + 1) // 2 % 2)
+    for frame, (eyes, arms) in enumerate((
+        ("ahead", "level"), ("ahead", "level"), ("left", "left"), ("left", "left"), ("shut", "level"),
+        ("ahead", "level"), ("right", "right"), ("right", "right"), ("ahead", "level"), ("ahead", "level"),
+    ))
+)
+CLAWD_ASLEEP = quadrants(("..........", "..........", ".########.", "##########", "##########", ".########."))
+CLAWD_HOLLOW = quadrants((".########.", ".#......#.", ".#.#..#.#.", ".#......#.", ".########.", ".........."))
 
 # 4x5 single-width Unicode avatars per model/harness family:
 #   gemini/agy -> little bee, claude -> Clawd mascot, codex/gpt -> hexagon with a spinning pair,
 #   deepseek -> spouting whale, omp/glm/kimi -> pulsing orbital node, generic -> diamond.
 # Each vendor has a palette of distinct tints so parallel workers of the same vendor look distinct,
 # brisk working frames, and calm half-speed sleeping frames (`z`/`Z`). A vendor with a `glow` fills rows 2 to 4
-# and stays still while its colors drift.
+# and keeps its body in place while its colors drift. `rest` darkens it while it waits.
 AVATARS = {
     "gemini": {
         "colors": ("#f2cc60", "#ffd866", "#f0b429", "#ffe082"),
@@ -87,21 +121,10 @@ AVATARS = {
         "colors": ("#d97757", "#e8916f", "#cc6b49", "#f0a07c"),
         "accent": "#f2cc60",
         "glow": "#ffe08a",
-        "working": (
-            *[("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇")] * 3,
-            ("     ", "⢰⡿⣿⢿⡆", "⢾⣿⣿⣿⡷", "⠸⠹⠉⠏⠇"),
-            ("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇"),
-            *[("     ", "⢰⢻⡟⣿⡆", "⢾⣾⣷⣿⡷", "⠸⠹⠉⠏⠇")] * 2,
-            ("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇"),
-            *[("     ", "⢰⣿⢻⡟⡆", "⢾⣿⣾⣷⡷", "⠸⠹⠉⠏⠇")] * 2,
-        ),
-        "waiting": (
-            ("   z ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
-            ("  zZ ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
-            ("   Z ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
-            ("   · ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
-        ),
-        "dim":     ("     ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
+        "rest": 0.4,
+        "working": CLAWD_WORKING,
+        "waiting": tuple((row, *CLAWD_ASLEEP) for row in ("   z ", "  zZ ", "   Z ", "   · ")),
+        "dim": ("     ", *CLAWD_HOLLOW),
     },
     "codex": {
         "colors": ("#10a37f", "#34d399", "#2dd4bf", "#4ade80"),
@@ -202,6 +225,7 @@ BUDGET_BAR_WIDTH = 6
 PREVIEW_POSTS = 5
 ALERT_KINDS = frozenset({"question", "system", "done"})
 ERROR_STYLE = "bold #ff7b72"
+GONE_STYLE = "#f85149"
 LOG_TAIL_LINES = 200
 LOG_TAIL_BYTES = 128 * 1024
 WHEEL_STEP = 3
@@ -395,13 +419,14 @@ def avatar_lines(state, name, frame=0, now=None):
         ]
     if status == "waiting":
         rows = spec["waiting"][((frame // 2) + phase) % len(spec["waiting"])]
+        resting = lerp_hex(body_style, "#000000", spec.get("rest", 0))
         return [
             Text(rows[0], style=DIM),
-            Text(rows[1], style=body_style),
-            Text(rows[2], style=body_style),
-            Text(rows[3], style=body_style if glow else DIM),
+            Text(rows[1], style=resting),
+            Text(rows[2], style=resting),
+            Text(rows[3], style=resting if glow else DIM),
         ]
-    return [Text(row, style=DIM) for row in spec["dim"]]
+    return [Text(row, style=GHOST) for row in spec["dim"]]
 
 
 def clean(value):
@@ -1133,11 +1158,8 @@ class BoardState:
 
     def status(self, name):
         info = self.info(name)
-        if info.get("state") == "retired":
-            return "retired"
-        if not info.get("present", True):
-            return "gone"
-        return "working" if info.get("state") == "working" else "waiting"
+        state = store.shown_state(info.get("state"), info.get("present", True))
+        return state if state in ("retired", "gone", "working") else "waiting"
 
     def is_working(self, name):
         return self.status(name) == "working"
@@ -1565,8 +1587,10 @@ def status_text(state, name, now):
         p = ease_out((now - state.recent_speakers[name]) / PULSE_SECONDS)
         return Text("▸ posted", style=Style(color=lerp_hex("#7ee787", state.color(name), p), bold=True))
     status = state.status(name)
-    if status in ("gone", "retired"):
-        return Text(f"○ {status}", style=DIM)
+    if status == "gone":
+        return Text("✕ gone", style=GONE_STYLE)
+    if status == "retired":
+        return Text("○ retired", style=DIM)
     age = since(state.info(name).get("state_at"), now)
     suffix = f" {age}" if age else ""
     if status == "working":
@@ -1578,7 +1602,7 @@ def status_text(state, name, now):
 
 
 def name_line(state, name, colw, show_glyph=True, slot=None):
-    color = state.color(name)
+    color = DIM if state.status(name) == "gone" else state.color(name)
     tokens, cost, _ = state.member_usage(name)
     right = usage_text(tokens, cost)
     crown = " ♛" if state.is_coordinator(name) else ""

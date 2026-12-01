@@ -544,6 +544,13 @@ def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role
     return cursor
 
 
+def shown_state(state, present):
+    """What a roster shows for a member. A retired member stays retired after its presence lapses."""
+    if state == "retired":
+        return "retired"
+    return (state or "?") if present else "gone"
+
+
 def roster_entry(r, room, agent):
     member = r.hgetall(k_member(room, agent))
     for field in PRIVATE_FIELDS:
