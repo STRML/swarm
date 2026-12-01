@@ -782,7 +782,7 @@ def build_parser():
     options.add_argument("--reply-to", type=store.ident, help="only wake on replies to this id")
     options.add_argument(
         "--kind", type=store.kinds, default=(),
-        help="only wake on posts of these kinds, a comma list such as done,blocked,question",
+        help="only wake on posts of these kinds, a comma list such as done,question,system",
     )
 
     options = command("tail", "show recent messages without moving your cursor")

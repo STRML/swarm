@@ -418,8 +418,8 @@ def deliverable(
 ):
     """Whether `agent` should receive this post.
 
-    A post must be addressed to the agent. Its own posts are withheld, `topic` and `reply_to` each demand an
-    exact match, and `kinds` demands any one of its kinds; a shutdown overrides all four of those rules. A --replay join records `replay_floor`: stop
+    A post must be addressed to the agent. Its own posts are withheld, `topic` and `reply_to` each demand an exact
+    match, and `kinds` demands any one of its kinds; a shutdown overrides all four of those rules. A --replay join records `replay_floor`: stop
     signals up to and including that id ended an earlier swarm and are never delivered. A spawned worker also records
     `backlog_floor`: group and `all` posts up to and including that id are old backlog, and only posts naming it arrive.
     """

@@ -245,11 +245,12 @@ class PollWaitE2E(CliE2E):
         cases = {
             "topic": (("--topic", "api"), ("--topic", "ui"), ("--topic", "api")),
             "reply-to": (("--reply-to", parent), ("--reply-to", other_parent), ("--reply-to", parent)),
-            "kind": (("--kind", "done,blocked"), ("--kind", "msg"), ("--kind", "blocked")),
+            "kind": (("--kind", "done,question"), ("--kind", "msg"), ("--kind", "done")),
+            "kind, second of the list": (("--kind", "done,question"), ("--kind", "msg"), ("--kind", "question")),
             "kind and topic": (
-                ("--kind", "blocked", "--topic", "api"),
-                ("--kind", "blocked", "--topic", "ui"),
-                ("--kind", "blocked", "--topic", "api"),
+                ("--kind", "question", "--topic", "api"),
+                ("--kind", "question", "--topic", "ui"),
+                ("--kind", "question", "--topic", "api"),
             ),
             "both": (
                 ("--topic", "api", "--reply-to", parent),
@@ -259,7 +260,7 @@ class PollWaitE2E(CliE2E):
         }
         for name, (filters, miss, hit) in cases.items():
             with self.subTest(name):
-                agent = f"w-{name.replace(' ', '-')}"
+                agent = "w-" + name.replace(",", "").replace(" ", "-")
                 self.join(agent)
                 waiter = self.start("--json", "wait", "--as", agent, "--timeout", "60", *filters)
                 skipped = self.send("miss", *miss)
@@ -289,7 +290,7 @@ class PollWaitE2E(CliE2E):
             "poll --topic": ("poll", "--topic", "api"),
             "wait --topic": ("wait", "--timeout", "10", "--topic", "api"),
             "wait --reply-to": ("wait", "--timeout", "10", "--reply-to", "1-0"),
-            "wait --kind": ("wait", "--timeout", "10", "--kind", "blocked"),
+            "wait --kind": ("wait", "--timeout", "10", "--kind", "question"),
             "wait both": ("wait", "--timeout", "10", "--topic", "api", "--reply-to", "1-0"),
         }
         for index, name in enumerate(commands):
