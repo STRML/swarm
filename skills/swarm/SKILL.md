@@ -47,7 +47,7 @@ don't rank models by `AGENT`, because models can differ five times over in the t
 - A model's `index` belongs to one effort level. The same model at a lower effort can score far lower. Pass `--effort` or
   set `effort` on the model entry, and give each entry the index of that effort.
 - Start each track in the lowest role whose band can do it. Move a track up when its verifier rejects the work twice.
-- Within a band, let `swarm spawn` pick by headroom.
+- Within a band, let `swarm spawn` pick: it weighs headroom and strongly prefers models that nothing cheaper beats.
 - Rates are API list prices. On a subscription nobody pays them, but they track how fast a model uses up the plan.
 - The board marks a cost that swarm worked out from tokens with `~`. Seats that report their own cost have no mark.
 - A worker with a huge context re-reads it on every turn. Reap workers you are done with (step 6).
