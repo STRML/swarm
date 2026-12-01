@@ -479,6 +479,27 @@ class InitE2E(CliE2E):
                 chosen = self.starter_pick("verifier")
                 self.assertEqual((chosen["harness"], chosen["model"]), (verifier, verifier_model))
 
+    def test_a_lone_claude_or_codex_can_fill_verifier_lite_and_a_lone_agy_cannot(self):
+        for binary, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-*-sol")):
+            with self.subTest(binary=binary):
+                shutil.rmtree(self.bin)
+                os.makedirs(self.bin)
+                self.install(binary)
+                self.init("--force")
+                self.assertEqual(self.starter_pick("verifier-lite")["model"], model)
+        shutil.rmtree(self.bin)
+        os.makedirs(self.bin)
+        self.install("agy")
+        self.init("--force")
+        with self.assertRaises(SystemExit) as caught:
+            self.starter_pick("verifier-lite")
+        self.assertIn("48-55", str(caught.exception))
+
+    def test_all_three_harnesses_fill_verifier_lite_with_a_model_below_the_deep_band(self):
+        self.install("claude", "codex", "agy")
+        self.init()
+        self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-5"))
+
     def test_a_lone_agy_fills_the_verifier_band_with_neon(self):
         self.install("agy")
         self.init()
@@ -493,13 +514,14 @@ class InitE2E(CliE2E):
                 self.init("--force")
                 self.assertEqual(self.starter_pick("simple")["model"], model)
 
-    def test_the_starter_has_the_four_default_roles_with_api_default_efforts_and_never_xhigh_or_max(self):
+    def test_the_starter_has_the_five_default_roles_with_api_default_efforts_and_never_xhigh_or_max(self):
         self.install("claude", "codex", "agy")
         self.init()
         cfg = swarm_config.load(self.config)
         self.assertEqual(cfg["roles"], {
             "simple": {"min": 24, "max": 40}, "worker": {"min": 41, "max": 55},
             "deep": {"min": 56, "max": 62}, "verifier": {"min": 56, "max": 62, "writes": False},
+            "verifier-lite": {"min": 48, "max": 55, "writes": False},
         })
         efforts = {m["model"]: m.get("effort") for m in cfg["models"]}
         self.assertEqual(efforts["claude-sonnet-5-5"], "high")

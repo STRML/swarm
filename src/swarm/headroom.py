@@ -42,7 +42,7 @@ AGY_TIMEOUT = 10
 AGY_FAIL_SECS = 120
 COMMAND_TIMEOUT = 10
 COMMAND_FAIL_SECS = 120
-FAILED = "failed"  # what a meter that failed scores: a tier below every seat with no score, never a number
+FAILED = "failed"  # what a meter that failed scores: behind every other seat, never a number
 MIN_WINDOW_HOURS = 1 / 60
 MAX_WINDOW_HOURS = 24 * 365 * 10
 MAX_RESET_SKEW_SECS = 10 * 365 * 86400
@@ -156,7 +156,7 @@ def missing(note):
 
 
 def broken(note):
-    """A meter that failed, timed out or printed junk: it scores FAILED, a tier below every seat with no score."""
+    """A meter that failed, timed out or printed junk: it scores FAILED, behind every other seat."""
     return {"windows": [], "note": note, "failed": True}
 
 

@@ -64,6 +64,9 @@ roles:
   worker: {min: 41, max: 55}
   deep: {min: 56, max: 62}
   verifier: {min: 56, max: 62, writes: false}
+  # Routine PR verification. A verifier-lite seat reads the diff and runs the tests; use `verifier` for money, security,
+  # concurrency or a disputed finding. It admits sol and sonnet and keeps the deep models out.
+  verifier-lite: {min: 48, max: 55, writes: false}
 
 # With a ratings file (`swarm ratings fetch`), a spawn docks a seat's headroom for being dearer per task than a model
 # that is about as capable. Both settings are optional; the values shown are the defaults.
@@ -88,8 +91,8 @@ roles:
 
 # Optional: command that prints each seat's spare quota as one JSON object, e.g.:
 #   {"claude": 16.2, "codex": 4.0, "agy": null}
-# Seats with a score come first, then null (ordered by unknown_score), then "failed", a meter that broke: eligible, but last.
-# Within a tier the higher score wins, and "throttled" skips the seat.
+# A seat with null competes at unknown_score. "failed", a meter that broke, is eligible but behind every other seat.
+# The higher score wins, and "throttled" skips the seat.
 # Without a picker, every seat is unknown and the higher model index wins.
 # picker: [my-quota-script, --json]
 unknown_score: 0

@@ -285,20 +285,18 @@ def writes(seat_cfg):
     return seat_cfg.get("writes", seat_cfg["kind"] != "agy")
 
 
-METERED, UNKNOWN, FAILED = 0, 1, 2  # a seat's tier: it has a score, it has none, or its meter failed
+METERED, FAILED = 0, 1  # a seat's tier: it has a score (a seat with none scores unknown_score), or its meter failed
 
 
 def seat_rank(cfg, scores, name):
-    """(tier, score) of a seat, or None when it is throttled. The tier ranks before the score, so a seat with no score never
-    beats one that has a score, and a failed meter, "failed" in the scores, is last of all and never a number."""
+    """(tier, score) of a seat, or None when it is throttled. A seat with no score competes at unknown_score, as a seat the
+    picker cannot score counts as neutral. A failed meter, "failed" in the scores, is the one lower tier and never a number."""
     value = scores.get(name)
     if value == "throttled":
         return None
     if value == "failed":
         return FAILED, cfg["unknown_score"]
-    if value is None:
-        return UNKNOWN, cfg["unknown_score"]
-    return METERED, float(value)
+    return METERED, cfg["unknown_score"] if value is None else float(value)
 
 
 def pool(cfg, name):

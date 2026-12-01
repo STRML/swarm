@@ -54,24 +54,26 @@ class ChooseTest(unittest.TestCase):
         seat = swarm_config.choose(CFG, "worker", {"agy": 99, "claude": -1, "claude-b": -2, "codex": -3})
         self.assertNotEqual(seat["harness"], "agy")
 
-    def test_a_seat_with_no_score_ranks_below_every_seat_that_has_one(self):
+    def test_read_only_role_may_use_agy_with_unknown_quota(self):
+        seat = swarm_config.choose(CFG, "verifier", {"claude": -5, "claude-b": -5, "codex": -5, "agy": None})
+        self.assertEqual(seat, {"harness": "agy", "model": "neon", "effort": None})
+
+    def test_a_seat_with_no_score_competes_at_unknown_score(self):
         scores = {"claude": -5, "claude-b": -5, "codex": -5, "agy": None}
-        self.assertNotEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "agy")
-        only_agy = {"claude": "throttled", "claude-b": "throttled", "codex": "throttled", "agy": None}
-        self.assertEqual(swarm_config.choose(CFG, "verifier", only_agy), {"harness": "agy", "model": "neon", "effort": None})
-
-    def test_unknown_score_only_orders_unknown_seats_among_themselves(self):
-        cfg = dict(CFG, unknown_score=500.0)
-        scores = {"claude": 1, "claude-b": "throttled", "codex": None, "agy": None}
-        self.assertEqual(swarm_config.choose(cfg, "verifier", scores)["harness"], "claude")
-
-    def test_a_failed_meter_is_a_tier_below_unknown_and_never_a_number(self):
-        scores = {"claude": -50, "claude-b": "throttled", "codex": "failed", "agy": None}
+        self.assertEqual(swarm_config.choose(dict(CFG, unknown_score=-20), "verifier", scores)["harness"], "claude")
+        scores["claude"] = 7
         self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "claude")
-        scores["claude"] = "throttled"
+        self.assertEqual(swarm_config.choose(dict(CFG, unknown_score=500.0), "verifier", scores)["harness"], "agy")
+
+    def test_a_failed_meter_is_the_only_tier_below_a_scored_seat_and_never_a_number(self):
+        scores = {"claude": -50, "claude-b": "throttled", "codex": "failed", "agy": None}
         self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "agy")
         scores["agy"] = "throttled"
+        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "claude")
+        scores["claude"] = "throttled"
         self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "codex")
+        cfg = dict(CFG, unknown_score=500.0)
+        self.assertEqual(swarm_config.choose(cfg, "verifier", {"claude": "throttled", "claude-b": "throttled", "codex": "failed", "agy": -90})["harness"], "agy")
 
     def test_the_spread_penalty_cannot_lift_a_failed_seat_over_a_seat_with_a_score(self):
         cfg = dict(CFG, spread_penalty=10)
@@ -170,11 +172,24 @@ class ExampleConfigTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_it_has_the_four_default_roles(self):
+    def test_it_has_the_five_default_roles(self):
         self.assertEqual(self.cfg["roles"], {
             "simple": {"min": 24, "max": 40}, "worker": {"min": 41, "max": 55},
             "deep": {"min": 56, "max": 62}, "verifier": {"min": 56, "max": 62, "writes": False},
+            "verifier-lite": {"min": 48, "max": 55, "writes": False},
         })
+
+    def test_verifier_lite_admits_sol_and_sonnet_and_keeps_the_deep_models_out(self):
+        band = swarm_config.role_band(self.cfg, "verifier-lite")
+        scores = {"claude": 10, "codex": 10, "agy": 10}
+        names = {c[3]["model"] for c in swarm_config.candidates(self.cfg, band, scores)}
+        self.assertEqual(names, {"gpt-*-sol", "claude-sonnet-5-5"})
+
+    def test_a_spawn_for_verifier_lite_picks_a_lite_model_when_every_seat_has_room(self):
+        for scores in ({"claude": 10, "codex": 10, "agy": 10}, {"claude": 90, "codex": 0, "agy": 50}, {}):
+            with self.subTest(scores=scores):
+                picked = swarm_config.choose(self.cfg, "verifier-lite", scores)
+                self.assertIn(picked["model"], ("gpt-*-sol", "claude-sonnet-5-5"))
 
     def test_it_lists_the_default_models_at_their_api_default_effort(self):
         models = {m["model"]: (m["index"], m["seats"], m.get("effort")) for m in self.cfg["models"]}

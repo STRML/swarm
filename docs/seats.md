@@ -24,7 +24,7 @@ with a note telling the seat to read `swarm --room <R> tail -n 20`.
 
 [examples/config.yaml](../examples/config.yaml) ships these bands, with each model at its vendor's API-default effort, which is
 also how ratings are read. Never use `xhigh` or `max` unless you mean to pay for it. `swarm init` writes the cheapest subset
-that lets any one detected harness fill the `worker`, `deep` and `verifier` bands.
+that lets any one detected harness fill the `worker`, `deep` and `verifier` bands. Claude and Codex also fill `verifier-lite`.
 
 | Role | Band | Models, by index |
 |---|---|---|
@@ -32,6 +32,11 @@ that lets any one detected harness fill the `worker`, `deep` and `verifier` band
 | `worker` | 41 to 55 | `gemini-4-hydrogen-high` 46 (agy, read only), `claude-sonnet-5-5` 52 (claude, high), `gpt-*-sol` 55 (codex, medium) |
 | `deep` | 56 to 62 | `claude-opus-5-5` 56 (claude, medium), `gemini-4-neon-high` 58 (agy, read only), `gpt-*-astra` 61 (codex, medium) |
 | `verifier` | 56 to 62, read only allowed | the `deep` models |
+| `verifier-lite` | 48 to 55, read only allowed | `claude-sonnet-5-5` 52, `gpt-*-sol` 55 |
+
+Use `verifier-lite` for routine PR verification and `verifier` for money, security, concurrency or a disputed finding. A
+Claude-only or Codex-only install fills `verifier-lite` with Sonnet or Sol. An agy-only install gets nothing from it:
+`gemini-4-neon-high` sits at 58 and `gemini-4-hydrogen-high` at 46, both outside 48 to 55, so that install spawns `verifier`.
 
 The `index` values are placeholders that fit the bands. Replace them with the ratings you trust. Opus sits at the floor of the
 `deep` and `verifier` bands so a Claude-only install can fill them. Name every role you spawn, and every role in `local.roles`,
@@ -49,10 +54,10 @@ When `swarm spawn` runs without `--harness`:
    ```json
    {"claude": 16.2, "codex": 4.0, "agy": null}
    ```
-   Seats rank by tier first, then by score. A seat with a score comes before one with `null`, whose order among its own kind
-   uses `unknown_score` (default `0`), and a seat whose meter failed (`"failed"`) comes last of all, so no number a penalty or a
-   weight produces can lift it over a seat that has a score. Within a tier the higher score wins, after the
-   [Pareto dock](#ratings); `"throttled"` excludes the seat. Ties go to the higher model `index`.
+   A seat with `null` competes at `unknown_score` (default `0`), as a seat the picker cannot score counts as neutral. A seat
+   whose meter failed (`"failed"`) is the one lower tier: eligible, but behind every other seat, so no number a penalty or a
+   weight produces can lift it over one. The higher score wins, after the [Pareto dock](#ratings); `"throttled"` excludes
+   the seat. Ties go to the higher model `index`.
 3. **Pool spread penalty:** Cached quota readings do not move between rapid spawns. Under a per-room Redis lock
    (`swarm:lock:spawn:<room>`), each live non-retired member in the room docks its seat's `pool` by `spread_penalty`
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
@@ -78,7 +83,7 @@ seats:
 A seat scores the share of its long window that would go unused at reset at a usual pace: `free% - daily_pct * days
 left`. A seat that is ahead of pace scores low or below zero. A window with under `floor_pct` free makes the seat
 `throttled`. Windows shorter than a day only gate. A seat that has no data, such as a meter nobody set up, scores `null`. A meter that failed, timed out or printed junk scores
-`"failed"` with a note. Spawn ranks seats with a score first, then `null`, then `"failed"`, so a failed seat stays eligible but
+`"failed"` with a note. Spawn scores a `null` seat at `unknown_score` and puts a `"failed"` seat behind all the others, so a failed seat stays eligible but
 picks last, and it never sets the cost line for the others. A `weight` scales a positive score down and a negative one further down.
 
 | Meter | Reads | Needs |
@@ -316,8 +321,8 @@ starts a worker. Your own open coordinator session is not a spawn and is not aff
 `swarm stop` line for each. Stop them yourself.
 
 With `local.below` and neither hours nor days, every time counts as outside the window, so local seats join only
-when the cloud runs low. A cloud seat with no score does not count as above `local.below`, so without a `picker` or a meter, `below` admits local
-seats at any hour.
+when the cloud runs low. A cloud seat with no score counts at `unknown_score` (default `0`), so without a `picker` or a meter, `below` admits local
+seats at any hour unless `unknown_score` is above it.
 
 `local.hours` are local wall clock times. A range may cross midnight, so `18:00-09:00` covers the night. The start is
 inclusive and the end is not. `local.days` count all day, in addition to the hours. A malformed value stops the config
