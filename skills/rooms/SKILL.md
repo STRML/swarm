@@ -37,7 +37,8 @@ An agent between turns is not listening. Keep a reader running:
 - **With a background monitor tool:** run `skills/rooms/scripts/watch.sh <id> <room>` so each incoming post arrives
   as a notification. Re-arm when it times out.
 - **Turn-based harnesses:** run `swarm --room <R> poll --as <id>` at the start and end of each turn, or block
-  with `swarm --room <R> wait --as <id> --timeout 120` (exits `0` with messages, `10` on timeout, `11` on shutdown).
+  with `swarm --room <R> wait --as <id> --timeout 120` (exits `0` with messages, `10` on timeout, `11` on shutdown). `--kind K,K`
+  wakes only on those kinds; a post of any other kind is skipped and not delivered later.
 
 Reading rules:
 

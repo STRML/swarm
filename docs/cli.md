@@ -10,7 +10,7 @@ to the current directory name outside git.
 |---|---|
 | `swarm send --from ID [--to RECIPIENTS] [--topic T] [--reply-to ID] [--kind K] [BODY\|-]` | Publish a post (`-` or piped stdin avoids shell quoting issues) |
 | `swarm poll --as ID [--topic T]` | Read unread messages for you and advance your cursor |
-| `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID]` | Block until a message addressed to you arrives |
+| `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID] [--kind K,K]` | Block until a message addressed to you arrives. A post the filters skip is read past and not delivered later: see it with `tail` or `thread` |
 | `swarm inbox --as ID` | Peek unread directed messages and questions without advancing your cursor |
 | `swarm tail [-n 20] [--archive ID]` | Print the latest `N` posts of a live or archived room (read-only, cursor untouched) |
 | `swarm history [-n 1000] [--archive ID]` | Print the first `N` posts of a live or archived room, oldest first |
@@ -58,6 +58,8 @@ to the current directory name outside git.
 | `swarm` / `swarm board [--room R \| --archived \| --archive ID] [--bell]` | Open the tabbed room picker (or live/archived board directly); `--bell` enables alerts; non-TTY or `--json` lists rooms |
 | `swarm view (hive\|cards) [--room R \| --archive ID] [--bell]` | Open the board with that roster view for this run. `hive` fills the screen |
 | `swarm init [--force] [--link-skills]` | Scaffold `~/.config/swarm/config.yaml` from detected harnesses on `PATH` and optionally link the bundled skills (`swarm`, `swarm-rooms`, `swarm-headroom`) |
+| `swarm ratings fetch` | Fill your private [ratings file](seats.md#ratings) from the Artificial Analysis API with your own key |
+| `swarm rates [--role ROLE]` | List API list prices per 1M tokens, lowest price per token first. Without `--role`, it lists your configured models and every other known one. `?` means no known price. With a [ratings file](seats.md#ratings) it also compares models |
 | `swarm doctor` | Verify Redis reachability, config validity, seat binaries on `PATH` and the probe of each local seat |
 
 ## Environment variables
@@ -69,6 +71,8 @@ to the current directory name outside git.
 | `SWARM_KEY_PREFIX` | `swarm` | Redis key prefix (set `bus` to read legacy `messagebus` rooms) |
 | `SWARM_CONFIG` | `~/.config/swarm/config.yaml` | Seat/model/role config path (falls back to `~/.config/messagebus/swarm.yaml`) |
 | `SWARM_BOARD_SETTINGS` | `~/.config/swarm/board.json` | Board preferences set in the settings pane |
+| `AA_API_KEY` | *(unset)* | Key for `swarm ratings fetch`. `ratings_key_command` in the config is used when it is unset |
+| `SWARM_RATINGS` | `~/.config/swarm/ratings.json` | Your private benchmark ratings |
 | `SWARM_STATE_DIR` | `~/.local/state/swarm` | Worker PID locks, session ids, logs, and stop sentinels |
 | `SWARM_ARCHIVE_IDLE_HOURS` | `6` | Idle cutoff for auto-archive sweep (`0` disables) |
 | `SWARM_ARCHIVE_RETAIN_DAYS` | `7` | Archive retention TTL before Redis expires it |

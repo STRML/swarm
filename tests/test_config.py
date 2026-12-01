@@ -302,6 +302,18 @@ class SeatOutputTest(unittest.TestCase):
         )
         self.assertEqual(stdin, "follow-up")
 
+    def test_claude_and_omp_seats_get_the_effort_on_the_first_wake_and_on_resume(self):
+        for seat, flag in ((worker.claude_seat, "--effort"), (worker.omp_seat, "--thinking")):
+            for effort in ("xhigh", None):
+                for sid in ("", "session-1"):
+                    w = types.SimpleNamespace(
+                        agent="a", room="r", coordinator="coordinator", seat={"kind": "x"}, model="m", effort=effort,
+                        workspace=None, claude_flags=["--permission-mode", "acceptEdits"], system_prompt=lambda: "sys",
+                        path=lambda name: f"/state/{name}",
+                    )
+                    argv, _, _ = seat(w, "go", sid)
+                    self.assertEqual(argv[argv.index(flag) + 1] if effort else flag in argv, effort or False, (seat, effort, sid))
+
     def test_agy_json_output_and_writable_seat(self):
         line = {
             "conversation_id": "conv-123",

@@ -51,6 +51,37 @@ A local `omp` seat may start subagents on a cloud model from its profile's role 
 it starts, not what a harness does inside a turn. If `local-only` matters, check that the seat's profile has only local
 providers.
 
+### Model rates
+
+Before you pass `--model` or pick roles for tracks, check what each choice costs:
+
+```bash
+swarm rates --role worker     # this role's models, cheapest first
+swarm rates                   # every known model
+```
+
+Read the columns in this order:
+
+| Column | Use it for |
+|---|---|
+| `RATED` | How capable the model is at that effort, from the user's private ratings file |
+| `TASK` | What the benchmark paid per task: the same work for every model, at the tokens each one needs. Compare models by this |
+| `NOTES` | `beaten by X`: X is rated at least as high and costs less. `config says A, rated B`: the index belongs to another effort |
+| `AGENT` | Price of 100M tokens of a long-lived worker. It shows how one model's bill grows with context and turns |
+
+Without a ratings file, `RATED` and `TASK` are empty. Offer the user `swarm ratings fetch`, which needs their own free key. Until then,
+don't rank models by `AGENT`, because models can differ five times over in the tokens they use for the same work.
+
+- Don't use effort `max` unless the user asks for it. It can cost several times as much for a few index points.
+- Skip a model marked `beaten by` unless the other seat has no headroom.
+- A model's `index` belongs to one effort level. The same model at a lower effort can score far lower. Pass `--effort` or
+  set `effort` on the model entry, and give each entry the index of that effort.
+- Start each track in the lowest role whose band can do it. Move a track up when its verifier rejects the work twice.
+- Within a band, let `swarm spawn` pick: it weighs headroom and strongly prefers models that nothing cheaper beats.
+- Rates are API list prices. On a subscription nobody pays them, but they track how fast a model uses up the plan.
+- The board marks a cost that swarm worked out from tokens with `~`. Seats that report their own cost have no mark.
+- A worker with a huge context re-reads it on every turn. Reap workers you are done with (step 6).
+
 ## 2. Open the room
 
 Use one room per swarm, named for the work:
@@ -87,8 +118,11 @@ it exits `4` before joining anyone, because children inherit the sandbox).
 
 ## 5. Watch and answer
 
-Arm a watcher for `coordinator` before waiting on workers (`swarm --room "$R" wait --as coordinator --timeout 300`
-or `skills/rooms/scripts/watch.sh coordinator "$R"`). Tell the user they can monitor live with:
+Arm a watcher for `coordinator` before waiting on workers: `swarm --room "$R" wait --as coordinator --timeout 1800`
+as a background task, or `skills/rooms/scripts/watch.sh coordinator "$R"`. Exit `10` is a timeout, not a verdict: check
+`roster`, then re-arm. Workers post results as plain `msg` (or `auto`), so a bare `wait` is the safe default. Add
+`--kind done,question,system` only when every brief tells its worker to finish with `swarm send --kind done` and to ask
+with `--kind question`: a post of any other kind is skipped and not delivered later. Tell the user they can monitor live with:
 
 ```bash
 swarm board --room "$R"

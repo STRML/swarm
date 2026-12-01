@@ -99,6 +99,17 @@ class SwarmBoardTests(BoardCase):
             self.assertEqual(len(rows), 4)
             self.assertTrue(rows[3].startswith("> #4"))
 
+    async def test_an_estimated_cost_is_marked_on_the_card_and_the_total(self):
+        self.r.hset(store.k_member(ROOM, "w1"), mapping={"tokens_in": 1000, "cost_usd": 1.5, "cost_estimated": "1"})
+        self.r.hset(store.k_member(ROOM, "verifier"), mapping={"tokens_in": 1000, "cost_usd": 2})
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            roster = text_of(app.query_one("#roster"))
+            self.assertIn("~$1.50", roster)
+            self.assertIn(" $2.00", roster)
+            self.assertIn("~$3.50", text_of(app.query_one("#header")))
+
     async def test_header_totals_and_card_usage(self):
         self.r.hset(
             store.k_member(ROOM, "w1"),

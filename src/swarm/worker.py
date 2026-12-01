@@ -23,7 +23,7 @@ import uuid
 import redis
 
 from swarm import config as swarm_config
-from swarm import local, store
+from swarm import local, rates, store
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -61,6 +61,7 @@ class Worker:
         self.cfg = cfg
         self.seat = swarm_config.seat(cfg, args.harness)
         self.claude_flags = cfg["claude_flags"]
+        self.rates = cfg["rates"]
         self.model = args.model
         self.effort = args.effort
         self.workspace = args.workspace
@@ -207,9 +208,22 @@ class Worker:
         pipe.hincrby(key, "tokens_cached", usage["cached"])
         pipe.hincrby(key, "tokens_out", usage["out"])
         pipe.hincrby(key, "turns", 1)
-        if usage["cost"] is not None:
-            pipe.hincrbyfloat(key, "cost_usd", usage["cost"])
+        cost = usage["cost"]
+        if cost is None:
+            cost = self.estimated_cost(usage) or None
+            if cost:
+                pipe.hset(key, "cost_estimated", "1")
+        if cost is not None:
+            pipe.hincrbyfloat(key, "cost_usd", cost)
         pipe.execute()
+
+    def estimated_cost(self, usage):
+        """List price of a turn whose seat reports tokens but no cost, or None for a local or unknown model."""
+        if self.seat.get("local"):
+            return None
+        model = self.r.hget(store.k_member(self.room, self.agent), "model") or self.model
+        rate = rates.lookup(model, self.rates)
+        return rate and rates.cost(rate, usage["in"], usage["cached"], usage["out"])
 
     # ---- one wake ------------------------------------------------------------
 
@@ -494,7 +508,8 @@ def claude_seat(w, prompt, sid):
         w._new_sid = str(uuid.uuid4())
         session = ["--session-id", w._new_sid, "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
-    argv = [*launcher(w, "claude"), "-p", "--output-format", "stream-json", "--verbose", *session, *model, *flags]
+    effort = ["--effort", w.effort] if w.effort else []
+    argv = [*launcher(w, "claude"), "-p", "--output-format", "stream-json", "--verbose", *session, *model, *effort, *flags]
     return argv, prompt, base_env(w, sid)
 
 
@@ -510,12 +525,13 @@ def codex_seat(w, prompt, sid):
 
 def omp_seat(w, prompt, sid):
     session_dir = w.path("omp")
+    effort = ["--thinking", w.effort] if w.effort else []
     if sid:
         model = ["--model", w.model] if w.model else []
-        return [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, "-c", prompt], None, base_env(w, sid)
+        return [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort, "-c", prompt], None, base_env(w, sid)
     w._new_sid = session_dir
     model = ["--model", w.model] if w.model else []
-    argv = [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, w.system_prompt() + "\n\n" + prompt]
+    argv = [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort, w.system_prompt() + "\n\n" + prompt]
     return argv, None, base_env(w, sid)
 
 
