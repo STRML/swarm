@@ -11,7 +11,7 @@ one directly.
 | `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
 | `codex` | `<launcher> exec --json -s workspace-write` | `exec resume <thread>` | The launcher defaults to `codex`. The worker auto-posts the final answer when the sandbox blocks Redis. With user approval, `swarm init --codex-rule` allows `send`, `poll`, `state`, `tail`, `roster`, and `wait` outside the sandbox without review. [Codex setup](setup.md#codex) |
 | `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost. Takes a `launcher`, such as `[omp, --profile, local]` |
-| `agy` | Prompt + workspace diff and untracked files (60 KB cap) | Fresh snapshot each wake | Read-only (`writes: false` by default); worker posts stdout |
+| `agy` | `agy --sandbox --mode plan --disable-slash-commands --output-format json --model MODEL --print=<prompt + snapshot>` (60 KB snapshot cap; 120 KB argv cap) | Fresh snapshot each wake (no `--resume`) | Read-only (`writes: false` by default): `--mode plan` denies file/command tools and `--sandbox` blocks workspace writes at the OS sandbox layer; worker posts `response`. With `writes: true`, runs `--dangerously-skip-permissions` and resumes with `--resume` |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
 
 Claude reports cost, and Codex and agy report tokens, as a running total for the session. `swarm worker` saves the last total
@@ -199,8 +199,8 @@ that recovery no longer throttles the seat.
 | `claude` | `--effort` |
 | `codex` | `-c model_reasoning_effort=` |
 | `omp` | `--thinking` |
-| `agy` | Not passed. Its model ids carry the effort, as in `gemini-4-neon-xhigh` |
-| `cmd` | Not passed |
+| `agy` | Not passed (ignored on both read-only and writable seats; its model ids carry the effort, as in `gemini-4-neon-xhigh`) |
+| `cmd` | Not passed (`cmd` also ignores `--model`) |
 
 A benchmark score belongs to one effort level, so give each model entry the `index` of the effort it runs at.
 
@@ -272,7 +272,10 @@ Claude seats accept the CLI's own aliases, such as `opus` and `sonnet`. When a f
 `index`, because the score in the config doesn't change with it.
 
 Pass `--harness` to bypass the picker. Without `--model`, swarm then runs the lowest-scored model in the role's band that
-the seat serves, with that entry's `effort`. If the band holds no model for the seat, the harness uses its own default.
+the seat serves, with that entry's `effort` on `claude`, `codex` and `omp` seats (`agy` and `cmd` ignore `effort`, and `cmd`
+ignores `model` too). Passing `--model` skips the band entry and its `effort`; pass `--effort` explicitly if you want one. If
+the band holds no model for the seat (or the role has no band), the harness uses its own default; a band with non-numeric
+`min` or `max` is a config error. Respawning with `--harness` re-applies the band's model unless `--model` is given.
 
 ## Local seats
 

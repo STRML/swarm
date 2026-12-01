@@ -39,6 +39,7 @@ AGY_NOTE = (
     "this prompt, including the workspace snapshot at the end. Your whole reply is posted to the board for you."
 )
 SNAPSHOT_LIMIT = 60_000
+AGY_ARGV_LIMIT = 120_000  # below Linux MAX_ARG_STRLEN (128 KiB) and macOS ARG_MAX
 MODEL_POLL_SECS = 1
 MODEL_RECHECK_SECS = 15
 EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
@@ -984,11 +985,19 @@ def omp_seat(w, prompt, sid):
     return argv, None, base_env(w, sid)
 
 
+def agy_prompt(text):
+    argument = f"--print={text}".replace(chr(0), "?")
+    size = len(argument.encode("utf-8"))
+    if size > AGY_ARGV_LIMIT:
+        raise ValueError(f"agy prompt is too large for one command-line argument ({size} bytes; limit {AGY_ARGV_LIMIT} bytes)")
+    return argument
+
+
 def agy_seat(w, prompt, sid):
     cmd = list(w.seat.get("command") or ["agy"])
     isolate.refuse_terminator(cmd, "the seat's command")
+    model = ["--model", w.model] if w.model else []
     if swarm_config.writes(w.seat):
-        model = ["--model", w.model] if w.model else []
         resume = ["--resume", sid] if sid else []
         text = prompt if sid else w.system_prompt() + "\n\n" + prompt
         argv = [
@@ -999,12 +1008,22 @@ def agy_seat(w, prompt, sid):
             "json",
             *resume,
             *model,
-            f"--print={text}",
+            agy_prompt(text),
         ]
         return argv, None, base_env(w, sid)
-    model = ["-m", w.model] if w.model else []
     text = "\n\n".join([w.system_prompt(), AGY_NOTE, prompt, workspace_snapshot(w.workspace)])
-    return cmd + model, text, base_env(w, sid)
+    argv = [
+        *cmd,
+        "--sandbox",
+        "--mode",
+        "plan",
+        "--disable-slash-commands",
+        "--output-format",
+        "json",
+        *model,
+        agy_prompt(text),
+    ]
+    return argv, None, base_env(w, sid)
 
 
 def cmd_seat(w, prompt, sid):
@@ -1050,7 +1069,7 @@ def committed_work(workspace):
 
 
 def workspace_snapshot(workspace):
-    """Committed work since base, uncommitted diff, and untracked files, capped at SNAPSHOT_LIMIT."""
+    """Committed work since base, uncommitted diff, and untracked files, capped at SNAPSHOT_LIMIT bytes."""
     if not workspace or not os.path.isdir(workspace):
         return ""
     parts = [f"===== workspace {workspace} =====", committed_work(workspace)]
@@ -1064,10 +1083,11 @@ def workspace_snapshot(workspace):
 
 
 def truncate(text):
-    if len(text) <= SNAPSHOT_LIMIT:
+    data = text.encode("utf-8", "replace")
+    if len(data) <= SNAPSHOT_LIMIT:
         return text
-    cut = len(text) - SNAPSHOT_LIMIT
-    return text[:SNAPSHOT_LIMIT] + f"\n===== snapshot truncated: {cut} more characters not shown =====\n"
+    cut = len(data) - SNAPSHOT_LIMIT
+    return data[:SNAPSHOT_LIMIT].decode("utf-8", "ignore") + f"\n===== snapshot truncated: {cut} more bytes not shown =====\n"
 
 
 def file_block(workspace, name):

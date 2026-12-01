@@ -430,6 +430,12 @@ class InitE2E(CliE2E):
         self.env.pop("SWARM_HOME", None)
         self.rules = Path(self.env["CODEX_HOME"]) / "rules" / "default.rules"
 
+    def write_codex_catalog(self):
+        self.write(
+            os.path.join(self.env["CODEX_HOME"], "models_cache.json"),
+            json.dumps({"models": [{"slug": s} for s in ("gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra")]}),
+        )
+
     def install(self, *names):
         for name in names:
             path = os.path.join(self.bin, name)
@@ -471,6 +477,7 @@ class InitE2E(CliE2E):
             return swarm_config.choose(swarm_config.load(self.config), role, {})
 
     def test_every_detected_writer_can_fill_the_worker_deep_and_verifier_bands(self):
+        self.write_codex_catalog()
         cases = {
             ("claude",): ("claude", "claude", "claude", "claude-opus-5-5"),
             ("codex",): ("codex", "codex", "codex", "gpt-*-astra"),
@@ -488,6 +495,7 @@ class InitE2E(CliE2E):
                 self.assertEqual((chosen["harness"], chosen["model"]), (verifier, verifier_model))
 
     def test_a_lone_claude_or_codex_can_fill_verifier_lite_and_a_lone_agy_cannot(self):
+        self.write_codex_catalog()
         for binary, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-*-sol")):
             with self.subTest(binary=binary):
                 shutil.rmtree(self.bin)
@@ -504,6 +512,7 @@ class InitE2E(CliE2E):
         self.assertIn("48-55", str(caught.exception))
 
     def test_all_three_harnesses_fill_verifier_lite_with_a_model_below_the_deep_band(self):
+        self.write_codex_catalog()
         self.install("claude", "codex", "agy")
         self.init()
         self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-5"))
@@ -514,6 +523,7 @@ class InitE2E(CliE2E):
         self.assertEqual(self.starter_pick("verifier")["model"], "gemini-4-neon-high")
 
     def test_a_lone_claude_or_codex_can_take_simple_work(self):
+        self.write_codex_catalog()
         for binary, model in (("claude", "claude-haiku-5-5"), ("codex", "gpt-*-terra")):
             with self.subTest(binary=binary):
                 shutil.rmtree(self.bin)
@@ -523,6 +533,7 @@ class InitE2E(CliE2E):
                 self.assertEqual(self.starter_pick("simple")["model"], model)
 
     def test_the_starter_has_the_five_default_roles_with_api_default_efforts_and_never_xhigh_or_max(self):
+        self.write_codex_catalog()
         self.install("claude", "codex", "agy")
         self.init()
         cfg = swarm_config.load(self.config)
