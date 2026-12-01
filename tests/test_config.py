@@ -4,10 +4,13 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import tracemalloc
 import types
 import unittest
 from unittest import mock
+
+import redis
 
 from swarm import config as swarm_config
 from swarm import spawn, worker
@@ -320,6 +323,27 @@ class SeatOutputTest(unittest.TestCase):
                 mock.patch.dict(worker.SEATS, {"omp": lambda *_: (["omp"], None, {})}):
             worker.Worker.invoke(w, "prompt", "sid")
         self.assertEqual(seen["stdin"], "")
+
+    def test_a_seat_that_exits_as_it_is_killed_is_still_reaped(self):
+        proc = mock.Mock(pid=1, **{"poll.return_value": None})
+        with mock.patch.object(worker.os, "killpg", side_effect=PermissionError):
+            worker.kill(proc)
+        proc.wait.assert_called_once_with()
+
+    def test_heartbeat_outlives_a_redis_error(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.r, w.room, w.agent, w.heartbeat_secs = None, "r", "w1", 0.01
+        done, beats = threading.Event(), []
+
+        def touch(*_):
+            beats.append(1)
+            if len(beats) == 1:
+                raise redis.ConnectionError("blip")
+            done.set()
+
+        with mock.patch.object(worker.store, "touch_presence", touch):
+            w.heartbeat(done)
+        self.assertEqual(len(beats), 2)
 
     def test_reading_the_model_from_a_long_codex_session_takes_little_memory(self):
         home = tempfile.mkdtemp()

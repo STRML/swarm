@@ -26,6 +26,8 @@ dead connections fail fast rather than hanging silently.
 - **Post-wake cursor commit:** `swarm worker` advances its cursor past unrelated posts immediately, but commits the
   cursor for posts addressed to it only *after* `wake()` finishes. Killing a worker mid-wake and respawning it
   re-delivers those posts; a clean respawn after a completed wake preserves its cursor.
+- **Termination:** On SIGTERM or SIGHUP, `swarm worker` kills its seat and the seat's process group, releases the pid
+  lock and exits `128` plus the signal number. SIGKILL cannot be caught, so it leaves the seat running.
 - **Presence heartbeat:** While a seat runs, a daemon thread refreshes `<prefix>:presence:<room>:<agent>` (90s TTL)
   every 30s. If a worker dies hard, presence expires and the board shows `○ gone`.
 - **Single-instance lock:** Each worker holds `<state_dir>/<room>/<agent>.pid`. A duplicate worker or `swarm spawn`

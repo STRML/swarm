@@ -6,11 +6,13 @@ so a brief posted before it started is still delivered. Each wake:
   record tokens/cost -> auto-post output if the seat didn't post -> state=waiting.
 Exit 0 on __SHUTDOWN__, coordinator `--kind done`, or stop file; exit 3 when this id is already running.
 """
+import contextlib
 import glob
 import importlib.resources
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,6 +38,7 @@ AGY_NOTE = (
 SNAPSHOT_LIMIT = 60_000
 MODEL_POLL_SECS = 1
 MODEL_RECHECK_SECS = 15
+EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 BASE_CANDIDATES = ("@{upstream}", "origin/HEAD", "origin/main", "origin/master", "main", "master")
 
 
@@ -187,7 +190,8 @@ class Worker:
 
     def heartbeat(self, done):
         while not done.wait(self.heartbeat_secs):
-            store.touch_presence(self.r, self.room, self.agent)
+            with contextlib.suppress(redis.RedisError):
+                store.touch_presence(self.r, self.room, self.agent)
 
     def run_seat(self, prompt):
         sid = self.session()
@@ -217,14 +221,15 @@ class Worker:
         done = threading.Event()
         watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done), daemon=True)
         with open(paths["stdin"]) as sin, open(paths["stdout"], "w") as sout, open(paths["stderr"], "w") as serr:
-            proc = subprocess.Popen(argv, stdin=sin, stdout=sout, stderr=serr, env=env, cwd=self.workspace)
-            watcher.start()
+            proc = subprocess.Popen(argv, stdin=sin, stdout=sout, stderr=serr, env=env, cwd=self.workspace, start_new_session=True)
             try:
+                watcher.start()
                 idle = self.wait_until_idle(proc, [paths["stdout"], paths["stderr"]])
             finally:
                 kill(proc)
                 done.set()
-                watcher.join()
+                if watcher.is_alive():
+                    watcher.join()
         stdout, stderr = read_text(paths["stdout"]), read_text(paths["stderr"])
         self.record_model(paths["stdout"])
         if idle:
@@ -563,9 +568,19 @@ def output_size(paths):
 
 
 def kill(proc):
+    """Kill a running seat and everything it started."""
     if proc.poll() is None:
-        proc.kill()
+        # macOS answers PermissionError when the seat exited a moment ago.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
+
+
+def exit_on_signal(signum, _frame):
+    """Unwind instead of dying on the spot, so the seat is killed and the pid lock is released."""
+    for sig in EXIT_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    sys.exit(128 + signum)
 
 
 def read_text(path):
@@ -682,6 +697,9 @@ def senders(msgs):
 
 
 def run_worker(args):
+    for sig in EXIT_SIGNALS:
+        if signal.getsignal(sig) != signal.SIG_IGN:  # nohup
+            signal.signal(sig, exit_on_signal)
     cfg = swarm_config.load()
     swarm_config.seat(cfg, args.harness)
     return Worker(args, cfg).run()

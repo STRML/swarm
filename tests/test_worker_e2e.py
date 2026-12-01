@@ -38,6 +38,10 @@ FAKE_SEAT = textwrap.dedent("""\
         print(json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5", "session_id": "s"}), flush=True)
     if "THREAD" in prompt:
         print(json.dumps({"type": "thread.started", "thread_id": "t-1"}), flush=True)
+    if "CHILD" in prompt:
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        with open(log + ".child", "w") as f:
+            f.write(str(child.pid))
     if "SLEEP" in prompt:
         time.sleep(30)
     if "STEADY" in prompt or "CHATTER" in prompt:
@@ -483,6 +487,32 @@ class SwarmWorkerE2E(SwarmE2E):
         p.send_signal(signal.SIGINT)
         p.wait(timeout=15)
         self.wait_for(lambda: not pid_alive(pid))
+
+    def child_pid(self):
+        path = self.log + ".child"
+        self.wait_for(lambda: os.path.exists(path) and os.path.getsize(path))
+        with open(path) as f:
+            return int(f.read())
+
+    def test_a_terminated_worker_kills_its_seat_and_hands_the_post_to_the_next_worker(self):
+        p = self.start_worker(SWARM_SEAT_TIMEOUT="0", TMPDIR=self.tmp)
+        self.swarm("send", "--from", "coord", "--to", "w1", "CHILD then SLEEP")
+        child = self.child_pid()
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=15), 128 + signal.SIGTERM)
+        self.wait_for(lambda: not pid_alive(self.seat_calls()[0]["pid"]))
+        self.wait_for(lambda: not pid_alive(child))
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith("swarm-seat-")], [])
+        self.start_worker(SWARM_SEAT_TIMEOUT="0")
+        self.wait_for(lambda: len(self.seat_calls()) == 2)
+        self.assertIn("CHILD then SLEEP", self.seat_calls()[1]["prompt"])
+
+    def test_an_idle_kill_takes_the_seats_children_too(self):
+        self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="3")
+        self.swarm("send", "--from", "coord", "--to", "w1", "CHILD then SLEEP")
+        child = self.child_pid()
+        self.system_post()
+        self.wait_for(lambda: not pid_alive(child))
 
     def test_done_from_a_non_coordinator_does_not_retire(self):
         p = self.start_worker(SWARM_COORDINATOR="coord")
