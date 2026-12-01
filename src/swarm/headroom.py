@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.request
 
 from swarm import config as swarm_config
@@ -859,13 +860,15 @@ def readings(cfg, r=None):
     return out
 
 
-def seats_in_band(cfg, role):
+def seats_in_band(cfg, role, *, model_override=None):
     """The seats a pick for the role can choose from: cloud seats that serve a model in its band and may take its work, or
     None when the role has no usable band (read every seat)."""
     band = cfg["roles"].get(role)
     if not band or not all(isinstance(band.get(key), (int, float)) for key in ("min", "max")):
         return None
-    return {seat for model in cfg["models"] if band["min"] <= model["index"] <= band["max"]
+    return {seat for model in cfg["models"]
+            if band["min"] <= model["index"] <= band["max"]
+            and (model_override or swarm_config.role_allowed(model, role))
             for seat in model["seats"] if swarm_config.eligible(cfg, band, seat)}
 
 
@@ -1074,10 +1077,17 @@ def run_refresh(args):
     return 0
 
 
-def pick(cfg, role, r):
-    """The seat a spawn would choose for `role` now, from the same scores, with no room load and no room mode."""
+def pick(cfg, role, r, *, room=None, track=None):
+    """The seat a spawn would choose for `role` now, from the same scores, and from `room`'s load, mode and track when given."""
     from swarm import spawn
-    allowed, below = local.default_offer(cfg, role, datetime.datetime.now())
+    now = datetime.datetime.now()
+    if room is not None and r is not None:
+        mode = local.get_mode(r, room)
+        pick_args = types.SimpleNamespace(harness=None, model=None, effort=None, role=role, room=room, agent=None, track=track)
+        if mode == "only":
+            return local.pick_only(cfg, pick_args, local.status(r, cfg))
+        return spawn.pick_auto(cfg, pick_args, r, now, mode, spawn.headroom(cfg, role))
+    allowed, below = local.default_offer(cfg, role, now)
     offered = local.scores_of(local.status(r, cfg)) if allowed and r is not None else None
     return swarm_config.choose(cfg, role, spawn.headroom(cfg, role), None, offered, below)
 
@@ -1101,10 +1111,24 @@ def run(args):
     if args.action == "refresh":
         return run_refresh(args)
     cfg = swarm_config.load()
-    r = connect_if_local(args, cfg)
     if args.pick:
-        print(json.dumps(pick(cfg, args.pick, r)))
+        use_room = bool(getattr(args, "room_given", False) or getattr(args, "track", None))
+        if use_room:
+            try:
+                r = store.connect(args.url)
+            except Exception as exc:  # noqa: BLE001
+                sys.stderr.write(f"swarm headroom: cannot reach Redis at {args.url}: {exc}\n")
+                return 3
+        else:
+            r = connect_if_local(args, cfg)
+        try:
+            chosen = pick(cfg, args.pick, r, room=args.room if use_room else None, track=getattr(args, "track", None))
+        except local.Refused as exc:
+            sys.stderr.write(f"swarm headroom: {exc}\n")
+            return local.EXIT_REFUSED
+        print(json.dumps(chosen))
         return 0
+    r = connect_if_local(args, cfg)
     seats = readings(cfg, r)
     if args.scores:
         print(json.dumps(flatten_scores(seats)))
