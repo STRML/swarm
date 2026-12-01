@@ -87,7 +87,7 @@ and similar, so `[env, claude]`, `[/usr/bin/env, claude]` and `[nohup, codex]` c
 | `codex` | Set `OPENAI_BASE_URL`, or add an argument after the binary, such as `[codex, -c, model_provider=local]` |
 | `omp` | Add an argument after the binary, such as `[omp, --profile, local]`. A bare `omp` passes only when every model it serves is named `<provider>/<model>`, as in `gpu-box/deepseek-v4`, so omp resolves a provider |
 
-A wrapper script with another name is your word: swarm cannot see inside it. The error names the seat.
+An empty `ANTHROPIC_BASE_URL=` or a later `env -u ANTHROPIC_BASE_URL` leaves the endpoint unset, so it does not count. A wrapper script with another name is your word: swarm cannot see inside it. The error names the seat.
 
 | Seat key | Meaning |
 |---|---|
@@ -131,6 +131,11 @@ inclusive and the end is not. `local.days` count all day, in addition to the hou
 load with the key named. A mode in Redis that this version does not know counts as `only`.
 
 Archiving a room keeps its mode, `swarm unarchive` restores it and `swarm clear` drops it.
+
+A worker keeps the session it resumes in `<state dir>/<room>/<agent>.session`, with the harness and model that began it
+beside it. When a worker starts it drops a session made on another seat, and for a local seat a session made with
+another model or with no record, so a member respawned on a local seat never resumes an old cloud conversation. A cloud
+seat keeps a session with no record. `omp` is also given `--model` when it resumes.
 
 ### What swarm does not control
 

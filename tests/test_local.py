@@ -139,6 +139,29 @@ class LocalConfigTest(unittest.TestCase):
             with self.subTest(allowed=launcher):
                 self.assertIn("edge", load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")["seats"])
 
+    def test_an_emptied_or_later_unset_endpoint_variable_does_not_point_anywhere(self):
+        base = "http://gpu-box.local:8080"
+        refused = (
+            ("claude", "[env, 'ANTHROPIC_BASE_URL=', claude]"),
+            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, -u, ANTHROPIC_BASE_URL, claude]"),
+            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, --unset, ANTHROPIC_BASE_URL, claude]"),
+            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, --unset=ANTHROPIC_BASE_URL, claude]"),
+            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, ANTHROPIC_BASE_URL=, claude]"),
+            ("codex", f"[env, OPENAI_BASE_URL={base}/v1, -u, OPENAI_BASE_URL, codex]"),
+            ("codex", "[env, 'OPENAI_BASE_URL=', codex]"),
+        )
+        allowed = (
+            ("claude", f"[env, -u, ANTHROPIC_BASE_URL, ANTHROPIC_BASE_URL={base}, claude]"),
+            ("claude", f"[env, ANTHROPIC_BASE_URL=, ANTHROPIC_BASE_URL={base}, claude]"),
+            ("claude", f"[env, -u, SOMETHING_ELSE, ANTHROPIC_BASE_URL={base}, claude]"),
+        )
+        for kind, launcher in refused:
+            with self.subTest(refused=launcher), self.assertRaises(SystemExit):
+                load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")
+        for kind, launcher in allowed:
+            with self.subTest(allowed=launcher):
+                self.assertIn("edge", load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")["seats"])
+
     def test_a_local_omp_seat_needs_a_launcher_or_models_with_a_provider_prefix(self):
         seat = "seats:\n  edge: {kind: omp, local: true}\nmodels:\n  - {model: %s, index: 48, seats: [edge]}\n"
         for model in ("deepseek-v4", "gpt-5"):
@@ -392,6 +415,11 @@ class LauncherTest(unittest.TestCase):
         argv, _, _ = worker.omp_seat(self.worker({"kind": "omp", "launcher": ["omp", "--profile", "local"]}), "hi", "sid")
         self.assertEqual(argv[:4], ["omp", "--profile", "local", "-p"])
         self.assertIn("-c", argv)
+
+    def test_omp_names_its_model_on_a_resume_too(self):
+        argv, _, _ = worker.omp_seat(self.worker({"kind": "omp"}), "hi", "sid")
+        self.assertEqual(argv[argv.index("--model") + 1], "m")
+        self.assertLess(argv.index("--model"), argv.index("-c"))
 
     def test_codex_launcher_leads_the_command_on_a_first_wake_and_a_resume(self):
         seat = {"kind": "codex", "launcher": ["env", "OPENAI_BASE_URL=http://gpu-box.local:8080/v1", "codex"]}

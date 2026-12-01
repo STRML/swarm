@@ -97,17 +97,31 @@ def parse_launcher(launcher):
     return assignments, (words[i] if i < len(words) else None), words[i + 1:]
 
 
+def endpoint_set(endpoint, words):
+    """Whether the launcher's words, applied in order the way `env` applies them, leave `endpoint` set to something.
+
+    `VAR=` empties it and `-u VAR`, `--unset VAR` or `--unset=VAR` removes it, so a later one cancels an earlier value."""
+    pointed = False
+    for i, word in enumerate(words):
+        if word.startswith(endpoint + "="):
+            pointed = bool(word[len(endpoint) + 1:])
+        elif word in ("-u", "--unset") and words[i + 1:i + 2] == [endpoint] or word == f"--unset={endpoint}":
+            pointed = False
+    return pointed
+
+
 def reaches_cloud(kind, launcher):
     """Whether a launcher can still run the harness's own cloud binary.
 
     A word that is the binary's name, wherever it sits (behind env, nohup, nice, sh -c and the like), needs something that
     points it elsewhere: for claude an ANTHROPIC_BASE_URL assignment, for codex an OPENAI_BASE_URL assignment or an
-    argument after it, for omp an argument after it. A wrapper script with another name is the user's word."""
+    argument after it, for omp an argument after it. An empty assignment or a later unset does not count. A wrapper
+    script with another name is the user's word."""
     if not launcher:
         return True
     words = launcher_words(launcher)
     endpoint = ENDPOINT_VARS.get(kind)
-    pointed = bool(endpoint) and any(word.startswith(endpoint + "=") for word in words)
+    pointed = bool(endpoint) and endpoint_set(endpoint, words)
     for i, word in enumerate(words):
         if os.path.basename(word) == kind and not pointed and (kind == "claude" or not words[i + 1:]):
             return True
