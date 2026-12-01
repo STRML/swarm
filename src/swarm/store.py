@@ -352,13 +352,11 @@ RECORD_FAILURE = """
 local previous_kind = redis.call('HGET', KEYS[1], 'failure_kind')
 local previous_id = redis.call('HGET', KEYS[1], 'failure_id')
 local previous_reason = redis.call('HGET', KEYS[1], 'failure_reason')
-local same_block = ARGV[1] == 'blocked' and previous_kind == 'blocked' and previous_id
-if not same_block or previous_reason ~= ARGV[2] then
+local same_block = ARGV[1] == 'blocked' and previous_kind == 'blocked' and previous_id and previous_reason == ARGV[2]
+if not same_block then
     local post_id = redis.call('XADD', KEYS[2], '*', unpack(ARGV, 3))
-    if not same_block then
-        redis.call('HSET', KEYS[1], 'failure_id', post_id, 'failure_at', string.match(post_id, '^%d+'))
-    end
-    redis.call('HSET', KEYS[1], 'failure_kind', ARGV[1], 'failure_reason', ARGV[2])
+    redis.call('HSET', KEYS[1], 'failure_id', post_id, 'failure_at', string.match(post_id, '^%d+'),
+               'failure_kind', ARGV[1], 'failure_reason', ARGV[2])
 end
 """
 

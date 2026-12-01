@@ -227,11 +227,13 @@ def join_or_rejoin(r, args, seat):
             "state": "waiting",
         }
         member = store.k_member(args.room, args.agent)
-        previous_seat = r.hget(member, "harness")
-        r.hset(member, mapping={k: v for k, v in fields.items() if v})
-        r.hdel(member, "verified")
-        if previous_seat != seat["harness"]:
-            r.hdel(member, "doing", *store.FAILURE_FIELDS)
+        previous_seat, failure_id = r.hmget(member, "harness", "failure_id")
+        pipe = r.pipeline()
+        pipe.hset(member, mapping={k: v for k, v in fields.items() if v})
+        pipe.hdel(member, "verified", *store.FAILURE_FIELDS)
+        if failure_id or previous_seat != seat["harness"]:
+            pipe.hdel(member, "doing")
+        pipe.execute()
         if not seat["model"]:
             r.hdel(store.k_member(args.room, args.agent), "model")
         if args.group:

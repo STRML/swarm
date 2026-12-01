@@ -298,11 +298,13 @@ def record(key, mark, *, replace_before=0, retry_fatal=None, cap=MAX_DELAY):
 def remove(key, *, expected=None, recovered_at=None):
     with locked(key):
         mark = read(key)
-        if mark is None or (expected is not None and mark != expected):
+        if expected is not None and mark != expected:
             return False
         if recovered_at is not None:
             with suppress(OSError):
                 write_json(recovery_path(key), max(recovered_at, codex_recovered_at(key)))
+        if mark is None:
+            return False
         key.path.unlink()
         return True
 

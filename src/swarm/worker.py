@@ -74,6 +74,7 @@ class Worker:
         self.key = session_key(self.harness, self.seat, args.model)
         self.block_keys = swarm_config.block_keys(cfg, args.harness, args.model)
         self.block_retry_at = 0
+        self.recovery_pending = False
         self.last_retry_at = float("-inf")
         self.block_cleared_before = 0
         self.turn_started_at = None
@@ -176,6 +177,8 @@ class Worker:
 
     def set_state(self, state, doing=None):
         pipe = self.r.pipeline()
+        if state in ("waiting", "retired"):
+            pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
         self.queue_state(pipe, state, doing)
         pipe.execute()
 
@@ -378,6 +381,8 @@ class Worker:
         stop = threading.Event()
         try:
             self.set_state("working", doing="")
+            if retry is None and not (blocked_reason and self.block_retry_at):
+                self.r.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
             head = self.stream_head()
             resumed = self.session()
             threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
@@ -406,8 +411,7 @@ class Worker:
             self.unblocked()
         if result.returncode:
             self.report_crash(result)
-        else:
-            self.r.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
+            return True
         if auto_reply:
             raw = "" if parsed["session"] else result.stdout
             body = (parsed["text"] or raw or "").strip()
@@ -647,13 +651,14 @@ class Worker:
         return False
 
     def ready_state(self):
-        member = store.k_member(self.room, self.agent)
-        state, failure_kind = self.r.hmget(member, "state", "failure_kind")
+        state = self.r.hget(store.k_member(self.room, self.agent), "state")
         if state == "blocked":
-            self.set_state("waiting", doing="")
+            self.recovery_pending = bool(self.block_keys)
+            if not self.block_retry_at:
+                self.set_state("waiting", doing="")
         elif state != "waiting":
             self.set_state("waiting")
-        return failure_kind == "blocked" and bool(self.block_keys)
+        return self.recovery_pending
 
     def wait_ready(self, blocked_reason):
         msgs, cursor = self.wait()
@@ -662,6 +667,9 @@ class Worker:
             return stopped
         if msgs and not self.current_blocks() and self.wake_safely(msgs, blocked_reason=blocked_reason):
             self.commit(cursor)
+        if not msgs and blocked_reason and self.block_retry_at:
+            self.set_state("waiting", doing="")
+            self.block_retry_at = 0
         return None
 
     def unblocked(self):
@@ -674,6 +682,8 @@ class Worker:
         pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
         self.queue_state(pipe, "waiting", doing="")
         pipe.execute()
+        self.recovery_pending = False
+        self.block_retry_at = 0
 
     def retire(self, finished):
         first_line = (finished["body"].strip().splitlines() or [""])[0][:200]

@@ -351,7 +351,12 @@ def cmd_state(r, args):
     fields = {"state": args.state, "state_at": store.now_iso()}
     if args.doing is not None:
         fields["doing"] = args.doing
-    r.hset(store.k_member(args.room, args.as_agent), mapping=fields)
+    member = store.k_member(args.room, args.as_agent)
+    pipe = r.pipeline()
+    pipe.hset(member, mapping=fields)
+    if args.state != "blocked":
+        pipe.hdel(member, *store.FAILURE_FIELDS)
+    pipe.execute()
     store.touch_presence(r, args.room, args.as_agent)
     return 0
 
@@ -758,11 +763,12 @@ def seat_binary(seat_cfg):
 
 def cmd_unblock(args):
     cfg = swarm_config.load()
-    swarm_config.seat(cfg, args.seat)
+    seat = swarm_config.seat(cfg, args.seat)
     removed = []
     try:
         for key in swarm_config.block_inventory(cfg, args.seat):
-            if blocks.read(key) is not None and blocks.remove(key):
+            recovered_at = time.time() if seat["kind"] == "codex" and key.scope == "pool" else None
+            if (recovered_at is not None or blocks.read(key) is not None) and blocks.remove(key, recovered_at=recovered_at):
                 record = {"scope": key.scope, "name": key.name}
                 if key.scope == "plan":
                     record["model"] = key.partition

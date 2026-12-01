@@ -434,6 +434,50 @@ class BillingWorkerE2E(BlockedRoom):
         self.wait_for(lambda: self.own_posts("w2", "auto"))
         self.resumed("w2")
 
+    def test_same_failure_after_unblock_has_a_new_unread_episode(self):
+        self.blocked()
+        first = self.member()["failure_id"]
+        self.run_cli("poll", "--as", "coord")
+        self.run_cli("unblock", "billing-a")
+        self.wait_for(lambda: len(self.own_posts(kind="blocked")) == 2)
+        self.assertGreater(store.id_key(self.member()["failure_id"]), store.id_key(first))
+        self.refresh_cycle()
+        self.assertEqual(store.stalled_room(self.r, self.room, minutes=0)[0], self.member()["failure_id"])
+
+    def test_idle_unblock_clears_age_before_a_new_failure(self):
+        self.cfg["stall_minutes"] = 60
+        self.write_config()
+        proc, _ = self.blocked()
+        proc.kill()
+        proc.wait(timeout=4)
+        self.launch("w2", "billing-b")
+        self.wait_for(lambda: self.member("w2").get("state") == "blocked")
+        first = self.member("w2")["failure_id"]
+        member = store.k_member(self.room, "w2")
+        self.r.hset(member, "failure_at", int(time.time() * 1000) - 16 * 60_000)
+        self.run_cli("unblock", "billing-b")
+        self.wait_for(lambda: self.member("w2").get("state") == "waiting")
+        self.assertFalse(any(field in self.member("w2") for field in store.FAILURE_FIELDS))
+        self.send("new work after idle unblock", "w2")
+        self.wait_for(lambda: len(self.own_posts("w2", "blocked")) == 2)
+        self.assertGreater(store.id_key(self.member("w2")["failure_id"]), store.id_key(first))
+        self.assertIsNone(store.stalled_room(self.r, self.room))
+
+    def test_same_seat_respawn_clears_a_crash_before_the_worker_has_work(self):
+        self.cfg["stall_minutes"] = 60
+        self.write_config()
+        proc, _ = self.start_failure(mode="runtime")
+        self.wait_for(lambda: self.cursor())
+        proc.kill()
+        proc.wait(timeout=4)
+        self.r.hset(store.k_member(self.room, "w1"), "failure_at", int(time.time() * 1000) - 16 * 60_000)
+        result = self.run_cli("spawn", "--as", "w1", "--from", "coord", "--harness", "billing-a")
+        self.addCleanup(self.stop_detached, json.loads(result.stdout)["pid"])
+        self.wait_for(lambda: self.member().get("state") == "waiting")
+        self.assertFalse(any(field in self.member() for field in store.FAILURE_FIELDS))
+        self.assertIsNone(store.stalled_room(self.r, self.room))
+        self.assertEqual(len(self.seat_calls()), 1)
+
     def test_manual_unblock_removes_pool_mark_and_resumes_pending_work(self):
         self.blocked()
         self.send("pending manual recovery")
@@ -740,11 +784,16 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_retry_that_finds_a_different_fatal_error_waits_for_its_due_time(self):
         self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="4")
+        first = self.member()["failure_id"]
+        self.run_cli("poll", "--as", "coord")
         self.mode("claude-billing", "w1")
         self.wait_for(lambda: len(self.own_posts(kind="blocked")) == 2, timeout=7)
         self.two_wait_slices()
         self.assertEqual(len(self.seat_calls()), 2)
         self.assertEqual(self.member()["state"], "blocked")
+        second = self.member()["failure_id"]
+        self.assertGreater(store.id_key(second), store.id_key(first))
+        self.assertEqual(store.stalled_room(self.r, self.room, minutes=0)[0], second)
 
     def test_first_fatal_creates_no_session_and_nonfatal_retry_commits(self):
         self.blocked("claude-auth", seat="claude-code")
@@ -1073,6 +1122,34 @@ worker.Worker.report_wake_error = report
                 self.assertIsNone(meter(seat)["score"])
                 depleted(time.time())
                 self.assertEqual(meter(seat)["score"], "throttled")
+
+    def test_manual_unblock_makes_codex_pickable_until_a_new_depletion(self):
+        self.cfg["headroom"] = {}
+        self.cfg["models"] = [{"model": "expensive", "index": 56, "seats": ["billing-a"]}]
+        self.write_config()
+        home = self.root / "codex-home"
+        self.env["CODEX_HOME"] = str(home)
+        folder = home / "sessions" / "2026" / "12" / "01"
+        folder.mkdir(parents=True)
+        rollout = folder / "rollout.jsonl"
+
+        def depleted(seconds):
+            timestamp = datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+            reading = {"rate_limit_reached_type": "workspace_owner_credits_depleted"}
+            rollout.write_text(json.dumps({"timestamp": timestamp, "payload": {"rate_limits": reading}}) + "\n")
+
+        depleted(time.time() - 30)
+        proc, _ = self.blocked()
+        proc.kill()
+        proc.wait(timeout=4)
+        self.run_cli("unblock", "billing-a")
+        selected = json.loads(self.run_cli("headroom", "--pick", "worker").stdout)
+        self.assertEqual(selected["harness"], "billing-a")
+        self.assertEqual(len(self.seat_calls()), 1)
+        depleted(time.time())
+        refused = self.run_cli("headroom", "--pick", "worker", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no unthrottled seat", refused.stderr)
 
     def test_overdue_picker_respects_throttle_until_only_one_seat_remains(self):
         self.cfg["seats"]["billing-b"]["pool"] = "separate"
