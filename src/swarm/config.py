@@ -20,6 +20,7 @@ DEFAULT_CLAUDE_FLAGS = (
 )
 KINDS = ("claude", "codex", "omp", "agy", "cmd")
 LOCAL_KINDS = ("omp", "codex", "claude", "cmd")
+METERS = ("claude", "codex", "agy")
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 HOURS_RE = re.compile(r"(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})")
 DEFAULT_SEATS = {
@@ -51,6 +52,7 @@ def read_file(path):
 def check_seat(name, entry):
     if entry.get("kind") not in KINDS:
         raise SystemExit(f"swarm config: seat '{name}' has kind {entry.get('kind')!r}; use one of {KINDS}")
+    check_meter(name, entry)
     launcher = entry.get("launcher")
     if launcher is not None and not (isinstance(launcher, list) and launcher and all(isinstance(a, str) for a in launcher)):
         raise SystemExit(f"swarm config: seats.{name}.launcher must be a non-empty list of strings, got {launcher!r}")
@@ -71,6 +73,48 @@ def check_seat(name, entry):
     capacity = entry.get("capacity", 1)
     if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 1:
         raise SystemExit(f"swarm config: seats.{name}.capacity must be a whole number of at least 1, got {capacity!r}")
+
+
+def check_meter(name, entry):
+    meter = entry.get("meter")
+    if meter is not None and not valid_meter(meter):
+        raise SystemExit(
+            f"swarm config: seats.{name}.meter must be one of {METERS}, {{command: [...]}} or {{agy: POOL}}, got {meter!r}"
+        )
+    weight = entry.get("weight", 1)
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
+        raise SystemExit(f"swarm config: seats.{name}.weight must be a finite number above 0, got {weight!r}")
+    account = entry.get("account", "x")
+    if not (isinstance(account, str) and re.fullmatch(r"[A-Za-z0-9._-]+", account)):
+        raise SystemExit(f"swarm config: seats.{name}.account must be a name of letters, digits, dots, underscores and hyphens, got {account!r}")
+
+
+def valid_meter(meter):
+    if isinstance(meter, str):
+        return meter in METERS
+    if not isinstance(meter, dict) or len(meter) != 1:
+        return False
+    (key, value), = meter.items()
+    if key == "command":
+        return isinstance(value, list) and bool(value) and all(isinstance(part, str) for part in value)
+    return key == "agy" and isinstance(value, str)
+
+
+def parse_headroom(raw):
+    """The `headroom:` section: the usual daily pace and the free percent under which a window throttles."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SystemExit(f"swarm config: headroom must be a mapping, got {raw!r}")
+    out = {}
+    for key, low, high in (("daily_pct", 0, 100), ("floor_pct", 0, 100)):
+        value = raw.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+            raise SystemExit(f"swarm config: headroom.{key} must be a number from {low} to {high}, got {value!r}")
+        out[key] = float(value)
+    return out
 
 
 ENDPOINT_KINDS = ("claude", "codex")
@@ -220,14 +264,24 @@ def load(path=None):
         "models": raw.get("models") or [],
         "roles": raw.get("roles") or {},
         "local": parse_local(raw.get("local")),
+        "headroom": parse_headroom({} if "headroom" in raw and raw["headroom"] is None else raw.get("headroom")),
         "rates": rates.parse(raw.get("rates") or {}),
         "ratings_key_command": key_command(raw.get("ratings_key_command")),
-        "unknown_score": float(raw.get("unknown_score", 0)),
-        "spread_penalty": float(raw.get("spread_penalty", 10)),
-        "pareto_weight": float(raw.get("pareto_weight", 30)),
-        "pareto_margin": float(raw.get("pareto_margin", 5)),
+        "unknown_score": setting(raw, "unknown_score", 0),
+        "spread_penalty": setting(raw, "spread_penalty", 10, minimum=0),
+        "pareto_weight": setting(raw, "pareto_weight", 30, minimum=0),
+        "pareto_margin": setting(raw, "pareto_margin", 5, minimum=0),
         "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats)),
     }
+
+
+def setting(raw, key, default, *, minimum=None):
+    """A numeric top-level setting: a finite number, and at least `minimum` when one is given."""
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (minimum is not None and value < minimum):
+        need = "a finite number" + ("" if minimum is None else f" of at least {minimum}")
+        raise SystemExit(f"swarm config: {key} must be {need}, got {value!r}")
+    return float(value)
 
 
 def has_local_claude(seats):
@@ -248,11 +302,41 @@ def writes(seat_cfg):
     return seat_cfg.get("writes", seat_cfg["kind"] != "agy")
 
 
-def seat_score(cfg, scores, name):
+METERED, FAILED = 0, 1  # a seat's tier: it has a score (a seat with none scores unknown_score), or its meter failed
+
+
+SCORE_WORDS = ("throttled", "failed")
+
+
+def valid_score(value):
+    """What a score may be: a finite number that is not a boolean, "throttled", "failed" or null."""
+    if value is None or (isinstance(value, str) and value in SCORE_WORDS):
+        return True
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def clean_scores(scores, warn):
+    """`scores` with every invalid one made "failed", telling `warn` once for each, by seat."""
+    out = {}
+    for name, value in scores.items():
+        if not valid_score(value):
+            warn(f"swarm: seat {name} scored {str(value)[:40]!r}, which is not a number, null, \"throttled\" or \"failed\"; counting it as failed\n")
+            value = "failed"
+        out[name] = value
+    return out
+
+
+def seat_rank(cfg, scores, name):
+    """(tier, score) of a seat, or None when it is throttled. A seat with no score competes at unknown_score, as a seat the
+    picker cannot score counts as neutral. A failed meter, "failed" in the scores, is the one lower tier and never a number."""
     value = scores.get(name)
+    if not valid_score(value):
+        return FAILED, cfg["unknown_score"]
     if value == "throttled":
         return None
-    return cfg["unknown_score"] if value is None else float(value)
+    if value == "failed":
+        return FAILED, cfg["unknown_score"]
+    return METERED, cfg["unknown_score"] if value is None else float(value)
 
 
 def pool(cfg, name):
@@ -260,8 +344,17 @@ def pool(cfg, name):
     return (cfg["seats"].get(name) or {}).get("pool", name)
 
 
+def eligible(cfg, band, name):
+    """The config of cloud seat `name` when it may take a role with this band, else None: it exists, is not local, and is
+    not read only for a role that writes. A pick and the meter reads both use this."""
+    seat_cfg = cfg["seats"].get(name)
+    if not seat_cfg or is_local(seat_cfg) or (band.get("writes", True) and not writes(seat_cfg)):
+        return None
+    return seat_cfg
+
+
 def candidates(cfg, band, scores, load=None):
-    """(headroom score, model index, seat name, model entry) for every cloud seat serving a model in the band.
+    """(headroom score, model index, seat name, model entry, tier) for every cloud seat serving a model in the band.
 
     `load` counts live members per pool; each one docks its pool by spread_penalty so parallel spawns spread
     across seats rather than piling onto whichever seat a cached quota reading favors.
@@ -272,14 +365,14 @@ def candidates(cfg, band, scores, load=None):
         if not band["min"] <= model["index"] <= band["max"]:
             continue
         for name in model["seats"]:
-            seat_cfg = cfg["seats"].get(name)
-            if not seat_cfg or is_local(seat_cfg):
+            if not eligible(cfg, band, name):
                 continue
-            score = seat_score(cfg, scores, name)
-            if score is None or (band.get("writes", True) and not writes(seat_cfg)):
+            rank = seat_rank(cfg, scores, name)
+            if rank is None:
                 continue
+            tier, score = rank
             score -= cfg.get("spread_penalty", 0) * load.get(pool(cfg, name), 0)
-            out.append((score, model["index"], name, model))
+            out.append((score, model["index"], name, model, tier))
     return out
 
 
@@ -298,7 +391,7 @@ def local_candidates(cfg, band, local_scores, model=None):
                 continue
             if band.get("writes", True) and not writes(seat_cfg):
                 continue
-            out.append((score, entry["index"], name, entry))
+            out.append((score, entry["index"], name, entry, METERED))
     return out
 
 
@@ -311,14 +404,17 @@ def role_band(cfg, role):
     return band
 
 
+PRICE_FLOOR = 0.001  # USD per task: below it a price is rounding, and a task that costs nothing is the cheapest
+
+
 def rating_of(cfg, known, seat_name, entry):
-    """The rating of a candidate, or None when it has no score or no cost per task."""
+    """The rating of a candidate, or None when it has no score or no cost per task. A cost of 0 is a real, cheapest cost."""
     try:
         model = resolve_model(cfg, seat_name, entry["model"])
     except SystemExit:
         model = entry["model"]
     rating = ratings.lookup(known, model, entry.get("effort"))
-    return rating if rating and rating.task_usd else None
+    return rating if rating and rating.task_usd is not None else None
 
 
 def cost_dock(cfg, rating, rated):
@@ -326,42 +422,44 @@ def cost_dock(cfg, rating, rated):
 
     A score within `pareto_margin` counts as as capable, so a few points cannot justify several times the cost."""
     floor = round(rating.index) - cfg.get("pareto_margin", 0)
-    cheapest = min(other.task_usd for other in rated if round(other.index) >= floor)
-    return cfg.get("pareto_weight", 0) * math.log2(rating.task_usd / cheapest)
+    cheapest = max(min((other.task_usd for other in rated if round(other.index) >= floor), default=rating.task_usd), PRICE_FLOOR)
+    return cfg.get("pareto_weight", 0) * math.log2(max(rating.task_usd, PRICE_FLOOR) / cheapest)
 
 
 def prefer_pareto(cfg, found):
     """Candidates with their headroom docked by how much dearer they are than an equal that could take the work now.
 
-    An unrated candidate takes the largest dock, so that leaving a model out of the ratings cannot win it the pick."""
+    An unrated candidate takes the largest dock, so that leaving a model out of the ratings cannot win it the pick. A seat
+    whose meter failed cannot set the line: it is not known to be able to take the work. Each candidate gains a last
+    element, its tie-breaker: the cheaper per task is greater."""
     known = ratings.load_or_warn() if len(found) > 1 else ratings.Ratings()
     by_candidate = [rating_of(cfg, known, c[2], c[3]) for c in found]
-    rated = [rating for rating in by_candidate if rating]
+    rated = [rating for c, rating in zip(found, by_candidate) if rating and c[4] != FAILED]
     if not rated:
         return [(*c, float("-inf")) for c in found]
     docks = [cost_dock(cfg, rating, rated) if rating else None for rating in by_candidate]
-    worst = max(dock for dock in docks if dock is not None)
+    worst = max((dock for dock, c in zip(docks, found) if dock is not None and c[4] != FAILED), default=0.0)
     return [
-        (score - (worst if dock is None else dock), index, name, model, -rating.task_usd if rating else float("-inf"))
-        for (score, index, name, model), dock, rating in zip(found, docks, by_candidate)
+        (score - (worst if dock is None else dock), index, name, model, tier, -rating.task_usd if rating else float("-inf"))
+        for (score, index, name, model, tier), dock, rating in zip(found, docks, by_candidate)
     ]
 
 
 def best(found):
-    """The candidate with the most headroom, then the highest index, then the lowest cost per task."""
-    _, _, name, model, _ = max(found, key=lambda c: (c[0], c[1], c[4]))
+    """The candidate in the best tier, then with the most headroom, then the highest index, then the lowest cost per task."""
+    _, _, name, model, _, _ = max(found, key=lambda c: (-c[4], c[0], c[1], c[5]))
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
 
 
 def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None):
-    """Pick by headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
+    """Pick by tier and headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
 
     Cloud candidates are docked for cost. Local seats join undocked when `local_scores` is given, and with `local_below`
-    only when no cloud seat's undocked headroom is above it."""
+    only when no cloud seat with a score has undocked headroom above it."""
     band = role_band(cfg, role)
     found = candidates(cfg, band, scores, load)
     docked = prefer_pareto(cfg, found)
-    if local_scores and (local_below is None or max((c[0] for c in found), default=local_below) <= local_below):
+    if local_scores and (local_below is None or max((c[0] for c in found if c[4] == METERED), default=local_below) <= local_below):
         docked += [(*c, 0.0) for c in local_candidates(cfg, band, local_scores, local_model)]
     if not docked:
         raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")

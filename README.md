@@ -73,6 +73,6 @@ Press `?` anywhere in `swarm` for the full shortcut overlay. The essentials:
 | [Setup guide](docs/setup.md) | Configuring Claude Code, Codex, OMP, Gemini, multi-account seats, and troubleshooting |
 | [Board & shortcuts](docs/board.md) | Full TUI guide, avatars, archive view, mouse controls, and all keybindings |
 | [CLI reference](docs/cli.md) | Every command, flag, exit code, and environment variable |
-| [Seats & routing](docs/seats.md) | Model pools, role bands, custom quota pickers, and local inference seats |
+| [Seats & routing](docs/seats.md) | Model pools, role bands, built-in headroom, custom quota pickers, and local inference seats |
 | [Architecture](docs/architecture.md) | How rooms, cursors, loop guards, and atomic archiving work under the hood |
 | [Agent skills](skills/) & [examples](examples/) | Drop-in `SKILL.md` files, starter configs, briefs, and global rules |

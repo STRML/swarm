@@ -464,7 +464,8 @@ class LocalE2E(SwarmE2E):
         self.use(self.config(picker="sys.exit(1)"))
         res = self.spawn("--as", "w1", "--role", "worker")
         self.assertEqual(res.returncode, 1)
-        self.assertIn("CalledProcessError", res.stderr)
+        self.assertIn("picker", res.stderr)
+        self.assertIn("exited 1", res.stderr)
         self.assertTrue(os.path.exists(self.marker))
 
     # ---- worker start-up ------------------------------------------------------------------------

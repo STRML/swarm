@@ -12,15 +12,30 @@ from swarm import config as swarm_config
 from swarm import store
 
 HARNESSES = ("claude", "codex", "omp", "agy")
-# Starter models, as in examples/config.yaml. A harness without an entry is used through `spawn --harness`.
+# Starter models, each at its vendor's API-default effort (never xhigh or max): the cheapest set from examples/config.yaml
+# that lets any one detected harness fill the worker, deep and verifier bands (claude and codex also take simple work).
+# A harness without an entry is used through `spawn --harness`.
 STARTER_MODELS = {
-    "claude": {"model": "claude-sonnet-5-5", "index": 55},
-    "codex": {"model": "gpt-*-sol", "index": 57, "effort": "high"},
-    "agy": {"model": "gemini-4-neon-xhigh", "index": 61},
+    "claude": [
+        {"model": "claude-haiku-5-5", "index": 30, "effort": "medium"},
+        {"model": "claude-sonnet-5-5", "index": 52, "effort": "high"},
+        {"model": "claude-opus-5-5", "index": 56, "effort": "medium"},
+    ],
+    "codex": [
+        {"model": "gpt-*-terra", "index": 38, "effort": "medium"},
+        {"model": "gpt-*-sol", "index": 55, "effort": "medium"},
+        {"model": "gpt-*-astra", "index": 61, "effort": "medium"},
+    ],
+    "agy": [{"model": "gemini-4-neon-high", "index": 58}],
 }
-# The verifier band starts low enough that any single detected harness can fill it.
-STARTER_ROLES = {"worker": {"min": 54, "max": 58}, "verifier": {"min": 55, "max": 62, "writes": False}}
-SKILL_LINKS = {"swarm": "swarm", "rooms": "swarm-rooms"}
+STARTER_ROLES = {
+    "simple": {"min": 24, "max": 40},
+    "worker": {"min": 41, "max": 55},
+    "deep": {"min": 56, "max": 62},
+    "verifier": {"min": 56, "max": 62, "writes": False},
+    "verifier-lite": {"min": 48, "max": 55, "writes": False},
+}
+SKILL_LINKS = {"swarm": "swarm", "rooms": "swarm-rooms", "headroom": "swarm-headroom"}
 SKILL_HOMES = {".claude": "claude", ".gemini": "agy"}
 
 
@@ -41,7 +56,7 @@ def _section(comment, key, value):
 
 
 def render_config(seats):
-    models = [{**model, "seats": [name]} for name, model in STARTER_MODELS.items() if name in seats]
+    models = [{**model, "seats": [name]} for name, entries in STARTER_MODELS.items() if name in seats for model in entries]
     return "\n".join([
         "# Seat, model and role config for `swarm spawn` and `swarm worker`. Written by `swarm init`.\n"
         "# docs/seats.md describes every option, including quota pickers and shared pools.\n",

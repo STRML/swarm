@@ -4,6 +4,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import tracemalloc
@@ -58,6 +59,33 @@ class ChooseTest(unittest.TestCase):
         seat = swarm_config.choose(CFG, "verifier", {"claude": -5, "claude-b": -5, "codex": -5, "agy": None})
         self.assertEqual(seat, {"harness": "agy", "model": "neon", "effort": None})
 
+    def test_a_seat_with_no_score_competes_at_unknown_score(self):
+        scores = {"claude": -5, "claude-b": -5, "codex": -5, "agy": None}
+        self.assertEqual(swarm_config.choose(dict(CFG, unknown_score=-20), "verifier", scores)["harness"], "claude")
+        scores["claude"] = 7
+        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "claude")
+        self.assertEqual(swarm_config.choose(dict(CFG, unknown_score=500.0), "verifier", scores)["harness"], "agy")
+
+    def test_a_failed_meter_is_the_only_tier_below_a_scored_seat_and_never_a_number(self):
+        scores = {"claude": -50, "claude-b": "throttled", "codex": "failed", "agy": None}
+        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "agy")
+        scores["agy"] = "throttled"
+        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "claude")
+        scores["claude"] = "throttled"
+        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "codex")
+        cfg = dict(CFG, unknown_score=500.0)
+        self.assertEqual(swarm_config.choose(cfg, "verifier", {"claude": "throttled", "claude-b": "throttled", "codex": "failed", "agy": -90})["harness"], "agy")
+
+    def test_the_spread_penalty_cannot_lift_a_failed_seat_over_a_seat_with_a_score(self):
+        cfg = dict(CFG, spread_penalty=10)
+        scores = {"claude": 5, "claude-b": "throttled", "codex": "failed"}
+        load = {"claude": 50}
+        self.assertEqual(swarm_config.choose(cfg, "worker", scores, load)["harness"], "claude")
+
+    def test_a_failed_seat_is_still_eligible_when_it_is_the_only_one(self):
+        scores = {"claude": "throttled", "claude-b": "throttled", "codex": "failed"}
+        self.assertEqual(swarm_config.choose(CFG, "worker", scores)["harness"], "codex")
+
     def test_tie_goes_to_the_smarter_model(self):
         seat = swarm_config.choose(CFG, "verifier", {"claude": 0, "claude-b": -9, "codex": 0, "agy": "throttled"})
         self.assertEqual(seat["model"], "opus")
@@ -71,6 +99,78 @@ class ChooseTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as caught:
             swarm_config.choose(CFG, "monitor", {})
         self.assertIn("roles.monitor", str(caught.exception))
+
+
+class ScoreValidatorTest(unittest.TestCase):
+    BAD = (float("nan"), float("inf"), float("-inf"), True, False, "error", "Throttled", "", [1], {"a": 1}, b"1")
+
+    def test_a_score_is_a_finite_number_throttled_failed_or_null_and_never_a_boolean(self):
+        for value in (0, -5, 3.5, 1e300, None, "throttled", "failed"):
+            with self.subTest(value=value):
+                self.assertTrue(swarm_config.valid_score(value))
+        for value in self.BAD:
+            with self.subTest(value=value):
+                self.assertFalse(swarm_config.valid_score(value))
+
+    def test_an_invalid_score_ranks_as_a_failed_meter_and_never_raises(self):
+        for value in self.BAD:
+            with self.subTest(value=value):
+                self.assertEqual(swarm_config.seat_rank(CFG, {"claude": value}, "claude")[0], swarm_config.FAILED)
+
+    def test_clean_scores_turns_each_invalid_score_into_failed_with_one_stderr_line_naming_the_seat(self):
+        scores = {"claude": float("nan"), "codex": 50.0, "agy": True, "claude-b": "throttled", "x": None}
+        lines = []
+        cleaned = swarm_config.clean_scores(scores, lines.append)
+        self.assertEqual(cleaned, {"claude": "failed", "codex": 50.0, "agy": "failed", "claude-b": "throttled", "x": None})
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].count("claude") >= 1 and "agy" in lines[1])
+
+    def test_a_nan_or_infinite_score_cannot_win_a_pick(self):
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value):
+                scores = swarm_config.clean_scores({"claude": value, "claude-b": "throttled", "codex": 50.0}, lambda _: None)
+                self.assertEqual(swarm_config.choose(CFG, "worker", scores)["harness"], "codex")
+
+
+class PickerOutputTest(unittest.TestCase):
+    def run_picker(self, text):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "picker.py")
+        with open(path, "w") as f:
+            f.write("import sys\nsys.stdout.write(%r)\n" % text)
+        cfg = {"picker": [sys.executable, path], "headroom": None}
+        stderr = []
+        with mock.patch.object(sys, "stderr") as err:
+            err.write = stderr.append
+            try:
+                return spawn.headroom(cfg, "worker"), "".join(stderr)
+            except SystemExit as exc:
+                return exc, "".join(stderr)
+
+    def test_scores_from_the_picker_are_validated_like_every_other_score(self):
+        scores, err = self.run_picker('{"claude": NaN, "codex": 50.0, "agy": true, "claude-b": "throttled", "x": null}\n')
+        self.assertEqual(scores, {"claude": "failed", "codex": 50.0, "agy": "failed", "claude-b": "throttled", "x": None})
+        self.assertEqual(err.count("\n"), 2)
+        self.assertIn("claude", err)
+        self.assertIn("agy", err)
+
+    def test_anything_but_a_json_object_is_a_failed_picker(self):
+        for text in ("null\n", "[1, 2]\n", "5\n", '"x"\n', "true\n", "", "\n", "not json\n", "{broken\n"):
+            with self.subTest(text=text):
+                result, _ = self.run_picker(text)
+                self.assertIsInstance(result, SystemExit)
+                self.assertIn("picker", str(result))
+
+    def test_a_picker_that_exits_nonzero_is_still_a_failed_picker(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "picker.py")
+        with open(path, "w") as f:
+            f.write("import sys\nsys.exit(3)\n")
+        with self.assertRaises(SystemExit) as caught:
+            spawn.headroom({"picker": [sys.executable, path], "headroom": None}, "worker")
+        self.assertIn("picker", str(caught.exception))
 
 
 class NewestModelTest(unittest.TestCase):
@@ -99,7 +199,7 @@ class NewestModelTest(unittest.TestCase):
         cfg = dict(CFG, picker=None, models=[{"model": "gpt-*-sol", "index": 57, "seats": ["codex"], "effort": "high"}])
         args = types.SimpleNamespace(harness=harness, model=model, effort=None, role="worker", room="r", agent="w")
         with mock.patch.object(spawn, "room_load", return_value={}):
-            return spawn.pick_seat(cfg, args, NO_MODE)["model"]
+            return spawn.pick_seat(cfg, args, NO_MODE, scores={})["model"]
 
     def test_spawn_resolves_the_star_from_config_and_from_model(self):
         self.assertEqual(self.pick(), "gpt-6.10-sol")
@@ -134,10 +234,124 @@ class NewestModelTest(unittest.TestCase):
         self.assertIn("catalog", str(caught.exception))
 
 
+class ExampleConfigTest(unittest.TestCase):
+    """examples/config.yaml is the default most users copy: its bands and models must agree."""
+
+    PATH = os.path.join(os.path.dirname(__file__), os.pardir, "examples", "config.yaml")
+
+    def setUp(self):
+        self.cfg = swarm_config.load(self.PATH)
+        patch = mock.patch.dict(os.environ, {"SWARM_RATINGS": os.path.join(tempfile.gettempdir(), "swarm-no-ratings.json")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_it_has_the_five_default_roles(self):
+        self.assertEqual(self.cfg["roles"], {
+            "simple": {"min": 24, "max": 40}, "worker": {"min": 41, "max": 55},
+            "deep": {"min": 56, "max": 62}, "verifier": {"min": 56, "max": 62, "writes": False},
+            "verifier-lite": {"min": 48, "max": 55, "writes": False},
+        })
+
+    def test_verifier_lite_admits_sol_and_sonnet_and_keeps_the_deep_models_out(self):
+        band = swarm_config.role_band(self.cfg, "verifier-lite")
+        scores = {"claude": 10, "codex": 10, "agy": 10}
+        names = {c[3]["model"] for c in swarm_config.candidates(self.cfg, band, scores)}
+        self.assertEqual(names, {"gpt-*-sol", "claude-sonnet-5-5"})
+
+    def test_a_spawn_for_verifier_lite_picks_a_lite_model_when_every_seat_has_room(self):
+        for scores in ({"claude": 10, "codex": 10, "agy": 10}, {"claude": 90, "codex": 0, "agy": 50}, {}):
+            with self.subTest(scores=scores):
+                picked = swarm_config.choose(self.cfg, "verifier-lite", scores)
+                self.assertIn(picked["model"], ("gpt-*-sol", "claude-sonnet-5-5"))
+
+    def test_it_lists_the_default_models_at_their_api_default_effort(self):
+        models = {m["model"]: (m["index"], m["seats"], m.get("effort")) for m in self.cfg["models"]}
+        self.assertEqual(models, {
+            "gpt-*-astra": (61, ["codex"], "medium"), "gemini-4-neon-high": (58, ["agy"], None),
+            "claude-opus-5-5": (56, ["claude"], "medium"), "gpt-*-sol": (55, ["codex"], "medium"),
+            "claude-sonnet-5-5": (52, ["claude"], "high"), "gemini-4-hydrogen-high": (46, ["agy"], None),
+            "gpt-*-terra": (38, ["codex"], "medium"), "claude-haiku-5-5": (30, ["claude"], "medium"),
+        })
+
+    def test_every_model_sits_in_a_band_and_none_asks_for_xhigh_or_max(self):
+        for model in self.cfg["models"]:
+            with self.subTest(model=model["model"]):
+                self.assertTrue(any(b["min"] <= model["index"] <= b["max"] for b in self.cfg["roles"].values()))
+                self.assertNotIn(model.get("effort"), ("xhigh", "max"))
+
+    def test_every_role_has_a_seat_to_fill_it(self):
+        for role in self.cfg["roles"]:
+            with self.subTest(role=role):
+                self.assertTrue(swarm_config.choose(self.cfg, role, {}))
+
+    def test_simple_work_stays_off_read_only_seats(self):
+        self.assertNotIn(swarm_config.choose(self.cfg, "simple", {})["harness"], ("agy",))
+
+    def test_the_pareto_settings_are_shown_as_comments(self):
+        with open(self.PATH) as f:
+            text = f.read()
+        self.assertIn("# pareto_weight:", text)
+        self.assertIn("# pareto_margin:", text)
+
+
+class ParetoSettingsTest(unittest.TestCase):
+    def load(self, line):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "config.yaml")
+            with open(path, "w") as f:
+                f.write(f"seats:\n  a: {{kind: cmd}}\n{line}\n")
+            return swarm_config.load(path)
+
+    def test_a_good_value_is_kept_as_a_float(self):
+        for key in ("pareto_weight", "pareto_margin"):
+            with self.subTest(key=key):
+                self.assertEqual(self.load(f"{key}: 0")[key], 0.0)
+                self.assertEqual(self.load(f"{key}: 12.5")[key], 12.5)
+
+    def test_the_defaults_stay_as_they_were(self):
+        cfg = self.load("")
+        self.assertEqual((cfg["pareto_weight"], cfg["pareto_margin"]), (30.0, 5.0))
+
+    def test_a_value_that_is_not_a_finite_non_negative_number_names_its_key(self):
+        for key in ("pareto_weight", "pareto_margin"):
+            for value in ("heavy", "-1", ".nan", ".inf", "-.inf", "true", "[1]", "null"):
+                with self.subTest(key=key, value=value), self.assertRaises(SystemExit) as caught:
+                    self.load(f"{key}: {value}")
+                self.assertIn(key, str(caught.exception))
+
+
+class ScoreSettingsTest(unittest.TestCase):
+    def load(self, line):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "config.yaml")
+            with open(path, "w") as f:
+                f.write(f"seats:\n  a: {{kind: cmd}}\n{line}\n")
+            return swarm_config.load(path)
+
+    def test_good_values_are_kept_as_floats_and_unknown_score_may_be_negative(self):
+        self.assertEqual(self.load("unknown_score: -5")["unknown_score"], -5.0)
+        self.assertEqual(self.load("unknown_score: 12.5")["unknown_score"], 12.5)
+        self.assertEqual(self.load("spread_penalty: 0")["spread_penalty"], 0.0)
+        cfg = self.load("")
+        self.assertEqual((cfg["unknown_score"], cfg["spread_penalty"]), (0.0, 10.0))
+
+    def test_a_value_that_is_not_a_finite_number_names_its_key(self):
+        for key in ("unknown_score", "spread_penalty"):
+            for value in ("heavy", ".nan", ".inf", "-.inf", "true", "[1]", "null"):
+                with self.subTest(key=key, value=value), self.assertRaises(SystemExit) as caught:
+                    self.load(f"{key}: {value}")
+                self.assertIn(key, str(caught.exception))
+
+    def test_a_negative_spread_penalty_is_refused(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.load("spread_penalty: -1")
+        self.assertIn("spread_penalty", str(caught.exception))
+
+
 class HarnessBandTest(unittest.TestCase):
     def pick(self, harness, role="worker", model=None, effort=None, cfg=CFG):
         args = types.SimpleNamespace(harness=harness, model=model, effort=effort, role=role, room="r", agent="w")
-        return spawn.pick_seat(cfg, args, NO_MODE)
+        return spawn.pick_seat(cfg, args, NO_MODE, scores={})
 
     def test_named_harness_runs_the_lowest_scored_model_in_the_band(self):
         cfg = dict(CFG, models=[*CFG["models"], {"model": "fable", "index": 62, "seats": ["claude"]}])

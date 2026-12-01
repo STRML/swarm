@@ -238,7 +238,7 @@ class CandidatesTest(unittest.TestCase):
     def test_the_band_minimum_is_waived_for_local_seats_and_the_maximum_kept(self):
         band = {"min": 54, "max": 58}
         found = swarm_config.local_candidates(self.cfg, band, {"gpu": 80.0, "big": 50.0})
-        self.assertEqual(sorted(name for _, _, name, _ in found), ["big", "gpu"])
+        self.assertEqual(sorted(name for _, _, name, _, _ in found), ["big", "gpu"])
         self.assertEqual(swarm_config.local_candidates(self.cfg, {"min": 54, "max": 50}, {"gpu": 80.0, "big": 50.0})[0][2], "gpu")
 
     def test_a_seat_without_a_score_is_not_a_candidate(self):
@@ -247,11 +247,11 @@ class CandidatesTest(unittest.TestCase):
 
     def test_a_named_model_narrows_the_candidates(self):
         found = swarm_config.local_candidates(self.cfg, {"min": 0, "max": 99}, {"gpu": 80.0, "big": 50.0}, model="big-local")
-        self.assertEqual([name for _, _, name, _ in found], ["big"])
+        self.assertEqual([name for _, _, name, _, _ in found], ["big"])
 
     def test_cloud_candidates_never_include_local_seats(self):
         found = swarm_config.candidates(self.cfg, {"min": 0, "max": 99}, {"cloud": 5})
-        self.assertEqual({name for _, _, name, _ in found}, {"cloud"})
+        self.assertEqual({name for _, _, name, _, _ in found}, {"cloud"})
 
     def test_choose_lets_local_seats_compete_without_the_spread_penalty(self):
         scores = {"cloud": 30}

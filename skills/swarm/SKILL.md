@@ -30,7 +30,8 @@ Use `swarm stop` or `swarm done` for lifecycle commands outside the allow rule.
 
 Split the work into 2-6 independent tracks touching different files. Give each worker its own worktree and a
 standalone brief file (goal, owned files, acceptance criteria, commit/PR expectations, who to report to). Add
-one verifier for every 2-4 workers.
+one verifier for every 2-4 workers. Use `--role verifier-lite` for routine PR checks and `--role verifier` for money, security,
+concurrency or a disputed finding.
 
 ### Local inference
 

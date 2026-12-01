@@ -10,9 +10,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         time.sleep(self.server.delay)
         self.server.hits += 1
         self.send_response(self.server.status)
+        if self.server.location:
+            self.send_header("Location", self.server.location)
         self.end_headers()
         try:
-            self.wfile.write(b"{}")
+            self.wfile.write(self.server.body)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -23,11 +25,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class ProbeServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, status=200, delay=0.0):
+    def __init__(self, status=200, delay=0.0, body=b"{}"):
         super().__init__(("127.0.0.1", 0), Handler)
         self.status = status
         self.delay = delay
         self.hits = 0
+        self.body = body
+        self.location = None
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
