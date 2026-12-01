@@ -229,7 +229,26 @@ def claude_extra_limits(best_limits, live_limits, now):
     return out
 
 
-def read_claude(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None):
+def needed_limits_for(cfg, seat_name, account):
+    """Named model limits (e.g. `fable`) referenced by any model served by this Claude account."""
+    if not cfg:
+        return set()
+    seats_for_acct = {
+        n for n, s in (cfg.get("seats") or {}).items()
+        if not swarm_config.is_local(s) and meter_of(s)[0] == "claude" and claude_account(s) == account
+    }
+    if seat_name:
+        seats_for_acct.add(seat_name)
+    return {
+        m["limit"].lower()
+        for m in (cfg.get("models") or [])
+        if isinstance(m, dict) and m.get("limit") and any(s in seats_for_acct for s in (m.get("seats") or ()))
+    }
+
+
+def read_claude(
+    seat_cfg, now, *, seat_name=None, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None,
+):
     account = claude_account(seat_cfg)
     path = claude_cache_path(account)
     session_limits, session_age, session_corrupt, session_empty = None, float("inf"), None, False
@@ -263,12 +282,16 @@ def read_claude(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, dea
 
     cadence = refresh_seconds(cfg) if refresh_s is None else refresh_s
     can_live = (cadence > 0) if allow_live is None else allow_live
+    needed = needed_limits_for(cfg, seat_name, account)
+    stale_needed = (
+        bool(needed)
+        and any(lim not in (session_limits or {}) for lim in needed)
+        and (live_age > cadence or cadence == 0)
+    )
     need_live = (
         not swarm_config.is_local(seat_cfg)
-        and (force or (can_live and (best_age > cadence or (cadence == 0 and force))))
+        and (force or (can_live and (best_age > cadence or cadence == 0 or stale_needed)))
     )
-    if not force and can_live and cadence == 0:
-        need_live = not swarm_config.is_local(seat_cfg)
     refresh_note, refresh_status = "", ("fresh" if best_limits else "skipped")
     if need_live:
         new_limits, refresh_note, refresh_status = usage_live.refresh_claude(
@@ -497,6 +520,10 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
         old_text, old_age = read_cached_text(cache, now)
         if force and started_at is not None and old_text and mtime(cache) >= started_at:
             return old_text, 0.0, "", "refreshed"
+        if force and started_at is not None and mtime(failed) >= started_at:
+            if old_text:
+                return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
+            return "", 0, "", "failed"
         if not force and not allow_live:
             return (old_text, old_age, "", "fresh") if old_text else ("", 0, "live refresh disabled", "skipped")
         if not force and old_text and old_age < max_age:
@@ -509,24 +536,34 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
         def fetch():
             try:
                 with tempfile.TemporaryDirectory() as folder:
-                    out = run_bounded([*command, "-p", "/quota"], AGY_TIMEOUT, cwd=folder)
+                    returncode, stdout, overflow = usage_live.run_bounded_stdout(
+                        [*command, "-p", "/quota"], AGY_TIMEOUT, max_bytes=usage_live.MAX_LIVE_STDOUT, cwd=folder,
+                    )
             except (OSError, subprocess.TimeoutExpired):
                 remember_failure(failed)
                 if old_text:
                     return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
                 return "", 0, "", "failed"
-            if out.returncode or "Remaining" not in out.stdout:
+            if overflow:
+                remember_failure(failed)
+                msg = f"live read output exceeded {usage_live.MAX_LIVE_STDOUT // 1024} KB"
+                return (old_text, old_age, msg, "failed") if old_text else ("", 0, msg, "failed")
+            if returncode or "Remaining" not in stdout:
                 remember_failure(failed)
                 if old_text:
                     return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
                 return "", 0, "", "failed"
-            with contextlib.suppress(OSError):
-                usage_live.atomic_write_text(cache, out.stdout)
+            try:
+                usage_live.atomic_write_text(cache, stdout)
+            except OSError as exc:
+                return stdout, 0.0, f"cannot write cache {cache}: {exc.strerror or exc}", "failed"
             usage_live.clear_failure(failed)
-            return out.stdout, 0.0, "", "refreshed"
+            return stdout, 0.0, "", "refreshed"
 
         if old_text:
-            with usage_live.try_refresh_lock(lock_path) as acquired:
+            with usage_live.try_refresh_lock(lock_path) as (acquired, lock_err):
+                if lock_err:
+                    return old_text, old_age, lock_err, "failed"
                 if not acquired:
                     return old_text, old_age, "", "busy"
                 recheck_text, recheck_age = read_cached_text(cache, time.time())
@@ -543,11 +580,11 @@ def remember_failure(path):
     return ""
 
 
-def read_agy(seat_cfg, pool, now, *, refresh_s=None, allow_live=None, force=False, started_at=None):
+def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, force=False, started_at=None):
     command = list(seat_cfg.get("command") or ["agy"])
-    cadence = AGY_CACHE_SECS if refresh_s is None else min(AGY_CACHE_SECS, refresh_s) if refresh_s > 0 else 0
-    can_live = (cadence > 0) if allow_live is None else allow_live
-    max_age = (refresh_s if refresh_s is not None and allow_live else cadence)
+    cfg_refresh = refresh_seconds(cfg) if refresh_s is None else refresh_s
+    can_live = (cfg_refresh > 0) if allow_live is None else allow_live
+    max_age = cfg_refresh if (refresh_s is not None and can_live) else (min(AGY_CACHE_SECS, cfg_refresh) if cfg_refresh > 0 else 0)
     text, age, refresh_note, status = agy_quota_text(
         command, now, max_age=max_age, allow_live=can_live, force=force, started_at=started_at,
     )
@@ -564,6 +601,8 @@ def read_agy(seat_cfg, pool, now, *, refresh_s=None, allow_live=None, force=Fals
     windows = [w for w in windows if w]
     if windows:
         return {"windows": windows, "age_s": age, "source": "live", "note": refresh_note, "refresh_status": status}
+    if not force and not can_live:
+        return {**missing("live refresh disabled; no cached agy quota"), "refresh_status": status}
     note = f"`agy -p /quota` gave no {pool} windows"
     if refresh_note:
         note = join_notes(note, refresh_note)
@@ -685,7 +724,7 @@ def read_cloud(
         return failed_reading(meter, note) if failed else finish(meter, {"source": "live"}, weighted(value, weight))
     entry = {
         "claude": lambda: read_claude(
-            seat_cfg, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
+            seat_cfg, now, seat_name=name, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
             deadline=deadline, force=force, started_at=started_at,
         ),
         "codex": lambda: read_codex(
@@ -693,7 +732,7 @@ def read_cloud(
             deadline=deadline, force=force, started_at=started_at,
         ),
         "agy": lambda: read_agy(
-            seat_cfg, argument or AGY_POOL, now, refresh_s=refresh_s, allow_live=allow_live,
+            seat_cfg, argument or AGY_POOL, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
             force=force, started_at=started_at,
         ),
     }.get(meter, lambda: {**missing("no meter configured"), "refresh_status": "skipped"})()
@@ -770,18 +809,26 @@ def refresh_clouds(cfg, if_older=None):
     force = if_older is None
     refresh_s = 0.0 if if_older is None else float(if_older) * 60.0
     names = [name for name, seat_cfg in cfg["seats"].items() if not swarm_config.is_local(seat_cfg)]
-    seen, primary, shared = set(), [], []
+    primary_for_key, primary, shared = {}, [], []
     for name in names:
         key = refresh_target_key(cfg, name)
-        if key in seen:
-            shared.append(name)
+        if key in primary_for_key:
+            shared.append((name, key))
         else:
-            seen.add(key)
+            primary_for_key[key] = name
             primary.append(name)
     opts = {"refresh_s": refresh_s, "allow_live": True, "force": force, "started_at": now, "include_status": True}
     rows = read_clouds(cfg, now, seats=set(primary), **opts)
     if shared:
-        rows.update(read_clouds(cfg, time.time(), seats=set(shared), **opts))
+        shared_opts = {"refresh_s": refresh_s, "allow_live": False, "force": False, "started_at": now, "include_status": True}
+        shared_rows = read_clouds(cfg, time.time(), seats={name for name, _ in shared}, **shared_opts)
+        for name, key in shared:
+            lead = rows[primary_for_key[key]]
+            row = shared_rows[name]
+            row["status"] = lead.get("status", row.get("status"))
+            if lead.get("status") == "failed" and lead.get("note") and lead["note"] not in row["note"]:
+                row["note"] = join_notes(row["note"], lead["note"])
+            rows[name] = row
     return {name: rows[name] for name in names}
 
 

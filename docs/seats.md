@@ -103,12 +103,14 @@ so a Fable limit near zero throttles only Fable while leaving other models on th
 | `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
 
 Live readings are refreshed when the newest reading is older than `headroom.refresh_minutes` (default `10`; `0` turns automatic live
-reads off). A newer status line or rollout always wins over an older live read, while keeping any named model limits (such as Fable)
-from the live cache. Saved live reads live under `<state dir>/.headroom/`, written atomically with mode `0600` and shared by every
-process on the machine. A non-blocking per-account lock ensures only one process refreshes at a time; concurrent callers keep using
-the cached reading. A failed live read keeps the old reading, records a note, and is not tried again for 60 seconds. Each live read
-is bounded to 8 seconds inside the 12 second `METER_DEADLINE`, kills its process group and removes its scratch folder on exit or
-timeout, never runs for a local seat, and never runs under a spawn lock.
+reads off for every meter, including `agy`). A newer status line or rollout always wins over an older live read, while keeping any
+named model limits (such as Fable) from the live cache; when a model entry names such a limit, the live file's own age counts too so
+Fable does not go stale while the status line stays fresh. Saved live reads live under `<state dir>/.headroom/`, written atomically
+with mode `0600` and shared by every process on the machine. A non-blocking per-account lock ensures only one process refreshes at a
+time; concurrent callers keep using the cached reading. A failed live read keeps the old reading, records a note, and is not tried
+again for 60 seconds. Each live read is bounded to 8 seconds and 256 KB of stdout inside the 12 second `METER_DEADLINE`, kills its
+process group and removes its scratch folder on exit, overflow or timeout, never runs for a local seat, and never runs under a spawn
+lock.
 
 Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
 seat ignores `meter` and scores by free slots. A reset that has passed reads as a fresh window and is marked `rolled`.

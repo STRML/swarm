@@ -24,6 +24,7 @@ from swarm import config as swarm_config
 
 LIVE_READ_TIMEOUT = 8
 LIVE_FAIL_SECS = 60
+MAX_LIVE_STDOUT = 256 * 1024
 CODEX_MAX_LINES = 512
 ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -77,6 +78,54 @@ def run_bounded(argv, timeout, **options):
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
+def run_bounded_stdout(argv, timeout, max_bytes=MAX_LIVE_STDOUT, **options):
+    """Run a command with no stdin/stderr, capping stdout at `max_bytes` and killing its process group past the cap or timeout.
+
+    Returns (returncode, stdout_text, overflow). Raises subprocess.TimeoutExpired or OSError."""
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        start_new_session=True, **options,
+    )
+    with REGISTRY_LOCK:
+        LIVE_PROCS.add(proc)
+    timed_out = threading.Event()
+    overflow = False
+    chunks = []
+    remaining = max_bytes
+
+    def on_timeout():
+        timed_out.set()
+        kill_group(proc)
+
+    timer = threading.Timer(timeout, on_timeout)
+    timer.start()
+    try:
+        while True:
+            chunk = proc.stdout.read(min(8192, remaining + 1))
+            if not chunk:
+                break
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                overflow = True
+                kill_group(proc)
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        timer.cancel()
+        kill_group(proc)
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        with REGISTRY_LOCK:
+            LIVE_PROCS.discard(proc)
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(argv, timeout)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    return proc.returncode, text, overflow
+
+
 # ---- cache, locks and cooldowns ----------------------------------------------------------------------
 
 def mtime(path):
@@ -108,7 +157,10 @@ def atomic_write_json(path, data):
 
 @contextlib.contextmanager
 def try_refresh_lock(lock_path):
-    """Non-blocking cross-process (and in-process) lock for one refresh target. Yields True if acquired, else False."""
+    """Non-blocking cross-process (and in-process) lock for one refresh target.
+
+    Yields (acquired, error_note): (True, None) when acquired, (False, None) when busy,
+    or (False, reason) when the lock file cannot be created."""
     key = os.path.abspath(lock_path)
     with REGISTRY_LOCK:
         if key in ACTIVE_LOCKS:
@@ -117,7 +169,7 @@ def try_refresh_lock(lock_path):
             ACTIVE_LOCKS.add(key)
             acquired_mem = True
     if not acquired_mem:
-        yield False
+        yield False, None
         return
     fd = None
     locked = False
@@ -133,9 +185,9 @@ def try_refresh_lock(lock_path):
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                 raise
             locked = False
-        yield locked
-    except OSError:
-        yield False
+        yield locked, None
+    except OSError as exc:
+        yield False, f"cannot write cache under {os.path.dirname(lock_path)}: {exc.strerror or exc}"
     finally:
         if fd is not None:
             if locked:
@@ -357,14 +409,18 @@ def ask_claude(argv, timeout, env=None, now=None):
         return {}, "meter deadline exceeded"
     try:
         with tempfile.TemporaryDirectory() as folder:
-            out = run_bounded(argv, timeout, cwd=folder, env=env)
+            returncode, stdout, overflow = run_bounded_stdout(
+                argv, timeout, max_bytes=MAX_LIVE_STDOUT, cwd=folder, env=env,
+            )
     except subprocess.TimeoutExpired:
         return {}, f"live read timed out after {timeout:g}s"
     except OSError as exc:
         return {}, f"cannot run {argv[0]}: {exc.strerror or exc}"
-    if out.returncode:
-        return {}, f"{argv[0]} exited {out.returncode}"
-    limits = parse_claude_usage(out.stdout, now)
+    if overflow:
+        return {}, f"live read output exceeded {MAX_LIVE_STDOUT // 1024} KB"
+    if returncode:
+        return {}, f"{argv[0]} exited {returncode}"
+    limits = parse_claude_usage(stdout, now)
     if not limits:
         return {}, "no usage limits reported"
     return limits, ""
@@ -385,7 +441,9 @@ def refresh_claude(
         recent = read_failure(failed_path, now)
         if recent is not None:
             return None, f"live refresh failed recently: {recent}", "failed"
-    with try_refresh_lock(lock_path) as acquired:
+    with try_refresh_lock(lock_path) as (acquired, lock_err):
+        if lock_err:
+            return None, lock_err, "failed"
         if not acquired:
             return None, "", "busy"
         check_now = time.time()
@@ -395,6 +453,9 @@ def refresh_claude(
                 return cached, "", "refreshed"
             if not force and cached_age <= refresh_s:
                 return cached, "", "fresh"
+        if force and started_at is not None and mtime(failed_path) >= started_at:
+            recent = read_failure(failed_path, check_now) or "live refresh failed"
+            return None, f"live refresh failed: {recent}", "failed"
         if not force:
             recent = read_failure(failed_path, check_now)
             if recent is not None:
@@ -405,8 +466,10 @@ def refresh_claude(
         if not limits:
             record_failure(failed_path, err)
             return None, f"live refresh failed: {err}", "failed"
-        with contextlib.suppress(OSError):
+        try:
             atomic_write_json(live_path, {"rate_limits": limits})
+        except OSError as exc:
+            return limits, f"cannot write cache {live_path}: {exc.strerror or exc}", "failed"
         clear_failure(failed_path)
         return limits, "", "refreshed"
 
@@ -502,6 +565,7 @@ def ask_codex(argv, timeout, env=None):
     )
     payload = "".join(json.dumps(req) + "\n" for req in requests).encode("utf-8")
     timed_out = threading.Event()
+    overflow = False
     reply = None
     try:
         with tempfile.TemporaryDirectory() as folder:
@@ -521,10 +585,16 @@ def ask_codex(argv, timeout, env=None):
             try:
                 proc.stdin.write(payload)
                 proc.stdin.flush()
+                remaining = MAX_LIVE_STDOUT
                 for _ in range(CODEX_MAX_LINES):
-                    raw = proc.stdout.readline()
+                    raw = proc.stdout.readline(remaining + 1)
                     if not raw:
                         break
+                    if len(raw) > remaining:
+                        overflow = True
+                        kill_group(proc)
+                        break
+                    remaining -= len(raw)
                     try:
                         obj = json.loads(raw)
                     except ValueError:
@@ -549,6 +619,8 @@ def ask_codex(argv, timeout, env=None):
         return None, f"cannot run {argv[0]}: {exc.strerror or exc}"
     if timed_out.is_set():
         return None, f"live read timed out after {timeout:g}s"
+    if overflow:
+        return None, f"live read output exceeded {MAX_LIVE_STDOUT // 1024} KB"
     if reply is None:
         return None, f"{argv[0]} gave no rateLimits reply"
     parsed = parse_codex_result(reply.get("result"))
@@ -574,7 +646,9 @@ def refresh_codex(
         recent = read_failure(failed_path, now)
         if recent is not None:
             return None, f"live refresh failed recently: {recent}", "failed"
-    with try_refresh_lock(lock_path) as acquired:
+    with try_refresh_lock(lock_path) as (acquired, lock_err):
+        if lock_err:
+            return None, lock_err, "failed"
         if not acquired:
             return None, "", "busy"
         check_now = time.time()
@@ -585,6 +659,9 @@ def refresh_codex(
                 return cached, "", "refreshed"
             if not force and max(0.0, check_now - cached_ts) <= refresh_s:
                 return cached, "", "fresh"
+        if force and started_at is not None and mtime(failed_path) >= started_at:
+            recent = read_failure(failed_path, check_now) or "live refresh failed"
+            return None, f"live refresh failed: {recent}", "failed"
         if not force:
             recent = read_failure(failed_path, check_now)
             if recent is not None:
@@ -601,7 +678,9 @@ def refresh_codex(
             record_failure(failed_path, err)
             return None, f"live refresh failed: {err}", "failed"
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(check_now))
-        with contextlib.suppress(OSError):
+        try:
             atomic_write_json(live_path, {"timestamp": stamp, "rate_limits": limits})
+        except OSError as exc:
+            return (check_now, limits), f"cannot write cache {live_path}: {exc.strerror or exc}", "failed"
         clear_failure(failed_path)
         return (check_now, limits), "", "refreshed"

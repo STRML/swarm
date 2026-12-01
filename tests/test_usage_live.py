@@ -766,5 +766,192 @@ class HugeIntOverflowTest(LiveCase):
                 self.assertTrue(math.isfinite(seat["score"]), seat)
 
 
+class ReviewFixTest(LiveCase):
+    def fake_agy(self, body, name="fake-agy"):
+        calls = os.path.join(self.tmp, f"{name}-calls")
+        path = self.script(f"bin/{name}", f'#!/bin/sh\necho x >> "{calls}"\n' + body)
+        return path, calls
+
+    def test_refresh_minutes_zero_stops_live_reads_for_claude_codex_and_agy(self):
+        _, c_calls = self.fake_claude("claude", self.claude_report(week=50))
+        _, x_calls = self.fake_codex("codex", self.codex_live())
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        quota = self.script("quota.tsv", f"Gemini Models\tWeekly Limit Remaining\t70%\t{week}\n", executable=False)
+        agy_path, a_calls = self.fake_agy(f'cat "{quota}"\n')
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0}\n"
+            "seats:\n"
+            "  claude: {kind: claude, launcher: [claude]}\n"
+            "  codex: {kind: codex}\n"
+            f"  agy: {{kind: agy, command: ['{agy_path}']}}\n"
+        )
+        self.put_claude_status("claude", week_used=20, age_s=7200)
+        self.put_codex_rollout([(self.stamp(60), {
+            "primary": {"used_percent": 10, "window_minutes": 300, "resets_at": int(time.time() + 3600)},
+            "secondary": {"used_percent": 20, "window_minutes": 10080, "resets_at": int(time.time() + 3 * DAY)},
+            "rate_limit_reached_type": None,
+        })])
+        seats = self.seats()
+        self.assertEqual(self.calls(c_calls), [])
+        self.assertEqual(self.calls(x_calls), [])
+        self.assertEqual(self.calls(a_calls), [])
+        self.assertIsNone(seats["agy"]["score"])
+        self.assertEqual(seats["claude"]["source"], "session")
+        self.assertEqual(seats["codex"]["source"], "session")
+
+        # Even with a stale agy cache on disk, refresh_minutes: 0 uses the cache without running agy
+        with mock.patch.dict(os.environ, {"SWARM_STATE_DIR": self.state}):
+            agy_cache = headroom.agy_cache_paths([agy_path])[0]
+        os.makedirs(os.path.dirname(agy_cache), exist_ok=True)
+        with open(agy_cache, "w", encoding="utf-8") as f:
+            f.write(read_text(quota))
+        old = time.time() - 3600
+        os.utime(agy_cache, (old, old))
+        seats2 = self.seats()
+        self.assertEqual(self.calls(a_calls), [])
+        self.assertTrue(math.isfinite(seats2["agy"]["score"]))
+
+    def test_stale_fable_live_cache_refreshes_even_when_status_line_is_fresh(self):
+        _, calls = self.fake_claude("claude-sigint", self.claude_report(session=20, week=30, fable=10))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+            "models:\n  - {model: claude-fable-5-2, index: 60, seats: [claude-sigint], limit: fable}\n"
+            "roles:\n  fable: {min: 58, max: 62}\n"
+        )
+        # Seed live cache, then age it to 30m old while keeping status line 1m fresh (without fable)
+        self.assertAlmostEqual(self.seats()["claude-sigint"]["limits"]["fable"]["used"], 10.0)
+        self.assertEqual(len(self.calls(calls)), 1)
+        live_cache = os.path.join(self.state, ".headroom", "claude", "claude-sigint.live.json")
+        old = time.time() - 1800
+        os.utime(live_cache, (old, old))
+        self.put_claude_status("claude-sigint", week_used=30, age_s=60)
+        # Now live reports Fable at 97% (throttled)
+        self.fake_claude("claude-sigint", self.claude_report(session=20, week=30, fable=97))
+        seat = self.seats()["claude-sigint"]
+        self.assertEqual(len(self.calls(calls)), 2)
+        self.assertAlmostEqual(seat["limits"]["fable"]["used"], 97.0)
+        self.assertEqual(seat["limits"]["fable"]["score"], "throttled")
+
+    def test_missing_live_cache_refreshes_when_model_names_fable_and_status_line_is_fresh(self):
+        _, calls = self.fake_claude("claude-sigint", self.claude_report(session=20, week=30, fable=96))
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+            "models:\n  - {model: claude-fable-5-2, index: 60, seats: [claude-sigint], limit: fable}\n"
+        )
+        self.put_claude_status("claude-sigint", week_used=25, age_s=30)
+        seat = self.seats()["claude-sigint"]
+        self.assertEqual(len(self.calls(calls)), 1)
+        self.assertEqual(seat["limits"]["fable"]["score"], "throttled")
+
+    def test_live_read_caps_stdout_at_256kb_and_stops_process(self):
+        claude_pid = os.path.join(self.tmp, "noisy-claude.pid")
+        codex_pid = os.path.join(self.tmp, "noisy-codex.pid")
+        noisy_py = (
+            "import os, sys, time\n"
+            "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+            "chunk = 'x' * 16384\n"
+            "for _ in range(40):\n"
+            "    sys.stdout.write(chunk)\n"
+            "    sys.stdout.flush()\n"
+            "time.sleep(60)\n"
+        )
+        spam = self.script("spam.py", noisy_py, executable=False)
+        self.fake_claude("claude", "", body=f'exec "{sys.executable}" "{spam}" "{claude_pid}"\n')
+        self.fake_codex("codex", body=f'exec "{sys.executable}" "{spam}" "{codex_pid}"\n')
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude: {kind: claude, launcher: [claude]}\n  codex: {kind: codex}\n"
+        )
+        self.put_claude_status("claude", week_used=20, age_s=3600)
+        self.put_codex_rollout([(self.stamp(60), {
+            "primary": {"used_percent": 10, "window_minutes": 300, "resets_at": int(time.time() + 3600)},
+            "secondary": {"used_percent": 20, "window_minutes": 10080, "resets_at": int(time.time() + 3 * DAY)},
+            "rate_limit_reached_type": None,
+        })])
+        t0 = time.monotonic()
+        seats = self.seats()
+        self.assertLess(time.monotonic() - t0, 5)
+        for name, pid_path in (("claude", claude_pid), ("codex", codex_pid)):
+            with self.subTest(seat=name):
+                self.assertTrue(math.isfinite(seats[name]["score"]))
+                self.assertIn("256", seats[name]["note"])
+                pid = int(read_text(pid_path).strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+    def test_refresh_prints_reason_when_cache_cannot_be_written(self):
+        self.fake_claude("claude", self.claude_report(week=30))
+        self.fake_codex("codex", self.codex_live())
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        quota = self.script("quota-ro.tsv", f"Gemini Models\tWeekly Limit Remaining\t70%\t{week}\n", executable=False)
+        agy_path, _ = self.fake_agy(f'cat "{quota}"\n', name="agy-ro")
+        blocker = os.path.join(self.tmp, "not-a-dir")
+        open(blocker, "w").close()
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            f"seats:\n  claude: {{kind: claude, launcher: [claude]}}\n  codex: {{kind: codex}}\n  agy: {{kind: agy, command: ['{agy_path}']}}\n"
+        )
+        res = self.swarm("headroom", "refresh", env={"SWARM_STATE_DIR": blocker})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = {line.split("\t")[0]: line for line in res.stdout.strip().splitlines()}
+        for name in ("claude", "codex", "agy"):
+            with self.subTest(seat=name):
+                self.assertIn("failed", lines[name])
+                self.assertIn("cache", lines[name].lower())
+
+        # Also when the lock file exists inside a read-only cache dir so atomic_write_json fails:
+        claude_dir = os.path.join(self.state, ".headroom", "claude")
+        os.makedirs(claude_dir, exist_ok=True)
+        open(os.path.join(claude_dir, "claude.live.lock"), "w").close()
+        os.chmod(claude_dir, 0o500)
+        self.addCleanup(os.chmod, claude_dir, 0o700)
+        res2 = self.swarm("headroom", "refresh")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        lines2 = {line.split("\t")[0]: line for line in res2.stdout.strip().splitlines()}
+        self.assertIn("failed", lines2["claude"])
+        self.assertIn("cannot write cache", lines2["claude"].lower())
+
+    def test_shared_account_is_not_read_twice_after_failure_in_one_refresh(self):
+        _, c_calls = self.fake_claude("claude-sigint", "", body="exit 1\n")
+        agy_path, a_calls = self.fake_agy("exit 1\n", name="agy-fail")
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n"
+            "  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+            "  omp: {kind: omp, meter: claude, account: claude-sigint}\n"
+            f"  agy-g: {{kind: agy, command: ['{agy_path}']}}\n"
+            f"  agy-c: {{kind: agy, command: ['{agy_path}'], meter: {{agy: 'Claude and GPT models'}}}}\n"
+        )
+        res = self.swarm("headroom", "refresh")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = {line.split("\t")[0]: line for line in res.stdout.strip().splitlines()}
+        for name in ("claude-sigint", "omp", "agy-g", "agy-c"):
+            self.assertIn("failed", lines[name])
+        self.assertEqual(len(self.calls(c_calls)), 1)
+        self.assertEqual(len(self.calls(a_calls)), 1)
+
+    def test_agy_seat_can_read_claude_and_gpt_models_pool(self):
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        quota = self.script(
+            "quota-pools.tsv",
+            f"Gemini Models\tWeekly Limit Remaining\t80%\t{week}\n"
+            f"Claude and GPT models\tWeekly Limit Remaining\t20%\t{week}\n",
+            executable=False,
+        )
+        agy_path, a_calls = self.fake_agy(f'cat "{quota}"\n', name="agy-pools")
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n"
+            f"  agy: {{kind: agy, command: ['{agy_path}']}}\n"
+            f"  agy-claude: {{kind: agy, command: ['{agy_path}'], meter: {{agy: 'Claude and GPT models'}}}}\n"
+        )
+        seats = self.seats()
+        self.assertAlmostEqual(seats["agy"]["score"], 80 - 14 * 3, delta=1.5)
+        self.assertAlmostEqual(seats["agy-claude"]["score"], 20 - 14 * 3, delta=1.5)
+        self.assertEqual(len(self.calls(a_calls)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

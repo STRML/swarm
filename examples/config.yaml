@@ -24,6 +24,11 @@ seats:
   agy:
     kind: agy
     command: [agy]
+  # An agy seat that serves Claude or GPT models reads its own quota pool instead of "Gemini Models":
+  # agy-claude:
+  #   kind: agy
+  #   command: [agy]
+  #   meter: {agy: "Claude and GPT models"}
   # A seat on your own hardware: `local: true` on a claude, codex, omp or cmd seat. A local claude or codex seat
   # declares `endpoint`, and swarm points the harness there itself. A local omp seat declares
   # `profile` (an omp profile whose providers are all local), swarm adds --profile, and its models are named
