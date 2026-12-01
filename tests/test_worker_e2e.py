@@ -23,13 +23,21 @@ SRC = os.path.join(ROOT, "src")
 URL = os.environ.get("SWARM_TEST_URL", "redis://127.0.0.1:6379/15")
 
 FAKE_SEAT = textwrap.dedent("""\
-    import json, os, subprocess, sys, time
+    import json, os, signal, subprocess, sys, time
     if os.environ.get("FAKE_NOREAD"):
         time.sleep(1)
         print("never read the prompt")
         sys.exit(0)
     prompt = sys.stdin.read()
     log = os.environ["FAKE_LOG"]
+    def wrap_up(*_):
+        with open(log + ".wrapped", "w") as f:
+            f.write("yes")
+        sys.exit(0)
+    if "WRAPUP" in prompt:
+        signal.signal(signal.SIGTERM, wrap_up)
+    if "STUBBORN" in prompt:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     with open(log, "a") as f:
         cmux = sorted(k for k in os.environ if k.startswith("CMUX_"))
         f.write(json.dumps({"session": os.environ.get("SWARM_SESSION", ""), "prompt": prompt,
@@ -506,6 +514,45 @@ class SwarmWorkerE2E(SwarmE2E):
         self.start_worker(SWARM_SEAT_TIMEOUT="0")
         self.wait_for(lambda: len(self.seat_calls()) == 2)
         self.assertIn("CHILD then SLEEP", self.seat_calls()[1]["prompt"])
+
+    def test_a_terminated_worker_lets_its_seat_wrap_up_and_the_next_one_resumes_it(self):
+        p = self.start_worker(SWARM_SEAT_TIMEOUT="0")
+        self.swarm("send", "--from", "coord", "--to", "w1", "INIT WRAPUP SLEEP")
+        self.wait_for(lambda: self.member().get("model"))
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=15)
+        self.assertTrue(os.path.exists(self.log + ".wrapped"))
+        self.start_worker(SWARM_SEAT_TIMEOUT="0")
+        self.wait_for(lambda: len(self.seat_calls()) == 2)
+        again = self.seat_calls()[1]
+        self.assertEqual(again["session"], "s")
+        self.assertIn("Your last turn on these posts was cut off", again["prompt"])
+
+    def test_the_cut_off_warning_is_given_once(self):
+        p = self.start_worker(SWARM_SEAT_TIMEOUT="0")
+        self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP")
+        self.wait_for(self.seat_calls)
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=15)
+        self.r.set(store.k_cursor(self.room, "w1"), self.r.xrevrange(store.k_stream(self.room), count=1)[0][0])
+        again = subprocess.Popen(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", "w1", "cmd"],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.procs.append(again)
+        for n, body in enumerate(("first", "second"), start=2):
+            self.swarm("send", "--from", "coord", "--to", "w1", body)
+            self.wait_for(lambda: len(self.seat_calls()) == n)
+        self.assertIn("was cut off", self.seat_calls()[1]["prompt"])
+        self.assertNotIn("was cut off", self.seat_calls()[2]["prompt"])
+
+    def test_a_seat_that_ignores_termination_is_killed(self):
+        p = self.start_worker(SWARM_SEAT_TIMEOUT="0")
+        self.swarm("send", "--from", "coord", "--to", "w1", "STUBBORN SLEEP")
+        pid = self.wait_for(lambda: self.seat_calls() and self.seat_calls()[0]["pid"])
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=20), 128 + signal.SIGTERM)
+        self.wait_for(lambda: not pid_alive(pid))
 
     def test_an_idle_kill_takes_the_seats_children_too(self):
         self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="3")

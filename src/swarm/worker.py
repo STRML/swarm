@@ -39,6 +39,11 @@ SNAPSHOT_LIMIT = 60_000
 MODEL_POLL_SECS = 1
 MODEL_RECHECK_SECS = 15
 EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+STOP_GRACE_SECS = 5
+CUT_OFF_NOTE = (
+    "Your last turn on these posts was cut off when your worker was stopped. Check what you already did "
+    "(commits, pushes, posts) before you repeat any of it.\n\n"
+)
 BASE_CANDIDATES = ("@{upstream}", "origin/HEAD", "origin/main", "origin/master", "main", "master")
 
 
@@ -225,6 +230,11 @@ class Worker:
             try:
                 watcher.start()
                 idle = self.wait_until_idle(proc, [paths["stdout"], paths["stderr"]])
+            except (SystemExit, KeyboardInterrupt):
+                stop(proc)
+                with contextlib.suppress(Exception):  # nothing may replace the exit
+                    self.keep_cut_off_turn(read_text(paths["stdout"]))
+                raise
             finally:
                 kill(proc)
                 done.set()
@@ -235,6 +245,25 @@ class Worker:
         if idle:
             return subprocess.CompletedProcess(argv, 124, stdout, self.idle_message() + stderr[-500:])
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+    def keep_cut_off_turn(self, stdout):
+        """Save what a stopped turn printed, so the respawned worker resumes it and knows the turn may be half done."""
+        with open(self.path("cut-off"), "w"):
+            pass
+        self.record_turn(stdout, self.session())
+
+    def record_turn(self, stdout, resumed):
+        parsed = parse_output(stdout)
+        self.save_session(parsed["session"] or self.session_after_first_wake())
+        self.record_usage(self.turn_usage(parsed, resumed))
+        return parsed
+
+    def take_cut_off_note(self):
+        try:
+            os.remove(self.path("cut-off"))
+        except FileNotFoundError:
+            return ""
+        return CUT_OFF_NOTE
 
     def idle_message(self):
         return f"seat printed nothing for {self.seat_timeout:.0f}s (SWARM_SEAT_TIMEOUT)\n"
@@ -279,12 +308,10 @@ class Worker:
         stop = threading.Event()
         threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
         try:
-            result = self.run_seat(self.render(msgs))
+            result = self.run_seat(self.take_cut_off_note() + self.render(msgs))
         finally:
             stop.set()
-        parsed = parse_output(result.stdout)
-        self.save_session(parsed["session"] or self.session_after_first_wake())
-        self.record_usage(self.turn_usage(parsed, resumed))
+        parsed = self.record_turn(result.stdout, resumed)
         if result.returncode:
             self.report_crash(result)
         elif self.replies_on_stdout() or not self.posted_since(head):
@@ -567,13 +594,28 @@ def output_size(paths):
     return sum(os.path.getsize(p) for p in paths)
 
 
+def signal_group(proc, sig):
+    # macOS answers PermissionError when the seat exited a moment ago.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)
+
+
 def kill(proc):
     """Kill a running seat and everything it started."""
     if proc.poll() is None:
-        # macOS answers PermissionError when the seat exited a moment ago.
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        signal_group(proc, signal.SIGKILL)
         proc.wait()
+
+
+def stop(proc):
+    """Ask a running seat to exit, then kill whatever it leaves behind."""
+    if proc.poll() is not None:
+        return
+    signal_group(proc, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=STOP_GRACE_SECS)
+    signal_group(proc, signal.SIGKILL)
+    proc.wait()
 
 
 def exit_on_signal(signum, _frame):
