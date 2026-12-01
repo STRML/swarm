@@ -1,6 +1,8 @@
 """Local seats: config validation, the time window, candidate choice and the health probe."""
 import os
+import socket
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -342,8 +344,15 @@ class PickOnlyModelTest(unittest.TestCase):
 
 class ProbeDeadlineTest(unittest.TestCase):
     def test_a_name_that_never_resolves_cannot_hold_the_probe_past_its_deadline(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def never_resolves(*args, **kwargs):
+            release.wait(10)
+            raise socket.gaierror("probe finished")
+
         started = time.monotonic()
-        with mock.patch("socket.getaddrinfo", side_effect=lambda *args, **kwargs: time.sleep(10)):
+        with mock.patch("socket.getaddrinfo", side_effect=never_resolves):
             up, reason = local.probe("http://gpu-box.invalid:8080/health")
         self.assertFalse(up)
         self.assertIn("timed out", reason)
