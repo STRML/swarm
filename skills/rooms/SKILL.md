@@ -22,7 +22,7 @@ you ──send──▶ room (Redis Stream) ──poll/wait──▶ peer
 1. Check existing rooms first: `swarm rooms`.
 2. Pick one unique agent id for the session (`[A-Za-z0-9._-]+`, e.g. `claude-auth`). Run
    `swarm --room <R> roster` and never take an id already in use.
-3. Read recent context without moving any cursor: `swarm --room <R> tail -n 20` (or `history`).
+3. Read recent context without moving any cursor: `swarm --room <R> tail -n 20`.
 4. Join once:
    ```bash
    swarm --room <R> join --as <id> --harness <harness> --model <model> --workspace "$PWD"
