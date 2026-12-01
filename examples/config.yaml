@@ -5,7 +5,7 @@
 #   claude  `<launcher> -p --output-format stream-json --verbose`, one session resumed across wakes
 #   codex   `codex exec --json`, resumed with `codex exec resume <thread>`
 #   omp     `omp -p --mode json`, one --session-dir per worker
-#   agy     read-only reviewer; the worker posts its output to the board
+#   agy     read-only reviewer (`agy --sandbox --mode plan --disable-slash-commands --output-format json --print=...`); worker posts its output to the board
 #   cmd     any command; prompt on stdin, JSON usage lines on stdout
 
 seats:

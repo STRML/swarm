@@ -9,7 +9,7 @@ import yaml
 
 from swarm import codex_rule
 from swarm import config as swarm_config
-from swarm import store
+from swarm import rates, store
 
 HARNESSES = ("claude", "codex", "omp", "agy")
 # Starter models, each at its vendor's API-default effort (never xhigh or max): the cheapest set from examples/config.yaml
@@ -55,8 +55,63 @@ def _section(comment, key, value):
     return f"# {comment}\n{body}"
 
 
-def render_config(seats):
-    models = [{**model, "seats": [name]} for name, entries in STARTER_MODELS.items() if name in seats for model in entries]
+def _fallback_codex_slug(pattern):
+    """Newest concrete model slug in rates.RATES matching a `gpt-*-*` pattern, or None."""
+    regex = swarm_config.version_pattern(pattern)
+    matches = [(m.group(1), slug) for slug in rates.RATES if (m := regex.fullmatch(slug))]
+    if not matches:
+        return None
+    return max(matches, key=lambda found: [int(n) for n in found[0].split(".")])[1]
+
+
+def _codex_catalog_or_none():
+    try:
+        return swarm_config.codex_catalog()
+    except SystemExit:
+        return None
+
+
+def resolve_starter_models(seats):
+    """(models list, optional note) for `seats`.
+
+    Wildcard Codex patterns (`gpt-*-*`) stay as patterns when the local Codex catalog can resolve them; otherwise each
+    unresolvable pattern falls back to a concrete model slug so the very first `swarm spawn` succeeds without needing
+    `models_cache.json` yet."""
+    catalog = _codex_catalog_or_none() if "codex" in seats else None
+    models = []
+    fallback_used = False
+    for name, entries in STARTER_MODELS.items():
+        if name not in seats:
+            continue
+        for entry in entries:
+            model = entry["model"]
+            if name == "codex" and "*" in model:
+                regex = swarm_config.version_pattern(model)
+                if not catalog or not any(regex.fullmatch(slug) for slug in catalog):
+                    concrete = _fallback_codex_slug(model)
+                    if not concrete:
+                        continue
+                    model = concrete
+                    fallback_used = True
+            models.append({**entry, "model": model, "seats": [name]})
+    note = None
+    if fallback_used:
+        if catalog is None:
+            note = (
+                "Codex has no model catalog yet (run `codex` once to populate models_cache.json); "
+                "wrote concrete model names instead of gpt-*-* patterns so spawning works right away"
+            )
+        else:
+            note = (
+                "Codex model catalog did not match every gpt-*-* pattern; "
+                "wrote concrete model names for the missing ones so spawning works right away"
+            )
+    return models, note
+
+
+def render_config(seats, models=None):
+    if models is None:
+        models, _ = resolve_starter_models(seats)
     return "\n".join([
         "# Seat, model and role config for `swarm spawn` and `swarm worker`. Written by `swarm init`.\n"
         "# docs/seats.md describes every option, including quota pickers and shared pools.\n",
@@ -192,8 +247,9 @@ def run_init(args):
     config_info = {}
     if not keep_config:
         seats = starter_seats(detected)
+        models, catalog_note = resolve_starter_models(seats)
         try:
-            write_config(path, render_config(seats), args.force)
+            write_config(path, render_config(seats, models), args.force)
         except FileExistsError as exc:
             if not args.codex_rule or args.force:
                 return refuse(f"cannot write {path}: {exc.strerror}")
@@ -203,6 +259,8 @@ def run_init(args):
             return refuse(f"cannot write {path}: {exc.strerror}")
         else:
             config_info["seats"] = list(seats)
+            if catalog_note:
+                notes.append(catalog_note)
 
     if existing != path:
         notes.insert(0, f"{existing} is left untouched; {path} now takes precedence")

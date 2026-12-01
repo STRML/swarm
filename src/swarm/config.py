@@ -447,7 +447,7 @@ def role_band(cfg, role):
     band = cfg["roles"].get(role)
     if not band:
         raise SystemExit(f"swarm config: no band for role '{role}'; add roles.{role}: {{min, max}}")
-    if not all(isinstance(band.get(k), (int, float)) for k in ("min", "max")):
+    if not (isinstance(band, dict) and all(is_finite(band.get(k)) for k in ("min", "max"))):
         raise SystemExit(f"swarm config: roles.{role} needs numeric min and max, got {band!r}")
     return band
 
@@ -562,10 +562,10 @@ def resolve_model(cfg, seat_name, model):
 
 def band_model(cfg, role, seat_name):
     """The lowest-scored model in the role's band that a named seat serves, or {} to leave it to the harness."""
-    band = cfg["roles"].get(role) or {}
-    low, high = band.get("min"), band.get("max")
-    if not all(isinstance(bound, (int, float)) for bound in (low, high)):
+    if role not in cfg["roles"] or cfg["roles"][role] is None:
         return {}
+    band = role_band(cfg, role)
+    low, high = band["min"], band["max"]
     served = [m for m in cfg["models"] if seat_name in m["seats"] and low <= m["index"] <= high]
     return min(served, key=lambda m: m["index"], default={})
 
