@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 
 from swarm import __version__, store
 from swarm import config as swarm_config
+from swarm.settings import VIEWS
 
 DONE_SUMMARY = "Swarm finished."
 FOLLOW_POLL_SECONDS = 0.1
@@ -303,6 +304,22 @@ def cmd_state(r, args):
         fields["doing"] = args.doing
     r.hset(store.k_member(args.room, args.as_agent), mapping=fields)
     store.touch_presence(r, args.room, args.as_agent)
+    return 0
+
+
+def cmd_verify(r, args):
+    key = store.k_member(args.room, args.agent)
+    if not r.exists(key):
+        print(f"swarm verify: no member '{args.agent}' in room={args.room}", file=sys.stderr)
+        return 1
+    if args.undo:
+        r.hdel(key, "verified")
+    else:
+        r.hset(key, "verified", store.now_iso())
+    if args.json:
+        print(json.dumps({"agent": args.agent, "room": args.room, "verified": not args.undo}))
+        return 0
+    print(f"{args.agent} {'is no longer verified' if args.undo else 'verified'} in room={args.room}")
     return 0
 
 
@@ -821,6 +838,9 @@ def build_parser():
     options = command("state", "set your roster state: working, waiting or retired", agent=True)
     options.add_argument("state", choices=("working", "waiting", "retired"))
     options.add_argument("--doing", help="one line on what you are doing now, shown on the board")
+    options = command("verify", "mark a member's work as verified, so its track counts it as done")
+    options.add_argument("agent", type=store.ident, help="member id")
+    options.add_argument("--undo", action="store_true", help="clear the mark")
     options = command("usage", "add one turn's token usage to your roster totals", agent=True)
     options.add_argument("--tokens-in", type=int, default=0, help="fresh input tokens (not served from prompt cache)")
     options.add_argument("--tokens-cached", type=int, default=0, help="input tokens read from the prompt cache")
@@ -836,6 +856,7 @@ def build_parser():
     options.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
     options.add_argument("--model")
     options.add_argument("--role", default="worker")
+    options.add_argument("--track", help="title of the track this member works on; the hive draws one cell per track")
     options.add_argument("--group", action="append", type=store.ident)
     options.add_argument("--workspace")
     options.add_argument("--brief", help="file with the member's brief, or - for stdin")
@@ -851,6 +872,10 @@ def build_parser():
 
     options = command("board", "open the terminal TUI board (or room picker when --room is omitted)")
     options.add_argument("--archived", action="store_true", help="open the room picker on the archived rooms view")
+    options.add_argument("--archive", type=store.archive_id, help="open one archived room read-only (<room>:<epoch-ms>)")
+    options.add_argument("--bell", action="store_true", help="ring terminal bell on questions, worker alerts, and done")
+    options = command("view", "open the board with a roster view for this run: hive fills the screen")
+    options.add_argument("view", choices=VIEWS)
     options.add_argument("--archive", type=store.archive_id, help="open one archived room read-only (<room>:<epoch-ms>)")
     options.add_argument("--bell", action="store_true", help="ring terminal bell on questions, worker alerts, and done")
     command("doctor", "check Redis connectivity, config file and seat binaries")
@@ -882,6 +907,7 @@ DISPATCH = {
     "agents": cmd_agents,
     "state": cmd_state,
     "usage": cmd_usage,
+    "verify": cmd_verify,
     "title": cmd_title,
     "roster": cmd_roster,
 }
@@ -912,7 +938,7 @@ def main(argv=None):
     if args.cmd == "worker":
         from swarm import worker
         return worker.run_worker(args)
-    if args.cmd == "board":
+    if args.cmd in ("board", "view"):
         from swarm import board
         return board.run_board(args)
 

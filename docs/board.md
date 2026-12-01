@@ -35,6 +35,27 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   traffic pulses, and per-unit activity bars.
 - The focused pane gets a `#58a6ff` left accent bar. Click any pane or press `tab` to switch focus.
 
+## Hive view
+
+`swarm view hive` opens the board with the roster drawn as a honeycomb that fills the screen. `v` switches between the
+cards and the hive on any board, and `z` fills the screen with the hive while the roster has focus.
+
+- The coordinator's cell is in the middle with a crowned bee. Every other cell is one track, with a bee per member in
+  that member's color. Set the track with `swarm spawn --track "Oracle fixtures"` or `swarm join --track`. Members without
+  a track share a cell by role.
+- Working bees flap and shimmer, waiting ones are dark with a `z`, and gone ones are gray with a red `✕`.
+- `swarm verify <agent>` marks a member's work as done (`--undo` clears it). Its bee gets a `✓`, its track counts `1/2`, and
+  the cell fills with honey. A verified member stays in its cell after it retires. Respawning it clears the mark.
+- A new post draws an arc from the sender to each recipient.
+- Arrow keys step through members (left and right) and tracks (up and down). `1`-`9`, clicks and `s` / `l` / `o` work as on cards.
+- A crowded cell uses smaller bees, then shows `+N hidden`. If there are too many tracks, the last ones share a cell. If the window is
+  too small for a hive, the board shows the cards and says so.
+
+## Settings
+
+`,` opens settings on the board and in the picker: roster view, alert bell and message pane. They are saved in
+`~/.config/swarm/board.json` (`SWARM_BOARD_SETTINGS` overrides the path). `swarm view` and `--bell` apply to one run and are not saved.
+
 ## Room picker & archive view
 
 ![Room picker](assets/picker.png)
@@ -63,7 +84,7 @@ or messages.
 |---|---|---|
 | `1`–`9` | Jump directly to active roster unit `#1`–`#9` (switches live log peek too) | `1` Live tab · `2` Archived tab |
 | `← → ↑ ↓` / `h j k` | 2D grid navigation in roster, move in posts, or scroll message | Move selection (`↑↓` / `j k`) |
-| `tab` | Cycle pane (`roster` / `posts` / `message`) | Toggle Live / Archived tab (`v` also toggles) |
+| `tab` | Cycle pane (`roster` / `posts` / `message`) | Toggle Live / Archived tab |
 | `/` then `n` / `N` | Search posts with inline highlights (`n`/`N` jumps matches) | `/` filters rooms by name or title |
 | `esc` | Close compose / search / log / zoom / thread / filter, or return to picker | Clear search / cancel prompt |
 | `m` | Open inline compose bar (`tab` toggles `@selected`/`all`; `@who` or `/to` overrides recipient; `enter` posts as `operator`) | - |
@@ -78,7 +99,9 @@ or messages.
 | `space` | Expand/collapse selected post inline | - |
 | `p` | Cycle sender filter (`esc` clears) | - |
 | `f` | Toggle live follow (moving down past the last post turns it back on) | - |
-| `z` | Zoom message pane full-screen (`esc` restores) | - |
+| `z` | Zoom the message pane, or the hive when the roster has focus (`esc` restores) | - |
+| `v` | Switch the roster between cards and the hive | Switch tab |
+| `,` | Settings | Settings |
 | `o` | Open selected member's `workspace` directory | - |
 | `b` | Return immediately to room picker (or Archived tab for archived rooms) | - |
 | `u` | - | Restore (unarchive) selected archived room |

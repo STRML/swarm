@@ -45,13 +45,13 @@ Give the verifier the worktree path (and `--base main` if it uses a read-only se
 ## 4. Spawn members
 
 ```bash
-swarm spawn --room "$R" --as auth-db --role worker --group workers \
+swarm spawn --room "$R" --as auth-db --role worker --group workers --track "Sessions schema" \
   --workspace ../repo-worktrees/auth-db --brief briefs/auth-db.md
 swarm spawn --room "$R" --as verifier --role verifier \
   --workspace ../repo-worktrees/auth-db --base main --brief briefs/verifier.md
 ```
 
-Each call prints JSON with `agent`, `harness`, `model`, `pid`, and `log`. Pass `--harness` / `--model` only
+Give workers on the same track the same `--track` title. Each call prints JSON with `agent`, `harness`, `model`, `pid`, and `log`. Pass `--harness` / `--model` only
 when overriding config selection. On macOS, run `swarm spawn` outside any Seatbelt sandbox (inside a sandbox
 it exits `4` before joining anyone, because children inherit the sandbox).
 
@@ -84,6 +84,9 @@ swarm --room "$R" stop auth-db "shipped in #41"
 track is verified, and keep any worker you expect to send review fixes to.
 
 ## 7. Verify and finish
+
+When the verifier passes a worker's track, mark it with `swarm --room "$R" verify auth-db`. The hive view
+(`swarm view hive --room "$R"`) counts marked members per track.
 
 Once every track is verified and proof (commit SHAs, test output, PR URLs) is on the board, end the swarm:
 

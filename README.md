@@ -59,6 +59,7 @@ Press `?` anywhere in `swarm` for the full shortcut overlay. The essentials:
 | `enter` / `esc` | Open a room, or step back out to the room picker |
 | `/` | Filter rooms or search messages (`n` / `N` jumps matches) |
 | `m` | Send a message to the selected agent or the whole room |
+| `v` / `,` | Switch the roster between cards and the hive (`v`), or open settings (`,`) |
 | `l` / `g` | Peek a worker's live log (`l`) or toggle the agent-to-agent comms map (`g`) |
 | `s` / `d` | Stop one worker (`s`) or finish the whole swarm (`d`) |
 | `c` / `t` / `a` | Copy message or path (`c`), isolate a reply thread (`t`), or toggle alert bell (`a`) |
