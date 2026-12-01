@@ -130,6 +130,18 @@ class FetchTests(unittest.TestCase):
         self.fails("must be a list", AA_API_KEY="")
         self.assertEqual(self.server.seen, [])
 
+    def test_a_malformed_key_is_refused_without_being_shown_or_sent(self):
+        for key in ("notice: x\nk-secret", "k-secret\tx", "k-secret with spaces", "k-secret" + chr(233), "k-secret" + chr(8232) + "x"):
+            with self.subTest(repr(key)):
+                self.fails("not a single word", AA_API_KEY=key)
+        self.configure("ratings_key_command: [printf, 'notice\\nk-secret']")
+        self.fails("not a single word", AA_API_KEY="")
+        self.assertEqual(self.server.seen, [])
+
+    def test_a_dropped_connection_is_an_error_without_details(self):
+        self.server.answer = lambda handler: (200, b"{", {"Content-Length": "999"})
+        self.fails("cannot read")
+
     def test_a_failure_on_any_page_leaves_the_file_alone(self):
         self.fetch()
         before = self.saved()
@@ -158,10 +170,11 @@ class FetchTests(unittest.TestCase):
         self.fails("cannot read")
         self.assertEqual(self.server.seen, [])
 
-    def test_endless_pages_stop(self):
+    def test_endless_pages_stop_and_write_nothing(self):
         self.server.answer = lambda handler: (200, {"data": PAGES[0], "pagination": {"has_more": True}}, {})
-        self.fetch()
+        self.fails("more than 20 pages")
         self.assertEqual(len(self.server.seen), 20)
+        self.assertFalse(os.path.exists(self.path))
 
 
 if __name__ == "__main__":

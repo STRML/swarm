@@ -1,5 +1,6 @@
 """Fill the private ratings file from the Artificial Analysis API with the user's own key."""
 import datetime
+import http.client
 import json
 import os
 import re
@@ -15,6 +16,7 @@ ATTRIBUTION = "Artificial Analysis, https://artificialanalysis.ai/"
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 MAX_PAGES = 20
 TIMEOUT = 30
+KEY = re.compile(r"[!-~]+")
 LABEL = re.compile(r"\(([^()]*)\)\s*$")
 
 
@@ -26,9 +28,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def api_key(command):
-    key = os.environ.get("AA_API_KEY", "").strip()
-    if key or not command:
-        return key
+    key = os.environ.get("AA_API_KEY", "").strip() or (run_key_command(command) if command else "")
+    if not key:
+        raise SystemExit("swarm ratings: set AA_API_KEY, or ratings_key_command in the config (see docs/seats.md)")
+    if not KEY.fullmatch(key):
+        raise SystemExit("swarm ratings: the key is not a single word; check AA_API_KEY or what ratings_key_command prints")
+    return key
+
+
+def run_key_command(command):
     try:
         out = subprocess.run(command, capture_output=True, text=True, check=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -44,8 +52,8 @@ def get_page(url, key, page):
     except urllib.error.HTTPError as exc:
         reason = {401: "the key was refused", 403: "this key's plan does not cover it", 429: "the daily limit is used up"}
         raise SystemExit(f"swarm ratings: HTTP {exc.code}: {reason.get(exc.code, exc.reason)}")
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f"swarm ratings: cannot read {url}: {exc}")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SystemExit(f"swarm ratings: cannot read {url}: {type(exc).__name__}")  # its text can quote the request headers
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         raise SystemExit(f"swarm ratings: {url} answered in a shape this version does not know")
     return body
@@ -57,6 +65,7 @@ def pages(url, key):
         yield body
         if not dig(body, "pagination", "has_more"):
             return
+    raise SystemExit(f"swarm ratings: the API has more than {MAX_PAGES} pages; the file was left alone")
 
 
 def effort_of(name):
@@ -121,8 +130,6 @@ def kept_models(path, fetched):
 
 def run(cfg):
     key = api_key(cfg["ratings_key_command"])
-    if not key:
-        raise SystemExit("swarm ratings: set AA_API_KEY, or ratings_key_command in the config (see docs/seats.md)")
     path = ratings.default_path()
     ratings.load(path)  # refuse to replace a file that is broken
     models, version = collect(os.environ.get("SWARM_RATINGS_URL") or URL, key)
