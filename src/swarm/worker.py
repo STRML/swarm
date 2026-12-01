@@ -190,7 +190,7 @@ class Worker:
         pipe.hincrby(key, "turns", 1)
         cost = usage["cost"]
         if cost is None:
-            cost = self.estimated_cost(usage)
+            cost = self.estimated_cost(usage) or None
             if cost:
                 pipe.hset(key, "cost_estimated", "1")
         if cost is not None:

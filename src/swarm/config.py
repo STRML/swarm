@@ -100,13 +100,18 @@ def candidates(cfg, band, scores, load=None):
     return out
 
 
-def choose(cfg, role, scores, load=None):
-    """Pick the seat with the most headroom among models in the role's intelligence band."""
+def role_band(cfg, role):
     band = cfg["roles"].get(role)
     if not band:
         raise SystemExit(f"swarm config: no band for role '{role}'; add roles.{role}: {{min, max}}")
     if not all(isinstance(band.get(k), (int, float)) for k in ("min", "max")):
         raise SystemExit(f"swarm config: roles.{role} needs numeric min and max, got {band!r}")
+    return band
+
+
+def choose(cfg, role, scores, load=None):
+    """Pick the seat with the most headroom among models in the role's intelligence band."""
+    band = role_band(cfg, role)
     found = candidates(cfg, band, scores, load)
     if not found:
         raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")

@@ -290,6 +290,12 @@ class RunningTotalUsageE2E(SwarmE2E):
         self.assertAlmostEqual(float(member["cost_usd"]), 2 * (100 * 2 + 900 * 0.10 + 10 * 10) / 1e6)
         self.assertEqual(member["cost_estimated"], "1")
 
+    def test_a_turn_without_tokens_writes_no_cost(self):
+        self.seed_session()
+        self.r.hset(store.k_member(self.room, "w1"), "model", "gpt-6.2-sol")
+        self.start("codex")
+        self.assertNotIn("cost_usd", self.take_turn(1))
+
     def test_a_model_without_a_price_stays_uncosted(self):
         self.r.hset(store.k_member(self.room, "w1"), "model", "house-model")
         self.start("codex")

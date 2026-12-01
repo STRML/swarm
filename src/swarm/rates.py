@@ -44,7 +44,7 @@ def parse(entries):
             rate = Rate(*(float(entry[field]) for field in Rate._fields))
         except (KeyError, TypeError, ValueError):
             rate = None
-        if rate is None or not all(0 <= price < float("inf") for price in rate):
+        if rate is None or any(isinstance(entry[f], bool) for f in Rate._fields) or not all(0 <= p < float("inf") for p in rate):
             raise SystemExit(f"swarm config: rates.{model} needs numeric input, cached and output, got {entry!r}")
         found[str(model)] = rate
     return found

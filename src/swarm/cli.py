@@ -738,22 +738,22 @@ def cmd_doctor(args):
 
 def resolved_model(cfg, entry):
     """A config model's id with its `*` filled in, or as written when the catalog cannot fill it."""
+    seats = entry.get("seats") or [None]
     try:
-        return swarm_config.resolve_model(cfg, entry["seats"][0], entry["model"])
+        return swarm_config.resolve_model(cfg, seats[0], entry["model"])
     except SystemExit:
         return entry["model"]
 
 
 def rate_rows(cfg, role):
-    band = cfg["roles"].get(role) if role else None
-    if role and not band:
-        raise SystemExit(f"swarm config: no band for role '{role}'; add roles.{role}: {{min, max}}")
+    band = swarm_config.role_band(cfg, role) if role else None
     rows = []
     for entry in cfg["models"]:
-        if band and not band["min"] <= entry["index"] <= band["max"]:
+        index, seats = entry.get("index"), entry.get("seats") or []
+        if band and (index is None or not band["min"] <= index <= band["max"]):
             continue
-        local = all(cfg["seats"].get(seat, {}).get("local") for seat in entry["seats"])
-        rows.append((resolved_model(cfg, entry), entry["index"], entry["seats"], local))
+        local = bool(seats) and all(cfg["seats"].get(seat, {}).get("local") for seat in seats)
+        rows.append((resolved_model(cfg, entry), index, seats, local))
     if not role:
         listed = {row[0] for row in rows}
         rows += [(model, None, [], False) for model in {**rates.RATES, **cfg["rates"]} if model not in listed]

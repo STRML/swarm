@@ -43,7 +43,7 @@ class LookupTests(unittest.TestCase):
 
     def test_bad_overrides_name_the_model(self):
         good = {"input": 1, "cached": 1, "output": 1}
-        for bad in ({}, 3, None, {**good, "output": "x"}, {**good, "input": -1}, {**good, "cached": float("nan")}, {**good, "cached": float("inf")}):
+        for bad in ({}, 3, None, {**good, "output": "x"}, {**good, "input": -1}, {**good, "cached": float("nan")}, {**good, "cached": float("inf")}, {**good, "input": True}):
             with self.assertRaisesRegex(SystemExit, "rates.m "):
                 rates.parse({"m": bad})
         with self.assertRaisesRegex(SystemExit, "rates must map"):
@@ -85,6 +85,24 @@ class RatesCommandTests(unittest.TestCase):
         config = CONFIG.replace("gpt-6.2-sol", "gpt-*-sol")
         with mock.patch.dict(os.environ, {"CODEX_HOME": "/nonexistent"}):
             self.assertIn("gpt-*-sol\t57\t?", self.run_rates("rates", "--role", "worker", config=config))
+
+    def test_odd_model_entries_are_listed_rather_than_crash(self):
+        config = """
+seats: {claude: {kind: claude}}
+models:
+  - {model: gpt-6.2-sol, index: 57, seats: []}
+  - {model: claude-opus-5-5, index: 59}
+  - {model: claude-sonnet-5-5, seats: [claude]}
+  - {model: gpt-6.2-astra, index: 62, seats: [missing]}
+roles: {worker: {min: 1}, open: {min: 0, max: 99}}
+"""
+        rows = {row["model"]: row for row in json.loads(self.run_rates("--json", "rates", config=config))["rates"]}
+        self.assertEqual((rows["gpt-6.2-sol"]["local"], rows["gpt-6.2-sol"]["input"]), (False, 2))
+        self.assertEqual(rows["claude-opus-5-5"]["seats"], [])
+        self.assertIsNone(rows["claude-sonnet-5-5"]["index"])
+        self.assertIn("gpt-6.2-astra", self.run_rates("rates", "--role", "open", config=config))
+        with self.assertRaisesRegex(SystemExit, "roles.worker needs numeric min and max"):
+            self.run_rates("rates", "--role", "worker", config=config)
 
     def test_an_unknown_role_is_a_clear_error(self):
         with self.assertRaisesRegex(SystemExit, "no band for role 'nope'"):
