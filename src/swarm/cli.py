@@ -947,6 +947,9 @@ def main(argv=None):
     argv, tail = split_tee_command(list(sys.argv[1:] if argv is None else argv))
     args = build_parser().parse_args(argv)
     args.tail = tail
+    if args.cmd == "headroom" and args.action == "tee":
+        from swarm import headroom
+        return headroom.run_tee(args)  # before anything that can exit: it runs someone's status line
     args.room_given = args.room is not None
     args.room = args.room or store.env_room()
 

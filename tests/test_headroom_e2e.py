@@ -6,6 +6,8 @@ import subprocess
 import sys
 import unittest
 
+from swarm import store
+
 try:
     from tests.probe_server import ProbeServer
     from tests.test_worker_e2e import URL, SwarmE2E, redis_up
@@ -100,6 +102,58 @@ class HeadroomSpawnE2E(SwarmE2E):
             "models:\n  - {model: m, index: 55, seats: [broken, fine]}\nroles:\n  worker: {min: 50, max: 60}\n" + SECTION
         )
         self.assertEqual(self.spawn("--as", "w1")["harness"], "fine")
+
+    def counting_meter(self, name, value, counter):
+        path = os.path.join(self.tmp, f"{name}.py")
+        with open(path, "w") as f:
+            f.write(f"open({counter!r}, 'a').write('x')\nprint({value})\n")
+        return f"meter: {{command: ['{sys.executable}', '{path}']}}"
+
+    def test_scores_are_read_before_the_spawn_lock_is_taken(self):
+        ran = os.path.join(self.tmp, "meter-ran")
+        self.use(
+            f"seats:\n  a: {{kind: cmd, {self.counting_meter('a', 3, ran)}}}\n"
+            "models:\n  - {model: m, index: 55, seats: [a]}\nroles:\n  worker: {min: 50, max: 60}\n" + SECTION
+        )
+        lock = self.r.lock(store.k_spawn_lock(self.room), timeout=60)
+        lock.acquire()
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", "--as", "w1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
+        )
+        self.addCleanup(proc.kill)
+        try:
+            self.wait_for(lambda: os.path.exists(ran))
+            self.assertIsNone(proc.poll())
+        finally:
+            lock.release()
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, err)
+        self.pids.append(json.loads(out)["pid"])
+
+    def test_only_meters_of_seats_that_serve_a_model_in_the_roles_band_are_run(self):
+        in_band, out_of_band = (os.path.join(self.tmp, name) for name in ("in-band", "out-of-band"))
+        self.use(
+            f"seats:\n  a: {{kind: cmd, {self.counting_meter('a', 3, in_band)}}}\n"
+            f"  b: {{kind: cmd, {self.counting_meter('b', 9, out_of_band)}}}\n"
+            "models:\n  - {model: m1, index: 55, seats: [a]}\n  - {model: m2, index: 30, seats: [b]}\n"
+            "roles:\n  worker: {min: 50, max: 60}\n" + SECTION
+        )
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "a")
+        self.assertTrue(os.path.exists(in_band))
+        self.assertFalse(os.path.exists(out_of_band))
+
+    def test_a_failed_meter_is_eligible_but_last(self):
+        self.use(
+            f"seats:\n  broken: {{kind: cmd, meter: {{command: ['/no/such/meter']}}}}\n  tired: {{kind: cmd, {self.meter('tired', -9)}}}\n"
+            "models:\n  - {model: m, index: 55, seats: [broken, tired]}\nroles:\n  worker: {min: 50, max: 60}\n" + SECTION
+        )
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "tired")
+        self.use(
+            "seats:\n  broken: {kind: cmd, meter: {command: ['/no/such/meter']}}\n"
+            "models:\n  - {model: m, index: 55, seats: [broken]}\nroles:\n  worker: {min: 50, max: 60}\n" + SECTION
+        )
+        self.assertEqual(self.spawn("--as", "w2")["harness"], "broken")
 
     def test_a_throttled_seat_is_skipped(self):
         self.use(self.config(fast="throttled", slow=-5, extra=SECTION))

@@ -16,6 +16,7 @@ import concurrent.futures
 import contextlib
 import datetime
 import glob
+import hashlib
 import http.client
 import json
 import math
@@ -40,6 +41,11 @@ AGY_CACHE_SECS = 300
 AGY_TIMEOUT = 10
 AGY_FAIL_SECS = 120
 COMMAND_TIMEOUT = 10
+COMMAND_FAIL_SECS = 120
+FAILED_SCORE = -100.0  # a meter that failed: still eligible, but last
+MIN_WINDOW_HOURS = 1 / 60
+MAX_WINDOW_HOURS = 24 * 365 * 10
+MAX_RESET_SKEW_SECS = 10 * 365 * 86400
 METER_DEADLINE = 12  # all meters together, well under the 60s spawn lock
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 CODEX_TAIL_BYTES = 1_000_000
@@ -71,18 +77,21 @@ def finite(value):
 
 
 def window(period, length_h, now=None):
-    """One window as a dict, or None. A reset that has passed rolls forward by whole windows and reads as fresh."""
-    if not isinstance(period, dict) or length_h <= 0:
+    """One window as a dict, or None. A reset that has passed rolls forward by whole windows and reads as fresh.
+
+    A window of no sensible length, an absurd reset or a used percent that is not a finite number is no data."""
+    if not isinstance(period, dict) or not finite(length_h) or not MIN_WINDOW_HOURS <= length_h <= MAX_WINDOW_HOURS:
         return None
     now = time.time() if now is None else now
     used = next((float(period[k]) for k in ("used_percentage", "used_percent", "utilization") if finite(period.get(k))), None)
-    if used is None:
-        return None
     reset = float(period["resets_at"]) if finite(period.get("resets_at")) else None
+    if used is None or (reset is not None and abs(reset - now) > MAX_RESET_SKEW_SECS):
+        return None
+    used = min(max(used, 0.0), 100.0)
     rolled = reset is not None and reset <= now
     if rolled:
-        while reset <= now:
-            reset += length_h * 3600.0
+        span = length_h * 3600.0
+        reset += (math.floor((now - reset) / span) + 1) * span
         used = 0.0
     left_h = length_h if reset is None else (reset - now) / 3600.0
     return {"used": used, "length_h": length_h, "left_h": left_h, "resets_at": reset, "rolled": rolled}
@@ -140,7 +149,13 @@ def claude_cache_path(account):
 
 
 def missing(note):
+    """A meter that has no data, such as one that was never set up: it scores null."""
     return {"windows": [], "note": note}
+
+
+def broken(note):
+    """A meter that failed, timed out or printed junk: it scores FAILED_SCORE."""
+    return {"windows": [], "note": note, "failed": True}
 
 
 def read_claude(seat_cfg, now):
@@ -152,9 +167,10 @@ def read_claude(seat_cfg, now):
     except OSError:
         return missing(f"no status line cache at {path}; wrap your status line with `swarm headroom tee`")
     except (ValueError, AttributeError):
-        return missing(f"unreadable status line cache {path}")
-    limits = limits if isinstance(limits, dict) else {}
-    windows = [w for key, hours in CLAUDE_WINDOWS if (w := window(limits.get(key), hours, now))]
+        return broken(f"unreadable status line cache {path}")
+    if limits is not None and not isinstance(limits, dict):
+        return broken(f"status line cache {path} has rate_limits that are not a table")
+    windows = [w for key, hours in CLAUDE_WINDOWS if (w := window((limits or {}).get(key), hours, now))]
     return {"windows": windows, "age_s": age, "note": "" if windows else "no rate_limits in the status line cache"}
 
 
@@ -294,16 +310,22 @@ def read_agy(seat_cfg, pool, now):
         windows.append(window(
             {"used_percent": 100 - int(parts[2].rstrip("%")), "resets_at": agy_epoch(parts[3])}, AGY_WINDOWS[parts[1]], now
         ))
-    note = ""
-    if not windows:
-        note = f"`agy -p /quota` gave no {pool} windows"
-        if now - mtime(os.path.join(cache_dir(), "agy-failed")) < AGY_FAIL_SECS:
-            note += f"; a failed agy is remembered for {AGY_FAIL_SECS}s before it is asked again"
-    return {"windows": windows, "age_s": age, "note": note}
+    windows = [w for w in windows if w]
+    if windows:
+        return {"windows": windows, "age_s": age, "note": ""}
+    note = f"`agy -p /quota` gave no {pool} windows"
+    if now - mtime(os.path.join(cache_dir(), "agy-failed")) < AGY_FAIL_SECS:
+        note += f"; a failed agy is remembered for {AGY_FAIL_SECS}s before it is asked again"
+    return broken(note)
 
 
-def read_command(command):
-    """(score, note) from a meter command's last output line: a JSON number, null or "throttled"."""
+def meter_marker(command):
+    return os.path.join(cache_dir(), "meter-failed-" + hashlib.sha1("\0".join(command).encode()).hexdigest()[:16])
+
+
+def run_command(command):
+    """(score, note) from a meter command's last output line: a JSON number, null or "throttled". A note means it failed."""
+    junk = "not a number, null or \"throttled\""
     try:
         out = run_bounded(list(command), COMMAND_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -314,10 +336,21 @@ def read_command(command):
     try:
         value = json.loads(lines[-1])
     except ValueError:
-        return None, f"meter {command[0]} printed {lines[-1][:40]!r}, not a number, null or \"throttled\""
+        return None, f"meter {command[0]} printed {lines[-1][:40]!r}, {junk}"
     if value is None or value == "throttled" or finite(value):
         return value if value is None or isinstance(value, str) else float(value), ""
-    return None, f"meter {command[0]} printed {lines[-1][:40]!r}, not a number, null or \"throttled\""
+    return None, f"meter {command[0]} printed {lines[-1][:40]!r}, {junk}"
+
+
+def read_command(command, now):
+    """(score, note, failed). A command that failed is not run again for COMMAND_FAIL_SECS."""
+    marker = meter_marker(command)
+    if now - mtime(marker) < COMMAND_FAIL_SECS:
+        return None, f"meter {command[0]} failed recently; it is remembered for {COMMAND_FAIL_SECS}s before it is run again", True
+    value, note = run_command(command)
+    if note:
+        remember_failure(marker)
+    return value, note, bool(note)
 
 
 # ---- readings ---------------------------------------------------------------------------------------
@@ -336,11 +369,12 @@ def settings(cfg):
     return section.get("daily_pct", DEFAULT_DAILY), section.get("floor_pct", DEFAULT_FLOOR)
 
 
-def summarize(entry, meter, value, note=""):
+def summarize(entry, meter, value, note="", failed=False):
     windows = entry.get("windows", [])
     return {
         "meter": meter,
-        "score": value,
+        "score": FAILED_SCORE if failed else value,
+        "failed": failed,
         "rolled": any(w["rolled"] for w in windows),
         "age_s": entry.get("age_s"),
         "note": note or entry.get("note", ""),
@@ -348,19 +382,33 @@ def summarize(entry, meter, value, note=""):
     }
 
 
+def failed_reading(meter, note):
+    return summarize({}, meter, None, note, failed=True)
+
+
+def finish(meter, entry, value):
+    """The reading for a computed score. A score that is not a finite number is a failed meter."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isfinite(value):
+        return failed_reading(meter, "meter score is not a finite number")
+    return summarize(entry, meter, value)
+
+
 def read_cloud(cfg, name, now):
     seat_cfg = cfg["seats"][name]
     meter, argument = meter_of(seat_cfg)
     daily, floor = settings(cfg)
+    weight = seat_cfg.get("weight", 1)
     if meter == "command":
-        value, note = read_command(argument)
-        return summarize({}, meter, weighted(value, seat_cfg.get("weight", 1)), note)
+        value, note, failed = read_command(argument, now)
+        return failed_reading(meter, note) if failed else finish(meter, {}, weighted(value, weight))
     entry = {
         "claude": lambda: read_claude(seat_cfg, now),
         "codex": lambda: read_codex(now),
         "agy": lambda: read_agy(seat_cfg, argument or AGY_POOL, now),
     }.get(meter, lambda: missing("no meter configured"))()
-    return summarize(entry, meter, weighted(score(entry, daily, floor), seat_cfg.get("weight", 1)))
+    if entry.get("failed"):
+        return failed_reading(meter, entry["note"])
+    return finish(meter, entry, weighted(score(entry, daily, floor), weight))
 
 
 def read_local(row):
@@ -373,12 +421,15 @@ def read_safely(cfg, name, now):
     try:
         return read_cloud(cfg, name, now)
     except Exception as exc:  # noqa: BLE001
-        return summarize({}, meter_of(cfg["seats"][name])[0], None, f"meter failed: {type(exc).__name__}: {exc}"[:120])
+        return failed_reading(meter_of(cfg["seats"][name])[0], f"meter failed: {type(exc).__name__}: {exc}"[:120])
 
 
-def read_clouds(cfg, now):
-    """{seat: reading} for the cloud seats, read together under one deadline. A meter that is late reads null."""
-    names = [name for name, seat_cfg in cfg["seats"].items() if not swarm_config.is_local(seat_cfg)]
+def read_clouds(cfg, now, seats=None):
+    """{seat: reading} for the cloud seats (only `seats`, when given), read together under one deadline.
+
+    A meter that is late is a failed meter."""
+    names = [name for name, seat_cfg in cfg["seats"].items()
+             if not swarm_config.is_local(seat_cfg) and (seats is None or name in seats)]
     results = {}
 
     def read(name):
@@ -391,7 +442,7 @@ def read_clouds(cfg, now):
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
     late = f"meter did not answer within {METER_DEADLINE}s"
-    return {name: results.get(name) or summarize({}, meter_of(cfg["seats"][name])[0], None, late) for name in names}
+    return {name: results.get(name) or failed_reading(meter_of(cfg["seats"][name])[0], late) for name in names}
 
 
 def readings(cfg, r=None):
@@ -410,9 +461,17 @@ def readings(cfg, r=None):
     return out
 
 
-def scores(cfg):
+def seats_in_band(cfg, role):
+    """The seats that serve a model in the role's band, or None when the role has no usable band (read every seat)."""
+    band = cfg["roles"].get(role)
+    if not band or not all(isinstance(band.get(key), (int, float)) for key in ("min", "max")):
+        return None
+    return {seat for model in cfg["models"] if band["min"] <= model["index"] <= band["max"] for seat in model["seats"]}
+
+
+def scores(cfg, seats=None):
     """{seat: score} for the cloud seats, in the format a `picker` prints. Local seats are scored by swarm.local."""
-    return {name: reading["score"] for name, reading in read_clouds(cfg, time.time()).items()}
+    return {name: reading["score"] for name, reading in read_clouds(cfg, time.time(), seats).items()}
 
 
 # ---- tee ---------------------------------------------------------------------------------------------
@@ -431,7 +490,7 @@ def save_status_line(account, raw):
         with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             json.dump({"rate_limits": limits}, f)
         os.replace(temp, path)
-    except (OSError, ValueError, AttributeError):
+    except Exception:  # noqa: BLE001  nothing about saving may stop the wrapped command
         pass
 
 
@@ -459,11 +518,11 @@ def run_child(command, raw):
 
 def run_tee(args):
     if not args.tail:
-        sys.stderr.write("swarm headroom tee: give your status line command after `--`, as in `swarm headroom tee -- cship`\n")
+        sys.stderr.write("swarm headroom tee: give your status line command after `--`, as in `swarm headroom tee -- sh -c 'cship'`\n")
         return 2
-    account = normalize_account(args.account) if args.account else claude_account({})
     raw = sys.stdin.buffer.read()
-    save_status_line(account, raw)
+    with contextlib.suppress(Exception):
+        save_status_line(normalize_account(args.account) if args.account else claude_account({}), raw)
     return run_child(args.tail, raw)
 
 
@@ -573,7 +632,7 @@ def pick(cfg, role, r):
     from swarm import spawn
     allowed, below = local.default_offer(cfg, role, datetime.datetime.now())
     offered = local.scores_of(local.status(r, cfg)) if allowed and r is not None else None
-    return swarm_config.choose(cfg, role, spawn.headroom(cfg), None, offered, below)
+    return swarm_config.choose(cfg, role, spawn.headroom(cfg, role), None, offered, below)
 
 
 def connect_if_local(args, cfg):

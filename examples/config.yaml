@@ -77,6 +77,7 @@ roles:
 # Optional: command that prints each seat's spare quota as one JSON object, e.g.:
 #   {"claude": 16.2, "codex": 4.0, "agy": null}
 # Higher wins inside the band; "throttled" skips the seat; null uses unknown_score.
+# With the built-in scores below, a meter that failed scores -100: eligible, but last.
 # Without a picker, every seat scores unknown_score and the higher model index wins.
 # picker: [my-quota-script, --json]
 unknown_score: 0

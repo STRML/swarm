@@ -24,6 +24,7 @@ except ModuleNotFoundError:
     from test_worker_e2e import SRC, URL
 
 DAY = 86400
+FAILED = -100.0
 
 
 def read(path):
@@ -75,6 +76,35 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(headroom.weighted(-20.0, 0.5), -40.0)
         self.assertEqual(headroom.weighted("throttled", 0.5), "throttled")
         self.assertIsNone(headroom.weighted(None, 0.5))
+
+
+class WindowTest(unittest.TestCase):
+    def period(self, **fields):
+        return {"used_percentage": 40, "resets_at": time.time() + 3600, **fields}
+
+    def test_a_reset_long_past_rolls_forward_by_arithmetic_and_reads_fresh(self):
+        started = time.monotonic()
+        rolled = headroom.window(self.period(resets_at=time.time() - 3 * 365 * DAY), 168)
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertTrue(rolled["rolled"])
+        self.assertEqual(rolled["used"], 0.0)
+        self.assertTrue(0 < rolled["left_h"] <= 168)
+
+    def test_absurd_resets_and_windows_of_no_sensible_length_are_no_data(self):
+        now = time.time()
+        for period, length in (
+            (self.period(resets_at=-1e20), 168), (self.period(resets_at=1e20), 168),
+            (self.period(resets_at=now - 10), 1e-12), (self.period(resets_at=now - 10), 0),
+            (self.period(), -5), (self.period(), 1e12), (self.period(), float("nan")),
+        ):
+            with self.subTest(period=period, length=length):
+                started = time.monotonic()
+                self.assertIsNone(headroom.window(period, length, now))
+                self.assertLess(time.monotonic() - started, 1)
+
+    def test_used_percent_is_kept_inside_zero_to_a_hundred(self):
+        self.assertEqual(headroom.window(self.period(used_percentage=250), 168)["used"], 100.0)
+        self.assertEqual(headroom.window(self.period(used_percentage=-30), 168)["used"], 0.0)
 
 
 class CliCase(unittest.TestCase):
@@ -160,12 +190,19 @@ class ClaudeMeterTest(CliCase):
         self.assertIsNone(seat["score"])
         self.assertIn("no status line cache", seat["note"])
 
-    def test_a_corrupt_cache_scores_null(self):
+    def test_a_corrupt_cache_scores_as_a_failed_meter(self):
         self.use(CLAUDE + SECTION)
-        for text in ("{not json", "[]", json.dumps({"rate_limits": "nope"}), json.dumps({"model": "x"})):
+        for text in ("{not json", "[]", json.dumps({"rate_limits": "nope"})):
             with self.subTest(text=text):
                 self.put_claude("claude-work", text)
-                self.assertIsNone(self.seats()["claude"]["score"])
+                seat = self.seats()["claude"]
+                self.assertEqual(seat["score"], FAILED)
+                self.assertTrue(seat["note"])
+
+    def test_a_cache_with_no_rate_limits_is_no_data_not_a_failure(self):
+        self.use(CLAUDE + SECTION)
+        self.put_claude("claude-work", json.dumps({"model": "x"}))
+        self.assertIsNone(self.seats()["claude"]["score"])
 
     def test_a_stale_cache_still_scores_and_shows_its_age(self):
         self.use(CLAUDE + SECTION)
@@ -350,10 +387,10 @@ class AgyMeterTest(CliCase):
         self.seats()
         self.assertEqual(self.calls(), 2)
 
-    def test_a_failing_agy_scores_null(self):
+    def test_a_failing_agy_scores_as_a_failed_meter(self):
         self.use(self.config(self.fake_agy("echo broken >&2; exit 3")))
         seat = self.seats()["agy"]
-        self.assertIsNone(seat["score"])
+        self.assertEqual(seat["score"], FAILED)
         self.assertIn("agy", seat["note"])
         self.assertIn("remembered for 120s", seat["note"])
 
@@ -385,20 +422,20 @@ class AgyMeterTest(CliCase):
         readings = headroom.read_clouds(self.cfg(), time.time())
         first = time.monotonic() - started
         self.assertLess(first, 8)
-        self.assertEqual([readings[name]["score"] for name in ("one", "two")], [None, None])
+        self.assertEqual([readings[name]["score"] for name in ("one", "two")], [FAILED, FAILED])
         self.assertIn("agy", readings["two"]["note"])
         started = time.monotonic()
         headroom.read_clouds(self.cfg(), time.time())
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.calls(), 1)
 
-    def test_a_missing_agy_scores_null(self):
+    def test_a_missing_agy_scores_as_a_failed_meter(self):
         self.use(self.config(os.path.join(self.tmp, "no-such-agy")))
-        self.assertIsNone(self.seats()["agy"]["score"])
+        self.assertEqual(self.seats()["agy"]["score"], FAILED)
 
-    def test_output_that_is_not_a_quota_table_scores_null(self):
+    def test_output_that_is_not_a_quota_table_scores_as_a_failed_meter(self):
         self.use(self.config(self.fake_agy("echo hello")))
-        self.assertIsNone(self.seats()["agy"]["score"])
+        self.assertEqual(self.seats()["agy"]["score"], FAILED)
 
 
 class CommandMeterTest(CliCase):
@@ -438,7 +475,7 @@ class CommandMeterTest(CliCase):
         self.assertEqual(seats["good"]["score"], 7.0)
         for name in ("crash", "junk", "gone", "boolean"):
             with self.subTest(seat=name):
-                self.assertIsNone(seats[name]["score"])
+                self.assertEqual(seats[name]["score"], FAILED)
                 self.assertTrue(seats[name]["note"])
 
     def test_non_finite_numbers_are_junk(self):
@@ -449,8 +486,31 @@ class CommandMeterTest(CliCase):
         for name, seat in self.seats().items():
             if name != "cmd":
                 with self.subTest(seat=name):
-                    self.assertIsNone(seat["score"])
+                    self.assertEqual(seat["score"], FAILED)
                     self.assertTrue(seat["note"])
+
+    def test_a_score_that_overflows_with_its_weight_is_a_failed_meter(self):
+        self.use("seats:\n" + self.seat("big", "print(1e308)", extra="weight: 2, ") + SECTION)
+        seat = self.seats()["big"]
+        self.assertEqual(seat["score"], FAILED)
+        self.assertIn("finite", seat["note"])
+
+    def test_a_failed_meter_command_is_remembered_for_two_minutes(self):
+        counter = os.path.join(self.tmp, "meter-runs")
+        body = f"open({counter!r}, 'a').write('x'); import sys; sys.exit(2)"
+        self.use("seats:\n" + self.seat("flaky", body) + SECTION)
+        first = self.seats()["flaky"]
+        second = self.seats()["flaky"]
+        self.assertEqual((first["score"], second["score"]), (FAILED, FAILED))
+        self.assertEqual(len(read(counter)), 1)
+        self.assertIn("120s", second["note"])
+
+    def test_a_meter_that_answers_null_is_no_data_and_is_not_remembered_as_failed(self):
+        counter = os.path.join(self.tmp, "meter-runs")
+        self.use("seats:\n" + self.seat("quiet", f"open({counter!r}, 'a').write('x'); print('null')") + SECTION)
+        self.seats()
+        self.assertIsNone(self.seats()["quiet"]["score"])
+        self.assertEqual(len(read(counter)), 2)
 
     def test_a_meter_never_reads_swarms_stdin(self):
         self.use("seats:\n" + self.seat("reader", "import sys; sys.stdin.read(); print(5)") + SECTION)
@@ -471,7 +531,7 @@ class CommandMeterTest(CliCase):
         readings = headroom.read_clouds(self.cfg(), time.time())
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual(readings["quick"]["score"], 7.0)
-        self.assertIsNone(readings["slow"]["score"])
+        self.assertEqual(readings["slow"]["score"], FAILED)
         self.assertIn("did not answer", readings["slow"]["note"])
 
     def test_a_meter_that_leaves_a_child_holding_its_output_cannot_outlive_its_timeout(self):
@@ -481,7 +541,7 @@ class CommandMeterTest(CliCase):
         started = time.monotonic()
         readings = headroom.read_clouds(self.cfg(), time.time())
         self.assertLess(time.monotonic() - started, 4)
-        self.assertIsNone(readings["sticky"]["score"])
+        self.assertEqual(readings["sticky"]["score"], FAILED)
 
     def test_a_meter_that_prints_bytes_that_are_not_text_scores_null_and_the_command_survives(self):
         self.use(
@@ -491,7 +551,7 @@ class CommandMeterTest(CliCase):
             + SECTION
         )
         seats = self.seats()
-        self.assertIsNone(seats["binary"]["score"])
+        self.assertEqual(seats["binary"]["score"], FAILED)
         self.assertEqual(seats["good"]["score"], 7.0)
 
     def test_pick_uses_a_configured_picker_like_spawn(self):
@@ -667,6 +727,29 @@ class TeeTest(CliCase):
         open(blocker, "w").close()
         res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"SWARM_STATE_DIR": blocker})
         self.assertEqual((res.returncode, res.stdout), (0, "LINE:" + self.PAYLOAD))
+
+    def test_a_bad_swarm_room_cannot_stop_the_status_line(self):
+        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"SWARM_ROOM": "feature/auth"})
+        self.assertEqual((res.returncode, res.stdout), (0, "LINE:" + self.PAYLOAD))
+
+    def test_nesting_deep_enough_to_overflow_the_json_parser_still_runs_the_command(self):
+        deep = "[" * 6000 + "]" * 6000
+        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=deep)
+        self.assertEqual((res.returncode, res.stdout), (0, "LINE:" + deep))
+
+    def test_a_shell_status_line_works_wrapped_as_sh_c(self):
+        path = self.script("line.py", 'import sys; sys.stdout.write("LINE:" + sys.stdin.read())', executable=False)
+        line = f"{sys.executable} {path}"
+        shapes = {
+            "env prefix": (f"NO_COLOR=1 {line}", "LINE:" + self.PAYLOAD),
+            "compound": (f"printf '[work] '; {line}", "[work] LINE:" + self.PAYLOAD),
+            "capture": (f"input=$(cat); printf %s \"$input\" | {line}", "LINE:" + self.PAYLOAD),
+        }
+        for name, (command, expected) in shapes.items():
+            with self.subTest(shape=name):
+                res = self.swarm("headroom", "tee", "--", "sh", "-c", command, stdin=self.PAYLOAD)
+                self.assertEqual((res.returncode, res.stdout), (0, expected))
+        self.assertTrue(os.path.exists(self.cache()))
 
     def test_it_asks_for_a_command_to_wrap(self):
         res = self.swarm("headroom", "tee", stdin=self.PAYLOAD)

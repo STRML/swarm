@@ -72,8 +72,9 @@ seats:
 
 A seat scores the share of its long window that would go unused at reset at a usual pace: `free% - daily_pct * days
 left`. A seat that is ahead of pace scores low or below zero. A window with under `floor_pct` free makes the seat
-`throttled`. Windows shorter than a day only gate. A seat with no data scores `null`, which spawn reads as
-`unknown_score`. A `weight` scales a positive score down and a negative one further down.
+`throttled`. Windows shorter than a day only gate. A seat that has no data, such as a meter nobody set up, scores `null`, which spawn reads as
+`unknown_score`. A meter that failed, timed out or printed junk scores `-100` with a note: the seat stays eligible but
+picks last. A `weight` scales a positive score down and a negative one further down.
 
 | Meter | Reads | Needs |
 |---|---|---|
@@ -84,9 +85,13 @@ left`. A seat that is ahead of pace scores low or below zero. A window with unde
 
 Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
 seat ignores `meter` and scores by free slots. A reset that has passed reads as a fresh window and is marked `rolled`.
-A missing, unreadable or failing meter gives `null` for that seat only, with a note in the table. A reading that is
-not a finite number (`NaN`, `Infinity`) is junk. Meters are read together under one 12 second deadline, so a spawn does
-not wait on a slow one, and a meter command gets no stdin. A failed `agy -p /quota` is remembered for two minutes.
+A reset that is far past or far ahead, a window of no sensible length and a percent that is not a finite number are no
+data. A score that is not finite after the weight is applied, such as `1e308` with `weight: 2`, is a failed meter. Meters
+are read together under one 12 second deadline, and a meter that is late is a failed one. A meter command gets no
+stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
+
+Spawn reads the scores before it takes the room and pool locks, and runs only the meters of seats that serve a model in
+the role's band, so a slow meter never holds a lock. Load and free slots are still read under the locks.
 
 ### Commands
 
@@ -103,12 +108,16 @@ not wait on a slow one, and a meter command gets no stdin. A failed `agy -p /quo
 
 ### Feeding the claude meter
 
-Claude Code writes the plan's rate limits into the JSON it sends to your status line command. Wrap that command in each
-account's `settings.json`:
+Claude Code writes the plan's rate limits into the JSON it sends to your status line command, and runs that command
+with `/bin/sh -c`. `tee` runs what it is given without a shell, so wrap the whole command as shell text: put it inside
+`sh -c '...'`, and write each single quote in it as `'\''`.
 
 ```json
-"statusLine": {"type": "command", "command": "swarm headroom tee -- <your status line command>"}
+"statusLine": {"type": "command", "command": "swarm headroom tee -- sh -c '<your status line command>'"}
 ```
+
+Without the `sh -c`, an environment prefix (`NO_COLOR=1 cship`), a compound command (`a; b`) or `input=$(cat)` would run
+in the wrong place. A command with no shell syntax, such as `cship`, can go after `--` as it is.
 
 `tee` saves only the `rate_limits` of that JSON, readable by you alone, to `<state dir>/.headroom/claude/<account>.json`.
 Then it runs your command with the same stdin and passes its output and exit code through. A stop signal (`SIGTERM`,

@@ -86,7 +86,9 @@ Explain the room modes once: `prefer` takes a free local seat for any role, and 
 Each cloud seat reads a meter. Ask how the user wants each one read:
 
 - A `claude` seat reads the status line JSON that `swarm headroom tee` saves. Offer to wrap their status line command:
-  `"command": "swarm headroom tee -- <their current command>"`. Show the change, ask, and back up the file first.
+  `"command": "swarm headroom tee -- sh -c '<their current command>'"`. Their command is shell text that Claude Code runs
+  with `sh -c`, so put it inside `sh -c '...'` and write each single quote in it as `'\''`. Show the change, ask, and back
+  up the file first.
   Seats with their own `CLAUDE_CONFIG_DIR` need the wrap in each account's settings.
 - A `codex` seat reads the newest rollout under `$CODEX_HOME/sessions`. It needs nothing.
 - An `agy` seat asks `agy -p /quota` and caches it for five minutes. It needs nothing.
