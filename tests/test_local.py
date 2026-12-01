@@ -393,16 +393,16 @@ class LauncherTest(unittest.TestCase):
 
     def test_a_local_omp_seat_gets_its_profile_from_swarm_on_a_first_wake_and_a_resume(self):
         seat = {"kind": "omp", "local": True, "profile": "local"}
-        first, _, _ = worker.omp_seat(self.worker(seat), "hi", "")
-        resumed, _, _ = worker.omp_seat(self.worker(seat), "hi", "sid")
+        first, _, _ = worker.omp_seat(self.worker(seat, model="gpu-box/m"), "hi", "")
+        resumed, _, _ = worker.omp_seat(self.worker(seat, model="gpu-box/m"), "hi", "sid")
         self.assertEqual(first[:5], ["omp", "--profile", "local", "-p", "--mode"])
         self.assertEqual(resumed[:4], ["omp", "--profile", "local", "-p"])
         self.assertIn("-c", resumed)
-        self.assertEqual(resumed[resumed.index("--model") + 1], "m")
+        self.assertEqual(resumed[resumed.index("--model") + 1], "gpu-box/m")
 
     def test_a_one_word_launcher_replaces_the_binary_and_the_profile_still_follows(self):
         seat = {"kind": "omp", "local": True, "profile": "local", "launcher": ["/opt/bin/my-omp"]}
-        argv, _, _ = worker.omp_seat(self.worker(seat), "hi", "")
+        argv, _, _ = worker.omp_seat(self.worker(seat, model="gpu-box/m"), "hi", "")
         self.assertEqual(argv[:3], ["/opt/bin/my-omp", "--profile", "local"])
 
     def test_a_cloud_omp_seat_gets_no_profile_and_keeps_its_launcher_words(self):

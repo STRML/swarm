@@ -477,7 +477,7 @@ def base_env(w, sid):
     path = os.pathsep.join(p for p in raw_path.split(os.pathsep) if p and "/cmux-cli-shims" not in p)
     env = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
     if isolated(w.seat):
-        env = isolate.clean_env(env)
+        env = isolate.clean_env(env, w.seat["kind"])
     env.update(
         SWARM_AGENT=w.agent,
         SWARM_SESSION=sid,
@@ -491,7 +491,7 @@ def base_env(w, sid):
 
 
 def isolated(seat):
-    return swarm_config.is_local(seat) and seat["kind"] in swarm_config.ENDPOINT_KINDS
+    return swarm_config.is_local(seat) and seat["kind"] in swarm_config.HARNESS_KINDS
 
 
 def session_key(harness, seat, model):
@@ -505,11 +505,14 @@ def session_key(harness, seat, model):
 
 def launcher(w, default):
     """The seat's command prefix: its `launcher`, such as [env, ANTHROPIC_BASE_URL=..., claude], else the bare binary."""
-    return list(w.seat.get("launcher") or [default])
+    words = list(w.seat.get("launcher") or [default])
+    isolate.refuse_terminator(words, "the seat's launcher")
+    return words
 
 
 def claude_seat(w, prompt, sid):
     flags = shlex.split(os.environ["SWARM_CLAUDE_FLAGS"]) if "SWARM_CLAUDE_FLAGS" in os.environ else w.claude_flags
+    isolate.refuse_terminator(flags, "SWARM_CLAUDE_FLAGS" if "SWARM_CLAUDE_FLAGS" in os.environ else "claude_flags")
     if sid:
         session = ["--resume", sid]
     else:
@@ -524,6 +527,7 @@ def claude_seat(w, prompt, sid):
         flags, user = isolate.split_settings(flags)
         tail = ["--settings", json.dumps(isolate.merge_settings(user, isolate.claude_settings_env(endpoint)))]
         env.update(isolate.claude_process_env(endpoint), CLAUDE_CONFIG_DIR=isolate.claude_home(w))
+        isolate.exempt_from_proxy(env, isolate.endpoint_host(endpoint))
     argv = [*launcher(w, "claude"), "-p", "--output-format", "stream-json", "--verbose", *flags, *session, *model, *effort, *tail]
     return argv, prompt, env
 
@@ -536,6 +540,7 @@ def codex_seat(w, prompt, sid):
     if isolated(w.seat):
         env["CODEX_HOME"] = isolate.prepare_codex_home(w)
         head += isolate.codex_flags(w.seat["endpoint"])
+        isolate.exempt_from_proxy(env, isolate.endpoint_host(w.seat["endpoint"]))
     if sid:
         return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"], prompt, env
     argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
@@ -543,6 +548,10 @@ def codex_seat(w, prompt, sid):
 
 
 def omp_seat(w, prompt, sid):
+    if swarm_config.is_local(w.seat):
+        problem = isolate.omp_model_problem(w.model)
+        if problem:
+            raise SystemExit(f"a local omp seat's model {w.model!r} {problem}")
     session_dir = w.path(f"{w.key}.omp")
     effort = ["--thinking", w.effort] if w.effort else []
     profile = ["--profile", w.seat["profile"]] if swarm_config.is_local(w.seat) else []
@@ -557,6 +566,7 @@ def omp_seat(w, prompt, sid):
 
 def agy_seat(w, prompt, sid):
     cmd = list(w.seat.get("command") or ["agy"])
+    isolate.refuse_terminator(cmd, "the seat's command")
     if swarm_config.writes(w.seat):
         model = ["--model", w.model] if w.model else []
         resume = ["--resume", sid] if sid else []

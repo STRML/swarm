@@ -188,7 +188,10 @@ class CodexSeatTest(unittest.TestCase):
                 self.assertIn('openai_base_url="http://gpu-box.local:8080/v1"', before)
                 self.assertIn('model_provider="openai"', before)
                 self.assertIn('chatgpt_base_url="http://gpu-box.local:8080/v1"', before)
-                self.assertEqual(before.count("-c"), 3)
+                self.assertIn("analytics.enabled=false", before)
+                for exporter in ("exporter", "trace_exporter", "metrics_exporter"):
+                    self.assertIn(f'otel.{exporter}="none"', before)
+                self.assertEqual(before.count("-c"), 7)
                 self.assertEqual(argv[argv.index("--disable") + 1], "plugins")
                 self.assertLess(argv.index("--disable"), argv.index("exec"))
 

@@ -54,6 +54,11 @@ def check_seat(name, entry):
     launcher = entry.get("launcher")
     if launcher is not None and not (isinstance(launcher, list) and launcher and all(isinstance(a, str) for a in launcher)):
         raise SystemExit(f"swarm config: seats.{name}.launcher must be a non-empty list of strings, got {launcher!r}")
+    if launcher is not None:
+        isolate.refuse_terminator(launcher, f"swarm config: seats.{name}.launcher")
+    command = entry.get("command")
+    if entry["kind"] == "agy" and isinstance(command, list):
+        isolate.refuse_terminator(command, f"swarm config: seats.{name}.command")
     if not is_local(entry):
         return
     if entry["local"] is not True:
@@ -91,23 +96,30 @@ def check_local_launcher(name, entry):
         )
 
 
-def check_endpoint(name, kind, endpoint):
-    if not (isinstance(endpoint, str) and endpoint.startswith(("http://", "https://")) and len(endpoint) > 8):
+def check_endpoint(name, kind, entry):
+    endpoint = entry.get("endpoint")
+    if not isinstance(endpoint, str):
         raise SystemExit(
             f"swarm config: seats.{name} is a local {kind} seat, so it needs seats.{name}.endpoint, the http or https URL "
             f"of your server. Got {endpoint!r}"
         )
-    vendor = isolate.vendor_host(endpoint)
+    try:
+        text, host = isolate.parse_endpoint(endpoint)
+    except ValueError as exc:
+        raise SystemExit(f"swarm config: seats.{name}.endpoint {endpoint!r} is refused: {exc}") from None
+    vendor = isolate.vendor_host(host)
     if vendor:
         raise SystemExit(
             f"swarm config: seats.{name}.endpoint {endpoint!r} is on {vendor}, a cloud vendor's host. "
             "A local seat must point at your own server"
         )
+    entry["endpoint"] = text
 
 
-def check_claude_flags(flags):
+def check_claude_flags(flags, read_files):
     try:
-        isolate.split_settings(flags)
+        isolate.refuse_terminator(flags, "the flags")
+        isolate.split_settings(flags, read_files)
     except SystemExit as exc:
         raise SystemExit(f"swarm config: claude_flags: {exc}") from None
     return flags
@@ -122,7 +134,7 @@ def check_local_harness(name, entry, models):
     kind = entry["kind"]
     check_local_launcher(name, entry)
     if kind in ENDPOINT_KINDS:
-        check_endpoint(name, kind, entry.get("endpoint"))
+        check_endpoint(name, kind, entry)
         return
     profile = entry.get("profile")
     if not (isinstance(profile, str) and profile and not any(c.isspace() for c in profile)):
@@ -131,11 +143,12 @@ def check_local_harness(name, entry, models):
             f"providers are all local; swarm passes it as --profile. Got {profile!r}"
         )
     served = [m["model"] for m in models if name in (m.get("seats") or [])]
-    if not served or not all("/" in model for model in served):
-        raise SystemExit(
-            f"swarm config: seats.{name} is a local omp seat, so every model it serves must be named <provider>/<model> from "
-            f"a local provider (found {served or 'none'}) and it must serve at least one"
-        )
+    if not served:
+        raise SystemExit(f"swarm config: seats.{name} is a local omp seat, so it must serve at least one model, named <provider>/<model>")
+    for model in served:
+        problem = isolate.omp_model_problem(str(model))
+        if problem:
+            raise SystemExit(f"swarm config: seats.{name} is a local omp seat, and its model {model!r} {problem}")
 
 
 def check_local_keys(seats, models):
@@ -213,8 +226,12 @@ def load(path=None):
         "spread_penalty": float(raw.get("spread_penalty", 10)),
         "pareto_weight": float(raw.get("pareto_weight", 30)),
         "pareto_margin": float(raw.get("pareto_margin", 5)),
-        "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS)),
+        "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats)),
     }
+
+
+def has_local_claude(seats):
+    return any(is_local(entry) and entry["kind"] == "claude" for entry in seats.values())
 
 
 def is_local(seat_cfg):
