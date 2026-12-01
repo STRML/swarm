@@ -12,7 +12,7 @@ import shlex
 
 import yaml
 
-from swarm import blocks, rates, ratings
+from swarm import blocks, rates, ratings, store
 
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
@@ -55,6 +55,8 @@ def load(path=None):
             raise SystemExit(f"swarm config: seat '{name}' has kind {entry.get('kind')!r}; use one of {KINDS}")
     return {
         "seats": seats,
+        "stall_minutes": stall_minutes(raw),
+        "alert_command": alert_command(raw),
         "picker": raw.get("picker"),
         "models": raw.get("models") or [],
         "roles": raw.get("roles") or {},
@@ -66,6 +68,21 @@ def load(path=None):
         "pareto_margin": float(raw.get("pareto_margin", 5)),
         "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),
     }
+
+
+def stall_minutes(raw=None):
+    raw = read_file(config_path()) if raw is None else raw
+    value = raw.get("stall_minutes", store.DEFAULT_STALL_MINUTES)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise SystemExit("swarm config: stall_minutes must be a finite non-negative number")
+    return value
+
+
+def alert_command(raw):
+    value = raw.get("alert_command")
+    if value is not None and not (isinstance(value, list) and value and all(isinstance(word, str) for word in value)):
+        raise SystemExit("swarm config: alert_command must be a nonempty list of command arguments")
+    return value
 
 
 def key_command(value):
@@ -90,32 +107,33 @@ def pool(cfg, name):
     return (cfg["seats"].get(name) or {}).get("pool", name)
 
 
-def shares_claude_billing(cfg, name, label):
-    providers = {
-        model["model"].split("/", 1)[0] for model in cfg["models"]
-        if name in model["seats"] and "/" in model["model"]
-    }
-    if providers - {"anthropic-sigint"}:
-        return False
-    return any(
-        other["kind"] == "claude" and pool(cfg, other_name) == label
-        for other_name, other in cfg["seats"].items()
-    )
-
-
-def block_keys(cfg, name):
-    label = pool(cfg, name)
+def block_keys(cfg, name, model=None):
     entry = cfg["seats"][name]
-    kind = entry["kind"]
-    if kind == "omp" and shares_claude_billing(cfg, name, label):
-        kind = "claude"
-    launcher_field = {"claude": "launcher", "agy": "command"}.get(kind)
-    launcher = tuple(entry.get(launcher_field) or [kind])
-    fingerprint = hashlib.sha256(repr((kind, launcher)).encode()).hexdigest()[:20]
-    return blocks.Key("seat", name), blocks.Key("pool", label, fingerprint)
+    account = pool(cfg, name)
+    if "pool" in entry:
+        billing = blocks.Key("pool", account)
+    else:
+        kind = entry["kind"]
+        launcher_field = {"claude": "launcher", "codex": "launcher", "agy": "command"}.get(kind)
+        launcher = tuple(entry.get(launcher_field) or [kind])
+        fingerprint = hashlib.sha256(repr((kind, launcher)).encode()).hexdigest()[:20]
+        billing = blocks.Key("pool", account, fingerprint)
+    return blocks.Key("seat", name), billing, blocks.Key("plan", name, model or "")
 
 
-def candidates(cfg, band, scores, load=None, *, marked=None, recovery=False):
+def block_inventory(cfg, name):
+    auth, billing, _ = block_keys(cfg, name)
+    return auth, billing, *blocks.plan_keys(name)
+
+
+def applicable_marks(cfg, seat_name, model, marks):
+    if not any(key.scope == "plan" for key, _ in marks):
+        return marks
+    actual = resolve_model(cfg, seat_name, model) or ""
+    return [(key, mark) for key, mark in marks if key.scope != "plan" or key.partition == actual]
+
+
+def candidates(cfg, band, scores, load=None, *, marked=None, recovery=False, allow_throttled=False, model_override=None):
     """(headroom score, model index, seat name, model entry) for every seat serving a model in the band.
 
     `load` counts live members per pool; each one docks its pool by spread_penalty so parallel spawns spread
@@ -129,12 +147,16 @@ def candidates(cfg, band, scores, load=None, *, marked=None, recovery=False):
             continue
         for name in model["seats"]:
             seat_cfg = cfg["seats"].get(name)
-            marks = marked.get(name, ())
+            if not seat_cfg or (band.get("writes", True) and not writes(seat_cfg)):
+                continue
+            score = seat_score(cfg, scores, name)
+            if score is None and not allow_throttled:
+                continue
+            marks = applicable_marks(cfg, name, model_override or model["model"], marked.get(name, ()))
             if bool(marks) != recovery or any(not mark.overdue() for _, mark in marks):
                 continue
-            score = (0 if recovery else seat_score(cfg, scores, name)) if seat_cfg else None
-            if score is None or (band.get("writes", True) and not writes(seat_cfg)):
-                continue
+            if recovery:
+                score = 0
             score -= cfg.get("spread_penalty", 0) * load.get(pool(cfg, name), 0)
             out.append((score, model["index"], name, model))
     return out
@@ -190,7 +212,7 @@ def blocks_for(cfg):
     result = {}
     for name in cfg["seats"]:
         marks = []
-        for key in block_keys(cfg, name):
+        for key in block_inventory(cfg, name):
             if key not in cache:
                 cache[key] = blocks.read(key)
             if cache[key] is not None:
@@ -200,18 +222,23 @@ def blocks_for(cfg):
     return result
 
 
-def choose(cfg, role, scores, load=None):
+def choose(cfg, role, scores, load=None, *, model_override=None):
     """Pick by headroom among models in the role's band, strongly preferring the Pareto line of cost per task."""
     band = role_band(cfg, role)
     marked = blocks_for(cfg)
-    found = candidates(cfg, band, scores, load, marked=marked)
+    options = {"marked": marked, "model_override": model_override}
+    found = candidates(cfg, band, scores, load, **options)
     if not found:
-        found = candidates(cfg, band, scores, load, marked=marked, recovery=True)
+        found = candidates(cfg, band, scores, load, recovery=True, **options)
+    if not found:
+        last = candidates(cfg, band, scores, load, recovery=True, allow_throttled=True, **options)
+        if len({item[2] for item in last}) == 1:
+            found = last
     if not found:
         message = f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}"
         if marked:
             blocked = {key: mark for marks in marked.values() for key, mark in marks}
-            names = ", ".join(f"{key.scope} {key.name}: {mark.reason}" for key, mark in blocked.items())
+            names = ", ".join(f"{key.description}: {mark.reason}" for key, mark in blocked.items())
             message += f". Blocked: {names}"
         raise SystemExit(message)
     _, _, name, model, _ = max(prefer_pareto(cfg, found), key=lambda c: (c[0], c[1], c[4]))

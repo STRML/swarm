@@ -43,13 +43,14 @@ def room_load(r, cfg, room, agent):
 def pick_seat(cfg, args, r, scores=None):
     if args.harness:
         swarm_config.seat(cfg, args.harness)
-        if found := blocks.find(swarm_config.block_keys(cfg, args.harness)):
+        entry = {} if args.model else swarm_config.band_model(cfg, args.role, args.harness)
+        model = swarm_config.resolve_model(cfg, args.harness, args.model or entry.get("model"))
+        if found := blocks.find(swarm_config.block_keys(cfg, args.harness, model)):
             key, mark = found
             raise SystemExit(
-                f"swarm spawn: {key.scope} {key.name} blocked: {mark.reason}. "
+                f"swarm spawn: {key.description} blocked: {mark.reason}. "
                 f"To retry manually, run swarm unblock {args.harness}."
             )
-        entry = {} if args.model else swarm_config.band_model(cfg, args.role, args.harness)
         seat = {
             "harness": args.harness,
             "model": args.model or entry.get("model"),
@@ -58,7 +59,10 @@ def pick_seat(cfg, args, r, scores=None):
     elif args.model and "*" in args.model:
         raise SystemExit(f"swarm spawn: --model '{args.model}' needs --harness, because only codex seats resolve '*'")
     else:
-        chosen = swarm_config.choose(cfg, args.role, headroom(cfg) if scores is None else scores, room_load(r, cfg, args.room, args.agent))
+        chosen = swarm_config.choose(
+            cfg, args.role, headroom(cfg) if scores is None else scores,
+            room_load(r, cfg, args.room, args.agent), model_override=args.model,
+        )
         seat = {
             "harness": chosen["harness"],
             "model": args.model or chosen["model"],

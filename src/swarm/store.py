@@ -19,6 +19,9 @@ import redis
 DEFAULT_URL = "redis://127.0.0.1:6379/0"
 DEFAULT_ROOM = "main"
 DEFAULT_PREFIX = "swarm"
+DEFAULT_STALL_MINUTES = 15
+STALL_ALERT_TOPIC = "stall-alert"
+STALL_FAILURE_KINDS = frozenset({"system", "blocked"})
 
 # Seconds the client waits on the socket before it declares the server unreachable.
 SOCKET_TIMEOUT = 5
@@ -811,7 +814,85 @@ def iso_from_ms(ms):
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="seconds") if ms else ""
 
 
-def list_rooms(r, prefix=None):
+def stall_members(r, room, prefix):
+    names = sorted({
+        key.rsplit(":", 1)[-1] for key in r.scan_iter(match=k_member(room, "*", prefix), count=SCAN_COUNT)
+    })
+    pipe = r.pipeline()
+    for name in names:
+        pipe.hmget(k_member(room, name, prefix), "role", "state", "doing", "harness")
+        pipe.exists(k_presence(room, name, prefix))
+    result = pipe.execute()
+    return {
+        name: dict(zip(("role", "state", "doing", "harness", "present"), (*result[2*i], result[2*i + 1])))
+        for i, name in enumerate(names)
+    }
+
+
+def stall_failures(r, room, workers, members, prefix):
+    """The newest failure and last relevant event per worker, from the live stream."""
+    newest = None
+    remaining = set(workers)
+    reasons = {}
+    before = "+"
+    while remaining and (batch := r.xrevrange(k_stream(room, prefix), max=before, count=128)):
+        for sid, fields in batch:
+            name = fields.get("from")
+            if newest is None and "all" in fields.get("to", "").split(",") and ends_swarm(
+                fields_to_msg(sid, fields), members.get(name, {}).get("role"),
+            ):
+                return None, {}
+            if name not in remaining or fields.get("topic") == STALL_ALERT_TOPIC:
+                continue
+            kind = fields.get("kind")
+            info = workers[name]
+            if kind not in STALL_FAILURE_KINDS:
+                if info.get("state") != "blocked":
+                    return None, {}
+                continue
+            newest = newest or sid
+            doing = info.get("doing") if info.get("state") == "blocked" else None
+            reasons[name] = doing or fields.get("body") or kind
+            remaining.remove(name)
+            if not remaining:
+                break
+        before = f"({batch[-1][0]}"
+    for name in remaining:
+        info = workers[name]
+        if info.get("state") != "blocked":
+            return None, {}
+        reasons[name] = info.get("doing") or "blocked"
+    return newest, reasons
+
+
+def stalled_room(r, room, minutes=DEFAULT_STALL_MINUTES, *, members=None, prefix=None):
+    """Return the stalled episode's latest failure ID and reasons, or None."""
+    p = prefix or key_prefix()
+    members = stall_members(r, room, p) if members is None else members
+    workers = {
+        name: info for name, info in members.items()
+        if info.get("role") != "coordinator" and info.get("state") != "retired"
+        and (name != "operator" or info.get("harness"))
+    }
+    if not workers or any(info.get("state") == "working" and info.get("present") for info in workers.values()):
+        return None
+    newest, reasons = stall_failures(r, room, workers, members, p)
+    if not newest or time.time() * 1000 - ms_of(newest) <= minutes * 60_000:
+        return None
+    present = [
+        k_cursor(room, name, p) for name, info in members.items()
+        if info.get("role") == "coordinator" and info.get("present")
+    ]
+    if present and any(cursor and id_key(cursor) >= id_key(newest) for cursor in r.mget(present)):
+        return None
+    return newest, reasons
+
+
+def claim_stall_alert(r, room, episode):
+    return r.set(_key("stall-alert", room, episode), "1", nx=True, ex=86400)
+
+
+def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
     """Every room with a stream or live presence, newest activity first (title, messages, last_activity, present)."""
     p = prefix or key_prefix()
     stream_prefix = k_stream("", p)
@@ -833,13 +914,16 @@ def list_rooms(r, prefix=None):
     for i, name in enumerate(names):
         title, length, last = results[3 * i:3 * i + 3]
         last_ms = ms_of(last[0][0]) if last else None
+        room_counts = counts.get(name, dict.fromkeys(("present", "working", "blocked"), 0))
+        stalled = bool(last and not room_counts["working"] and stalled_room(r, name, stall_minutes, prefix=p))
         rows.append({
             "room": name,
             "title": title or "",
             "messages": length,
             "last_activity_ms": last_ms,
             "last_activity": iso_from_ms(last_ms),
-            **counts.get(name, dict.fromkeys(("present", "working", "blocked"), 0)),
+            **room_counts,
+            "stalled": stalled,
         })
     return sorted(rows, key=lambda row: (row["last_activity_ms"] or 0, row["present"]), reverse=True)
 

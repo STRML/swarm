@@ -24,6 +24,7 @@ def account_check(folder, kind, agent, argv):
         log.write(json.dumps({
             "agent": agent, "kind": kind, "mode": mode, "argv": argv,
             "profile": os.environ.get("SWARM_FAKE_PROFILE", ""),
+            "swarm_env": sorted(key for key in os.environ if key.startswith("SWARM_")),
         }) + "\n")
     if kind == "claude":
         if mode == "ready":
@@ -44,22 +45,20 @@ def account_check(folder, kind, agent, argv):
                 emit(id=request["id"], error={"code": -32000, "message": "usage check failed"})
                 continue
             emit(method="account/rateLimits/updated", params={})
-            limits = {
-                "rateLimitReachedType": "workspace_owner_credits_depleted" if mode == "depleted" else None,
-                "ordinaryUsageAllowed": mode == "ready",
-            }
-            if mode == "malformed":
-                limits.pop("ordinaryUsageAllowed")
+            limits = {"rateLimitReachedType": "workspace_owner_credits_depleted" if mode == "depleted" else None}
             if mode == "ready":
                 limits["credits"] = {"hasCredits": False}
-            emit(id=request["id"], result={"rateLimits": limits})
+            result = {"rateLimits": limits, "ordinaryUsageAllowed": mode == "ready"}
+            if mode == "malformed":
+                result["ordinaryUsageAllowed"] = None
+            emit(id=request["id"], result=result)
     return 0
 
 
 def main():
     folder, kind, *argv = sys.argv[1:]
     folder = Path(folder)
-    agent = os.environ.get("SWARM_AGENT", "")
+    agent = os.environ.get("SWARM_AGENT") or os.environ.get("FAKE_ACCOUNT_AGENT", "")
     if (kind == "codex" and argv == ["app-server"]) or (kind == "claude" and "/usage" in argv):
         return account_check(folder, kind, agent, argv)
     mode_file = folder / f"{agent}.mode"
@@ -70,6 +69,7 @@ def main():
             "agent": agent, "mode": mode, "prompt": prompt, "argv": argv,
             "cwd": os.getcwd(), "files": sorted(os.listdir()), "at": time.monotonic(),
             "session": os.environ.get("SWARM_SESSION", ""),
+            "swarm_env": sorted(key for key in os.environ if key.startswith("SWARM_")),
         }) + "\n")
 
     if mode == "gated-success":
@@ -83,6 +83,8 @@ def main():
         if mode == "probe-child":
             time.sleep(20)
         return 1
+    if mode == "claude-plan" and "cheap" in argv:
+        mode = "success"
     if mode == "success":
         emit(type="item.completed", item={"type": "agent_message", "text": "fake turn completed"})
         return 0

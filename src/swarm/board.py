@@ -39,6 +39,7 @@ from textual.screen import ModalScreen, Screen
 from textual.strip import Strip
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
+from swarm import config as swarm_config
 from swarm import hive, personality, store
 from swarm.pixels import quadrants
 from swarm.settings import OPTIONS, Settings, default_path
@@ -619,6 +620,7 @@ class Snapshot:
     members: dict = field(default_factory=dict)
     entries: list = field(default_factory=list)
     reset: bool = False
+    stalled: bool = False
 
 
 def fetch_title(r, room, archive_id=None):
@@ -674,17 +676,20 @@ def fetch_entries(r, room, last_id, archive_id=None):
         last_id = batch[-1][0]
 
 
-def fetch(r, room, last_id, loaded, archive_id=None):
+def fetch(r, room, last_id, loaded, archive_id=None, *, stall_minutes=store.DEFAULT_STALL_MINUTES):
     stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room)
     reset = r.xlen(stream) < loaded
     if reset:
         last_id = "-"
     entries = fetch_entries(r, room, last_id, archive_id=archive_id)
+    members = fetch_members(r, room, archive_id=archive_id)
+    stalled = not archive_id and bool(store.stalled_room(r, room, stall_minutes, members=members))
     return Snapshot(
         fetch_title(r, room, archive_id=archive_id),
-        fetch_members(r, room, archive_id=archive_id),
+        members,
         entries,
         reset,
+        stalled,
     )
 
 
@@ -947,6 +952,7 @@ class BoardState:
         self.archive_id = archive_id
         self.bell = bell
         self.title = ""
+        self.stalled = False
         self.members = {}
         self.posts = []
         self.last_id = "-"
@@ -1031,6 +1037,7 @@ class BoardState:
             latest = new_posts[-1]
             self.last_beam = (latest.sender, latest.to, now)
         self.title = clean(snap.title)
+        self.stalled = snap.stalled
         self.members = {clean(name): self.clean_info(info) for name, info in snap.members.items()}
         self.error = ""
         self.loaded = True
@@ -1538,6 +1545,8 @@ def header_text(state):
     text.append(f" · {plural(len(state.posts), 'post')} · ", style=DIM)
     if state.finished():
         text.append("✓ finished", style=f"bold {GREEN}").append(" · ", style=DIM)
+    elif state.stalled:
+        text.append("stalled", style=f"bold {hive.BLOCKED_HEX}").append(" · ", style=DIM)
     text.append(plural(len(state.roster()), "member"), style=DIM)
     usage = usage_text(*state.total_usage(), estimated=any(map(state.estimated, state.roster())))
     if usage:
@@ -2465,6 +2474,7 @@ class BoardScreen(Screen):
         super().__init__()
         self.r = r
         self.settings = settings or Settings()
+        self.stall_minutes = swarm_config.stall_minutes() if not archive_id else store.DEFAULT_STALL_MINUTES
         self.state = BoardState(
             room or (store.archive_room_name(archive_id) if archive_id else ""),
             archive_id=archive_id,
@@ -2577,7 +2587,7 @@ class BoardScreen(Screen):
                 self.state.room,
                 self.state.last_id,
                 len(self.state.posts),
-                archive_id=self.state.archive_id,
+                archive_id=self.state.archive_id, stall_minutes=self.stall_minutes,
             )
         except redis.RedisError as exc:
             self.app.call_from_thread(self.apply_error, f"redis: {exc}")
@@ -3264,8 +3274,11 @@ def room_cells(row, now, working=0, unread=0, radar_frame=0):
     msgs = Text(str(row["messages"]), justify="right")
     if unread > 0:
         msgs.append(f" +{unread}", style=f"bold {GOLD}")
+    name = Text(clean(row["room"]), style="bold")
+    if row.get("stalled"):
+        name.append(" · stalled", style=f"bold {hive.BLOCKED_HEX}")
     return (
-        Text(clean(row["room"]), style="bold"),
+        name,
         Text(title),
         msgs,
         Text(ago(last, now) if last else "-"),
@@ -3437,6 +3450,7 @@ class PickerScreen(Screen):
         self.r = r
         self.idle_hours = idle_hours
         self.retain_seconds = retain_seconds
+        self.stall_minutes = swarm_config.stall_minutes()
         self.interval = interval
         self.url = url or store.default_url()
         self._initial_tab = "archived" if show_archived else "live"
@@ -3587,7 +3601,7 @@ class PickerScreen(Screen):
             self.sweep_due = False
 
     def fetch_live_rooms(self):
-        rows = store.list_rooms(self.r)
+        rows = store.list_rooms(self.r, stall_minutes=self.stall_minutes)
         return rows, {row["room"]: row["working"] for row in rows if row["working"]}
 
     def note_swept(self, swept):

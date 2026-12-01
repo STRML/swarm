@@ -89,7 +89,7 @@ class RoomsE2E(SwarmE2E):
         names = list(self.rooms())
         self.assertLess(names.index(newer), names.index(older))
         out = self.cli("rooms").stdout.splitlines()
-        self.assertEqual(out[0], "ROOM\tTITLE\tMESSAGES\tLAST_ACTIVITY\tPRESENT\tWORKING\tBLOCKED")
+        self.assertEqual(out[0], "ROOM\tTITLE\tMESSAGES\tLAST_ACTIVITY\tPRESENT\tWORKING\tBLOCKED\tSTATUS")
 
     def test_archive_unarchive_round_trip_restores_everything_without_ttl(self):
         self.fill(self.room, count=3, title="Epic 62")

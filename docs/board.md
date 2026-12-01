@@ -86,6 +86,17 @@ cards and the hive on any board, and `z` fills the screen with the hive while th
 
 ## Room picker & archive view
 
+A live room shows **stalled** in the board header and the picker after its workers stop progressing and
+its coordinator has not caught up. The condition also appears in `swarm rooms` and `swarm roster`.
+
+On macOS, the first worker to detect a stall sends one banner for the episode. The banner names the room and
+lists the affected workers and their last failure or block reason. Set `stall_minutes` in the swarm config
+to change the default 15-minute threshold. Set `alert_command` to run a different command. Write it as a list
+of arguments, such as `[/path/to/stall-notifier]`. Swarm passes the alert text on standard input and in
+`SWARM_ALERT_TEXT`, and gives the command 10 seconds to finish. Without an alert command, other platforms show
+the status in the CLI and board.
+
+
 ![Room picker](assets/picker.png)
 
 When opened with no `--room`, the picker sweeps rooms idle longer than `SWARM_ARCHIVE_IDLE_HOURS` (default `6`,

@@ -11,16 +11,17 @@ import re
 import sys
 import tempfile
 import time
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from swarm.store import state_root
 
 INITIAL_DELAY = 15 * 60
 MAX_DELAY = 2 * 60 * 60
-TAIL_LINES = 8
+CODEX_BILLING_DELAY = 5 * 60
+CODEX_BILLING_MAX_DELAY = 15 * 60
 ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
-LIMIT = re.compile(r"\b(?:usage|rate|message|request)[ -]limit\b", re.I)
-RESET = re.compile(r"\b(?:reset(?:s|ting)?|try again|retry|available again)\b.{0,48}\d", re.I)
+LIMIT = re.compile(r"\blimits?\b", re.I)
+RESET = re.compile(r"\b(?:reset(?:s|ting)?|try again|retry|available again|window)\b", re.I)
 SIGNALS = {
     "billing": re.compile(
         r"\b(?:out of credits|insufficient credits|credits? (?:balance is too low|exhausted)|"
@@ -61,7 +62,9 @@ def codex_error(event):
     match event.get("type"):
         case "error":
             return error_message(event.get("message"))
-        case "turn.failed" | "task_complete":
+        case "turn.failed":
+            return error_message(event.get("error"))
+        case "task_complete":
             return error_message(event["error"]) if "error" in event else None
         case "event_msg":
             payload = object_or_empty(event.get("payload"))
@@ -123,10 +126,7 @@ def classify(kind, returncode, stdout, stderr):
     if not returncode:
         return None
     reasons = structured_errors(kind, stdout)
-    if not reasons and returncode > 0 and returncode not in (124, 127) and kind in ERROR_READERS:
-        tail = ANSI_COLOR.sub("", stderr or "").splitlines()[-TAIL_LINES:]
-        reasons = tuple(line.strip() for line in tail if not line.lstrip().startswith(("{", "[")))
-    return next((fatal for reason in reversed(reasons) if (fatal := fatal_reason(reason))), None)
+    return fatal_reason(reasons[-1]) if reasons else None
 
 
 @dataclass(frozen=True)
@@ -137,9 +137,25 @@ class Key:
 
     @property
     def path(self):
-        name = quote(self.name, safe="")
-        partition = f".{self.partition}" if self.partition else ""
+        name = path_component(self.name)
+        partition = f"~{path_component(self.partition)}" if self.partition or self.scope == "plan" else ""
         return Path(state_root()) / "blocked" / f"{self.scope}-{name}{partition}.json"
+
+    @property
+    def description(self):
+        if self.scope == "plan":
+            return f"seat {self.name} model {self.partition or '(default)'}"
+        return f"{self.scope} {self.name}"
+
+
+def path_component(value):
+    return quote(value, safe="").replace("~", "%7E")
+
+
+def plan_keys(seat):
+    prefix = f"plan-{path_component(seat)}~"
+    root = Path(state_root()) / "blocked"
+    return tuple(Key("plan", seat, unquote(path.stem[len(prefix):])) for path in root.glob(f"{prefix}*.json"))
 
 
 @dataclass(frozen=True)
@@ -151,16 +167,16 @@ class Mark:
     delay: float
 
     @classmethod
-    def new(cls, fatal):
+    def new(cls, fatal, *, default=INITIAL_DELAY, cap=MAX_DELAY):
         now = time.time()
-        delay = initial_delay()
+        delay = initial_delay(default, cap)
         return cls(fatal.code, fatal.reason, now, now + delay, delay)
 
     def overdue(self):
         return time.time() > self.next_probe_at + self.delay
 
-    def after_failed_probe(self, fatal=None):
-        delay = min(self.delay * 2, MAX_DELAY) if fatal else self.delay
+    def after_failed_probe(self, fatal=None, *, cap=MAX_DELAY):
+        delay = min(self.delay * (2 if fatal else 1), cap)
         reason = fatal.reason if fatal and fatal.code == self.code else self.reason
         return replace(self, next_probe_at=time.time() + delay, delay=delay, reason=reason)
 
@@ -175,12 +191,12 @@ class Mark:
         )
 
 
-def initial_delay():
+def initial_delay(default, cap):
     try:
-        seconds = float(os.environ.get("SWARM_BLOCK_PROBE_SECS", INITIAL_DELAY))
+        seconds = float(os.environ.get("SWARM_BLOCK_PROBE_SECS", default))
     except ValueError:
-        return INITIAL_DELAY
-    return min(seconds, MAX_DELAY) if math.isfinite(seconds) and seconds > 0 else INITIAL_DELAY
+        return default
+    return min(seconds, cap) if math.isfinite(seconds) and seconds > 0 else default
 
 
 @lru_cache(maxsize=128)
@@ -237,13 +253,10 @@ def locked(key, purpose="mark", *, blocking=True):
         os.close(fd)
 
 
-def record(key, fatal):
+def record(key, mark):
     with locked(key):
-        mark = read(key)
-        if mark is None:
-            mark = Mark.new(fatal)
+        if read(key) is None:
             write(key, mark)
-    return mark
 
 
 def remove(key, *, expected=None):
@@ -257,5 +270,7 @@ def remove(key, *, expected=None):
 
 def renew(key, expected, updated):
     with locked(key):
-        if read(key) == expected:
-            write(key, updated)
+        if read(key) != expected:
+            return False
+        write(key, updated)
+        return True

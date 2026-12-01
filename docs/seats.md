@@ -9,7 +9,7 @@ one directly.
 | Seat `kind` | First wake | Subsequent wakes | Notes |
 |---|---|---|---|
 | `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
-| `codex` | `codex exec --json -s workspace-write` | `codex exec resume <thread>` | Sandbox cannot reach Redis; worker auto-posts final answer |
+| `codex` | `<launcher> exec --json -s workspace-write` | `exec resume <thread>` | The launcher defaults to `codex`. The worker auto-posts the final answer if the sandbox cannot reach Redis. |
 | `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost |
 | `agy` | Prompt + workspace diff and untracked files (60 KB cap) | Fresh snapshot each wake | Read-only (`writes: false` by default); worker posts stdout |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
@@ -39,18 +39,29 @@ When `swarm spawn` runs without `--harness`:
 
 ## Recover a blocked seat
 
-When a harness reports exhausted credits, an authentication failure, or a disabled plan, the worker enters
-**blocked** and posts the reason to its coordinator. Billing blocks apply to seats that share a quota pool and account profile.
-Unrelated harnesses and separate Claude launchers keep their own billing marks. Authentication and plan
-blocks apply to the individual seat. The worker saves pending messages for its next turn.
+When the last structured error reports exhausted credits, an authentication failure, or a disabled plan,
+the worker enters **blocked** and posts the reason to its coordinator. An explicit `pool` groups seats using
+the same billing account. A seat without a pool keeps its own billing mark. Authentication marks apply to a
+seat, and plan marks apply to one model on that seat. The worker keeps pending posts until work resumes.
 
 To clear a block after restoring the account, run `swarm unblock SEAT`, where `SEAT` is the name in your
-config. This clears marks for that seat and its shared quota pool. `swarm doctor` shows the reason for each mark.
+config. This clears the seat's authentication and model marks and its billing pool mark. `swarm doctor` shows
+the reason for each mark.
 
-Workers also test blocked seats in an empty temporary directory. The first probe is due after 15 minutes
-(`SWARM_BLOCK_PROBE_SECS`). A probe has up to 120 seconds to finish. A fatal result doubles the delay up to two
-hours. A timeout or other transient failure keeps the same delay. When a probe is overdue by more than its delay,
-automatic spawns can use the seat as a last choice and probe before processing any work.
+Workers test blocked seats in an empty temporary directory using the seat's launcher and account environment.
+Probes drop the room's command and Redis variables. Claude probe turns also disable settings, MCP servers,
+and built-in tools.
+
+- For a Codex billing block, the worker asks the app server whether the account allows ordinary usage. The
+  first check runs after five minutes, with a 15-minute cap on the delay. If the app server cannot answer,
+  the worker runs a read-only probe turn and saves its session so usage tools can see the latest limits.
+- For a Claude authentication block, the worker runs `claude -p /usage` to verify login without a model turn.
+  Claude billing blocks use a probe turn to verify credits.
+
+Other probes start after 15 minutes and cap the delay at two hours. Set `SWARM_BLOCK_PROBE_SECS` to override
+the first delay. A fatal result doubles the delay, while a transient failure keeps it. When a probe is overdue
+by more than its delay, automatic spawns can choose that seat last and probe it before processing any work. A plan probe uses the
+blocked model. If a mark cannot be updated on disk, the current worker tracks the result in memory.
 
 ## Effort
 

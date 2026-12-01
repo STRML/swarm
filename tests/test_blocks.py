@@ -61,11 +61,25 @@ class FatalSeatErrors(unittest.TestCase):
                 stderr = f"\x1b[31m{json.dumps(records[0])}\x1b[0m\n{STALE}"
                 self.assertIsNone(self.classify(kind, 1, *records, stderr=stderr))
 
-    def test_fallback_uses_only_the_stderr_tail_of_a_failed_turn(self):
-        fatal = self.classify("codex", 1, stderr=f"\x1b[31mError: {CREDITS}\x1b[0m")
-        self.assertEqual(fatal.code, "billing")
-        self.assertIn(CREDITS, fatal.reason)
-        self.assertIsNone(self.classify("codex", 1, stderr=CREDITS + "\n" + "unrelated\n" * 80))
-        for code in (124, 127, -9):
-            with self.subTest(returncode=code):
-                self.assertIsNone(self.classify("codex", code, stderr=STALE))
+    def test_8_resettable_limits_stay_transient_even_with_upsells(self):
+        for reason in (
+            "You've hit your 5-hour limit · resets 3pm. Upgrade your plan to continue.",
+            "Weekly limit reached. Resets Monday at 09:00 UTC. Add credits to continue.",
+            "Usage limit reached. Resets at midnight UTC. Add credits to continue.",
+            "Limit reached for this window. Add credits to continue.",
+            "Limit reached. Try again tomorrow. Upgrade your plan to continue.",
+        ):
+            with self.subTest(reason=reason):
+                self.assertIsNone(self.classify("codex", 1, {"type": "error", "message": reason}))
+
+    def test_9_stderr_alone_never_restricts_a_seat(self):
+        for stderr in (CREDITS, "401 passed, 2 failed", "HTTP 401", "invalid api key", STALE):
+            with self.subTest(stderr=stderr):
+                self.assertIsNone(self.classify("codex", 1, stderr=stderr))
+
+    def test_10_only_the_last_structured_error_counts(self):
+        self.assertIsNone(self.classify(
+            "codex", 1,
+            {"type": "error", "message": "oauth token expired"},
+            {"type": "turn.failed", "error": {"message": RESET}},
+        ))

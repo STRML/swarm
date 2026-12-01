@@ -345,9 +345,14 @@ def cmd_roster(r, args):
         roster = store.list_archived_roster(r, archive)
     else:
         roster = store.list_roster(r, args.room)
+    stalled = not archive and bool(store.stalled_room(
+        r, args.room, swarm_config.stall_minutes(), members={member["agent"]: member for member in roster},
+    ))
     if args.json:
-        print(json.dumps(roster))
+        print(json.dumps([dict(member, stalled=True) for member in roster] if stalled else roster))
         return 0
+    if stalled:
+        print("Room stalled")
     for m in roster:
         state = store.shown_state(m.get("state"), m["present"])
         groups = ",".join("@" + g for g in m["groups"])
@@ -389,8 +394,8 @@ def cmd_rooms(r, args):
         columns = ("archive_id", "title", "messages", "archived", "expires")
     else:
         report_swept(store.sweep_idle(r, store.archive_idle_hours(), store.archive_retain_seconds()))
-        rows = store.list_rooms(r)
-        columns = ("room", "title", "messages", "last_activity", "present", "working", "blocked")
+        rows = store.list_rooms(r, stall_minutes=swarm_config.stall_minutes())
+        columns = ("room", "title", "messages", "last_activity", "present", "working", "blocked", "status")
     if args.json:
         print(json.dumps(rows))
         return 0
@@ -399,7 +404,8 @@ def cmd_rooms(r, args):
         return 0
     print("\t".join(c.upper() for c in columns))
     for row in rows:
-        print("\t".join(store.terminal_line(str(row[c]) or "-") for c in columns))
+        values = dict(row, status="stalled" if row.get("stalled") else "-")
+        print("\t".join(store.terminal_line(str(values[c]) or "-") for c in columns))
     return 0
 
 
@@ -689,9 +695,12 @@ def cmd_unblock(args):
     swarm_config.seat(cfg, args.seat)
     removed = []
     try:
-        for key in swarm_config.block_keys(cfg, args.seat):
+        for key in swarm_config.block_inventory(cfg, args.seat):
             if blocks.read(key) is not None and blocks.remove(key):
-                removed.append({"scope": key.scope, "name": key.name})
+                record = {"scope": key.scope, "name": key.name}
+                if key.scope == "plan":
+                    record["model"] = key.partition
+                removed.append(record)
     except OSError as exc:
         print(f"swarm unblock: {exc}", file=sys.stderr)
         return 1
@@ -731,7 +740,11 @@ def cmd_doctor(args):
             report["seats"][name] = {"kind": entry["kind"], "binary": binary, "found": bool(found), "path": found}
             if name in marked:
                 report["seats"][name]["blocked"] = [
-                    {"scope": key.scope, "name": key.name, "reason": mark.reason} for key, mark in marked[name]
+                    {
+                        "scope": key.scope, "name": key.name, "reason": mark.reason,
+                        **({"model": key.partition} if key.scope == "plan" else {}),
+                    }
+                    for key, mark in marked[name]
                 ]
     except SystemExit as exc:
         report["config"]["error"] = str(exc)
@@ -752,7 +765,8 @@ def cmd_doctor(args):
                 print(f"  {name:<12} ({s['kind']:<6})  {status}")
                 for mark in s.get("blocked", ()):
                     reason = store.terminal_line(mark["reason"])
-                    print(f"    Blocked ({mark['scope']} {mark['name']}). {reason} Run swarm unblock {name} to retry.")
+                    target = blocks.Key(mark["scope"], mark["name"], mark.get("model", "")).description
+                    print(f"    Blocked ({target}). {reason} Run swarm unblock {name} to retry.")
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
 
 

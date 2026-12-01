@@ -71,17 +71,25 @@ class BlockedRoom(SwarmE2E):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def launch(self, agent="w1", seat="billing-a", *, rejoin=True, url=URL, probe_timeout=None, **overrides):
+    def launch(self, agent="w1", seat="billing-a", *, rejoin=True, url=URL, model="expensive", probe_timeout=None, clock_step=False, **overrides):
         if rejoin:
-            self.run_cli("join", "--as", agent, "--role", "worker", "--harness", seat, "--model", "expensive")
-        command = self.cli("worker", agent, seat, "--model", "expensive", "--workspace", str(self.worktree), url=url)
-        if probe_timeout is not None:
-            entry = f"from swarm import cli, worker; worker.PROBE_TIMEOUT = {probe_timeout}; raise SystemExit(cli.main())"
-            command[1:3] = ["-c", entry]
+            self.run_cli("join", "--as", agent, "--role", "worker", "--harness", seat, "--model", model)
+        command = self.cli("worker", agent, seat, "--model", model, "--workspace", str(self.worktree), url=url)
+        if probe_timeout is not None or clock_step:
+            entry = ["from swarm import cli, worker"]
+            if probe_timeout is not None:
+                entry.append(f"worker.PROBE_TIMEOUT = {probe_timeout}")
+            if clock_step:
+                entry.extend((
+                    "from pathlib import Path",
+                    "wall_time = worker.time.time",
+                    f"worker.time.time = lambda: wall_time() - (86400 if Path({str(self.root / 'clock-step')!r}).exists() else 0)",
+                ))
+            command[1:3] = ["-c", "; ".join([*entry, "raise SystemExit(cli.main())"])]
         with (self.root / f"{agent}.stderr").open("ab") as stderr:
             proc = subprocess.Popen(
                 command,
-                env=dict(self.env, **overrides), stdout=subprocess.DEVNULL, stderr=stderr,
+                env=dict(self.env, FAKE_ACCOUNT_AGENT=agent, **overrides), stdout=subprocess.DEVNULL, stderr=stderr,
             )
         self.procs.append(proc)
         return proc
@@ -509,6 +517,14 @@ class BillingWorkerE2E(BlockedRoom):
         self.wait_for(lambda: self.own_posts(kind="auto"))
         self.assertEqual(self.account_checks(), [])
         self.assertEqual(len(self.seat_calls()), 3)
+        probe = self.seat_calls()[1]
+        args = probe["argv"]
+        self.assertEqual(probe["swarm_env"], [])
+        self.assertNotIn("--allowedTools", args)
+        self.assertNotIn("--permission-mode", args)
+        self.assertIn("--strict-mcp-config", args)
+        self.assertEqual(args[args.index("--setting-sources") + 1], "")
+        self.assertEqual(args[args.index("--tools") + 1], "")
 
     def test_one_successful_probe_unblocks_pool_and_uses_empty_workspace(self):
         self.env["SWARM_BLOCK_PROBE_SECS"] = "3"
@@ -604,34 +620,163 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertEqual(len(self.mark_files()), 1)
         self.assertEqual(self.member()["state"], "blocked")
 
-    def test_seats_default_to_their_own_pool_and_unrelated_credentials_stay_separate(self):
+    def test_3_explicit_pool_shares_billing_across_custom_launchers(self):
+        self.cfg["seats"]["claude-code"]["launcher"] = [
+            "env", "CLAUDE_CONFIG_DIR=alternate", *self.cfg["seats"]["claude-code"]["launcher"],
+        ]
+        self.write_config()
+        self.blocked("claude-billing", seat="claude-code")
+        self.refuse_omp_on_shared_pool()
+
+    def test_4_explicit_pool_shares_billing_across_provider_aliases(self):
+        self.cfg["models"].append({"model": "anthropic/sonnet", "index": 55, "seats": ["omp-code"]})
+        self.write_config()
+        self.blocked("claude-billing", seat="claude-code")
+        self.refuse_omp_on_shared_pool()
+
+    def refuse_omp_on_shared_pool(self):
+        error = self.assert_spawn_refused("shared-account", "--harness", "omp-code", "--model", "anthropic/sonnet")
+        self.assertIn(CREDITS, error)
+        self.launch("w2", "omp-code")
+        self.send("same account, different harness", "w2")
+        self.wait_for(lambda: self.own_posts("w2", "blocked"))
+        self.assertEqual(len(self.seat_calls()), 1)
+
+    def test_an_undeclared_pool_is_private_to_the_seat(self):
         self.cfg["seats"]["billing-a"].pop("pool")
-        self.cfg["seats"]["billing-b"].pop("pool")
-        self.cfg["seats"]["gemini"] = {
-            "kind": "agy", "pool": "shared-name", "command": self.cfg["seats"]["billing-a"]["launcher"],
-        }
-        self.cfg["seats"]["claude-code"]["pool"] = "shared-name"
-        self.cfg["seats"]["claude-alt"] = {
-            **self.cfg["seats"]["claude-code"],
-            "launcher": ["env", "CLAUDE_CONFIG_DIR=alternate", *self.cfg["seats"]["claude-code"]["launcher"]],
-        }
+        self.cfg["seats"]["billing-b"]["pool"] = "billing-a"
         self.write_config()
         _, note = self.blocked()
         self.assertIn("pool billing-a", note)
         self.mode("success", "w2")
         self.launch("w2", "billing-b")
-        self.send("different implicit pool", "w2")
+        self.send("a declared label matches another seat name", "w2")
         self.wait_for(lambda: self.own_posts("w2", "auto"))
 
-        self.blocked("claude-billing", "w3", "claude-code")
-        self.mode("success", "w4")
-        self.launch("w4", "gemini")
-        self.send("separate account sharing a label", "w4")
-        self.wait_for(lambda: self.own_posts("w4", "auto"))
-        self.mode("success", "w5")
-        self.launch("w5", "claude-alt")
-        self.send("different Claude profile sharing a label", "w5")
-        self.wait_for(lambda: self.own_posts("w5", "auto"))
+    def test_5_readable_mark_recovers_when_disk_cannot_remove_it(self):
+        self.blocked(SWARM_BLOCK_PROBE_SECS="2")
+        path, = self.mark_files()
+        path.with_suffix(".probe.lock").touch()
+        self.marks.chmod(0o500)
+        try:
+            self.account_mode("ready")
+            self.mode("success", "w1")
+            self.resumed()
+            self.wait_for(lambda: self.own_posts(kind="auto"))
+            self.assertTrue(path.exists())
+            self.two_wait_slices()
+            self.assertEqual(len(self.account_checks()), 1)
+        finally:
+            self.marks.chmod(0o700)
+
+    def test_5_fresh_failure_reblocks_after_in_memory_recovery(self):
+        self.blocked(SWARM_BLOCK_PROBE_SECS="2")
+        path, = self.mark_files()
+        path.with_suffix(".probe.lock").touch()
+        self.marks.chmod(0o500)
+        try:
+            self.account_mode("ready")
+            self.mode("success", "w1")
+            self.resumed()
+            self.wait_for(lambda: self.own_posts(kind="auto"))
+            self.account_mode("depleted")
+            self.mode("clean", "w1")
+            self.send("a new billing failure after recovery")
+            self.wait_for(lambda: len(self.own_posts(kind="blocked")) == 2)
+            self.refresh_cycle()
+            self.assertEqual(len(self.seat_calls()), 3)
+            self.assertEqual(self.member()["state"], "blocked")
+        finally:
+            self.marks.chmod(0o700)
+
+    def test_5_failed_lock_uses_memory_and_transient_probe_keeps_delay(self):
+        self.blocked(SWARM_BLOCK_PROBE_SECS="2")
+        self.marks.chmod(0o500)
+        try:
+            self.mode("runtime", "w1")
+            self.wait_for(lambda: len(self.seat_calls()) >= 2)
+            self.refresh_cycle()
+            self.assertEqual(len(self.seat_calls()), 2)
+            self.assertEqual(self.member()["state"], "blocked")
+            self.account_mode("ready")
+            self.mode("success", "w1")
+            self.resumed()
+            self.wait_for(lambda: self.own_posts(kind="auto"))
+        finally:
+            self.marks.chmod(0o700)
+
+    def test_6_unsaved_mark_uses_monotonic_probe_time(self):
+        self.marks.parent.mkdir()
+        self.marks.write_text("block mark directory is unwritable")
+        self.blocked(SWARM_BLOCK_PROBE_SECS="1", clock_step=True)
+        (self.root / "clock-step").touch()
+        self.account_mode("ready")
+        self.mode("success", "w1")
+        self.resumed()
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+
+    def test_7_plan_mark_is_model_specific_and_probes_the_blocked_model(self):
+        self.cfg["models"] = [
+            {"model": model, "index": score, "seats": ["claude-code"]}
+            for model, score in (("cheap", 55), ("expensive", 56))
+        ]
+        self.write_config()
+        self.blocked("claude-plan", seat="claude-code", SWARM_BLOCK_PROBE_SECS="2")
+        self.mode("success", "w2")
+        self.launch("w2", "claude-code", model="cheap")
+        self.send("use an included model", "w2")
+        self.wait_for(lambda: self.own_posts("w2", "auto"))
+        error = self.assert_spawn_refused("excluded-model", "--harness", "claude-code", "--model", "expensive")
+        self.assertIn("model expensive", error)
+        self.mode("success", "included-model")
+        self.assertEqual(self.spawn("included-model")["model"], "cheap")
+        self.run_cli("stop", "included-model", "--from", "coord")
+        probe = self.wait_for(lambda: next((
+            call for call in self.seat_calls() if call["cwd"] != str(self.worktree.resolve())
+        ), None))
+        self.assertIn("expensive", probe["argv"])
+        self.assertEqual(self.own_posts(kind="system"), [])
+
+    def test_11_first_fatal_preserves_unhandled_posts_across_a_failed_replay(self):
+        self.blocked("claude-auth", seat="claude-code")
+        self.assertFalse((Path(self.env["SWARM_STATE_DIR"]) / self.room / "w1.session").exists())
+        cursor = self.cursor()
+        self.mode("runtime", "w1")
+        self.run_cli("unblock", "claude-code")
+        self.resumed()
+        self.wait_for(lambda: any("exited 1" in p["body"] for p in self.own_posts(kind="system")))
+        self.refresh_cycle()
+        self.assertEqual(self.cursor(), cursor)
+        self.assertEqual(len(self.seat_calls()), 2)
+        self.mode("success", "w1")
+        self.send("retry with new evidence")
+        self.wait_for(lambda: self.own_posts(kind="auto"))
+        self.assertIn("finish the assigned work", self.seat_calls()[-1]["prompt"])
+        self.assertIn("retry with new evidence", self.seat_calls()[-1]["prompt"])
+
+    def test_overdue_picker_respects_throttle_until_only_one_seat_remains(self):
+        self.cfg["seats"]["billing-b"]["pool"] = "separate"
+        self.cfg["models"] = [
+            {"model": "cheap", "index": 55, "seats": ["billing-a"]},
+            {"model": "expensive", "index": 56, "seats": ["billing-b"]},
+        ]
+        scores = json.dumps({"billing-a": 10, "billing-b": "throttled"})
+        self.cfg["picker"] = [sys.executable, "-c", f"print({scores!r})"]
+        self.write_config()
+        for agent, seat in (("w1", "billing-a"), ("w2", "billing-b")):
+            proc, _ = self.blocked(agent=agent, seat=seat)
+            proc.kill()
+            proc.wait(timeout=4)
+        now = time.time()
+        for path in self.mark_files():
+            mark = json.loads(path.read_text())
+            mark.update(created_at=now - 1200, next_probe_at=now - 500, delay=300)
+            path.write_text(json.dumps(mark))
+        self.assertEqual(self.spawn("unthrottled")["harness"], "billing-a")
+        self.run_cli("stop", "unthrottled", "--from", "coord")
+        self.cfg["models"].pop(0)
+        self.write_config()
+        self.assertEqual(self.spawn("only-alternative")["harness"], "billing-b")
 
     def test_probe_shutdown_reaps_the_group_and_removes_the_temporary_directory(self):
         for agent, reason in (("w1", "stop"), ("w2", "term"), ("w3", "orphan")):
@@ -687,3 +832,149 @@ class BillingWorkerE2E(BlockedRoom):
             self.assertEqual(len(self.seat_calls()), 1)
             with self.assertRaises(subprocess.TimeoutExpired):
                 worker.wait(timeout=4)
+
+
+@unittest.skipUnless(redis_up(), "local Redis not reachable")
+class StalledRoomE2E(BlockedRoom):
+    ALERT = (
+        "import json, os, sys; "
+        "open(sys.argv[1], 'a').write(json.dumps([sys.stdin.read(), os.environ['SWARM_ALERT_TEXT']]) + '\\n')"
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.alert_log = self.root / "alerts.jsonl"
+        self.cfg["alert_command"] = [sys.executable, "-c", self.ALERT, str(self.alert_log)]
+        self.write_config()
+
+    def seed_episode(self, *, coord_read=False, other_state="blocked"):
+        self.run_cli("join", "--as", "w1", "--role", "worker")
+        self.run_cli("join", "--as", "w2", "--role", "worker")
+        self.r.hset(
+            store.k_member(self.room, "w2"),
+            mapping={"state": other_state, "doing": "Workspace is out of credits"},
+        )
+        stream = store.k_stream(self.room)
+        old = int(time.time() * 1000) - 16 * 60_000
+        self.r.xadd(stream, store.make_fields("w1", "coord", "seat crashed", kind="system"), id=f"{old}-0")
+        latest = self.r.xadd(
+            stream, store.make_fields("w2", "coord", "billing blocked", kind="blocked"), id=f"{old}-1",
+        )
+        if coord_read:
+            self.run_cli("poll", "--as", "coord")
+        else:
+            self.r.delete(store.k_presence(self.room, "coord"))
+        return latest
+
+    def alerts(self):
+        if not self.alert_log.exists():
+            return []
+        return [json.loads(line) for line in self.alert_log.read_text().splitlines()]
+
+    def room_row(self):
+        rows = json.loads(self.run_cli("--json", "rooms", room=False).stdout)
+        return next(row for row in rows if row["room"] == self.room)
+
+    def start_watchers(self):
+        self.launch(rejoin=False)
+        self.launch("w2", "billing-b", rejoin=False)
+
+    def test_old_episode_with_missing_coordinator_alerts_once_and_rooms_show_stalled(self):
+        self.seed_episode()
+        self.start_watchers()
+        self.assertTrue(self.room_row().get("stalled", False))
+        self.wait_for(self.alerts)
+        self.two_wait_slices()
+        (stdin, value), = self.alerts()
+        self.assertEqual(stdin.strip(), value.strip())
+        self.assertIn(self.room, stdin)
+        row = self.room_row()
+        self.assertTrue(row["stalled"])
+        from swarm import board
+        state = board.BoardState(self.room)
+        state.ingest(board.fetch(self.r, self.room, "-", 0))
+        self.assertIn("stalled", board.header_text(state).plain)
+        self.assertIn("stalled", board.room_cells(row, time.time() * 1000)[0].plain)
+        self.assertIn("stalled", self.run_cli("roster").stdout.lower())
+        self.assertIn("w2", stdin)
+        self.assertIn("out of credits", stdin)
+
+    def test_coordinator_who_read_latest_failure_receives_no_alert(self):
+        latest = self.seed_episode(coord_read=True)
+        self.start_watchers()
+        self.two_wait_slices()
+        self.assertEqual(self.cursor("coord"), latest)
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(self.room_row().get("stalled", False))
+
+    def test_operator_presence_and_polls_do_not_count_as_coordinator_activity(self):
+        self.seed_episode()
+        self.run_cli("join", "--as", "operator")
+        self.run_cli("send", "--from", "operator", "--to", "coord", "checking the board")
+        self.assertEqual(self.run_cli("poll", "--as", "operator", check=False).returncode, 10)
+        self.start_watchers()
+        self.assertTrue(self.room_row().get("stalled", False))
+        self.wait_for(self.alerts)
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_present_coordinator_with_unread_failure_still_alerts(self):
+        self.seed_episode()
+        store.touch_presence(self.r, self.room, "coord")
+        self.cfg["stall_minutes"] = 0.01
+        self.write_config()
+        self.start_watchers()
+        self.assertTrue(self.room_row().get("stalled", False))
+        self.wait_for(self.alerts)
+
+    def test_working_member_prevents_a_stall_alert(self):
+        self.seed_episode(other_state="working")
+        self.launch(rejoin=False)
+        self.two_wait_slices()
+        self.assertEqual(self.member("w2")["state"], "working")
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(self.room_row().get("stalled", False))
+
+    def test_missing_failed_or_hanging_alert_command_reports_once_and_returns(self):
+        for index, (mode, argv) in enumerate((
+            ("missing", [str(self.root / "missing-alert")]),
+            ("nonzero", [sys.executable, "-c", "raise SystemExit(17)"]),
+            ("timeout", [sys.executable, "-c", "import time; time.sleep(40)"]),
+        )):
+            with self.subTest(mode=mode):
+                original_room = self.room
+                self.room = f"{original_room}-{index}"
+                procs_before = len(self.procs)
+                try:
+                    self.cfg["alert_command"] = argv
+                    self.write_config()
+                    self.run_cli("join", "--as", "coord", "--role", "coordinator")
+                    self.seed_episode()
+                    self.start_watchers()
+                    self.assertTrue(self.room_row().get("stalled", False))
+                    failures = lambda: [
+                        p for p in self.posts() if p["kind"] == "system" and "alert" in p["body"].lower()
+                    ]
+                    self.wait_for(failures, timeout=13 if mode == "timeout" else 5)
+                    self.refresh_cycle()
+                    self.refresh_cycle("w2")
+                    self.assertEqual(len(failures()), 1)
+                    self.assertIn(mode if mode != "nonzero" else "17", failures()[0]["body"].lower())
+                    self.assertTrue(all(p.poll() is None for p in self.procs[procs_before:]))
+                finally:
+                    for proc in self.procs[procs_before:]:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait(timeout=4)
+                    self.room = original_room
+
+    def test_archived_or_finished_rooms_do_not_alert(self):
+        self.seed_episode()
+        self.run_cli("done", "--from", "coord", "finished")
+        worker = self.launch(rejoin=False)
+        self.assertEqual(worker.wait(timeout=4), 0)
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(self.room_row().get("stalled", False))
+        archive = json.loads(self.run_cli("--json", "archive", "--force").stdout)["archive_id"]
+        self.addCleanup(store.delete_archive, self.r, archive)
+        archived = json.loads(self.run_cli("--json", "rooms", "--archived", room=False).stdout)
+        self.assertFalse(next(row for row in archived if row["archive_id"] == archive).get("stalled", False))
