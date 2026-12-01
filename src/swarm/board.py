@@ -6,6 +6,7 @@ request: `m` posts a message as `operator`, `d` (after `y`) ends the swarm. `l` 
 returns to the picker.
 """
 import argparse
+import asyncio
 import contextlib
 import functools
 import gc
@@ -21,6 +22,7 @@ import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import islice
 
 import redis
 from rich.cells import cell_len
@@ -217,6 +219,8 @@ HINTS = (
 ARCHIVE_HINTS = (
     "esc back · 1-9 unit · / find · l log · c copy · t thread · z zoom · v view · ? help"
 )
+ROOM_HINTS = "esc back · 1-9 unit · / find · m msg · l log · d done · c copy · [ ] prev/next · r rooms · ? help"
+ARCHIVE_ROOM_HINTS = "esc back · 1-9 unit · / find · l log · c copy · t thread · r rooms · ? help"
 OPERATOR = "operator"
 COMPOSE_HINT = "message · tab: recipient · @name or /to a,b · enter sends · esc cancels"
 SEARCH_HINT = "search posts · enter locks · n/N next/prev · esc clears"
@@ -227,7 +231,8 @@ PULSE_BG = "on #102418"
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 SPARK_BUCKETS = 8
 BUDGET_BAR_WIDTH = 6
-PREVIEW_POSTS = 5
+PREVIEW_MIN_HEIGHT = 9
+PREVIEW_MIN_TERMINAL = 22
 ALERT_KINDS = frozenset({"question", "system", "done"})
 ERROR_STYLE = "bold #ff7b72"
 GONE_STYLE = "#f85149"
@@ -238,7 +243,7 @@ FRAME_SECONDS = 1 / 30
 BLOCKED_WHILE_COMPOSING = frozenset({
     "compose", "copy", "expand", "filter", "finish", "graph", "help", "leave", "log", "move", "move_horiz",
     "open_workspace", "page", "picker", "search", "search_next", "select_unit", "stop_worker", "thread",
-    "settings", "toggle_bell", "toggle_follow", "toggle_message", "view", "zoom",
+    "settings", "step_room", "switch_room", "toggle_bell", "toggle_follow", "toggle_message", "view", "zoom",
 })
 PICKER_HINTS = "1 live · 2 archived · / find · enter open · a archive · x clear · r refresh · , settings · ? help · q quit"
 ARCHIVE_PICKER_HINTS = "1 live · 2 archived · / find · enter view · u restore · x delete · r refresh · , settings · ? help · q quit"
@@ -278,6 +283,8 @@ PICKER_HELP = (
 BOARD_HELP = (
     ("Navigation", (
         ("esc / b", "Close overlay/search/filter, or return to room picker"),
+        ("[ / ]", "Previous / next live room when the picker is available"),
+        ("r", "Filter and open live rooms when the picker is available"),
         ("1 - 9", "Jump directly to active roster unit #1-#9 (works with log peek)"),
         ("↑↓←→ / h j k", "Move in roster grid, step posts, or scroll message/log"),
         ("tab", "Cycle active pane (roster / posts / message)"),
@@ -314,6 +321,8 @@ BOARD_HELP = (
 ARCHIVE_BOARD_HELP = (
     ("Navigation", (
         ("esc / b", "Close overlay/search/filter, or return to Archived tab"),
+        ("r", "Filter and open live rooms when the picker is available"),
+        ("[ / ]", "Previous / next room on live boards"),
         ("1 - 9", "Jump directly to roster unit #1-#9"),
         ("↑↓←→ / h j k", "Move in roster grid, step posts, or scroll message/log"),
         ("tab", "Cycle active pane (roster / posts / message)"),
@@ -739,13 +748,17 @@ def highlight_query(text, query):
     return text
 
 
-def fetch_preview(r, room, archive_id=None, limit=PREVIEW_POSTS):
+def fetch_preview(r, room, archive_id=None, limit=PREVIEW_MIN_HEIGHT - 3):
     """Lightweight pipelined preview for the RoomPicker preview pane."""
     stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room)
-    title = fetch_title(r, room, archive_id=archive_id)
+    meta = store.archive_meta(archive_id) if archive_id else store.k_meta(room)
+    pipe = r.pipeline()
+    pipe.hget(meta, "title")
+    pipe.xlen(stream)
+    pipe.xrevrange(stream, count=limit)
+    title, total, recent = pipe.execute()
     members = fetch_members(r, room, archive_id=archive_id)
-    total = r.xlen(stream)
-    raw = list(reversed(r.xrevrange(stream, count=limit)))
+    raw = list(reversed(recent))
     start_seq = max(total - len(raw) + 1, 1)
     posts = [BoardState.make_post(start_seq + i, mid, flds) for i, (mid, flds) in enumerate(raw)]
     finished = False
@@ -756,7 +769,7 @@ def fetch_preview(r, room, archive_id=None, limit=PREVIEW_POSTS):
     return {
         "room": room,
         "archive_id": archive_id,
-        "title": clean(title),
+        "title": store.terminal_line(title or ""),
         "members": {clean(k): BoardState.clean_info(v) for k, v in members.items()},
         "posts": posts,
         "total": total,
@@ -778,84 +791,102 @@ def recipients_text(to, color_of, known, max_width=None):
     return out
 
 
-def preview_view(preview, width, now):
-    """Render compact mission brief + mini-roster + recent posts for RoomPicker."""
+def preview_roster(state, width):
+    badges = {"working": "●", "waiting": "◐", "gone": "✕"}
+    retired = 0
+    tokens = []
+    for name in state.roster():
+        if name not in state.members:
+            continue
+        status = store.shown_state(state.info(name).get("state"), state.info(name)["present"])
+        if status == "retired":
+            retired += 1
+            continue
+        token = Text(f"{badges.get(status, '○')} {name}", style=state.color(name))
+        token.truncate(width, overflow="ellipsis")
+        tokens.append(token)
+    if not tokens and not retired:
+        return [Text("No members yet.", style=DIM)]
+
+    def summary(hidden):
+        parts = ([f"+{hidden}"] if hidden else []) + ([f"{retired} retired"] if retired else [])
+        return Text(" · ".join(parts), style=DIM)
+
+    rows, row, cells = [], [], 0
+    for token in tokens:
+        if row and cells + 2 + token.cell_len > width:
+            if rows:
+                break
+            rows.append(row)
+            row, cells = [], 0
+        cells += (2 if row else 0) + token.cell_len
+        row.append(token)
+
+    hidden = len(tokens) - sum(map(len, rows)) - len(row)
+    tail = summary(hidden)
+    if not rows and row and tail and cells + 2 + tail.cell_len > width:
+        rows.append(row)
+        row, cells = [], 0
+    while row and tail and cells + 2 + tail.cell_len > width:
+        cells -= row.pop().cell_len + (2 if row else 0)
+        hidden += 1
+        tail = summary(hidden)
+    if tail:
+        tail.truncate(width, overflow="ellipsis")
+        row.append(tail)
+    return [Text("  ").join(line) for line in [*rows, row]]
+
+
+def preview_post(post, state, width, now):
+    row = Text(f"#{post.seq} {fmt_when(post.ms, now)} ", style=DIM)
+    row.append(post.sender, style=Style(color=state.color(post.sender), bold=True))
+    if post.to != "all":
+        row.append(" → ", style=DIM)
+        row.append_text(recipients_text(post.to, state.color, state.knows))
+    tag = kind_tag(post.kind)
+    if tag:
+        row.append("  ").append_text(tag)
+    row.truncate(width, overflow="ellipsis")
+    return row
+
+
+def preview_view(preview, width, height, now):
     if not preview:
         return Text("Select a room to preview its roster and recent posts.", style=DIM)
-    room = preview["room"]
-    title = preview["title"]
-    members = preview["members"]
-    posts = preview["posts"]
-    names = sorted(set(members) | {p.sender for p in posts}, key=lambda n: (members.get(n, {}).get("role") != "coordinator", n))
-    slot_colors = {}
-    for name in names:
-        if members.get(name, {}).get("role") != "coordinator":
-            slot_colors[name] = len(slot_colors)
+    state = BoardState(preview["room"], archive_id=preview["archive_id"])
+    state.members, state.posts = preview["members"], preview["posts"]
+    state.assign_colors()
 
-    def color_of(name):
-        if members.get(name, {}).get("role") == "coordinator":
-            return GOLD
-        idx = slot_colors.get(name)
-        if idx is None or idx >= len(PALETTE):
-            return PALETTE[member_hash(name) % len(PALETTE)]
-        return PALETTE[idx]
-
-    known_set = set(names)
-    working = [n for n in names if members.get(n, {}).get("state") == "working" and members.get(n, {}).get("present")]
-    retired = [n for n in names if members.get(n, {}).get("state") == "retired"]
-
-    head = Text()
-    head.append(clean(room), style="bold #c9d1d9")
-    if title:
-        head.append(f"  {ellipsize(title, max(width - len(room) - 38, 12))}", style=DIM)
-    spark = sparkline_text(posts)
+    head = Text(state.room, style="bold #c9d1d9")
+    if preview["title"]:
+        head.append("  " + preview["title"], style=DIM)
+    spark = sparkline_text(state.posts)
     if spark.plain:
         head.append("  ").append_text(spark)
     if preview["finished"]:
         head.append("  ✓ finished", style=f"bold {GREEN}")
-    elif working:
-        head.append(f"  ● {len(working)} working", style=f"bold {GREEN}")
-    elif preview["archive_id"]:
+    elif state.archived:
         head.append("  [archived]", style=GOLD)
+    head.truncate(width, overflow="ellipsis")
 
-    roster_line = Text("Roster: ", style=DIM)
-    if not names:
-        roster_line.append("none", style=DIM)
-    else:
-        for i, name in enumerate(names[:8]):
-            if i:
-                roster_line.append("  ")
-            info = members.get(name, {})
-            color = color_of(name)
-            if info.get("role") == "coordinator":
-                roster_line.append("♛ ", style=GOLD)
-            elif name in working:
-                roster_line.append("● ", style=GREEN)
-            else:
-                roster_line.append("○ ", style=DIM)
-            roster_line.append(name, style=DIM if name in retired else Style(color=color, bold=name in working))
-        if len(names) > 8:
-            roster_line.append(f"  +{len(names) - 8} more", style=DIM)
-
-    lines = [fit(head, width), fit(roster_line, width)]
-    if not posts:
+    lines = [head, *preview_roster(state, width)]
+    if not state.posts:
         lines.append(Text("No posts yet.", style=DIM))
-    else:
-        for post in posts:
-            row = Text()
-            row.append(f"#{post.seq} ", style=DIM)
-            row.append(f"{fmt_when(post.ms, now)} ", style=DIM)
-            row.append(post.sender, style=Style(color=color_of(post.sender), bold=True))
-            if post.to != "all":
-                row.append(" → ", style=DIM)
-                row.append_text(recipients_text(post.to, color_of, known_set.__contains__))
-            row.append("  ")
-            tag = kind_tag(post.kind)
-            if tag:
-                row.append_text(tag).append(" ")
-            first = post.body.strip().split("\n", 1)[0]
-            row.append(first, style="#c9d1d9")
-            lines.append(fit(row, width))
+    remaining = height - len(lines)
+    recent = []
+    for post in reversed(state.posts):
+        if remaining <= 0:
+            break
+        body = post.body.strip()
+        rows = [preview_post(post, state, width, now)]
+        if body:
+            for line in islice(iter_body_lines(body, width, state), min(remaining - 1, 3)):
+                line.truncate(width, overflow="ellipsis")
+                rows.append(line)
+        recent.append(rows)
+        remaining -= len(rows)
+    for rows in reversed(recent):
+        lines.extend(rows)
     return Text("\n").join(lines)
 
 
@@ -1425,21 +1456,27 @@ def wrap_line(raw, width, state, code):
     return out
 
 
-def body_lines(body, width, state):
-    out, fenced = [], False
-    for raw in body.split("\n"):
+def iter_body_lines(body, width, state):
+    fenced = False
+    for raw in io.StringIO(body, newline="\n"):
+        raw = raw.removesuffix("\n")
         if raw.strip().startswith("```"):
             fenced = not fenced
-            out.extend(Text(raw, style=DIM).wrap(CONSOLE, max(width, 8)))
-            continue
-        out.extend(wrap_line(raw, width, state, fenced))
-    return out
+            yield from Text(raw, style=DIM).wrap(CONSOLE, max(width, 8))
+        else:
+            yield from wrap_line(raw, width, state, fenced)
+
+
+def body_lines(body, width, state):
+    return list(iter_body_lines(body, width, state)) or [Text("")]
 
 
 def header_text(state):
     text = Text()
     text.append("Swarm archive " if state.archived else "Swarm board ", style="bold")
-    text.append(f'"{state.title or state.room}"', style="bold #c9d1d9")
+    text.append(f'"{state.room}"', style="bold #c9d1d9")
+    if state.title and state.title != state.room:
+        text.append(f" · {state.title}", style=DIM)
     text.append(f" · {plural(len(state.posts), 'post')} · ", style=DIM)
     if state.finished():
         text.append("✓ finished", style=f"bold {GREEN}").append(" · ", style=DIM)
@@ -1750,8 +1787,9 @@ def roster_view(state, width, now):
     selected = state.member_name()
     active = state.active()
     index = (active.index(selected) if selected in active else 0) // CARD_COLUMNS
-    state.roster_top = min(state.roster_top, max(len(rows) - state.roster_rows, 0))
-    state.roster_top = keep_visible(state.roster_top, index, index, state.roster_rows)
+    if state.roster_rows:
+        top = keep_visible(state.roster_top, index, index, state.roster_rows)
+        state.roster_top = min(top, max(len(rows) - state.roster_rows, 0))
     lines = []
     for row in rows[state.roster_top:state.roster_top + state.roster_rows]:
         row = row + [blank] * (CARD_COLUMNS - len(row))
@@ -1956,6 +1994,8 @@ def posts_view(state, width, height, now):
     state.post_rows, state.line_seqs = None, []
     if not visible:
         return Text("no posts yet", style=DIM)
+    if height <= 0:
+        return Text()
     stamp_w = max(len(fmt_when(p.ms, now)) for p in (state.posts[0], state.posts[-1]))
     cell_w = min(max(natural_cell_width(p) for p in state.posts), SENDER_CELL_WIDTH)
     widths = (len(str(len(state.posts))), cell_w, stamp_w, width, now)
@@ -1966,7 +2006,8 @@ def posts_view(state, width, height, now):
         starts.append(len(state.line_seqs))
         state.line_seqs.extend([post.seq] * (1 + len(details.get(post.seq, ()))))
     ends = [*starts[1:], len(state.line_seqs)]
-    state.post_top = keep_visible(state.post_top, starts[state.sel], ends[state.sel] - 1, height)
+    top = keep_visible(state.post_top, starts[state.sel], ends[state.sel] - 1, height)
+    state.post_top = min(top, max(len(state.line_seqs) - height, 0))
     top, bottom = state.post_top, state.post_top + height
     shown = [i + 1 for i, start in enumerate(starts) if top <= start < bottom]
     if len(shown) < len(visible):
@@ -2351,6 +2392,9 @@ class BoardScreen(Screen):
         Binding("s", "stop_worker", "stop"),
         Binding("d", "finish", "done"),
         Binding("b", "picker", "rooms"),
+        Binding("left_square_bracket", "step_room(-1)", "previous room", show=False),
+        Binding("right_square_bracket", "step_room(1)", "next room", show=False),
+        Binding("r", "switch_room", "switch rooms", show=False),
         Binding("question_mark", "help", "help"),
         Binding("q", "leave", "quit"),
     ]
@@ -2403,7 +2447,12 @@ class BoardScreen(Screen):
             with Vertical(id="foot"):
                 yield Rule()
                 yield Panel(id="status")
-                yield Static(Text(ARCHIVE_HINTS if self.state.archived else HINTS, style=DIM), id="hints")
+                yield Static(Text(self.board_hints(), style=DIM), id="hints")
+
+    def board_hints(self):
+        if isinstance(self.app, SwarmApp):
+            return ARCHIVE_ROOM_HINTS if self.state.archived else ROOM_HINTS
+        return ARCHIVE_HINTS if self.state.archived else HINTS
 
     def on_mount(self):
         self.query_one("#banner").display = False
@@ -2477,6 +2526,8 @@ class BoardScreen(Screen):
 
     def apply(self, snap):
         self.polling = False
+        if not self.is_current:
+            return
         was_loaded = self.state.loaded
         new_posts = self.state.ingest(snap)
         if was_loaded and self.state.bell and any(p.kind in ALERT_KINDS for p in new_posts):
@@ -2485,6 +2536,8 @@ class BoardScreen(Screen):
 
     def apply_error(self, message):
         self.polling = False
+        if not self.is_current:
+            return
         self.state.error = message
         self.render_all()
 
@@ -2674,6 +2727,9 @@ class BoardScreen(Screen):
     def check_action(self, action, parameters):
         if action == "toggle_recipient":
             return self.state.composing
+        if action in ("step_room", "switch_room"):
+            if not isinstance(self.app, SwarmApp) or (action == "step_room" and self.state.archived):
+                return False
         return not (self.state.typing and action in BLOCKED_WHILE_COMPOSING)
 
     def click_pane(self, pane, offset):
@@ -3018,6 +3074,12 @@ class BoardScreen(Screen):
         else:
             self.app.exit(PICKER_ARCHIVED if self.state.archived else PICKER)
 
+    def action_step_room(self, delta):
+        self.run_worker(self.app.step_room(self, delta), group="room-switch", exclusive=True)
+
+    def action_switch_room(self):
+        self.app.show_room_switcher(self)
+
     def action_help(self):
         title = "Swarm archive · help" if self.state.archived else "Swarm board · help"
         sections = ARCHIVE_BOARD_HELP if self.state.archived else BOARD_HELP
@@ -3149,6 +3211,93 @@ def room_cells(row, now, working=0, unread=0, radar_frame=0):
     )
 
 
+def matching_rooms(rows, query):
+    needle = query.lower()
+    return [row for row in rows if needle in row["room"].lower() or needle in (row.get("title") or "").lower()]
+
+
+class RoomSwitchModal(ModalScreen):
+    DEFAULT_CSS = """
+    RoomSwitchModal { align: center middle; background: rgba(11, 14, 20, 0.85); }
+    #switch-box { width: 90%; max-width: 84; height: 70%; background: #0d1117; border: round #58a6ff; }
+    #switch-filter { height: 1; border: none; padding: 0 1; }
+    #switch-rooms { height: 1fr; background: #0b0e14; }
+    #switch-rooms > .datatable--header { background: #11161d; color: #8b949e; }
+    #switch-rooms > .datatable--cursor { background: #1f334d; }
+    #switch-status { height: 1; padding: 0 1; }
+    """
+    BINDINGS = [
+        Binding("up", "move(-1)", "up", priority=True, show=False),
+        Binding("down", "move(1)", "down", priority=True, show=False),
+        Binding("enter", "choose", "open", priority=True, show=False),
+        Binding("escape", "dismiss", "close", priority=True, show=False),
+    ]
+
+    def __init__(self, picker, current_room):
+        super().__init__()
+        self.picker = picker
+        self.current_room = current_room
+        self.rows = []
+        self.working = {}
+        self.filtered = []
+        self.loading = True
+
+    def compose(self):
+        with Vertical(id="switch-box"):
+            yield Input(placeholder="Filter live rooms by name or title", id="switch-filter")
+            yield DataTable(cursor_type="row", id="switch-rooms")
+            yield Static("Loading live rooms…", id="switch-status")
+
+    def on_mount(self):
+        self.query_one(DataTable).add_columns("Room", "Present", "Messages", "Last activity")
+        self.query_one(Input).focus()
+        self.run_worker(self.load_rooms())
+
+    async def load_rooms(self):
+        try:
+            self.rows, self.working = await asyncio.to_thread(self.picker.fetch_live_rooms)
+        except redis.RedisError as exc:
+            self.query_one("#switch-status", Static).update(Text(clean(f"redis: {exc}"), style=ERROR_STYLE))
+            return
+        self.loading = False
+        self.render_rooms(self.query_one(Input).value, keep=self.current_room)
+
+    def render_rooms(self, query, keep=None):
+        table = self.query_one(DataTable)
+        self.filtered = matching_rooms(self.rows, query)
+        table.clear()
+        now = time.time()
+        for index, row in enumerate(self.filtered):
+            room = row["room"]
+            name, _, messages, activity, present = self.picker.live_cells(row, now, working=self.working)
+            marker = "● " if room == self.current_room else "  "
+            name = Text(marker, style=GREEN).append_text(name)
+            name.truncate(max(self.size.width // 3, 12), overflow="ellipsis")
+            table.add_row(name, present, messages, activity, key=room)
+            if room == keep:
+                table.move_cursor(row=index)
+        self.query_one("#switch-status", Static).update(
+            Text("↑ ↓ select · enter open · esc close" if self.filtered else "No matching live rooms", style=DIM)
+        )
+
+    def on_input_changed(self, event):
+        if not self.loading:
+            self.render_rooms(event.value)
+
+    def action_move(self, delta):
+        if self.filtered:
+            table = self.query_one(DataTable)
+            table.move_cursor(row=clamp(table.cursor_row + delta, 0, len(self.filtered) - 1))
+
+    def action_choose(self):
+        if self.filtered:
+            row = self.query_one(DataTable).cursor_row
+            self.dismiss(self.filtered[row]["room"])
+
+    def on_data_table_row_selected(self, event):
+        self.dismiss(event.row_key.value)
+
+
 def archived_cells(row, now):
     title = ellipsize(store.terminal_line(row["title"]), TITLE_WIDTH)
     return (
@@ -3181,6 +3330,7 @@ class PickerScreen(Screen):
     DEFAULT_CSS = """
     PickerScreen { background: #0b0e14; color: #c9d1d9; overflow: hidden; }
     PickerScreen Rule { margin: 0; color: #21262d; }
+    PickerScreen > #header { height: 1; }
     #tabs { height: 1fr; background: #0b0e14; }
     #tabs ContentSwitcher { height: 1fr; }
     #tabs TabPane { padding: 0; height: 1fr; }
@@ -3192,13 +3342,14 @@ class PickerScreen(Screen):
     PickerScreen DataTable > .datatable--header { background: #11161d; color: #8b949e; text-style: bold; }
     PickerScreen DataTable > .datatable--cursor { background: #1f334d; }
     PickerScreen DataTable:focus > .datatable--cursor { background: #1f334d; }
-    #preview-sec { height: 9; }
     #preview { height: 1fr; padding: 0 1; border-left: outer #58a6ff; }
     #picker-search { height: 1; }
     #picker-search-label { width: auto; padding-left: 1; }
     #picker-search-input { width: 1fr; height: 1; border: none; padding: 0; }
     #bottom { dock: bottom; height: auto; }
     #foot { height: 3; }
+    #foot.searching { height: 2; }
+    #foot.searching > Rule { display: none; }
     """
     BINDINGS = [
         Binding("1", "tab('live')", "live", show=False),
@@ -3231,7 +3382,6 @@ class PickerScreen(Screen):
         self.archived = []
         self.working = {}
         self.seen_counts = {}
-        self._last_opened = None
         self.pending = None
         self.notes = ""
         self.message = ""
@@ -3245,6 +3395,7 @@ class PickerScreen(Screen):
         self._rendered = {"live": None, "archived": None}
         self._preview_key = None
         self._preview_data = None
+        self.preview_height = PREVIEW_MIN_HEIGHT
         self.radar_frame = 0
 
     @property
@@ -3299,7 +3450,7 @@ class PickerScreen(Screen):
     @property
     def showing(self):
         """Textual counts the screen under an opaque one as current, so `is_current` stays true beneath a board."""
-        return self.is_current and not isinstance(self.app.screen, BoardScreen)
+        return self.is_current and not isinstance(self.app.screen, (BoardScreen, RoomSwitchModal))
 
     def tick_radar(self):
         if not self.showing or self.show_archived or not any(self.working.values()):
@@ -3314,11 +3465,18 @@ class PickerScreen(Screen):
     def on_resize(self, event):
         self._sync_preview_visibility()
         self.render_preview()
+        if self._preview_data is None or len(self._preview_data["posts"]) < min(
+            self._preview_data["total"], self.preview_height - 3,
+        ):
+            self.request_preview()
 
     def _sync_preview_visibility(self):
         try:
-            h = self.size.height
-            self.query_one("#preview-sec").display = (h == 0 or h >= 22)
+            height = self.size.height or self.app.size.height
+            section = self.query_one("#preview-sec")
+            section.display = height >= PREVIEW_MIN_TERMINAL
+            self.preview_height = max(PREVIEW_MIN_HEIGHT, height * 2 // 5)
+            section.styles.height = self.preview_height
         except NoMatches:
             return
 
@@ -3331,8 +3489,7 @@ class PickerScreen(Screen):
         rows = self.archived if tab == "archived" else self.rooms
         if not self.filter_query:
             return rows
-        needle = self.filter_query.lower()
-        return [r for r in rows if needle in r["room"].lower() or needle in (r.get("title") or "").lower()]
+        return matching_rooms(rows, self.filter_query)
 
     def active_rows(self):
         return self.filtered_rows(self.active_tab)
@@ -3355,9 +3512,8 @@ class PickerScreen(Screen):
         swept = []
         try:
             self.sweep(swept)
-            rows = store.list_rooms(self.r)
+            rows, working = self.fetch_live_rooms()
             archived = store.list_archived(self.r)
-            working = store.working_counts(self.r)
         except redis.RedisError as exc:
             self.app.call_from_thread(self.apply_error, f"redis: {exc}", swept)
         else:
@@ -3367,6 +3523,9 @@ class PickerScreen(Screen):
         if self.sweep_due:
             store.sweep_idle(self.r, self.idle_hours, self.retain_seconds, archived=swept)
             self.sweep_due = False
+
+    def fetch_live_rooms(self):
+        return store.list_rooms(self.r), store.working_counts(self.r)
 
     def note_swept(self, swept):
         if swept:
@@ -3386,14 +3545,8 @@ class PickerScreen(Screen):
             self.archived = archived
         if working is not None:
             self.working = working
-        if first:
-            for row in rows:
-                self.seen_counts.setdefault(row["room"], row["messages"])
-        elif self._last_opened:
-            for row in rows:
-                if row["room"] == self._last_opened:
-                    self.seen_counts[row["room"]] = row["messages"]
-            self._last_opened = None
+        for row in rows:
+            self.seen_counts.setdefault(row["room"], row["messages"])
         self.render_rooms(keep_live, keep_arch)
         if first and not self._tab_touched and self._initial_tab == "live" and not self.rooms and self.archived:
             try:
@@ -3410,19 +3563,20 @@ class PickerScreen(Screen):
         self.render_header()
         self.render_status()
 
+    def live_cells(self, row, now, *, working=None, radar_frame=0):
+        room = row["room"]
+        seen = self.seen_counts.setdefault(room, row["messages"])
+        counts = self.working if working is None else working
+        return room_cells(row, now, working=counts.get(room, 0),
+                          unread=max(row["messages"] - seen, 0), radar_frame=radar_frame)
+
     def _fill_table(self, tab, rows, keep, now):
         table = self.table_for(tab)
         is_arch = tab == "archived"
         built = []
         for row in rows:
             key = self.row_id(row, archived=is_arch)
-            if is_arch:
-                cells = archived_cells(row, now)
-            else:
-                unread = max(row["messages"] - self.seen_counts.get(row["room"], row["messages"]), 0)
-                cells = room_cells(
-                    row, now, working=self.working.get(row["room"], 0), unread=unread, radar_frame=self.radar_frame,
-                )
+            cells = archived_cells(row, now) if is_arch else self.live_cells(row, now, radar_frame=self.radar_frame)
             built.append((key, cells))
         fingerprint = [(key, *(cell.plain for cell in cells)) for key, cells in built]
         if fingerprint == self._rendered[tab]:
@@ -3502,11 +3656,11 @@ class PickerScreen(Screen):
             widget = self.query_one("#preview", Static)
         except NoMatches:
             return
-        width = max((widget.size.width or self.size.width or 80) - 3, 20)
-        widget.update(preview_view(self._preview_data, width, time.time()))
+        width = max(self.size.width - widget.styles.gutter.width, 1)
+        widget.update(preview_view(self._preview_data, width, self.preview_height - 1, time.time()))
 
     def request_preview(self, *, force=False):
-        if not self.showing:
+        if not self.showing or not self.query_one("#preview-sec").display:
             return
         sel = self.selected_name()
         if sel is None:
@@ -3514,19 +3668,19 @@ class PickerScreen(Screen):
             self._preview_data = None
             self.render_preview()
             return
-        key = ("archive", sel) if self.show_archived else ("live", sel)
+        key = ("archive" if self.show_archived else "live", sel, self.preview_height - 3)
         if not force and key == self._preview_key:
             return
         self._preview_key = key
         self.run_worker(lambda: self._load_preview(key), thread=True, exclusive=True, group="preview")
 
     def _load_preview(self, key):
-        kind, ident_val = key
+        kind, ident_val, limit = key
         try:
             if kind == "archive":
-                data = fetch_preview(self.r, store.archive_room_name(ident_val), archive_id=ident_val)
+                data = fetch_preview(self.r, store.archive_room_name(ident_val), archive_id=ident_val, limit=limit)
             else:
-                data = fetch_preview(self.r, ident_val)
+                data = fetch_preview(self.r, ident_val, limit=limit)
         except redis.RedisError:
             return
         self.app.call_from_thread(self._apply_preview, key, data)
@@ -3582,11 +3736,6 @@ class PickerScreen(Screen):
         if self.drop_prompt():
             return
         value = event.row_key.value
-        if not self.show_archived:
-            self._last_opened = value
-            for row in self.rooms:
-                if row["room"] == value:
-                    self.seen_counts[value] = row["messages"]
         if hasattr(self.app, "open_room"):
             if self.show_archived:
                 self.app.open_room(archive_id=value)
@@ -3604,6 +3753,7 @@ class PickerScreen(Screen):
             return
         self.searching = True
         self.query_one("#picker-search").display = True
+        self.query_one("#foot").add_class("searching")
         inp = self.query_one("#picker-search-input", Input)
         inp.value = self.filter_query
         inp.focus()
@@ -3611,6 +3761,7 @@ class PickerScreen(Screen):
     def close_search(self, *, clear=False):
         self.searching = False
         self.query_one("#picker-search").display = False
+        self.query_one("#foot").remove_class("searching")
         if clear:
             self.filter_query = ""
             self.query_one("#picker-search-input", Input).value = ""
@@ -3858,11 +4009,54 @@ class SwarmApp(App):
         )
 
     def open_room(self, room=None, archive_id=None):
-        self.push_screen(self._make_board(room, archive_id=archive_id))
-        self.set_tab_title(f"{store.archive_room_name(archive_id)} (archived)" if archive_id else room)
+        source = self.screen
+        target = self._make_board(room, archive_id=archive_id)
+        if isinstance(source, BoardScreen):
+            if source.state.room == target.state.room and source.state.archive_id == archive_id:
+                return
+            self.mark_seen(source)
+            old, new = source.state, target.state
+            new.view, new.hive_full, new.focus = old.view, old.hive_full, old.focus
+            new.bell = old.bell
+            new.set_message(old.show_message)
+            self.switch_screen(target)
+        else:
+            self.push_screen(target)
+        self.set_tab_title(f"{target.state.room} (archived)" if archive_id else target.state.room)
+
+    def mark_seen(self, board):
+        state = board.state
+        if state.loaded and not state.archived:
+            self.screen_stack[0].seen_counts[state.room] = len(state.posts)
+
+    async def step_room(self, source, delta):
+        try:
+            rows = await asyncio.to_thread(store.list_rooms, self.r)
+        except redis.RedisError as exc:
+            if self.screen is source:
+                source.say(f"redis: {exc}", ERROR_STYLE)
+            return
+        if self.screen is not source or source.state.typing:
+            return
+        names = [row["room"] for row in rows]
+        current = source.state.room
+        index = names.index(current) if current in names else (-1 if delta > 0 else len(names))
+        target = index + delta
+        if 0 <= target < len(names):
+            self.open_room(names[target])
+
+    def show_room_switcher(self, source):
+        self.mark_seen(source)
+        picker = self.screen_stack[0]
+        self.push_screen(
+            RoomSwitchModal(picker, None if source.state.archived else source.state.room),
+            lambda room: self.open_room(room) if room is not None and self.screen is source else None,
+        )
 
     def show_picker(self, archived=False):
         if len(self.screen_stack) > 1:
+            if isinstance(self.screen, BoardScreen):
+                self.mark_seen(self.screen)
             self.pop_screen()
             self.set_tab_title("swarm")
 
