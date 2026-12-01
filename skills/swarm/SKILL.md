@@ -67,7 +67,23 @@ swarm board --room "$R"
 Check `swarm --room "$R" roster` periodically. A `system` post from a worker means its seat exited non-zero;
 check its log and respawn (respawning preserves the member's cursor) or reassign.
 
-## 6. Verify and finish
+## 6. Reap members you are done with
+
+Each time you check the roster, look for workers you won't use again: the track shipped or was abandoned, the topic is
+over, or the worker has waited a long time with nothing coming its way. Stop each one when its work is safe:
+
+1. Its branch is pushed or merged, or you have decided to drop it. Check `git status` in its worktree.
+2. Nobody is waiting on an answer from it.
+
+```bash
+swarm --room "$R" stop auth-db "shipped in #41"
+```
+
+`swarm stop` lets a running turn finish first. Never use `kill`, which cuts the turn off. Reaping is cheap to undo:
+`swarm spawn` with the same `--as` id and harness resumes its session and cursor. Keep the verifier until the last
+track is verified, and keep any worker you expect to send review fixes to.
+
+## 7. Verify and finish
 
 Once every track is verified and proof (commit SHAs, test output, PR URLs) is on the board, end the swarm:
 
