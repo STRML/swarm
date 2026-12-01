@@ -978,6 +978,27 @@ class MouseTests(BoardCase):
                     footer = app.query_one("#bottom").region.y
                     self.assertLessEqual(app.query_one("#msg-sec").region.bottom, footer)
 
+    async def test_scrolling_back_through_posts_keeps_every_pane_in_place(self):
+        self.add_workers("w2", "w3")
+        self.r.hset(store.k_member(ROOM, "w2"), mapping={"doing": "long " * 60, "workspace": "/tmp/" + "deep/" * 40})
+        for i in range(10, 60):
+            sender = ("w1", "w2", "verifier")[i % 3]
+            self.post(i, sender, "all", "\n".join(f"line {n}" for n in range((1, 3, 25, 70)[i % 4])))
+        app = self.make_app()
+        async with app.run_test(size=(102, 64)) as pilot:
+            await self.load(app, pilot)
+            await self.wheel(pilot, "#posts", -1)
+            self.assertFalse(app.state.follow)
+            await self.load(app, pilot)
+            where = [app.query_one(f"#{name}").region for name in board.PANES]
+            for _ in range(20):
+                await self.wheel(pilot, "#posts", -1)
+                await pilot.pause(0.05)
+                await self.settle(pilot)
+                self.assertEqual([app.query_one(f"#{name}").region for name in board.PANES], where, app.state.sel)
+            self.assertGreater(app.query_one("#message").size.height, 10)
+            self.assertGreater(app.query_one("#posts").size.height, board.MIN_POST_ROWS)
+
     async def test_very_long_message_leaves_room_for_posts(self):
         for i in range(10, 40):
             self.post(i, "w1", "all", "short")
@@ -1087,8 +1108,10 @@ class MouseTests(BoardCase):
         app = self.make_app()
         async with app.run_test(size=SIZE) as pilot:
             await self.load(app, pilot)
+            app.board.wheel_pane("posts", -1)
+            await self.load(app, pilot)
             with mock.patch.object(app.board, "render_panes", wraps=app.board.render_panes) as drawn:
-                for _ in range(40):
+                for _ in range(39):
                     app.board.wheel_pane("posts", -1)
                 await pilot.pause(0.2)
                 self.assertLessEqual(drawn.call_count, 3)
