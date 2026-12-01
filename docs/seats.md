@@ -77,14 +77,15 @@ Any seat kind except `agy` can be local. `omp`, `codex` and `claude` seats take 
 reaches the local endpoint. A claude seat uses `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]`.
 
 A launcher that still reaches the cloud binary would defeat local-only, so the config load refuses a local `claude`,
-`codex` or `omp` seat whose launcher does. The binary is the first word after `env`, its options and its `VAR=value`
-words. Swarm compares its basename with the kind, so `[env, claude]` and `/usr/local/bin/claude` count as bare.
+`codex` or `omp` seat whose launcher does. Swarm reads the launcher's words, splits a word that holds spaces
+(`env -S "..."`, `sh -c "..."`) and looks for the binary's name anywhere in it, behind `env`, `nohup`, `nice`, `sh -c`
+and similar, so `[env, claude]`, `[/usr/bin/env, claude]` and `[nohup, codex]` count as bare.
 
 | Kind | The launcher must |
 |---|---|
 | `claude` | Set `ANTHROPIC_BASE_URL`, as in `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]` |
-| `codex` | Add a `VAR=value` word or an argument after the binary, such as `[codex, -c, model_provider=local]` |
-| `omp` | Do the same, such as `[omp, --profile, local]`. A bare `omp` passes only when every model it serves is named `<provider>/<model>`, as in `gpu-box/deepseek-v4`, so omp resolves a provider |
+| `codex` | Set `OPENAI_BASE_URL`, or add an argument after the binary, such as `[codex, -c, model_provider=local]` |
+| `omp` | Add an argument after the binary, such as `[omp, --profile, local]`. A bare `omp` passes only when every model it serves is named `<provider>/<model>`, as in `gpu-box/deepseek-v4`, so omp resolves a provider |
 
 A wrapper script with another name is your word: swarm cannot see inside it. The error names the seat.
 

@@ -108,16 +108,28 @@ class LocalConfigTest(unittest.TestCase):
 
     def test_a_launcher_that_still_reaches_the_cloud_binary_is_refused(self):
         refused = (
-            ("claude", "[env, claude]"), ("claude", "[/usr/local/bin/claude]"), ("claude", "[env, SOME=1, claude]"),
-            ("claude", "[claude, --settings, local.json]"), ("codex", "[env, codex]"), ("codex", "[/opt/bin/codex]"),
-            ("omp", "[env, omp]"),
+            ("claude", "[env, claude]"), ("claude", "[/usr/bin/env, claude]"), ("claude", "[/usr/local/bin/claude]"),
+            ("claude", "[env, SOME=1, claude]"), ("claude", "[claude, --settings, local.json]"),
+            ("claude", "[env, -S, claude]"), ("claude", "[env, -S, 'claude --verbose']"), ("claude", "[env, '--split-string=claude -p']"),
+            ("claude", "[nohup, claude]"), ("claude", "[nice, -n, 5, claude]"), ("claude", "[exec, claude]"),
+            ("claude", "[command, claude]"), ("claude", "[time, claude]"), ("claude", "[stdbuf, -oL, claude]"),
+            ("claude", "[caffeinate, -i, claude]"), ("claude", "[sh, -c, 'claude -p']"), ("claude", "[my-wrapper, --engine, claude]"),
+            ("codex", "[env, codex]"), ("codex", "[/opt/bin/codex]"), ("codex", "[/usr/bin/env, codex]"), ("codex", "[env, -S, codex]"),
+            ("codex", "[nohup, codex]"), ("codex", "[stdbuf, -oL, codex]"), ("codex", "[sh, -c, codex]"), ("codex", "[time, nice, codex]"),
+            ("omp", "[env, omp]"), ("omp", "[nohup, omp]"), ("omp", "[/usr/bin/env, -S, omp]"),
         )
+        base = "http://gpu-box.local:8080"
         allowed = (
-            ("claude", "[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]"),
-            ("claude", "[env, -u, X, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, /opt/bin/claude]"),
-            ("claude", "[local-claude.sh]"), ("codex", "[env, OPENAI_BASE_URL=http://gpu-box.local:8080/v1, codex]"),
-            ("codex", "[codex, -c, model_provider=local]"), ("codex", "[/opt/bin/codex, --profile, local]"),
-            ("omp", "[omp, --profile, local]"), ("omp", "[/opt/bin/omp, --profile, local]"),
+            ("claude", f"[env, ANTHROPIC_BASE_URL={base}, claude]"),
+            ("claude", f"[env, -u, X, ANTHROPIC_BASE_URL={base}, /opt/bin/claude]"),
+            ("claude", f"[nohup, env, ANTHROPIC_BASE_URL={base}, claude]"),
+            ("claude", f"[sh, -c, 'ANTHROPIC_BASE_URL={base} claude -p']"),
+            ("claude", f"[env, -S, 'ANTHROPIC_BASE_URL={base} claude']"),
+            ("claude", "[local-claude.sh]"), ("claude", "[/opt/bin/claude-local]"),
+            ("codex", f"[env, OPENAI_BASE_URL={base}/v1, codex]"), ("codex", "[codex, -c, model_provider=local]"),
+            ("codex", "[/opt/bin/codex, --profile, local]"), ("codex", "[nice, codex, --profile, local]"),
+            ("codex", "[sh, -c, 'codex -c model_provider=local']"), ("codex", "[env, -S, 'codex --profile local']"),
+            ("omp", "[omp, --profile, local]"), ("omp", "[/opt/bin/omp, --profile, local]"), ("omp", "[time, omp, --profile, local]"),
         )
         for kind, launcher in refused:
             with self.subTest(refused=launcher), self.assertRaises(SystemExit) as caught:
@@ -339,6 +351,11 @@ class SeatBinaryTest(unittest.TestCase):
             (["X=1"], "/opt/omp", ["--profile", "p"]),
         )
         self.assertEqual(swarm_config.parse_launcher(["codex"]), ([], "codex", []))
+
+    def test_env_by_path_and_split_strings_are_read_like_plain_words(self):
+        self.assertEqual(swarm_config.parse_launcher(["/usr/bin/env", "X=1", "omp"]), (["X=1"], "omp", []))
+        self.assertEqual(swarm_config.parse_launcher(["env", "-S", "Y=2 omp --profile p"]), (["Y=2"], "omp", ["--profile", "p"]))
+        self.assertEqual(swarm_config.parse_launcher(["env", "--split-string=omp -x"]), ([], "omp", ["-x"]))
 
     def test_the_binary_is_the_first_word_after_env_its_options_and_assignments(self):
         for launcher, expected in (
