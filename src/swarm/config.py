@@ -11,7 +11,7 @@ import shlex
 
 import yaml
 
-from swarm import isolate, rates, ratings
+from swarm import blocks, isolate, rates, ratings, store
 
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
@@ -288,6 +288,8 @@ def load(path=None):
     check_local_keys(seats, models)
     return {
         "seats": seats,
+        "stall_minutes": stall_minutes(raw),
+        "alert_command": alert_command(raw),
         "picker": raw.get("picker"),
         "models": models,
         "roles": raw.get("roles") or {},
@@ -301,6 +303,29 @@ def load(path=None):
         "pareto_margin": setting(raw, "pareto_margin", 5, minimum=0),
         "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats)),
     }
+
+
+def stall_minutes(raw=None):
+    if raw is not None:
+        return validate_stall_minutes(raw)
+    try:
+        return validate_stall_minutes(read_file(config_path()))
+    except (OSError, yaml.YAMLError, UnicodeError, AttributeError, OverflowError, SystemExit):
+        return store.DEFAULT_STALL_MINUTES
+
+
+def validate_stall_minutes(raw):
+    value = raw.get("stall_minutes", store.DEFAULT_STALL_MINUTES)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise SystemExit("swarm config: stall_minutes must be a finite non-negative number")
+    return value
+
+
+def alert_command(raw):
+    value = raw.get("alert_command")
+    if value is not None and not (isinstance(value, list) and value and all(isinstance(word, str) for word in value)):
+        raise SystemExit("swarm config: alert_command must be a nonempty list of command arguments")
+    return value
 
 
 def setting(raw, key, default, *, minimum=None):
@@ -330,7 +355,7 @@ def writes(seat_cfg):
     return seat_cfg.get("writes", seat_cfg["kind"] != "agy")
 
 
-METERED, FAILED = 0, 1  # a seat's tier: it has a score (a seat with none scores unknown_score), or its meter failed
+METERED, FAILED, OVERDUE, OVERDUE_THROTTLED = range(4)
 
 
 SCORE_WORDS = ("throttled", "failed")
@@ -369,16 +394,34 @@ def seat_rank(cfg, scores, name):
 
 def pool(cfg, name):
     """The quota pool a seat draws from. Seats sharing one subscription name the same pool."""
-    return (cfg["seats"].get(name) or {}).get("pool", name)
+    return (cfg["seats"].get(name) or {}).get("pool") or name
 
 
-def eligible(cfg, band, name):
+def block_keys(cfg, name, model=None):
+    if is_local(seat(cfg, name)):
+        return ()
+    return blocks.Key("seat", name), blocks.Key("pool", pool(cfg, name)), blocks.Key("plan", name, model or "")
+
+
+def block_inventory(cfg, name):
+    keys = block_keys(cfg, name)
+    return (*keys[:2], *blocks.plan_keys(name)) if keys else ()
+
+
+def applicable_marks(cfg, seat_name, model, marks):
+    if not any(key.scope == "plan" for key, _ in marks):
+        return marks
+    actual = resolve_model(cfg, seat_name, model) or ""
+    return [(key, mark) for key, mark in marks if key.scope != "plan" or key.partition == actual]
+
+
+def eligible(cfg, band, name, *, marks=()):
     """The config of cloud seat `name` when it may take a role with this band, else None: it exists, is not local, and is
-    not read only for a role that writes. A pick and the meter reads both use this."""
+    not read only for a role that writes. A pick also checks its applicable block marks."""
     seat_cfg = cfg["seats"].get(name)
     if not seat_cfg or is_local(seat_cfg) or (band.get("writes", True) and not writes(seat_cfg)):
         return None
-    return seat_cfg
+    return None if any(not mark.overdue() for _, mark in marks) else seat_cfg
 
 
 def model_rank(cfg, scores, name, limit=None):
@@ -401,24 +444,36 @@ def model_rank(cfg, scores, name, limit=None):
     return METERED, min(base, limit_score)
 
 
-def candidates(cfg, band, scores, load=None):
+def limit_for_model(cfg, name, entry, override):
+    if not override or model_matches(entry["model"], override):
+        return entry.get("limit")
+    return next((other.get("limit") for other in cfg["models"]
+                 if name in other["seats"] and model_matches(other["model"], override)), None)
+
+
+def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None):
     """(headroom score, model index, seat name, model entry, tier) for every cloud seat serving a model in the band.
 
     `load` counts live members per pool; each one docks its pool by spread_penalty so parallel spawns spread
     across seats rather than piling onto whichever seat a cached quota reading favors.
     """
     load = load or {}
+    marked = blocks_for(cfg) if marked is None else marked
     out = []
     for model in cfg["models"]:
         if not band["min"] <= model["index"] <= band["max"]:
             continue
         for name in model["seats"]:
-            if not eligible(cfg, band, name):
+            rank = model_rank(cfg, scores, name, limit_for_model(cfg, name, model, model_override))
+            marks = applicable_marks(cfg, name, model_override or model["model"], marked.get(name, ()))
+            if not eligible(cfg, band, name, marks=marks):
                 continue
-            rank = model_rank(cfg, scores, name, model.get("limit"))
-            if rank is None:
+            if marks:
+                tier, score = (OVERDUE_THROTTLED if rank is None else OVERDUE), 0
+            elif rank is not None:
+                tier, score = rank
+            else:
                 continue
-            tier, score = rank
             score -= cfg.get("spread_penalty", 0) * load.get(pool(cfg, name), 0)
             out.append((score, model["index"], name, model, tier))
     return out
@@ -482,15 +537,30 @@ def prefer_pareto(cfg, found):
     element, its tie-breaker: the cheaper per task is greater."""
     known = ratings.load_or_warn() if len(found) > 1 else ratings.Ratings()
     by_candidate = [rating_of(cfg, known, c[2], c[3]) for c in found]
-    rated = [rating for c, rating in zip(found, by_candidate) if rating and c[4] != FAILED]
+    rated = [rating for c, rating in zip(found, by_candidate) if rating and c[4] == METERED]
     if not rated:
         return [(*c, float("-inf")) for c in found]
     docks = [cost_dock(cfg, rating, rated) if rating else None for rating in by_candidate]
-    worst = max((dock for dock, c in zip(docks, found) if dock is not None and c[4] != FAILED), default=0.0)
+    worst = max((dock for dock, c in zip(docks, found) if dock is not None and c[4] == METERED), default=0.0)
     return [
         (score - (worst if dock is None else dock), index, name, model, tier, -rating.task_usd if rating else float("-inf"))
         for (score, index, name, model, tier), dock, rating in zip(found, docks, by_candidate)
     ]
+
+
+def blocks_for(cfg):
+    cache = {}
+    result = {}
+    for name in cfg["seats"]:
+        marks = []
+        for key in block_inventory(cfg, name):
+            if key not in cache:
+                cache[key] = blocks.read(key)
+            if cache[key] is not None:
+                marks.append((key, cache[key]))
+        if marks:
+            result[name] = marks
+    return result
 
 
 def best(found):
@@ -499,18 +569,27 @@ def best(found):
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
 
 
-def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None):
+def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None, *, model_override=None):
     """Pick by tier and headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
 
     Cloud candidates are docked for cost. Local seats join undocked when `local_scores` is given, and with `local_below`
     only when no cloud seat with a score has undocked headroom above it."""
     band = role_band(cfg, role)
-    found = candidates(cfg, band, scores, load)
-    docked = prefer_pareto(cfg, found)
-    if local_scores and (local_below is None or max((c[0] for c in found if c[4] == METERED), default=local_below) <= local_below):
+    marked = blocks_for(cfg)
+    found = candidates(cfg, band, scores, load, marked=marked, model_override=model_override)
+    viable = [candidate for candidate in found if candidate[4] != OVERDUE_THROTTLED]
+    if not viable and len({candidate[2] for candidate in found}) == 1:
+        viable = found
+    docked = prefer_pareto(cfg, viable)
+    if local_scores and (local_below is None or max((c[0] for c in viable if c[4] == METERED), default=local_below) <= local_below):
         docked += [(*c, 0.0) for c in local_candidates(cfg, band, local_scores, local_model)]
     if not docked:
-        raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")
+        message = f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}"
+        if marked:
+            blocked = {key: mark for marks in marked.values() for key, mark in marks}
+            names = ", ".join(f"{key.description}: {mark.reason}" for key, mark in blocked.items())
+            message += f". Blocked: {names}"
+        raise SystemExit(message)
     return best(docked)
 
 

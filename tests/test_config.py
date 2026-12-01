@@ -546,6 +546,7 @@ class SeatOutputTest(unittest.TestCase):
 
         w = worker.Worker.__new__(worker.Worker)
         w.seat, w.workspace, w.seat_timeout = {"kind": "omp"}, None, 5
+        w.turn_started_at = None
         w.watch_model = lambda *_: None
         w.record_model = lambda *_: ""
         with mock.patch.object(worker.subprocess, "Popen", FakePopen), \

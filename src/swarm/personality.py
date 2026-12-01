@@ -20,7 +20,7 @@ BLINKS = (3.1, 4.7, 6.3, 9.1)
 BOB_SECONDS = 2.4
 BLINK_SECONDS = 0.4
 ACCENTS = ("#ffd866", "#ff8fb1", "#7ee0ff", "#9dff9d", "#ffb86b", "#c4a7ff", "#ff6b6b", "#f0f6fc")
-COLUMNS = {"working": 0, "waiting": 1}
+COLUMNS = {"working": 0, "waiting": 1, "blocked": None}
 
 
 class Pose(NamedTuple):
@@ -172,7 +172,7 @@ def plan(seed, temper, column, bucket):
 
 
 def moment(who, status, now):
-    """The rare action a working or waiting member is in at `now`, or None. Gone and retired members never act."""
+    """The rare action a working or waiting member is in at `now`, or None."""
     column = COLUMNS.get(status)
     if column is None:
         return None

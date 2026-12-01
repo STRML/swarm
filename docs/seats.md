@@ -9,7 +9,7 @@ one directly.
 | Seat `kind` | First wake | Subsequent wakes | Notes |
 |---|---|---|---|
 | `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
-| `codex` | `codex exec --json -s workspace-write` | `codex exec resume <thread>` | Worker auto-posts the final answer when the sandbox blocks Redis. With user approval, `swarm init --codex-rule` allows `send`, `poll`, `state`, `tail`, `roster`, and `wait` outside the sandbox without review. [Codex setup](setup.md#codex). Takes a `launcher` |
+| `codex` | `<launcher> exec --json -s workspace-write` | `exec resume <thread>` | The launcher defaults to `codex`. The worker auto-posts the final answer when the sandbox blocks Redis. With user approval, `swarm init --codex-rule` allows `send`, `poll`, `state`, `tail`, `roster`, and `wait` outside the sandbox without review. [Codex setup](setup.md#codex) |
 | `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost. Takes a `launcher`, such as `[omp, --profile, local]` |
 | `agy` | `agy --sandbox --mode plan --disable-slash-commands --output-format json --model MODEL --print=<prompt + snapshot>` (60 KB snapshot cap; 120 KB argv cap) | Fresh snapshot each wake (no `--resume`) | Read-only (`writes: false` by default): `--mode plan` denies file/command tools and `--sandbox` blocks workspace writes at the OS sandbox layer; worker posts `response`. With `writes: true`, runs `--dangerously-skip-permissions` and resumes with `--resume` |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
@@ -102,8 +102,8 @@ so a Fable limit near zero throttles only Fable while leaving other models on th
 | `agy` | `agy -p /quota`, cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
 | `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
 
-Live readings are refreshed when the newest reading is older than `headroom.refresh_minutes` (default `10`; `0` turns automatic live
-reads off for every meter, including `agy`). A newer status line or rollout always wins over an older live read, while keeping any
+Live readings are refreshed when the newest reading is older than `headroom.refresh_minutes` (default `10`; `0` turns live
+reads off for Claude, Codex, and agy, including explicit refreshes). A newer status line or rollout always wins over an older live read, while keeping any
 named model limits (such as Fable) from the live cache; when a model entry names such a limit, the live file's own age counts too so
 Fable does not go stale while the status line stays fresh. Saved live reads live under `<state dir>/.headroom/`, written atomically
 with mode `0600` and shared by every process on the machine. A non-blocking per-account lock ensures only one process refreshes at a
@@ -160,6 +160,35 @@ Then it runs your command with the same stdin and passes its output and exit cod
 `SIGINT` or `SIGHUP`) that reaches `tee` is passed to your command. The account is `--account`, else the name of
 `CLAUDE_CONFIG_DIR`, with any leading dot dropped, so `.claude-work` is `claude-work`. A seat's `account:` is read the same way. A command that is missing exits `127` with no output. A cache that cannot be written, or input that
 is not JSON, never changes what your status line prints.
+
+## Recover a blocked seat
+
+Cloud seats can enter **blocked** when a structured error reports exhausted credits, an authentication failure,
+or a disabled plan. Local seats report these errors as ordinary crashes.
+
+When a cloud seat enters **blocked**, the worker posts the reason to its coordinator. An explicit `pool`
+groups cloud seats using the same billing account. A missing or null `pool` uses the seat name. Cloud seats
+with the same resulting pool name share their billing mark. Use different pool names for different accounts. Authentication marks apply
+to one seat, and plan marks apply to one model on that seat. The worker keeps pending posts until work resumes.
+
+To clear a block after restoring the account, run `swarm unblock SEAT`, where `SEAT` is the name in your
+config. This clears the seat's authentication and model marks and its billing pool mark. `swarm doctor` and
+`swarm headroom` show the reason for each mark.
+
+When a retry is due and work is queued, one worker at a time can try the pending posts with its configured
+model in its existing workspace. A fatal result keeps the posts queued and doubles the delay up to the cap.
+Any other result clears older matching marks and advances the cursor as usual. An idle worker waits for work
+while the mark ages out. When a mark is overdue by more than its delay, automatic selection considers that
+seat after unmarked seats, including seats whose meters failed.
+
+For a Codex billing block, the worker first asks the seat's app server whether the account allows ordinary
+usage. The check uses the seat's launcher and credentials and takes up to eight seconds. If the account
+confirms depletion, the worker delays the queued turn. If the account confirms access or cannot give a
+definitive answer, the worker tries the queued turn. Codex billing retries start after five minutes and cap
+at 15 minutes. Other blocks start after 15 minutes and cap at two hours. Set `SWARM_BLOCK_PROBE_SECS` to
+override the initial delay. If the worker cannot save a mark, it waits locally before trying again.
+When an account check or a successful turn clears a Codex billing mark, a depletion reading from before
+that recovery no longer throttles the seat.
 
 ## Effort
 
@@ -359,9 +388,9 @@ missing or unlisted `--model` is refused too, because a harness default could be
 pool and its counts, or the allowed models. A spawn with `--role coordinator` follows the same rules, since every spawn
 starts a worker. Your own open coordinator session is not a spawn and is not affected.
 
-`swarm worker` checks the mode again when it starts, so a worker spawned before the room went `only` retires with exit
-`5` and a system post. Setting `only` does not stop cloud workers that already run. The command lists them and prints the
-`swarm stop` line for each. Stop them yourself.
+`swarm worker` checks the mode at startup and while waiting to retry a blocked cloud seat. When the worker
+finds its seat is disallowed, it posts the reason and retires with exit `5`. The `local only` command lists
+cloud workers that are still running and prints the `swarm stop` command for each.
 
 With `local.below` and neither hours nor days, every time counts as outside the window, so local seats join only
 when the cloud runs low. A cloud seat with no score counts at `unknown_score` (default `0`), so without a `picker` or a meter, `below` admits local

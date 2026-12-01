@@ -523,11 +523,11 @@ class RefreshCommandTest(LiveCase):
         self.assertEqual(len(self.calls(c_calls)), 1)
         self.assertEqual(len(self.calls(x_calls)), 1)
 
-    def test_refresh_if_older_skips_fresh_seats_and_refreshes_stale_even_when_refresh_minutes_is_zero(self):
+    def test_refresh_if_older_skips_fresh_seats_and_refreshes_stale_seats(self):
         _, c_calls = self.fake_claude("claude", self.claude_report(week=30))
         _, x_calls = self.fake_codex("codex", self.codex_live())
         self.use(
-            "headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0}\n"
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
             "seats:\n"
             "  claude: {kind: claude, launcher: [claude]}\n"
             "  codex: {kind: codex}\n"
@@ -792,6 +792,9 @@ class ReviewFixTest(LiveCase):
             "rate_limit_reached_type": None,
         })])
         seats = self.seats()
+        for args in ((), ("--if-older", "0")):
+            result = self.swarm("headroom", "refresh", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(c_calls), [])
         self.assertEqual(self.calls(x_calls), [])
         self.assertEqual(self.calls(a_calls), [])
