@@ -171,6 +171,8 @@ MIN_RECIPIENT_WIDTH = 4
 ROSTER_ROWS = 2
 MIN_POST_ROWS = 6
 MIN_MESSAGE_ROWS = 4
+DETAIL_LABEL = 14
+DETAIL_ROWS = 11
 EXPANDED_CAP = 20
 PAGE_FALLBACK = 10
 HINTS = (
@@ -1670,24 +1672,22 @@ def retired_lines(state, width):
 
 
 def detail_field(label, value):
-    return Text(f"{label:<14}", style=DIM).append(value or "-")
+    return Text(f"{label:<{DETAIL_LABEL}}", style=DIM).append(value or "-")
 
 
 def steady_detail(state, width, now):
-    """The selected member's detail, padded while browsing to the tallest one so the panes below hold still."""
+    """The selected member's detail. While browsing, one row a field and always DETAIL_ROWS, so nothing below moves."""
     shown = detail_view(state, width, now)
     if not state.browsing:
         return shown
-    tallest = max(detail_rows(state, name, width, now) for name in state.roster() or [state.member])
-    return shown.append("\n" * max(tallest - shown.plain.count("\n") - 1, 0))
+    rows = [row for row in shown.split("\n", allow_blank=True) if row.plain[:DETAIL_LABEL].strip()][:DETAIL_ROWS]
+    for row in rows:
+        row.truncate(max(width, 1), overflow="ellipsis")
+    return Text("\n").join(rows + [Text("")] * (DETAIL_ROWS - len(rows)))
 
 
-def detail_rows(state, name, width, now):
-    return detail_view(state, width, now, name).plain.count("\n") + 1
-
-
-def detail_view(state, width, now, name=None):
-    name = name or state.member_name()
+def detail_view(state, width, now):
+    name = state.member_name()
     if name is None:
         return Text("")
     info = state.info(name)
@@ -1742,7 +1742,7 @@ def usage_detail(info):
 
 
 def wrapped_field(label, value, width):
-    pieces = textwrap.wrap(value or "-", max(width - 14, 10), break_long_words=True, break_on_hyphens=False) or ["-"]
+    pieces = textwrap.wrap(value or "-", max(width - DETAIL_LABEL, 10), break_long_words=True, break_on_hyphens=False) or ["-"]
     return [detail_field(label if i == 0 else "", piece) for i, piece in enumerate(pieces)]
 
 

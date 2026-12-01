@@ -999,6 +999,23 @@ class MouseTests(BoardCase):
             self.assertGreater(app.query_one("#message").size.height, 10)
             self.assertGreater(app.query_one("#posts").size.height, board.MIN_POST_ROWS)
 
+    async def test_one_long_status_does_not_squeeze_out_the_posts_while_reading_back(self):
+        self.add_workers(*(f"w{i}" for i in range(2, 11)))
+        self.r.hset(store.k_member(ROOM, "w2"), "doing", "long " * 300)
+        for i in range(10, 40):
+            self.post(i, ("w1", "w2")[i % 2], "all", "short")
+        for size in ((80, 30), (120, 50)):
+            app = self.make_app()
+            async with app.run_test(size=size) as pilot:
+                await self.load(app, pilot)
+                await pilot.press("k")
+                await self.load(app, pilot)
+                for _ in range(2):
+                    self.assertLessEqual(app.query_one("#detail").size.height, board.DETAIL_ROWS + 1)
+                    self.assertLess(app.query_one("#posts").region.y, app.query_one("#bottom").region.y)
+                    await pilot.press("k")
+                    await self.load(app, pilot)
+
     async def test_very_long_message_leaves_room_for_posts(self):
         for i in range(10, 40):
             self.post(i, "w1", "all", "short")
