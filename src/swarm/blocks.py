@@ -91,11 +91,16 @@ def omp_error(event):
     return None
 
 
-ERROR_READERS = {"codex": codex_error, "claude": claude_error, "omp": omp_error}
+def agy_error(event):
+    return error_message(event.get("error")) if event.get("status") == "ERROR" else None
+
+
+ERROR_READERS = {"codex": codex_error, "claude": claude_error, "omp": omp_error, "agy": agy_error}
 PROGRESS_EVENTS = {
     "codex": ("item.started", "item.updated", "item.completed", "turn.started", "turn.completed"),
     "claude": ("assistant", "user", "stream_event", "result"),
     "omp": ("message_update", "tool_execution_start", "tool_execution_update", "tool_execution_end", "turn_end"),
+    "agy": (),
 }
 
 
