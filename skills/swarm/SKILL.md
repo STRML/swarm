@@ -57,8 +57,11 @@ it exits `4` before joining anyone, because children inherit the sandbox).
 
 ## 5. Watch and answer
 
-Arm a watcher for `coordinator` before waiting on workers (`swarm --room "$R" wait --as coordinator --timeout 300`
-or `skills/rooms/scripts/watch.sh coordinator "$R"`). Tell the user they can monitor live with:
+Arm a watcher for `coordinator` before waiting on workers: `swarm --room "$R" wait --as coordinator --timeout 1800`
+as a background task, or `skills/rooms/scripts/watch.sh coordinator "$R"`. Exit `10` is a timeout, not a verdict: check
+`roster`, then re-arm. Workers post results as plain `msg` (or `auto`), so a bare `wait` is the safe default. Add
+`--kind done,question,system` only when every brief tells its worker to finish with `swarm send --kind done` and to ask
+with `--kind question`: a post of any other kind is skipped and not delivered later. Tell the user they can monitor live with:
 
 ```bash
 swarm board --room "$R"

@@ -249,6 +249,11 @@ def recipients(value):
     return "all" if "all" in names else ",".join(names)
 
 
+def kinds(value):
+    """argparse type for `wait --kind`: a comma list of kinds, as a tuple."""
+    return tuple(ident(kind) for kind in value.split(","))
+
+
 def positive_int(value):
     """argparse type for a count of one or more, written in plain digits."""
     number = int(value) if value.isdigit() else 0
@@ -408,11 +413,13 @@ def ends_swarm(msg, sender_role):
     return msg.get("kind") == "done" and sender_role == "coordinator"
 
 
-def deliverable(msg, agent, topic=None, reply_to=None, groups=(), replay_floor=None, backlog_floor=None):
+def deliverable(
+    msg, agent, topic=None, reply_to=None, kinds=(), groups=(), replay_floor=None, backlog_floor=None,
+):
     """Whether `agent` should receive this post.
 
-    A post must be addressed to the agent. Its own posts are withheld, and `topic` and `reply_to` each demand an
-    exact match; a shutdown overrides all three of those rules. A --replay join records `replay_floor`: stop
+    A post must be addressed to the agent. Its own posts are withheld, `topic` and `reply_to` each demand an exact
+    match, and `kinds` demands any one of its kinds; a shutdown overrides all four of those rules. A --replay join records `replay_floor`: stop
     signals up to and including that id ended an earlier swarm and are never delivered. A spawned worker also records
     `backlog_floor`: group and `all` posts up to and including that id are old backlog, and only posts naming it arrive.
     """
@@ -426,11 +433,13 @@ def deliverable(msg, agent, topic=None, reply_to=None, groups=(), replay_floor=N
         return True
     if msg["from"] == agent:
         return False
+    if kinds and msg["kind"] not in kinds:
+        return False
     filters = (("topic", topic), ("reply_to", reply_to))
     return all(msg[field] == wanted for field, wanted in filters if wanted)
 
 
-def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None):
+def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=()):
     """Read one batch of posts beyond the agent's cursor, leaving the cursor where it is.
 
     Returns (posts to deliver, id of the last entry examined or None). The caller saves that id as the new cursor
@@ -448,7 +457,7 @@ def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply
         post
         for post in posts
         if deliverable(
-            post, agent, topic=topic, reply_to=reply_to, groups=groups,
+            post, agent, topic=topic, reply_to=reply_to, kinds=kinds, groups=groups,
             replay_floor=replay_floor, backlog_floor=backlog_floor,
         )
     ]
