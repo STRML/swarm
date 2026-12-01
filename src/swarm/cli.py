@@ -105,9 +105,9 @@ def cmd_stop(r, args):
     return 0
 
 
-def _read_and_advance(r, args, *, block_ms=None, reply_to=None):
+def _read_and_advance(r, args, *, block_ms=None, reply_to=None, kinds=()):
     messages, examined_through = store.read_from_cursor(
-        r, args.room, args.as_agent, topic=args.topic, block_ms=block_ms, reply_to=reply_to,
+        r, args.room, args.as_agent, topic=args.topic, block_ms=block_ms, reply_to=reply_to, kinds=kinds,
     )
     if examined_through:
         r.set(store.k_cursor(args.room, args.as_agent), examined_through)
@@ -136,7 +136,7 @@ def cmd_wait(r, args):
         if seconds_left <= 0:
             break
         chunk_ms = min(store.BLOCK_CHUNK_MS, max(1, int(seconds_left * 1000)))
-        messages = _read_and_advance(r, args, block_ms=chunk_ms, reply_to=args.reply_to)
+        messages = _read_and_advance(r, args, block_ms=chunk_ms, reply_to=args.reply_to, kinds=args.kind)
     return _report_delivery(messages, args.json, "(timeout, no messages)")
 
 
@@ -780,6 +780,10 @@ def build_parser():
     options = command("wait", "block until a message addressed to you arrives", agent=True, topic=True)
     options.add_argument("--timeout", type=float, default=30.0, help="seconds (default 30)")
     options.add_argument("--reply-to", type=store.ident, help="only wake on replies to this id")
+    options.add_argument(
+        "--kind", type=store.kinds, default=(),
+        help="only wake on posts of these kinds, a comma list such as done,blocked,question",
+    )
 
     options = command("tail", "show recent messages without moving your cursor")
     options.add_argument("-n", type=int, default=20)

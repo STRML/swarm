@@ -245,6 +245,12 @@ class PollWaitE2E(CliE2E):
         cases = {
             "topic": (("--topic", "api"), ("--topic", "ui"), ("--topic", "api")),
             "reply-to": (("--reply-to", parent), ("--reply-to", other_parent), ("--reply-to", parent)),
+            "kind": (("--kind", "done,blocked"), ("--kind", "msg"), ("--kind", "blocked")),
+            "kind and topic": (
+                ("--kind", "blocked", "--topic", "api"),
+                ("--kind", "blocked", "--topic", "ui"),
+                ("--kind", "blocked", "--topic", "api"),
+            ),
             "both": (
                 ("--topic", "api", "--reply-to", parent),
                 ("--topic", "api", "--reply-to", other_parent),
@@ -253,7 +259,7 @@ class PollWaitE2E(CliE2E):
         }
         for name, (filters, miss, hit) in cases.items():
             with self.subTest(name):
-                agent = f"w-{name}"
+                agent = f"w-{name.replace(' ', '-')}"
                 self.join(agent)
                 waiter = self.start("--json", "wait", "--as", agent, "--timeout", "60", *filters)
                 skipped = self.send("miss", *miss)
@@ -263,6 +269,12 @@ class PollWaitE2E(CliE2E):
                 rc, out = self.finish(waiter)
                 self.assertEqual(rc, 0)
                 self.assertEqual([json.loads(line)["id"] for line in out.splitlines()], [wanted])
+
+    def test_wait_kind_rejects_an_empty_kind(self):
+        self.join("w1")
+        for bad in ("", "done,", ",done", "done blocked"):
+            with self.subTest(bad):
+                self.run_swarm("wait", "--as", "w1", "--timeout", "0.2", "--kind", bad, rc=2)
 
     def test_wait_timeout_exits_10_after_blocking_for_the_timeout(self):
         self.join("w1")
@@ -277,6 +289,7 @@ class PollWaitE2E(CliE2E):
             "poll --topic": ("poll", "--topic", "api"),
             "wait --topic": ("wait", "--timeout", "10", "--topic", "api"),
             "wait --reply-to": ("wait", "--timeout", "10", "--reply-to", "1-0"),
+            "wait --kind": ("wait", "--timeout", "10", "--kind", "blocked"),
             "wait both": ("wait", "--timeout", "10", "--topic", "api", "--reply-to", "1-0"),
         }
         for index, name in enumerate(commands):

@@ -10,7 +10,7 @@ to the current directory name outside git.
 |---|---|
 | `swarm send --from ID [--to RECIPIENTS] [--topic T] [--reply-to ID] [--kind K] [BODY\|-]` | Publish a post (`-` or piped stdin avoids shell quoting issues) |
 | `swarm poll --as ID [--topic T]` | Read unread messages for you and advance your cursor |
-| `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID]` | Block until a message addressed to you arrives |
+| `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID] [--kind K,K]` | Block until a message addressed to you arrives. A post the filters skip is read past and not delivered later: see it with `tail` or `thread` |
 | `swarm inbox --as ID` | Peek unread directed messages and questions without advancing your cursor |
 | `swarm tail [-n 20] [--archive ID]` | Print the latest `N` posts of a live or archived room (read-only, cursor untouched) |
 | `swarm history [-n 1000] [--archive ID]` | Print the first `N` posts of a live or archived room, oldest first |
