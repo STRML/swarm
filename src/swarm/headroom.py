@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -53,13 +54,14 @@ LOCAL_SERVERS = (
     ("oMLX", 8000),
 )
 ACCOUNT_RE = re.compile(r"[^A-Za-z0-9._-]")
+AGY_LOCK = threading.Lock()
 
 
 # ---- scores ---------------------------------------------------------------------------------------
 
 def window(period, length_h, now=None):
     """One window as a dict, or None. A reset that has passed rolls forward by whole windows and reads as fresh."""
-    if not isinstance(period, dict):
+    if not isinstance(period, dict) or length_h <= 0:
         return None
     now = time.time() if now is None else now
     used = next((float(period[k]) for k in ("used_percentage", "used_percent", "utilization")
@@ -177,9 +179,16 @@ def codex_limits(path):
     return limits
 
 
+def mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 def read_codex(now):
     pattern = os.path.join(swarm_config.codex_home(), "sessions", "*", "*", "*", "*.jsonl")
-    for path in sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)[:CODEX_FILES]:
+    for path in sorted(glob.glob(pattern), key=mtime, reverse=True)[:CODEX_FILES]:
         try:
             limits = codex_limits(path)
         except OSError:
@@ -190,10 +199,10 @@ def read_codex(now):
         for key, default_minutes in (("primary", 300), ("secondary", 10080)):
             period = limits.get(key)
             minutes = period.get("window_minutes") if isinstance(period, dict) else None
-            windows.append(window(period, (minutes if isinstance(minutes, (int, float)) else default_minutes) / 60.0, now))
+            windows.append(window(period, (minutes if isinstance(minutes, (int, float)) and minutes > 0 else default_minutes) / 60.0, now))
         windows = [w for w in windows if w]
         if windows:
-            return {"windows": windows, "age_s": now - os.path.getmtime(path), "note": "",
+            return {"windows": windows, "age_s": now - mtime(path), "note": "",
                     "limit_reached": limits.get("rate_limit_reached_type")}
     return missing(f"no rate_limits in recent Codex sessions under {swarm_config.codex_home()}")
 
@@ -207,33 +216,39 @@ def agy_epoch(text):
 
 
 def agy_quota_text(command, now):
-    """agy's quota table, from the cache while it is under five minutes old. "" when agy cannot say."""
+    """(agy's quota table, age in seconds) from the cache while it is under five minutes old, else asked for again.
+
+    One thread asks at a time, so several agy seats start one `agy` between them. ("", 0) when agy cannot say."""
     cache = os.path.join(cache_dir(), "agy-quota.tsv")
-    try:
-        if now - os.path.getmtime(cache) < AGY_CACHE_SECS:
-            with open(cache) as f:
-                return f.read()
-    except OSError:
-        pass
-    try:
-        with tempfile.TemporaryDirectory() as folder:
-            out = subprocess.run([*command, "-p", "/quota"], cwd=folder, stdin=subprocess.DEVNULL,
-                                 capture_output=True, text=True, timeout=AGY_TIMEOUT)
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    if out.returncode or "Remaining" not in out.stdout:
-        return ""
-    try:
-        os.makedirs(os.path.dirname(cache), exist_ok=True)
-        with open(cache, "w") as f:
-            f.write(out.stdout)
-    except OSError:
-        pass
-    return out.stdout
+    with AGY_LOCK:
+        try:
+            age = now - os.path.getmtime(cache)
+            if age < AGY_CACHE_SECS:
+                with open(cache, encoding="utf-8", errors="replace") as f:
+                    return f.read(), age
+        except OSError:
+            pass
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                out = subprocess.run([*command, "-p", "/quota"], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True,
+                                     encoding="utf-8", errors="replace", timeout=AGY_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return "", 0
+        if out.returncode or "Remaining" not in out.stdout:
+            return "", 0
+        try:
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            temp = f"{cache}.{os.getpid()}"
+            with open(temp, "w", encoding="utf-8") as f:
+                f.write(out.stdout)
+            os.replace(temp, cache)
+        except OSError:
+            pass
+        return out.stdout, 0
 
 
 def read_agy(seat_cfg, pool, now):
-    text = agy_quota_text(list(seat_cfg.get("command") or ["agy"]), now)
+    text, age = agy_quota_text(list(seat_cfg.get("command") or ["agy"]), now)
     windows = []
     for line in text.splitlines():
         parts = line.split("\t")
@@ -242,13 +257,13 @@ def read_agy(seat_cfg, pool, now):
         windows.append(window(
             {"used_percent": 100 - int(parts[2].rstrip("%")), "resets_at": agy_epoch(parts[3])}, AGY_WINDOWS[parts[1]], now
         ))
-    return {"windows": windows, "age_s": 0, "note": "" if windows else f"`agy -p /quota` gave no {pool} windows"}
+    return {"windows": windows, "age_s": age, "note": "" if windows else f"`agy -p /quota` gave no {pool} windows"}
 
 
 def read_command(command):
     """(score, note) from a meter command's last output line: a JSON number, null or "throttled"."""
     try:
-        out = subprocess.run(list(command), capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
+        out = subprocess.run(list(command), capture_output=True, encoding="utf-8", errors="replace", timeout=COMMAND_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"meter {command[0]} did not run: {type(exc).__name__}"
     lines = out.stdout.strip().splitlines()
@@ -311,11 +326,19 @@ def read_local(row):
             "capacity": row["capacity"], "used": row["used"], "free": row["free"]}
 
 
+def read_safely(cfg, name, now):
+    """One seat's reading. Whatever its meter does, the other seats are unaffected."""
+    try:
+        return read_cloud(cfg, name, now)
+    except Exception as exc:  # noqa: BLE001
+        return summarize({}, meter_of(cfg["seats"][name])[0], None, f"meter failed: {type(exc).__name__}: {exc}"[:120])
+
+
 def read_clouds(cfg, now):
     """{seat: reading} for the cloud seats, read together so one slow meter does not wait on the others."""
     names = [name for name, seat_cfg in cfg["seats"].items() if not swarm_config.is_local(seat_cfg)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names))) as executor:
-        return dict(zip(names, executor.map(lambda name: read_cloud(cfg, name, now), names)))
+        return dict(zip(names, executor.map(lambda name: read_safely(cfg, name, now), names)))
 
 
 def readings(cfg, r=None):
@@ -469,10 +492,11 @@ def print_table(seats):
 
 
 def pick(cfg, role, r):
-    """The seat a spawn with no room mode would choose for `role` right now."""
+    """The seat a spawn would choose for `role` now, from the same scores, with no room load and no room mode."""
+    from swarm import spawn
     allowed, below = local.default_offer(cfg, role, datetime.datetime.now())
     offered = local.scores_of(local.status(r, cfg)) if allowed and r is not None else None
-    return swarm_config.choose(cfg, role, scores(cfg), None, offered, below)
+    return swarm_config.choose(cfg, role, spawn.headroom(cfg), None, offered, below)
 
 
 def connect_if_local(args, cfg):

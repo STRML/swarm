@@ -76,8 +76,9 @@ def check_meter(name, entry):
     weight = entry.get("weight", 1)
     if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight <= 0:
         raise SystemExit(f"swarm config: seats.{name}.weight must be a number above 0, got {weight!r}")
-    if "account" in entry and not (isinstance(entry["account"], str) and entry["account"]):
-        raise SystemExit(f"swarm config: seats.{name}.account must be a name, got {entry['account']!r}")
+    account = entry.get("account", "x")
+    if not (isinstance(account, str) and re.fullmatch(r"[A-Za-z0-9._-]+", account)):
+        raise SystemExit(f"swarm config: seats.{name}.account must be a name of letters, digits, dots, underscores and hyphens, got {account!r}")
 
 
 def valid_meter(meter):

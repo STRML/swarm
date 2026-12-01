@@ -78,7 +78,7 @@ A missing, unreadable or failing meter gives `null` for that seat only, with a n
 |---|---|
 | `swarm headroom` | A table of every seat: kind, meter, score, age of the reading, windows and notes. `--json` prints the same data |
 | `swarm headroom --scores` | One JSON object of seat scores, in the format a `picker` prints |
-| `swarm headroom --pick ROLE` | The seat a spawn with no room mode would take for the role right now |
+| `swarm headroom --pick ROLE` | The seat a spawn would take for the role now, from the same scores (a configured `picker` included), with no room load and no room mode |
 | `swarm headroom detect [--json]` | Harnesses on PATH, Claude config directory names, whether Codex has a model catalog, and which usual local servers answer |
 | `swarm headroom tee [--account NAME] -- CMD...` | Saves a status line's JSON, then runs `CMD` |
 

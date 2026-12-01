@@ -1,5 +1,5 @@
 ---
-name: headroom
+name: swarm-headroom
 description: >-
   Walk a user through setting up swarm's built-in headroom: which models each role uses, what local inference
   they own and when to use it, and how swarm reads each seat's spare quota. Use when the user asks to set up

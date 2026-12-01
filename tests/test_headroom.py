@@ -258,6 +258,14 @@ class CodexMeterTest(CliCase):
         self.put_rollout(['{"type": "event_msg"}', "{broken"])
         self.assertIsNone(self.seats()["codex"]["score"])
 
+    def test_a_window_that_claims_no_length_cannot_hang_the_command(self):
+        self.use(self.CONFIG)
+        event = json.loads(rollout(time.time()))
+        event["payload"]["rate_limits"]["secondary"]["window_minutes"] = 0
+        event["payload"]["rate_limits"]["primary"]["window_minutes"] = -5
+        self.put_rollout([json.dumps(event)])
+        self.assertIsNotNone(self.seats()["codex"]["score"])
+
     def test_a_reached_limit_throttles(self):
         self.use(self.CONFIG)
         self.put_rollout([rollout(time.time(), limit_reached="primary")])
@@ -314,6 +322,26 @@ class AgyMeterTest(CliCase):
         self.assertIsNone(seat["score"])
         self.assertIn("agy", seat["note"])
 
+    def test_several_agy_seats_start_one_agy_between_them(self):
+        quota = self.script("quota.tsv", self.quota(), executable=False)
+        agy = self.fake_agy(f"sleep 0.5; cat {quota}")
+        self.use(
+            f"seats:\n  one: {{kind: agy, command: ['{agy}']}}\n  two: {{kind: agy, command: ['{agy}']}}\n"
+            f"  three: {{kind: agy, command: ['{agy}']}}\n" + SECTION
+        )
+        seats = self.seats()
+        self.assertEqual([seats[name]["score"] is not None for name in ("one", "two", "three")], [True] * 3)
+        self.assertEqual(self.calls(), 1)
+
+    def test_the_age_of_an_agy_reading_is_the_age_of_its_cache(self):
+        quota = self.script("quota.tsv", self.quota(), executable=False)
+        self.use(self.config(self.fake_agy(f"cat {quota}")))
+        self.seats()
+        cache = os.path.join(self.state, ".headroom", "agy-quota.tsv")
+        stamp = time.time() - 240
+        os.utime(cache, (stamp, stamp))
+        self.assertAlmostEqual(self.seats()["agy"]["age_s"], 240, delta=20)
+
     def test_a_missing_agy_scores_null(self):
         self.use(self.config(os.path.join(self.tmp, "no-such-agy")))
         self.assertIsNone(self.seats()["agy"]["score"])
@@ -362,6 +390,29 @@ class CommandMeterTest(CliCase):
             with self.subTest(seat=name):
                 self.assertIsNone(seats[name]["score"])
                 self.assertTrue(seats[name]["note"])
+
+    def test_a_meter_that_prints_bytes_that_are_not_text_scores_null_and_the_command_survives(self):
+        self.use(
+            "seats:\n"
+            + self.seat("binary", 'import sys; sys.stdout.buffer.write(b"\\xff\\xfe\\n")')
+            + self.seat("good", "print(7)")
+            + SECTION
+        )
+        seats = self.seats()
+        self.assertIsNone(seats["binary"]["score"])
+        self.assertEqual(seats["good"]["score"], 7.0)
+
+    def test_pick_uses_a_configured_picker_like_spawn(self):
+        picker = self.script("picker.py", 'import json\nprint(json.dumps({"low": 90, "high": 1}))\n', executable=False)
+        self.use(
+            "seats:\n"
+            + self.seat("low", "print(4)")
+            + self.seat("high", "print(10)")
+            + "models:\n  - {model: m, index: 55, seats: [low, high]}\nroles:\n  worker: {min: 50, max: 60}\n"
+            + f"picker: ['{sys.executable}', '{picker}']\n" + SECTION
+        )
+        res = self.swarm("headroom", "--pick", "worker")
+        self.assertEqual(json.loads(res.stdout)["harness"], "low")
 
     def test_a_seat_without_a_meter_has_no_score(self):
         self.use("seats:\n  omp: {kind: omp}\n  cmd: {kind: cmd}\n" + SECTION)
@@ -420,6 +471,7 @@ class ConfigTest(CliCase):
             ("seats:\n  a: {kind: cmd, weight: 0}\n", "seats.a.weight"),
             ("seats:\n  a: {kind: cmd, weight: heavy}\n", "seats.a.weight"),
             ("seats:\n  a: {kind: claude, account: 5}\n", "seats.a.account"),
+            ("seats:\n  a: {kind: claude, account: '../x'}\n", "seats.a.account"),
         ):
             with self.subTest(key=key):
                 self.refuses(text, key)
