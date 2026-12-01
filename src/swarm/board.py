@@ -3579,15 +3579,36 @@ class PickerScreen(Screen):
             cells = archived_cells(row, now) if is_arch else self.live_cells(row, now, radar_frame=self.radar_frame)
             built.append((key, cells))
         fingerprint = [(key, *(cell.plain for cell in cells)) for key, cells in built]
-        if fingerprint == self._rendered[tab]:
+        before = self._rendered[tab]
+        if fingerprint == before:
             return
         self._rendered[tab] = fingerprint
+        names = [key for key, _ in built]
+        if before is not None and names == [key for key, *_ in before]:
+            self._update_cells(table, built, before)
+        else:
+            self._rebuild(table, built, names.index(keep) if keep in names else None)
+
+    @staticmethod
+    def _update_cells(table, built, before):
+        columns = list(table.columns)
+        for (key, cells), (_, *drawn) in zip(built, before):
+            for column, cell, old in zip(columns, cells, drawn):
+                if cell.plain != old:
+                    table.update_cell(key, column, cell, update_width=True)
+
+    @staticmethod
+    def _rebuild(table, built, cursor):
+        """Textual's clear() forgets the hovered row, and the cursor it moves scrolls itself into view after a refresh."""
+        hover, scroll = table.hover_coordinate, table.scroll_y
         table.clear()
         for key, cells in built:
             table.add_row(*cells, key=key)
-        names = [key for key, _ in built]
-        if keep in names:
-            table.move_cursor(row=names.index(keep))
+        if built:
+            table.hover_coordinate = hover._replace(row=min(hover.row, len(built) - 1))
+        if cursor is not None:
+            table.move_cursor(row=cursor)
+            table.call_after_refresh(table.scroll_to, y=scroll, animate=False)
 
     def render_rooms(self, keep_live=None, keep_arch=None):
         try:
