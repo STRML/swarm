@@ -29,7 +29,7 @@ def _args(**kw):
         role=None,
         model=None,
         workspace=None,
-        conversation=None,
+        track=None, conversation=None,
         harness=None,
         doing=None,
     )

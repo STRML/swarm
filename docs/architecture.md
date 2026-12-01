@@ -31,7 +31,7 @@ dead connections fail fast rather than hanging silently.
   number. The respawned worker resumes the session, gets the posts again, and is told to check what it already did.
   Use `swarm stop` to let the turn finish. SIGKILL cannot be caught, so it leaves the seat running.
 - **Presence heartbeat:** While a seat runs, a daemon thread refreshes `<prefix>:presence:<room>:<agent>` (90s TTL)
-  every 30s. If a worker dies hard, presence expires and the board shows `○ gone`.
+  every 30s. If a worker dies hard, presence expires and the board shows `✕ gone`.
 - **Single-instance lock:** Each worker holds `<state_dir>/<room>/<agent>.pid`. A duplicate worker or `swarm spawn`
   for a live pid exits `3` without touching the cursor.
 - **Stop rule (`ends_swarm`):** Shared by `swarm worker` and `swarm board`: either `__SHUTDOWN__` from anyone, or

@@ -34,9 +34,12 @@ from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.geometry import Region
 from textual.screen import ModalScreen, Screen
+from textual.strip import Strip
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
-from swarm import store
+from swarm import hive, store
+from swarm.pixels import quadrants
+from swarm.settings import OPTIONS, Settings, default_path
 
 PALETTE = ["#ff7b72", "#7ee787", "#79c0ff", "#d2a8ff", "#56d4dd", "#ff9bce", "#f0883e", "#c9a27e", "#d8dee9"]
 GLYPHS = "◆▲■✦⬢◗"
@@ -54,17 +57,50 @@ FAST_ANIM_INTERVAL = 0.09
 BEAM_SECONDS = 1.4
 SHIMMER_SECONDS = 1.6
 TAB_ICON = "🐝"
+GHOST = "#59606a"
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 RADAR_GLYPHS = ("●", "◉")
 SPARK_HEAT = ("#388bfd", "#56d4dd", "#7ee787", "#f2cc60")
 DOING_STYLE = "italic #8b949e"
+
+CLAWD_EYES = {
+    "ahead": ".##.##.##.",
+    "left":  ".#.##.###.",
+    "right": ".###.##.#.",
+    "shut":  ".########.",
+}
+CLAWD_ARMS = {
+    "level": (".########.", "##########", ".########."),
+    "left":  ("#########.", "##########", ".########."),
+    "right": (".#########", "##########", ".########."),
+}
+CLAWD_LEGS = ("..#....#..", ".#......#.")
+
+
+def clawd(eyes, arms, step):
+    """One Clawd frame. The body never moves: the eyes look around, an arm lifts and the legs take turns."""
+    above, level, below = CLAWD_ARMS[arms]
+    eye_row = "".join("#" if arm == "#" and edge in (0, 9) else eye for edge, (eye, arm) in enumerate(zip(CLAWD_EYES[eyes], above)))
+    feet = (".#.#..#.#.", CLAWD_LEGS[step])
+    return ("     ", *quadrants((".########.", eye_row, level, below, *feet)))
+
+
+CLAWD_WORKING = tuple(
+    clawd(eyes, arms, (frame + 1) // 2 % 2)
+    for frame, (eyes, arms) in enumerate((
+        ("ahead", "level"), ("ahead", "level"), ("left", "left"), ("left", "left"), ("shut", "level"),
+        ("ahead", "level"), ("right", "right"), ("right", "right"), ("ahead", "level"), ("ahead", "level"),
+    ))
+)
+CLAWD_ASLEEP = quadrants(("..........", "..........", ".########.", "##########", "##########", ".########."))
+CLAWD_HOLLOW = quadrants((".########.", ".#......#.", ".#.#..#.#.", ".#......#.", ".########.", ".........."))
 
 # 4x5 single-width Unicode avatars per model/harness family:
 #   gemini/agy -> little bee, claude -> Clawd mascot, codex/gpt -> hexagon with a spinning pair,
 #   deepseek -> spouting whale, omp/glm/kimi -> pulsing orbital node, generic -> diamond.
 # Each vendor has a palette of distinct tints so parallel workers of the same vendor look distinct,
 # brisk working frames, and calm half-speed sleeping frames (`z`/`Z`). A vendor with a `glow` fills rows 2 to 4
-# and stays still while its colors drift.
+# and keeps its body in place while its colors drift. `rest` darkens it while it waits.
 AVATARS = {
     "gemini": {
         "colors": ("#f2cc60", "#ffd866", "#f0b429", "#ffe082"),
@@ -87,21 +123,10 @@ AVATARS = {
         "colors": ("#d97757", "#e8916f", "#cc6b49", "#f0a07c"),
         "accent": "#f2cc60",
         "glow": "#ffe08a",
-        "working": (
-            *[("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇")] * 3,
-            ("     ", "⢰⡿⣿⢿⡆", "⢾⣿⣿⣿⡷", "⠸⠹⠉⠏⠇"),
-            ("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇"),
-            *[("     ", "⢰⢻⡟⣿⡆", "⢾⣾⣷⣿⡷", "⠸⠹⠉⠏⠇")] * 2,
-            ("     ", "⢰⡟⣿⢻⡆", "⢾⣷⣿⣾⡷", "⠸⠹⠉⠏⠇"),
-            *[("     ", "⢰⣿⢻⡟⡆", "⢾⣿⣾⣷⡷", "⠸⠹⠉⠏⠇")] * 2,
-        ),
-        "waiting": (
-            ("   z ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
-            ("  zZ ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
-            ("   Z ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
-            ("   · ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
-        ),
-        "dim":     ("     ", "⢰⣿⣿⣿⡆", "⢾⣶⣿⣶⡷", "⠸⠹⠉⠏⠇"),
+        "rest": 0.4,
+        "working": CLAWD_WORKING,
+        "waiting": tuple((row, *CLAWD_ASLEEP) for row in ("   z ", "  zZ ", "   Z ", "   · ")),
+        "dim": ("     ", *CLAWD_HOLLOW),
     },
     "codex": {
         "colors": ("#10a37f", "#34d399", "#2dd4bf", "#4ade80"),
@@ -177,6 +202,8 @@ AVATARS = {
 SENDER_CELL_WIDTH = 28
 MIN_RECIPIENT_WIDTH = 4
 ROSTER_ROWS = 2
+HIVE_ROWS = 18
+HIVE_DETAIL_ROWS = 2
 MIN_POST_ROWS = 6
 MIN_MESSAGE_ROWS = 4
 DETAIL_LABEL = 14
@@ -184,10 +211,10 @@ DETAIL_ROWS = 11
 EXPANDED_CAP = 20
 PAGE_FALLBACK = 10
 HINTS = (
-    "esc back · 1-9 unit · / find · m msg · l log · s stop · d done · c copy · t thread · ? help"
+    "esc back · 1-9 unit · / find · m msg · l log · s stop · d done · c copy · t thread · v view · ? help"
 )
 ARCHIVE_HINTS = (
-    "esc back · 1-9 unit · / find · l log · c copy · t thread · z zoom · ? help"
+    "esc back · 1-9 unit · / find · l log · c copy · t thread · z zoom · v view · ? help"
 )
 OPERATOR = "operator"
 COMPOSE_HINT = "message · tab: recipient · @name or /to a,b · enter sends · esc cancels"
@@ -202,6 +229,7 @@ BUDGET_BAR_WIDTH = 6
 PREVIEW_POSTS = 5
 ALERT_KINDS = frozenset({"question", "system", "done"})
 ERROR_STYLE = "bold #ff7b72"
+GONE_STYLE = "#f85149"
 LOG_TAIL_LINES = 200
 LOG_TAIL_BYTES = 128 * 1024
 WHEEL_STEP = 3
@@ -209,10 +237,10 @@ FRAME_SECONDS = 1 / 30
 BLOCKED_WHILE_COMPOSING = frozenset({
     "compose", "copy", "expand", "filter", "finish", "graph", "help", "leave", "log", "move", "move_horiz",
     "open_workspace", "page", "picker", "search", "search_next", "select_unit", "stop_worker", "thread",
-    "toggle_bell", "toggle_follow", "toggle_message", "zoom",
+    "settings", "toggle_bell", "toggle_follow", "toggle_message", "view", "zoom",
 })
-PICKER_HINTS = "1 live · 2 archived · / find · enter open · a archive · x clear · r refresh · ? help · q quit"
-ARCHIVE_PICKER_HINTS = "1 live · 2 archived · / find · enter view · u restore · x delete · r refresh · ? help · q quit"
+PICKER_HINTS = "1 live · 2 archived · / find · enter open · a archive · x clear · r refresh · , settings · ? help · q quit"
+ARCHIVE_PICKER_HINTS = "1 live · 2 archived · / find · enter view · u restore · x delete · r refresh · , settings · ? help · q quit"
 PICKER = "picker"
 PICKER_ARCHIVED = "picker-archived"
 
@@ -223,6 +251,7 @@ PICKER_HELP = (
         ("/", "Filter rooms by name or title (enter locks, esc clears)"),
         ("enter", "Open board (read-only for archived rooms)"),
         ("r", "Refresh room lists"),
+        (",", "Settings: roster view, alert bell, message pane"),
     )),
     ("Live tab", (
         ("a", "Archive selected room (refuses if members are present)"),
@@ -237,6 +266,7 @@ PICKER_HELP = (
         ("swarm tail --room R", "Read room chat messages (add --archive ID for archives)"),
         ("swarm logs [--room R] [agent]", "List or tail headless worker stdout/stderr logs"),
         ("swarm board --bell", "Open TUI with alerts enabled for questions/crashes/done"),
+        ("swarm view hive", "Open TUI with the honeycomb roster full-screen"),
     )),
     ("General", (
         ("?", "Toggle this help screen"),
@@ -260,7 +290,8 @@ BOARD_HELP = (
         ("space", "Expand or collapse selected post inline"),
         ("p", "Cycle sender filter (esc clears)"),
         ("f", "Toggle live follow"),
-        ("z", "Zoom message pane full-screen (esc restores)"),
+        ("z", "Zoom the message pane, or the hive when the roster has focus (esc restores)"),
+        ("v", "Switch the roster between cards and the hive"),
     )),
     ("Unit commands", (
         ("m", "Post message as operator (tab toggles @selected/all; @who or /to overrides)"),
@@ -273,6 +304,7 @@ BOARD_HELP = (
         ("a", "Toggle alert bell (rings on questions, crashes, and done)"),
     )),
     ("General", (
+        (",", "Settings: roster view, alert bell, message pane"),
         ("?", "Toggle this help screen"),
         ("q", "Quit"),
     )),
@@ -294,7 +326,8 @@ ARCHIVE_BOARD_HELP = (
         ("enter", "Hide or show the full message pane"),
         ("space", "Expand or collapse selected post inline"),
         ("p", "Cycle sender filter (esc clears)"),
-        ("z", "Zoom message pane full-screen (esc restores)"),
+        ("z", "Zoom the message pane, or the hive when the roster has focus (esc restores)"),
+        ("v", "Switch the roster between cards and the hive"),
         ("l", "Peek worker log on disk (if still present)"),
         ("g", "Toggle tactical comms map (agent-to-agent flow graph)"),
         ("o", "Open selected member's workspace directory"),
@@ -395,13 +428,14 @@ def avatar_lines(state, name, frame=0, now=None):
         ]
     if status == "waiting":
         rows = spec["waiting"][((frame // 2) + phase) % len(spec["waiting"])]
+        resting = lerp_hex(body_style, "#000000", spec.get("rest", 0))
         return [
             Text(rows[0], style=DIM),
-            Text(rows[1], style=body_style),
-            Text(rows[2], style=body_style),
-            Text(rows[3], style=body_style if glow else DIM),
+            Text(rows[1], style=resting),
+            Text(rows[2], style=resting),
+            Text(rows[3], style=resting if glow else DIM),
         ]
-    return [Text(row, style=DIM) for row in spec["dim"]]
+    return [Text(row, style=GHOST) for row in spec["dim"]]
 
 
 def clean(value):
@@ -878,6 +912,11 @@ class BoardState:
         self.log_top = None
         self.log_max = 0
         self.loaded = False
+        self.view = "cards"
+        self.hive_full = False
+        self.hive_rows = 0
+        self.hive_scene = None
+        self.hive_shown = False
 
     @property
     def archived(self):
@@ -1133,11 +1172,16 @@ class BoardState:
 
     def status(self, name):
         info = self.info(name)
-        if info.get("state") == "retired":
-            return "retired"
-        if not info.get("present", True):
-            return "gone"
-        return "working" if info.get("state") == "working" else "waiting"
+        state = store.shown_state(info.get("state"), info.get("present", True))
+        return state if state in ("retired", "gone", "working") else "waiting"
+
+    def verified(self, name):
+        return bool(self.info(name).get("verified"))
+
+    @property
+    def hive_alone(self):
+        """The hive fills the screen, with no posts or message below it."""
+        return self.view == "hive" and self.hive_full and not (self.zoom or self.show_log or self.show_graph)
 
     def is_working(self, name):
         return self.status(name) == "working"
@@ -1153,6 +1197,9 @@ class BoardState:
 
     def move_member_grid(self, dx, dy):
         """Move selection in the CARD_COLUMNS roster grid."""
+        if self.hive_shown:
+            self.member = hive.step(self, dx, dy) or self.member
+            return
         names = self.active()
         if not names:
             return
@@ -1278,6 +1325,8 @@ class BoardState:
         return self.show_message or self.zoom or self.show_log or self.show_graph
 
     def cycle_focus(self):
+        if self.hive_alone:
+            return
         panes = [p for p in PANES if p != "message" or self.message_visible]
         index = panes.index(self.focus) if self.focus in panes else -1
         self.focus = panes[(index + 1) % len(panes)]
@@ -1289,12 +1338,25 @@ class BoardState:
         if self.show_graph:
             self.close_graph()
             return
-        self.show_message = not self.show_message
-        self.zoom = self.zoom and self.show_message
-        if not self.show_message and self.focus == "message":
-            self.focus = "posts"
+        if self.hive_alone:
+            self.hive_full = False
+            return
+        self.set_message(not self.show_message)
+
+    def set_message(self, shown):
+        self.show_message = shown
+        if not shown and not (self.show_log or self.show_graph):
+            self.zoom = False
+            self.focus = "posts" if self.focus == "message" else self.focus
+
+    def toggle_view(self):
+        self.view = "cards" if self.view == "hive" else "hive"
+        self.hive_full = False
 
     def toggle_zoom(self):
+        if self.hive_shown and self.focus == "roster" and not (self.zoom or self.show_log or self.show_graph):
+            self.hive_full = not self.hive_full
+            return
         self.zoom = not self.zoom
         if self.zoom:
             self.show_message, self.focus = True, "message"
@@ -1307,6 +1369,8 @@ class BoardState:
             self.close_graph()
         elif self.zoom:
             self.zoom = False
+        elif self.hive_alone:
+            self.hive_full = False
         elif self.search_query:
             self.search_query = ""
         elif self.thread_seqs is not None:
@@ -1554,7 +1618,12 @@ def label_text(label, focused):
 
 
 def roster_label(state):
-    label = f"Roster · {plural(len(state.active()), 'member')}, {state.waiting_count()} waiting"
+    kind = "Hive" if state.hive_shown else "Roster"
+    label = f"{kind} · {plural(len(state.active()), 'member')}, {state.waiting_count()} waiting"
+    if state.hive_shown and state.retired():
+        label += f", {len(state.retired())} retired"
+    if state.view == "hive" and not state.hive_shown and state.loaded:
+        label += " · window too small for the hive"
     if state.common_model():
         label += f" · all on {state.common_model()}"
     return label_text(label, state.focus == "roster")
@@ -1565,8 +1634,10 @@ def status_text(state, name, now):
         p = ease_out((now - state.recent_speakers[name]) / PULSE_SECONDS)
         return Text("▸ posted", style=Style(color=lerp_hex("#7ee787", state.color(name), p), bold=True))
     status = state.status(name)
-    if status in ("gone", "retired"):
-        return Text(f"○ {status}", style=DIM)
+    if status == "gone":
+        return Text("✕ gone", style=GONE_STYLE)
+    if status == "retired":
+        return Text("○ retired", style=DIM)
     age = since(state.info(name).get("state_at"), now)
     suffix = f" {age}" if age else ""
     if status == "working":
@@ -1578,7 +1649,7 @@ def status_text(state, name, now):
 
 
 def name_line(state, name, colw, show_glyph=True, slot=None):
-    color = state.color(name)
+    color = DIM if state.status(name) == "gone" else state.color(name)
     tokens, cost, _ = state.member_usage(name)
     right = usage_text(tokens, cost)
     crown = " ♛" if state.is_coordinator(name) else ""
@@ -1699,6 +1770,19 @@ def retired_lines(state, width):
 
 def detail_field(label, value):
     return Text(f"{label:<{DETAIL_LABEL}}", style=DIM).append(value or "-")
+
+
+def hive_detail(state, width, now):
+    """One line on the selected member. The hive needs the rows that the full detail would take."""
+    name = state.member_name()
+    if name is None:
+        return Text("")
+    line = Text(name, style=Style(color=state.color(name), bold=True))
+    line.append(" ").append_text(status_text(state, name, now))
+    line.append(f" · {runtime_text(state.info(name), 40)}", style=DIM)
+    if state.doing(name):
+        line.append(f" · {state.doing(name)}", style=DOING_STYLE)
+    return fit(line, max(width, 1))
 
 
 def steady_detail(state, width, now):
@@ -2079,6 +2163,56 @@ class HelpModal(ModalScreen):
         self.dismiss()
 
 
+def settings_text(settings, selected, note):
+    lines = [Text("Settings", style="bold #c9d1d9").append(" · ↑↓ choose · ←→ change · esc closes", style=DIM), Text("")]
+    for i, (key, (label, _, _)) in enumerate(OPTIONS.items()):
+        line = Text("▸ " if i == selected else "  ", style=GOLD)
+        line.append(f"{label:<16}", style="bold #c9d1d9" if i == selected else "#c9d1d9")
+        line.append(f"‹ {settings.words(key)} ›", style=f"bold {BLUE}" if i == selected else DIM)
+        lines.append(line)
+    saved = f"saved in {settings.path}" if settings.path else "for this run only"
+    lines += [Text(""), Text(note, style=ERROR_STYLE) if note else Text(saved, style=DIM)]
+    return Text("\n").join(lines)
+
+
+class SettingsModal(ModalScreen):
+    CSS = """
+    SettingsModal { align: center middle; background: rgba(11, 14, 20, 0.85); }
+    #settings-box { width: auto; max-width: 88; height: auto; background: #0d1117; border: round #58a6ff; padding: 1 2; }
+    """
+    BINDINGS = [
+        Binding("escape,comma,q", "dismiss", "close", show=False),
+        Binding("up,k", "choose(-1)", "up", show=False),
+        Binding("down,j", "choose(1)", "down", show=False),
+        Binding("right,l,enter,space", "change(1)", "next", show=False),
+        Binding("left,h", "change(-1)", "previous", show=False),
+    ]
+
+    def __init__(self, settings, on_change=None):
+        super().__init__()
+        self.settings = settings
+        self.on_change = on_change
+        self.selected = 0
+        self.note = settings.problem
+
+    def compose(self):
+        yield Static(self.text(), id="settings-box")
+
+    def text(self):
+        return settings_text(self.settings, self.selected, self.note)
+
+    def action_choose(self, delta):
+        self.selected = (self.selected + delta) % len(OPTIONS)
+        self.query_one("#settings-box", Static).update(self.text())
+
+    def action_change(self, delta):
+        key = list(OPTIONS)[self.selected]
+        self.note = self.settings.step(key, delta)
+        if self.on_change:
+            self.on_change(key)
+        self.query_one("#settings-box", Static).update(self.text())
+
+
 class Panel(Static):
     """Skips content already drawn. With `rows_fit`, one text line is one screen row, so only changed rows redraw."""
 
@@ -2121,6 +2255,30 @@ def row_keys(text, width):
 
 
 class Pane(Panel, can_focus=True):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pixels = None
+
+    def update(self, content="", *, layout=True):
+        if self.pixels is not None:
+            self.pixels = self.drawn = None
+        super().update(content, layout=layout)
+
+    def draw(self, rows):
+        """Show finished rows of segments and repaint the ones that changed. Textual would lay out every span again."""
+        before, self.pixels = self.pixels, rows
+        if before is None or len(before) != len(rows):
+            self.refresh()
+            return
+        changed = [y for y, pair in enumerate(zip(before, rows)) if pair[0] != pair[1]]
+        if changed:
+            self.refresh(*(Region(0, y, self.size.width, 1) for y in changed))
+
+    def render_line(self, y):
+        if self.pixels is None:
+            return super().render_line(y)
+        return Strip(self.pixels[y]) if y < len(self.pixels) else Strip.blank(self.size.width, self.rich_style)
+
     def on_resize(self, event):
         self.screen.render_all()
 
@@ -2190,6 +2348,8 @@ class BoardScreen(Screen):
         Binding("m", "compose", "msg"),
         Binding("l", "log", "log"),
         Binding("g", "graph", "comms map"),
+        Binding("v", "view", "roster view"),
+        Binding("comma", "settings", "settings", show=False),
         Binding("s", "stop_worker", "stop"),
         Binding("d", "finish", "done"),
         Binding("b", "picker", "rooms"),
@@ -2197,14 +2357,20 @@ class BoardScreen(Screen):
         Binding("q", "leave", "quit"),
     ]
 
-    def __init__(self, r, room, interval=1.0, opener=None, archive_id=None, bell=False, copier=None):
+    def __init__(
+        self, r, room, interval=1.0, opener=None, archive_id=None, bell=False, copier=None, settings=None, hive_full=False,
+    ):
         super().__init__()
         self.r = r
+        self.settings = settings or Settings()
         self.state = BoardState(
             room or (store.archive_room_name(archive_id) if archive_id else ""),
             archive_id=archive_id,
-            bell=bell,
+            bell=bell or self.settings["bell"],
         )
+        self.state.view, self.state.show_message = self.settings["view"], self.settings["message"]
+        if hive_full:
+            self.state.hive_full, self.state.focus = True, "roster"
         self.interval = interval
         self.opener = opener or open_path
         self.copier = copier or copy_to_clipboard
@@ -2245,8 +2411,10 @@ class BoardScreen(Screen):
         self.query_one("#banner").display = False
         self.query_one("#compose").display = False
         self.query_one("#search").display = False
-        self.query_one("#posts").focus()
+        self.query_one(f"#{self.state.focus}").focus()
         self.render_all()
+        if self.settings.problem:
+            self.say(self.settings.problem, GOLD)
         if self.interval and not self.state.archived:
             self.set_interval(self.interval, self.poll)
             self.set_interval(FAST_ANIM_INTERVAL, self.tick_animation)
@@ -2273,7 +2441,7 @@ class BoardScreen(Screen):
         try:
             st = self.state
             with self.app.batch_update():
-                self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
+                self.draw_roster(now)
                 if fast_frame or working:
                     self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
                 if had_pulse or has_pulse:
@@ -2339,10 +2507,13 @@ class BoardScreen(Screen):
             self.query_one("#header", Static).update(header_text(st))
             if st.finished():
                 self.query_one("#banner", Static).update(mission_banner(st, now))
-            self.query_one("#roster-label", Static).update(roster_label(st))
             st.roster_rows = self.fit_roster_rows()
-            self.query_one("#roster", Pane).update(roster_view(st, self.pane_size("roster")[0], now))
-            self.query_one("#detail", Static).update(steady_detail(st, self.pane_size("detail")[0], now))
+            st.hive_rows = self.fit_hive_rows()
+            self.draw_roster(now)
+            self.query_one("#roster", Pane).styles.height = st.hive_rows if st.hive_shown else "auto"
+            self.query_one("#roster-label", Static).update(roster_label(st))
+            detail = hive_detail if st.hive_shown else steady_detail
+            self.query_one("#detail", Static).update(detail(st, self.pane_size("detail")[0], now))
             self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
             width, height = self.pane_size("posts")
             self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
@@ -2376,6 +2547,29 @@ class BoardScreen(Screen):
         spare = self.size.height - chrome - posts - message - len(retired_lines(st, 80))
         return clamp(spare // (CARD_LINES + 1), min(total, ROSTER_ROWS), max(total, 1))
 
+    def fit_hive_rows(self):
+        """Rows for the hive: all that is left when it stands alone, else about half of what the other panes can spare."""
+        st = self.state
+        if st.view != "hive":
+            return 0
+        chrome = sum(self.outer_height(n) for n in ("header", "banner", "roster-label", "bottom")) + 1 + HIVE_DETAIL_ROWS
+        spare = self.size.height - chrome
+        if st.hive_alone:
+            return max(spare, 0)
+        spare -= MIN_POST_ROWS + 3 + (MIN_MESSAGE_ROWS + 2 if st.message_visible else 0)
+        return clamp(max(int(spare * 0.6), HIVE_ROWS), 0, max(spare, 0))
+
+    def draw_roster(self, now):
+        """The hive when it is on and fits, else the cards."""
+        st, pane = self.state, self.query_one("#roster", Pane)
+        width = self.pane_size("roster")[0]
+        scene = hive.build(st, width, st.hive_rows) if st.view == "hive" else None
+        st.hive_shown = scene is not None
+        if scene is None:
+            pane.update(roster_view(st, width, now))
+        else:
+            pane.draw(scene.frame(st, now))
+
     def fit_message(self):
         """Size the message pane to its text; posts take the rest, down to MIN_POST_ROWS. Short screens keep the CSS split.
 
@@ -2394,8 +2588,8 @@ class BoardScreen(Screen):
         st = self.state
         self.query_one("#top").display = not st.zoom
         self.query_one("#banner").display = st.finished() and not st.zoom
-        self.query_one("#posts-sec").display = not st.zoom
-        self.query_one("#msg-sec").display = st.message_visible
+        self.query_one("#posts-sec").display = not st.zoom and not st.hive_alone
+        self.query_one("#msg-sec").display = st.message_visible and not st.hive_alone
         self.query_one("#compose").display = st.composing
         self.query_one("#search").display = st.searching
         to_label = Text("to ", style=f"bold {BLUE}")
@@ -2450,7 +2644,10 @@ class BoardScreen(Screen):
     def select_at(self, pane, offset):
         st = self.state
         if pane == "roster":
-            st.member = card_at(st, self.pane_size(pane)[0], offset.x, offset.y) or st.member
+            found = st.hive_scene[1].member_at(offset.x, offset.y) if st.hive_shown else card_at(
+                st, self.pane_size(pane)[0], offset.x, offset.y,
+            )
+            st.member = found or st.member
         elif pane == "posts":
             index = post_index_at(st, offset.y)
             if index is not None:
@@ -2516,7 +2713,7 @@ class BoardScreen(Screen):
         self.call_after_refresh(self.render_all)
 
     def action_search(self):
-        self.state.searching = True
+        self.state.searching, self.state.hive_full = True, False
         inp = self.query_one("#search-input", Input)
         inp.value = self.state.search_query
         self.render_all()
@@ -2688,6 +2885,23 @@ class BoardScreen(Screen):
         self.state.toggle_graph()
         self.refresh_board()
 
+    def action_view(self):
+        self.state.toggle_view()
+        self.refresh_board()
+
+    def action_settings(self):
+        self.app.push_screen(SettingsModal(self.settings, self.apply_setting), lambda _: self.refresh_board())
+
+    def apply_setting(self, key):
+        st = self.state
+        if key == "view":
+            st.view, st.hive_full = self.settings["view"], False
+        elif key == "bell":
+            st.bell = self.settings["bell"]
+        else:
+            st.set_message(self.settings["message"])
+        self.refresh_board()
+
     def action_leave(self):
         self.app.exit()
 
@@ -2730,8 +2944,9 @@ class BoardScreen(Screen):
         self.render_all()
 
     def action_filter(self):
+        self.state.hive_full = False
         self.state.cycle_filter()
-        self.render_all()
+        self.refresh_board()
 
     def action_toggle_follow(self):
         self.state.toggle_follow()
@@ -2779,10 +2994,13 @@ APP_CSS = "Screen { background: #0b0e14; color: #c9d1d9; } Rule { margin: 0; col
 class SwarmBoard(App):
     CSS = APP_CSS
 
-    def __init__(self, r, room, interval=1.0, opener=None, archive_id=None, bell=False, copier=None):
+    def __init__(
+        self, r, room, interval=1.0, opener=None, archive_id=None, bell=False, copier=None, settings=None, hive_full=False,
+    ):
         super().__init__()
         self.board = BoardScreen(
             r, room, interval=interval, opener=opener, archive_id=archive_id, bell=bell, copier=copier,
+            settings=settings, hive_full=hive_full,
         )
 
     def get_default_screen(self):
@@ -2853,11 +3071,11 @@ PICKER_TABS = ("live", "archived")
 PICKER_TABLES = {"live": "#rooms-live", "archived": "#rooms-archived"}
 PICKER_KEYS = {
     "1", "2", "a", "x", "y", "r", "q", "escape", "up", "down", "j", "k", "enter", "tab", "v", "u", "slash",
-    "question_mark",
+    "question_mark", "comma",
 }
 BLOCKED_WHILE_PICKER_SEARCHING = frozenset({
     "tab", "toggle_archived", "move", "archive", "unarchive", "clear", "confirm", "refresh_rooms", "help", "quit",
-    "search",
+    "search", "settings",
 })
 
 
@@ -2952,6 +3170,7 @@ class PickerScreen(Screen):
         Binding("y", "confirm", "confirm", show=False),
         Binding("r", "refresh_rooms", "refresh"),
         Binding("question_mark", "help", "help"),
+        Binding("comma", "settings", "settings", show=False),
         Binding("escape", "cancel", "cancel", show=False),
         Binding("q", "quit", "quit"),
     ]
@@ -3382,6 +3601,11 @@ class PickerScreen(Screen):
         table = self.active_table()
         table.action_cursor_down() if delta > 0 else table.action_cursor_up()
 
+    def action_settings(self):
+        if self.drop_prompt():
+            return
+        self.app.push_screen(SettingsModal(getattr(self.app, "settings", None) or Settings()))
+
     def action_help(self):
         if self.drop_prompt():
             return
@@ -3541,10 +3765,12 @@ class SwarmApp(App):
     def __init__(
         self, r, room=None, url=None, archive_id=None, start_archived=False,
         idle_hours=0, retain_seconds=7 * 86400, picker_interval=2.0, board_interval=1.0,
-        opener=None, bell=False, copier=None,
+        opener=None, bell=False, copier=None, settings=None, hive_full=False,
     ):
         super().__init__()
         self.r = r
+        self.settings = settings or Settings()
+        self.hive_full = hive_full
         self.url = url or store.default_url()
         self.idle_hours = idle_hours
         self.retain_seconds = retain_seconds
@@ -3584,6 +3810,7 @@ class SwarmApp(App):
         return BoardScreen(
             self.r, room, interval=self.board_interval, opener=self.opener,
             archive_id=archive_id, bell=self.bell_enabled, copier=self.copier,
+            settings=self.settings, hive_full=self.hive_full,
         )
 
     def open_room(self, room=None, archive_id=None):
@@ -3601,7 +3828,7 @@ class SwarmApp(App):
         await super().on_event(event)
 
 
-def browse(r, room, url=None, archive_id=None, start_archived=False, bell=False):
+def browse(r, room, url=None, archive_id=None, start_archived=False, bell=False, settings=None, hive_full=False):
     """Run the picker and boards inside a single Textual App with no alternate-screen teardown between views."""
     SwarmApp(
         r,
@@ -3612,6 +3839,8 @@ def browse(r, room, url=None, archive_id=None, start_archived=False, bell=False)
         idle_hours=store.archive_idle_hours(),
         retain_seconds=store.archive_retain_seconds(),
         bell=bell,
+        settings=settings,
+        hive_full=hive_full,
     ).run()
 
 
@@ -3624,11 +3853,16 @@ def run_board(args):
     archive_id = getattr(args, "archive", None)
     start_archived = getattr(args, "archived", False)
     bell = getattr(args, "bell", False)
+    view = getattr(args, "view", None)
+    settings = Settings(default_path(), **({"view": view} if view else {}))
     room = args.room if (getattr(args, "room_given", False) and not archive_id) else None
     gc.collect()
     gc.freeze()
     with saved_tab_title():
-        browse(r, room, args.url, archive_id=archive_id, start_archived=start_archived, bell=bell)
+        browse(
+            r, room, args.url, archive_id=archive_id, start_archived=start_archived, bell=bell,
+            settings=settings, hive_full=view == "hive",
+        )
     return 0
 
 

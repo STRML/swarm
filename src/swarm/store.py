@@ -43,7 +43,7 @@ RC_SHUTDOWN = 11
 
 # Kinds reserved for `swarm worker`: "auto" when a seat ended without posting, "echo" when replying to auto posts.
 WORKER_KINDS = ("auto", ECHO)
-MEMBER_FIELDS = ("role", "harness", "model", "workspace", "conversation")
+MEMBER_FIELDS = ("role", "track", "harness", "model", "workspace", "conversation")
 
 MAX_RETAIN_DAYS = 3650  # ten years; keeps EXPIRE inside Redis's range
 MAX_IDLE_HOURS = 87600  # ten years
@@ -509,7 +509,7 @@ def backlog_floor_for(r, room, agent, groups, keep, head_id):
 
 
 def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role=None, harness=None,
-                model=None, workspace=None, conversation=None):
+                model=None, workspace=None, conversation=None, track=None):
     """Register presence, set cursor ('0-0' on replay, else stream head), and store member metadata.
 
     `backlog` caps how many old group and `all` posts a replay delivers; None delivers every one."""
@@ -525,6 +525,7 @@ def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role
     touch_presence(r, room, agent)
     meta = {
         "role": role,
+        "track": track,
         "harness": harness,
         "model": model,
         "workspace": workspace,
@@ -546,6 +547,13 @@ def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role
     if groups:
         r.sadd(k_groups(room, agent), *groups)
     return cursor
+
+
+def shown_state(state, present):
+    """What a roster shows for a member. A retired member stays retired after its presence lapses."""
+    if state == "retired":
+        return "retired"
+    return (state or "?") if present else "gone"
 
 
 def roster_entry(r, room, agent):

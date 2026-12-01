@@ -149,6 +149,7 @@ def join_or_rejoin(r, args, seat):
         last = r.xrevrange(store.k_stream(args.room), count=1)
         fields = {
             "role": args.role,
+            "track": args.track,
             "harness": seat["harness"],
             "model": seat["model"],
             "workspace": args.workspace,
@@ -156,6 +157,7 @@ def join_or_rejoin(r, args, seat):
             "state": "waiting",
         }
         r.hset(store.k_member(args.room, args.agent), mapping={k: v for k, v in fields.items() if v})
+        r.hdel(store.k_member(args.room, args.agent), "verified")
         if not seat["model"]:
             r.hdel(store.k_member(args.room, args.agent), "model")
         if args.group:
@@ -170,6 +172,7 @@ def join_or_rejoin(r, args, seat):
         backlog=store.SPAWN_BACKLOG,
         groups=args.group,
         role=args.role,
+        track=args.track,
         harness=seat["harness"],
         model=seat["model"],
         workspace=args.workspace,
