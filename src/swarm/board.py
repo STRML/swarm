@@ -455,14 +455,14 @@ def short_count(value):
             return f"{scaled:.0f}{unit}" if scaled >= 100 else f"{scaled:.1f}".removesuffix(".0") + unit
 
 
-def usage_text(tokens, cost, cached=0):
+def usage_text(tokens, cost, cached=0, estimated=False):
     parts = []
     if tokens:
         parts.append(f"{short_count(tokens)} tok")
     if cached:
         parts.append(f"+{short_count(cached)} cached")
     if cost:
-        parts.append(f"${cost:.2f}")
+        parts.append(f"{'~' if estimated else ''}${cost:.2f}")
     return " · ".join(parts)
 
 
@@ -1021,6 +1021,9 @@ class BoardState:
         tokens = to_number(info.get("tokens_in")) + to_number(info.get("tokens_out"))
         return tokens, to_number(info.get("cost_usd"), float), to_number(info.get("tokens_cached"))
 
+    def estimated(self, name):
+        return bool(self.info(name).get("cost_estimated"))
+
     def total_usage(self):
         usages = [self.member_usage(n) for n in self.roster()]
         return tuple(sum(u[i] for u in usages) for i in range(3))
@@ -1443,7 +1446,7 @@ def header_text(state):
     if state.finished():
         text.append("✓ finished", style=f"bold {GREEN}").append(" · ", style=DIM)
     text.append(plural(len(state.roster()), "member"), style=DIM)
-    usage = usage_text(*state.total_usage())
+    usage = usage_text(*state.total_usage(), estimated=any(map(state.estimated, state.roster())))
     if usage:
         text.append(" · " + usage, style=DIM)
     if state.archived:
@@ -1459,7 +1462,7 @@ def mission_banner(state, now=None):
     dur = mission_duration(state.posts)
     if dur:
         plain_parts.append((f" · {dur}", DIM))
-    usage = usage_text(*state.total_usage())
+    usage = usage_text(*state.total_usage(), estimated=any(map(state.estimated, state.roster())))
     if usage:
         plain_parts.append((f" · {usage}", GOLD))
     text = Text()
@@ -1596,7 +1599,7 @@ def graph_view(state, width, height, now):
     for name in state.roster():
         sent = post_counts.get(name, 0)
         tokens, cost, _ = state.member_usage(name)
-        usage = usage_text(tokens, cost)
+        usage = usage_text(tokens, cost, estimated=state.estimated(name))
         share = state.member_budget_share(name)
         row = Text("  ")
         row.append(f"{ellipsize(name, name_w):<{name_w}}  ", style=Style(color=state.color(name), bold=True))
@@ -1651,7 +1654,7 @@ def status_text(state, name, now):
 def name_line(state, name, colw, show_glyph=True, slot=None):
     color = DIM if state.status(name) == "gone" else state.color(name)
     tokens, cost, _ = state.member_usage(name)
-    right = usage_text(tokens, cost)
+    right = usage_text(tokens, cost, estimated=state.estimated(name))
     crown = " ♛" if state.is_coordinator(name) else ""
     show_slot = slot is not None and 1 <= slot <= 9 and colw >= 16
     lead_w = (2 if show_glyph else 0) + (2 if show_slot else 0)
@@ -1847,7 +1850,8 @@ def usage_detail(info):
     if info.get("turns") is not None:
         parts.append(plural(to_number(info.get("turns")), "turn"))
     if info.get("cost_usd") is not None:
-        parts.append(f"${to_number(info.get('cost_usd'), float):.2f}")
+        about = "~" if info.get("cost_estimated") else ""
+        parts.append(f"{about}${to_number(info.get('cost_usd'), float):.2f}")
     return " · ".join(parts)
 
 

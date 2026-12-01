@@ -8,7 +8,7 @@ import sys
 import time
 from collections import defaultdict, deque
 
-from swarm import __version__, store
+from swarm import __version__, rates, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
@@ -734,6 +734,60 @@ def cmd_doctor(args):
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
 
 
+# ---- rates -----------------------------------------------------------------
+
+def resolved_model(cfg, entry):
+    """A config model's id with its `*` filled in, or as written when the catalog cannot fill it."""
+    seats = entry.get("seats") or [None]
+    try:
+        return swarm_config.resolve_model(cfg, seats[0], entry["model"])
+    except SystemExit:
+        return entry["model"]
+
+
+def rate_rows(cfg, role):
+    band = swarm_config.role_band(cfg, role) if role else None
+    rows = []
+    for entry in cfg["models"]:
+        index, seats = entry.get("index"), entry.get("seats") or []
+        if band and (index is None or not band["min"] <= index <= band["max"]):
+            continue
+        local = bool(seats) and all(cfg["seats"].get(seat, {}).get("local") for seat in seats)
+        rows.append((resolved_model(cfg, entry), index, seats, local))
+    if not role:
+        listed = {row[0] for row in rows}
+        rows += [(model, None, [], False) for model in {**rates.RATES, **cfg["rates"]} if model not in listed]
+    return [rate_row(cfg, *row) for row in rows]
+
+
+def rate_row(cfg, model, index, seats, local):
+    rate = rates.Rate(0, 0, 0) if local else rates.lookup(model, cfg["rates"])
+    return {
+        "model": model, "index": index, "seats": seats, "local": local,
+        **(rate._asdict() if rate else dict.fromkeys(rates.Rate._fields)),
+        "agent_100m": round(rates.agent_cost(rate), 2) if rate else None,
+    }
+
+
+def cmd_rates(args):
+    cfg = swarm_config.load()
+    def cheapest_then_smartest(row):
+        return row["agent_100m"] is None, row["agent_100m"] or 0, -(row["index"] or 0), row["model"]
+
+    rows = sorted(rate_rows(cfg, args.role), key=cheapest_then_smartest)
+    if args.json:
+        print(json.dumps({"as_of": rates.AS_OF, "rates": rows}))
+        return 0
+    print(f"USD per 1M tokens at API list price, {rates.AS_OF}. AGENT is 100M tokens of a long-lived worker (99% cached).")
+    print("\t".join(("MODEL", "INDEX", "INPUT", "CACHED", "OUTPUT", "AGENT", "SEATS")))
+    for row in rows:
+        prices = [f"{row[field]:g}" if row[field] is not None else "?" for field in ("input", "cached", "output")]
+        agent = "local" if row["local"] else "?" if row["agent_100m"] is None else f"{row['agent_100m']:.2f}"
+        index = "-" if row["index"] is None else f"{row['index']:g}"
+        print("\t".join((row["model"], index, *prices, agent, ",".join(row["seats"]) or "-")))
+    return 0
+
+
 # ---- argparse --------------------------------------------------------------
 
 def build_parser():
@@ -882,6 +936,8 @@ def build_parser():
     options.add_argument("view", choices=VIEWS)
     options.add_argument("--archive", type=store.archive_id, help="open one archived room read-only (<room>:<epoch-ms>)")
     options.add_argument("--bell", action="store_true", help="ring terminal bell on questions, worker alerts, and done")
+    options = command("rates", "list model prices, cheapest first for a long-lived worker (no Redis needed)")
+    options.add_argument("--role", help="only models in this role's band")
     command("doctor", "check Redis connectivity, config file and seat binaries")
     options = command("init", "write a starter config for the harnesses found on PATH")
     options.add_argument("--force", action="store_true", help="overwrite an existing config")
@@ -929,6 +985,8 @@ def main(argv=None):
             args.cmd = "rooms"
             args.archived = False
 
+    if args.cmd == "rates":
+        return cmd_rates(args)
     if args.cmd == "doctor":
         return cmd_doctor(args)
     if args.cmd in ("logs", "log"):
