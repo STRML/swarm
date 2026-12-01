@@ -818,6 +818,7 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="swarm",
         description="Durable Redis Streams rooms and multi-harness agent swarms.",
+        allow_abbrev=False,
     )
     default_url = store.default_url()
     parser.add_argument("--url", default=default_url, help=f"Redis URL (default {default_url})")
@@ -829,13 +830,12 @@ def build_parser():
     parser.add_argument("--version", action="version", version=f"swarm {__version__}")
 
     shared = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
-    shared.add_argument("--url", help="Redis URL")
     shared.add_argument("--room", type=store.room_arg, help="room name, or . for this git repository's name")
     shared.add_argument("--json", action="store_true", help="machine-readable output")
     commands = parser.add_subparsers(dest="cmd")
 
     def command(name, help_text, *, agent=False, topic=False, aliases=()):
-        options = commands.add_parser(name, aliases=aliases, parents=[shared], help=help_text)
+        options = commands.add_parser(name, aliases=aliases, parents=[shared], help=help_text, allow_abbrev=False)
         if agent:
             options.add_argument("--as", dest="as_agent", type=store.ident, required=True, help="your agent id")
         if topic:

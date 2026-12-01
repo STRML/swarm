@@ -1,6 +1,7 @@
 # CLI & environment reference
 
-`--url`, `--room`, and `--json` work either before or after any subcommand. Passing `--room .` (or `SWARM_ROOM=.`)
+`--room` and `--json` work either before or after any subcommand, and `--url` only before it: `swarm --url U send ...`. A rule
+that allows `swarm send` in an agent's sandbox then cannot be pointed at another host. Flags cannot be shortened. Passing `--room .` (or `SWARM_ROOM=.`)
 resolves to the current git repository's main working tree basename (even from inside a git worktree), falling back
 to the current directory name outside git.
 
