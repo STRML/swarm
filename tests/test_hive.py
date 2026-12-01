@@ -84,6 +84,10 @@ class HiveDrawingTests(unittest.TestCase):
         self.assertIn("more", fitted[-1].title)
         self.assertEqual(sorted(n for t in fitted for n in t.members), sorted(f"m{i}" for i in range(30)))
 
+    def test_merged_tracks_still_count_for_the_coordinator(self):
+        st = make_state({f"Track {i:02}": (f"m{i}",) for i in range(30)}, m29={"verified": "x"})
+        self.assertIn("1/30", plain(hive.build(st, 118, 44), st))
+
     def test_counts_come_from_verified_members_and_a_retired_one_needs_the_mark_to_stay(self):
         st = make_state(
             prims={"verified": "2026-12-01"}, kernel={"state": "retired"}, cooler={"state": "retired", "verified": "x"},
@@ -273,6 +277,36 @@ class HiveBoardTests(BoardCase):
                 await self.load(again, pilot)
                 self.assertTrue(again.state.hive_shown)
                 self.assertFalse(again.state.show_message)
+
+    async def test_hiding_the_message_pane_works_from_the_full_hive_and_the_comms_map(self):
+        for opened in ((), ("g",)):
+            app = self.make(hive_full=True, view="hive")
+            async with app.run_test(size=SIZE) as pilot:
+                await self.load(app, pilot)
+                await pilot.press(*opened, "comma")
+                await pilot.pause()
+                await pilot.press("down", "down", "right", "escape")
+                await pilot.pause()
+                self.assertFalse(app.state.show_message)
+                self.assertTrue(app.state.hive_full)
+                self.assertEqual(app.state.show_graph, bool(opened))
+
+    async def test_search_and_filter_bring_the_posts_back_from_the_full_hive(self):
+        for key in ("slash", "p"):
+            app = self.make(hive_full=True, view="hive")
+            async with app.run_test(size=SIZE) as pilot:
+                await self.load(app, pilot)
+                await pilot.press(key)
+                await pilot.pause()
+                self.assertTrue(app.query_one("#posts-sec").display, key)
+
+    async def test_z_zooms_an_open_log_rather_than_leaving_the_hive(self):
+        app = self.make(hive_full=True, view="hive")
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            await pilot.press("l", "tab", "z")
+            await pilot.pause()
+            self.assertTrue(app.state.zoom and app.state.hive_full)
 
     async def test_a_setting_that_cannot_be_saved_still_applies_and_says_why(self):
         with tempfile.TemporaryDirectory() as folder:

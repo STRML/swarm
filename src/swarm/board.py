@@ -1341,17 +1341,20 @@ class BoardState:
         if self.hive_alone:
             self.hive_full = False
             return
-        self.show_message = not self.show_message
-        self.zoom = self.zoom and self.show_message
-        if not self.show_message and self.focus == "message":
-            self.focus = "posts"
+        self.set_message(not self.show_message)
+
+    def set_message(self, shown):
+        self.show_message = shown
+        if not shown and not (self.show_log or self.show_graph):
+            self.zoom = False
+            self.focus = "posts" if self.focus == "message" else self.focus
 
     def toggle_view(self):
         self.view = "cards" if self.view == "hive" else "hive"
         self.hive_full = False
 
     def toggle_zoom(self):
-        if self.hive_shown and self.focus == "roster" and not self.zoom:
+        if self.hive_shown and self.focus == "roster" and not (self.zoom or self.show_log or self.show_graph):
             self.hive_full = not self.hive_full
             return
         self.zoom = not self.zoom
@@ -2710,7 +2713,7 @@ class BoardScreen(Screen):
         self.call_after_refresh(self.render_all)
 
     def action_search(self):
-        self.state.searching = True
+        self.state.searching, self.state.hive_full = True, False
         inp = self.query_one("#search-input", Input)
         inp.value = self.state.search_query
         self.render_all()
@@ -2895,8 +2898,8 @@ class BoardScreen(Screen):
             st.view, st.hive_full = self.settings["view"], False
         elif key == "bell":
             st.bell = self.settings["bell"]
-        elif st.show_message != self.settings["message"]:
-            st.toggle_message()
+        else:
+            st.set_message(self.settings["message"])
         self.refresh_board()
 
     def action_leave(self):
@@ -2941,8 +2944,9 @@ class BoardScreen(Screen):
         self.render_all()
 
     def action_filter(self):
+        self.state.hive_full = False
         self.state.cycle_filter()
-        self.render_all()
+        self.refresh_board()
 
     def action_toggle_follow(self):
         self.state.toggle_follow()

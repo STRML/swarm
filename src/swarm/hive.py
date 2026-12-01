@@ -195,7 +195,7 @@ def arrangements(count):
             yield [near[0], *sorted(near[1:])]
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=1024)
 def layout(count, width, height):
     """The radius and cell centers, in pixels, of the arrangement with the largest cells."""
     best = (0, ())
@@ -282,7 +282,7 @@ def title_lines(words, width, count):
 class Hive:
     """One laid out hive. Rebuilt when the members, counts, selection or size change."""
 
-    def __init__(self, state, tracks, queen, cols, rows):
+    def __init__(self, state, tracks, queen, cols, rows, done, total):
         self.queen = queen
         self.spots = []
         self.canvas = Canvas(cols, rows)
@@ -290,11 +290,8 @@ class Hive:
         self.selected = state.member_name()
         self.order = {name: i + 1 for i, name in enumerate(state.active())}
         self.hub = centers[0]
-        done = total = 0
         for track, center in zip(tracks, centers[1:]):
             finished = sum(state.verified(name) for name in track.members)
-            if track.counted:
-                done, total = done + finished, total + len(track.members)
             self.draw_track(state, track, center, finished)
         self.draw_queen(done, total, sum(len(t.members) for t in tracks))
         self.spot_of = {spot.name: spot for spot in self.spots}
@@ -376,6 +373,8 @@ class Hive:
         self.draw_cell(cx, cy, done / total if total else 0, self.selected == self.queen)
         row = math.floor(cy / 2) + 3
         tally = f"{done} of {total} done" if total else f"{members} member{'' if members == 1 else 's'}"
+        if total and cell_len(tally) > self.width_at(cy, row + 1):
+            tally = f"{done}/{total}"
         self.canvas.label(cx, row, clip(self.queen or "no coordinator", self.width_at(cy, row)), TITLE, True)
         self.canvas.label(cx, row + 1, clip(tally, self.width_at(cy, row + 1)), MUTED)
         if self.queen:
@@ -489,11 +488,13 @@ def draw_beam(canvas, start, end, hub, color, progress):
 def build(state, cols, rows):
     """The hive for the current members at this size, or None when the window is too small for one."""
     queen, tracks = group_tracks(state)
+    counted = [name for track in tracks if track.counted for name in track.members]
+    done = sum(map(state.verified, counted))
     tracks = fit_tracks(tracks, cols, rows * 2)
     if tracks is None:
         return None
-    key = (cols, rows, queen, tuple(tracks), state.member_name(), tuple(state.active()),
+    key = (cols, rows, queen, done, len(counted), tuple(tracks), state.member_name(), tuple(state.active()),
            tuple((n, state.status(n), state.verified(n)) for t in tracks for n in t.members))
     if state.hive_scene is None or state.hive_scene[0] != key:
-        state.hive_scene = (key, Hive(state, tracks, queen, cols, rows))
+        state.hive_scene = (key, Hive(state, tracks, queen, cols, rows, done, len(counted)))
     return state.hive_scene[1]
