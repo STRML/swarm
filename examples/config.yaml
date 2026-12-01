@@ -24,6 +24,11 @@ seats:
   agy:
     kind: agy
     command: [agy]
+  # An agy seat that serves Claude or GPT models reads its own quota pool instead of "Gemini Models":
+  # agy-claude:
+  #   kind: agy
+  #   command: [agy]
+  #   meter: {agy: "Claude and GPT models"}
   # A seat on your own hardware: `local: true` on a claude, codex, omp or cmd seat. A local claude or codex seat
   # declares `endpoint`, and swarm points the harness there itself. A local omp seat declares
   # `profile` (an omp profile whose providers are all local), swarm adds --profile, and its models are named
@@ -54,6 +59,8 @@ models:
   - {model: gemini-4-hydrogen-high, index: 46, seats: [agy]}
   - {model: gpt-*-terra, index: 38, seats: [codex], effort: medium}
   - {model: claude-haiku-5-5, index: 30, seats: [claude], effort: medium}
+  # A model with its own weekly sub-limit on a Claude account (only throttles this model when tight):
+  # - {model: claude-fable-5-2, index: 60, seats: [claude], limit: fable}
   # - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 
 # Each role gets an intelligence band so a swarm runs at a consistent level.
@@ -83,9 +90,10 @@ roles:
 
 # Optional: let swarm score each seat's spare quota itself, with no picker script. A seat scores the
 # share of its long window unused at reset at this pace; a window under floor_pct free throttles it.
-# Each seat reads the meter of its kind: claude (status line JSON saved by `swarm headroom tee`),
-# codex (newest rollout) or agy (`agy -p /quota`). Add `meter:`, `weight:` or `account:` to a seat to change that.
-# headroom: {daily_pct: 14, floor_pct: 5}
+# Readings older than refresh_minutes (default 10; 0 disables live reads) refresh live at zero tokens:
+# claude (`claude -p /usage`), codex (`codex app-server`) or agy (`agy -p /quota`), shared via cache.
+# Add `meter:`, `weight:` or `account:` to a seat to customize, or call `swarm headroom refresh [--if-older M]`.
+# headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 10}
 # A meter can also be a command printing one JSON number, null or "throttled":
 #   meter: {command: [my-quota-script, --seat, omp]}
 

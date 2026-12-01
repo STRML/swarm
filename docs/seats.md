@@ -72,7 +72,7 @@ Add a `headroom:` section (a bare `headroom:` with no keys counts) and swarm sco
 The `headroom` skill (linked as `swarm-headroom` by `swarm init --link-skills`) walks you through the setup.
 
 ```yaml
-headroom: {daily_pct: 14, floor_pct: 5}
+headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 10}
 seats:
   claude: {kind: claude}                      # meter: claude, from the kind
   claude-work:
@@ -81,6 +81,8 @@ seats:
     weight: 0.5                               # a shared plan: choose it last
   omp: {kind: omp, meter: claude, account: claude-work}
   tool: {kind: cmd, meter: {command: [my-quota-script, --seat, tool]}}
+models:
+  - {model: claude-fable-5-2, index: 60, seats: [claude, claude-work], limit: fable}
 ```
 
 A seat scores the share of its long window that would go unused at reset at a usual pace: `free% - daily_pct * days
@@ -89,12 +91,26 @@ left`. A seat that is ahead of pace scores low or below zero. A window with unde
 `"failed"` with a note. Spawn scores a `null` seat at `unknown_score` and puts a `"failed"` seat behind all the others, so a failed seat stays eligible but
 picks last, and it never sets the cost line for the others. A `weight` scales a positive score down and a negative one further down.
 
+A model entry may name a per-model limit with `limit:` (such as `{model: claude-fable-5-2, limit: fable}`). When the seat reports
+that named limit (emitted as `seat:limit` in `--scores`), that model uses the tighter of the seat score and the named limit score,
+so a Fable limit near zero throttles only Fable while leaving other models on the same Claude account usable.
+
 | Meter | Reads | Needs |
 |---|---|---|
-| `claude` | The status line JSON saved for the seat's config directory, from `CLAUDE_CONFIG_DIR` in its `launcher` or `account:` | `swarm headroom tee` in the status line |
-| `codex` | The newest `rate_limits` reading, by its own timestamp, across the newest rollouts under `$CODEX_HOME/sessions`, each read from its last megabyte. An out-of-credits reading throttles the seat with the note `out of credits`, and a later reading recovers it. A reached limit is judged only by the windows of the reading that reports it. A named limit (`primary` or `secondary`) stands until its own window has rolled, and with no usable window of its own it stands until a newer reading clears it. Windows borrowed from an older reading only draw the bars | Nothing |
+| `claude` | The newer of the status line JSON (`session`) and a saved live read (`live`) from `<launcher> -p /usage --setting-sources '' --strict-mcp-config` (zero tokens, no model turn), refreshed when older than `refresh_minutes`. Uses `account:`, `CLAUDE_CONFIG_DIR` in `launcher`, or a `claude-*` launcher name. Also reads Fable's own weekly limit | `claude` on PATH (and optionally `swarm headroom tee` in the status line for in-session updates) |
+| `codex` | The newer by timestamp of the newest `rate_limits` across `$CODEX_HOME/sessions` rollouts (`session`) and a saved live read (`live`) from `<launcher> app-server` (`account/rateLimits/read`, zero tokens), refreshed when older than `refresh_minutes`. An out-of-credits or `ordinaryUsageAllowed: false` reading throttles the seat, and a later reading recovers it. A reached limit is judged only by the windows of the reading that reports it. A named limit (`primary` or `secondary`) stands until its own window has rolled, and with no usable window of its own it stands until a newer reading clears it. Windows borrowed from an older reading only draw the bars | Nothing |
 | `agy` | `agy -p /quota`, cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
 | `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
+
+Live readings are refreshed when the newest reading is older than `headroom.refresh_minutes` (default `10`; `0` turns automatic live
+reads off for every meter, including `agy`). A newer status line or rollout always wins over an older live read, while keeping any
+named model limits (such as Fable) from the live cache; when a model entry names such a limit, the live file's own age counts too so
+Fable does not go stale while the status line stays fresh. Saved live reads live under `<state dir>/.headroom/`, written atomically
+with mode `0600` and shared by every process on the machine. A non-blocking per-account lock ensures only one process refreshes at a
+time; concurrent callers keep using the cached reading. A failed live read keeps the old reading, records a note, and is not tried
+again for 60 seconds. Each live read is bounded to 8 seconds and 256 KB of stdout inside the 12 second `METER_DEADLINE`, kills its
+process group and removes its scratch folder on exit, overflow or timeout, never runs for a local seat, and never runs under a spawn
+lock.
 
 Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
 seat ignores `meter` and scores by free slots. A reset that has passed reads as a fresh window and is marked `rolled`.
@@ -116,9 +132,10 @@ reads them first. Load and free slots are still read under the locks. `weight` m
 
 | Command | Shows |
 |---|---|
-| `swarm headroom` | A table of every seat: kind, meter, score, age of the reading, windows and notes. `--json` prints the same data |
-| `swarm headroom --scores` | One JSON object of seat scores, in the format a `picker` prints |
+| `swarm headroom` | A table of every seat: kind, meter, score, age, source (`session` or `live`), windows (including Fable's weekly limit) and notes. `--json` prints the same data |
+| `swarm headroom --scores` | One JSON object of seat scores (plus `seat:limit` for named model limits), in the format a `picker` prints |
 | `swarm headroom --pick ROLE` | The seat a spawn would take for the role now, from the same scores (a configured `picker` included), with no room load and no room mode |
+| `swarm headroom refresh [--if-older MINUTES]` | Refreshes every cloud seat's live cache (for a timer or worker to call; `--if-older` skips fresher readings). Exits `0` with one line per seat (`--json` for JSON) |
 | `swarm headroom detect [--json]` | Harnesses on PATH, Claude config directory names, whether Codex has a model catalog, and which usual local servers answer |
 | `swarm headroom tee [--account NAME] -- CMD...` | Saves a status line's JSON, then runs `CMD` |
 

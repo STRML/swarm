@@ -75,6 +75,16 @@ def check_seat(name, entry):
         raise SystemExit(f"swarm config: seats.{name}.capacity must be a whole number of at least 1, got {capacity!r}")
 
 
+def is_finite(value):
+    """A finite real number: not a bool, NaN, infinity or an integer too large for a float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def check_meter(name, entry):
     meter = entry.get("meter")
     if meter is not None and not valid_meter(meter):
@@ -82,7 +92,7 @@ def check_meter(name, entry):
             f"swarm config: seats.{name}.meter must be one of {METERS}, {{command: [...]}} or {{agy: POOL}}, got {meter!r}"
         )
     weight = entry.get("weight", 1)
-    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
+    if not is_finite(weight) or weight <= 0:
         raise SystemExit(f"swarm config: seats.{name}.weight must be a finite number above 0, got {weight!r}")
     account = entry.get("account", "x")
     if not (isinstance(account, str) and re.fullmatch(r"[A-Za-z0-9._-]+", account)):
@@ -101,7 +111,7 @@ def valid_meter(meter):
 
 
 def parse_headroom(raw):
-    """The `headroom:` section: the usual daily pace and the free percent under which a window throttles."""
+    """The `headroom:` section: usual daily pace, throttle floor, and live refresh cadence in minutes (0 disables)."""
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -111,10 +121,26 @@ def parse_headroom(raw):
         value = raw.get(key)
         if value is None:
             continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        if not is_finite(value) or not low <= value <= high:
             raise SystemExit(f"swarm config: headroom.{key} must be a number from {low} to {high}, got {value!r}")
         out[key] = float(value)
+    refresh = raw.get("refresh_minutes")
+    if refresh is not None:
+        if not is_finite(refresh) or refresh < 0:
+            raise SystemExit(f"swarm config: headroom.refresh_minutes must be a finite number >= 0, got {refresh!r}")
+        out["refresh_minutes"] = float(refresh)
     return out
+
+
+def check_models(models):
+    for i, entry in enumerate(models):
+        if not isinstance(entry, dict):
+            continue
+        limit = entry.get("limit")
+        if limit is not None and not (isinstance(limit, str) and re.fullmatch(r"[A-Za-z0-9._-]+", limit)):
+            raise SystemExit(
+                f"swarm config: models[{i}].limit must be a name of letters, digits, dots, underscores and hyphens, got {limit!r}"
+            )
 
 
 ENDPOINT_KINDS = ("claude", "codex")
@@ -257,11 +283,13 @@ def load(path=None):
     for name, entry in seats.items():
         check_seat(name, entry)
     check_pools(seats)
-    check_local_keys(seats, raw.get("models") or [])
+    models = raw.get("models") or []
+    check_models(models)
+    check_local_keys(seats, models)
     return {
         "seats": seats,
         "picker": raw.get("picker"),
-        "models": raw.get("models") or [],
+        "models": models,
         "roles": raw.get("roles") or {},
         "local": parse_local(raw.get("local")),
         "headroom": parse_headroom({} if "headroom" in raw and raw["headroom"] is None else raw.get("headroom")),
@@ -278,7 +306,7 @@ def load(path=None):
 def setting(raw, key, default, *, minimum=None):
     """A numeric top-level setting: a finite number, and at least `minimum` when one is given."""
     value = raw.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (minimum is not None and value < minimum):
+    if not is_finite(value) or (minimum is not None and value < minimum):
         need = "a finite number" + ("" if minimum is None else f" of at least {minimum}")
         raise SystemExit(f"swarm config: {key} must be {need}, got {value!r}")
     return float(value)
@@ -312,7 +340,7 @@ def valid_score(value):
     """What a score may be: a finite number that is not a boolean, "throttled", "failed" or null."""
     if value is None or (isinstance(value, str) and value in SCORE_WORDS):
         return True
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return is_finite(value)
 
 
 def clean_scores(scores, warn):
@@ -353,6 +381,26 @@ def eligible(cfg, band, name):
     return seat_cfg
 
 
+def model_rank(cfg, scores, name, limit=None):
+    """(tier, score) for a model on seat `name`, using `seat:limit` when the model names one and it is tighter."""
+    rank = seat_rank(cfg, scores, name)
+    if rank is None or not limit:
+        return rank
+    key = f"{name}:{limit.lower()}"
+    if key not in scores or scores[key] is None:
+        return rank
+    limit_rank = seat_rank(cfg, scores, key)
+    if limit_rank is None:
+        return None
+    tier, base = rank
+    limit_tier, limit_score = limit_rank
+    if tier == FAILED:
+        return rank
+    if limit_tier == FAILED:
+        return FAILED, base
+    return METERED, min(base, limit_score)
+
+
 def candidates(cfg, band, scores, load=None):
     """(headroom score, model index, seat name, model entry, tier) for every cloud seat serving a model in the band.
 
@@ -367,7 +415,7 @@ def candidates(cfg, band, scores, load=None):
         for name in model["seats"]:
             if not eligible(cfg, band, name):
                 continue
-            rank = seat_rank(cfg, scores, name)
+            rank = model_rank(cfg, scores, name, model.get("limit"))
             if rank is None:
                 continue
             tier, score = rank

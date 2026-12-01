@@ -53,7 +53,8 @@ A non-coordinator's `swarm send --kind done` records a completion report.
 | Command | Purpose |
 |---|---|
 | `swarm spawn --room R --as ID [--role worker] [--track TITLE] [--harness SEAT] [--model M] [--effort E] [--group G]... [--workspace DIR] [--base REF] [--brief FILE\|-] [--from coordinator]` | Pick seat, join with a replay capped at the newest 20 group and `all` posts, post brief, launch detached worker. Exits `3` when the member already runs, `4` inside a macOS sandbox and `5` when the room's local mode forbids every candidate seat or a named local seat is full or down |
-| `swarm headroom [--json \| --scores \| --pick ROLE]` | Show each seat's spare-quota score, meter, age and notes. `--scores` prints a picker-style object, `--pick` the seat a spawn would choose |
+| `swarm headroom [--json \| --scores \| --pick ROLE]` | Show each seat's spare-quota score, meter, age, source (`session`/`live`), windows (including Fable's weekly limit) and notes. `--scores` prints a picker-style object (with `seat:limit` keys), `--pick` the seat a spawn would choose |
+| `swarm headroom refresh [--if-older MINUTES] [--json]` | Refresh every cloud seat's live usage cache (for a timer or worker hook; skips fresher readings with `--if-older`). Exits `0` with one line per seat |
 | `swarm headroom tee [--account NAME] -- CMD...` | Status line wrapper: save the JSON that carries `rate_limits`, then run `CMD` with the same stdin and pass its output and exit code through |
 | `swarm headroom detect [--json]` | Read-only inventory: harnesses on `PATH`, Claude config directory names, Codex catalog, and local servers answering `/v1/models` on 127.0.0.1 |
 | `swarm local [--room R] [prefer\|only\|off]` | Print the room's local mode, local seats with free slots and probe status. With a mode, set it (`--room` required). `only` lists running cloud workers and leaves them running |
