@@ -34,16 +34,34 @@ class LockBusy(Exception):
     """Another spawn held a lock for longer than this one would wait. Nothing was joined."""
 
 
-def headroom(cfg, role=None):
-    if not cfg["picker"]:
-        if cfg.get("headroom") is None:
-            return {}
-        return swarm_headroom.scores(cfg, swarm_headroom.seats_in_band(cfg, role))
+def picker_scores(cfg):
+    """The picker's last output line as a dict, or a failed picker: it timed out, exited non-zero or printed no JSON object."""
     try:
         out = subprocess.run(list(cfg["picker"]), capture_output=True, text=True, check=True, timeout=PICKER_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise SystemExit(f"swarm spawn: picker {cfg['picker']} took over {PICKER_TIMEOUT}s; pass --harness or fix it")
-    return json.loads(out.stdout.strip().splitlines()[-1])
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f"swarm spawn: picker {cfg['picker']} exited {exc.returncode}; pass --harness or fix it")
+    lines = out.stdout.strip().splitlines()
+    try:
+        scores = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        scores = None
+    if not isinstance(scores, dict):
+        shown = lines[-1][:40] if lines else "nothing"
+        raise SystemExit(f"swarm spawn: picker {cfg['picker']} must print a JSON object of scores as its last line, not {shown!r}")
+    return scores
+
+
+def headroom(cfg, role=None):
+    """Every score that reaches a pick, from the picker or the built-in meters, checked by one validator."""
+    if cfg["picker"]:
+        scores = picker_scores(cfg)
+    elif cfg.get("headroom") is None:
+        return {}
+    else:
+        scores = swarm_headroom.scores(cfg, swarm_headroom.seats_in_band(cfg, role))
+    return swarm_config.clean_scores(scores, sys.stderr.write)
 
 
 def room_load(r, cfg, room, agent):

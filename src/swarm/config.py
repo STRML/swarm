@@ -305,10 +305,33 @@ def writes(seat_cfg):
 METERED, FAILED = 0, 1  # a seat's tier: it has a score (a seat with none scores unknown_score), or its meter failed
 
 
+SCORE_WORDS = ("throttled", "failed")
+
+
+def valid_score(value):
+    """What a score may be: a finite number that is not a boolean, "throttled", "failed" or null."""
+    if value is None or (isinstance(value, str) and value in SCORE_WORDS):
+        return True
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def clean_scores(scores, warn):
+    """`scores` with every invalid one made "failed", telling `warn` once for each, by seat."""
+    out = {}
+    for name, value in scores.items():
+        if not valid_score(value):
+            warn(f"swarm: seat {name} scored {str(value)[:40]!r}, which is not a number, null, \"throttled\" or \"failed\"; counting it as failed\n")
+            value = "failed"
+        out[name] = value
+    return out
+
+
 def seat_rank(cfg, scores, name):
     """(tier, score) of a seat, or None when it is throttled. A seat with no score competes at unknown_score, as a seat the
     picker cannot score counts as neutral. A failed meter, "failed" in the scores, is the one lower tier and never a number."""
     value = scores.get(name)
+    if not valid_score(value):
+        return FAILED, cfg["unknown_score"]
     if value == "throttled":
         return None
     if value == "failed":
@@ -319,6 +342,15 @@ def seat_rank(cfg, scores, name):
 def pool(cfg, name):
     """The quota pool a seat draws from. Seats sharing one subscription name the same pool."""
     return (cfg["seats"].get(name) or {}).get("pool", name)
+
+
+def eligible(cfg, band, name):
+    """The config of cloud seat `name` when it may take a role with this band, else None: it exists, is not local, and is
+    not read only for a role that writes. A pick and the meter reads both use this."""
+    seat_cfg = cfg["seats"].get(name)
+    if not seat_cfg or is_local(seat_cfg) or (band.get("writes", True) and not writes(seat_cfg)):
+        return None
+    return seat_cfg
 
 
 def candidates(cfg, band, scores, load=None):
@@ -333,11 +365,10 @@ def candidates(cfg, band, scores, load=None):
         if not band["min"] <= model["index"] <= band["max"]:
             continue
         for name in model["seats"]:
-            seat_cfg = cfg["seats"].get(name)
-            if not seat_cfg or is_local(seat_cfg):
+            if not eligible(cfg, band, name):
                 continue
             rank = seat_rank(cfg, scores, name)
-            if rank is None or (band.get("writes", True) and not writes(seat_cfg)):
+            if rank is None:
                 continue
             tier, score = rank
             score -= cfg.get("spread_penalty", 0) * load.get(pool(cfg, name), 0)

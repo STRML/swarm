@@ -4,6 +4,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import tracemalloc
@@ -98,6 +99,78 @@ class ChooseTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as caught:
             swarm_config.choose(CFG, "monitor", {})
         self.assertIn("roles.monitor", str(caught.exception))
+
+
+class ScoreValidatorTest(unittest.TestCase):
+    BAD = (float("nan"), float("inf"), float("-inf"), True, False, "error", "Throttled", "", [1], {"a": 1}, b"1")
+
+    def test_a_score_is_a_finite_number_throttled_failed_or_null_and_never_a_boolean(self):
+        for value in (0, -5, 3.5, 1e300, None, "throttled", "failed"):
+            with self.subTest(value=value):
+                self.assertTrue(swarm_config.valid_score(value))
+        for value in self.BAD:
+            with self.subTest(value=value):
+                self.assertFalse(swarm_config.valid_score(value))
+
+    def test_an_invalid_score_ranks_as_a_failed_meter_and_never_raises(self):
+        for value in self.BAD:
+            with self.subTest(value=value):
+                self.assertEqual(swarm_config.seat_rank(CFG, {"claude": value}, "claude")[0], swarm_config.FAILED)
+
+    def test_clean_scores_turns_each_invalid_score_into_failed_with_one_stderr_line_naming_the_seat(self):
+        scores = {"claude": float("nan"), "codex": 50.0, "agy": True, "claude-b": "throttled", "x": None}
+        lines = []
+        cleaned = swarm_config.clean_scores(scores, lines.append)
+        self.assertEqual(cleaned, {"claude": "failed", "codex": 50.0, "agy": "failed", "claude-b": "throttled", "x": None})
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].count("claude") >= 1 and "agy" in lines[1])
+
+    def test_a_nan_or_infinite_score_cannot_win_a_pick(self):
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value):
+                scores = swarm_config.clean_scores({"claude": value, "claude-b": "throttled", "codex": 50.0}, lambda _: None)
+                self.assertEqual(swarm_config.choose(CFG, "worker", scores)["harness"], "codex")
+
+
+class PickerOutputTest(unittest.TestCase):
+    def run_picker(self, text):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "picker.py")
+        with open(path, "w") as f:
+            f.write("import sys\nsys.stdout.write(%r)\n" % text)
+        cfg = {"picker": [sys.executable, path], "headroom": None}
+        stderr = []
+        with mock.patch.object(sys, "stderr") as err:
+            err.write = stderr.append
+            try:
+                return spawn.headroom(cfg, "worker"), "".join(stderr)
+            except SystemExit as exc:
+                return exc, "".join(stderr)
+
+    def test_scores_from_the_picker_are_validated_like_every_other_score(self):
+        scores, err = self.run_picker('{"claude": NaN, "codex": 50.0, "agy": true, "claude-b": "throttled", "x": null}\n')
+        self.assertEqual(scores, {"claude": "failed", "codex": 50.0, "agy": "failed", "claude-b": "throttled", "x": None})
+        self.assertEqual(err.count("\n"), 2)
+        self.assertIn("claude", err)
+        self.assertIn("agy", err)
+
+    def test_anything_but_a_json_object_is_a_failed_picker(self):
+        for text in ("null\n", "[1, 2]\n", "5\n", '"x"\n', "true\n", "", "\n", "not json\n", "{broken\n"):
+            with self.subTest(text=text):
+                result, _ = self.run_picker(text)
+                self.assertIsInstance(result, SystemExit)
+                self.assertIn("picker", str(result))
+
+    def test_a_picker_that_exits_nonzero_is_still_a_failed_picker(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "picker.py")
+        with open(path, "w") as f:
+            f.write("import sys\nsys.exit(3)\n")
+        with self.assertRaises(SystemExit) as caught:
+            spawn.headroom({"picker": [sys.executable, path], "headroom": None}, "worker")
+        self.assertIn("picker", str(caught.exception))
 
 
 class NewestModelTest(unittest.TestCase):

@@ -57,7 +57,10 @@ When `swarm spawn` runs without `--harness`:
    A seat with `null` competes at `unknown_score` (default `0`), as a seat the picker cannot score counts as neutral. A seat
    whose meter failed (`"failed"`) is the one lower tier: eligible, but behind every other seat, so no number a penalty or a
    weight produces can lift it over one. The higher score wins, after the [Pareto dock](#ratings); `"throttled"` excludes
-   the seat. Ties go to the higher model `index`.
+   the seat. Ties go to the higher model `index`. Every score that reaches a pick, the picker's included, must be a finite
+   number that is not `true` or `false`, `"throttled"`, `"failed"` or `null`. Anything else counts as `"failed"`, with one line
+   on stderr naming the seat. A picker that times out, exits non-zero or prints something other than a JSON object as its last
+   line fails the spawn.
 3. **Pool spread penalty:** Cached quota readings do not move between rapid spawns. Under a per-room Redis lock
    (`swarm:lock:spawn:<room>`), each live non-retired member in the room docks its seat's `pool` by `spread_penalty`
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
@@ -89,20 +92,22 @@ picks last, and it never sets the cost line for the others. A `weight` scales a 
 | Meter | Reads | Needs |
 |---|---|---|
 | `claude` | The status line JSON saved for the seat's config directory, from `CLAUDE_CONFIG_DIR` in its `launcher` or `account:` | `swarm headroom tee` in the status line |
-| `codex` | The newest `rate_limits` reading, by its own timestamp, across the newest rollouts under `$CODEX_HOME/sessions`, each read from its last megabyte. An out-of-credits reading throttles the seat with the note `out of credits`, and a later reading recovers it. A reached limit stops counting once its window has rolled, and a reached limit with no windows throttles the seat | Nothing |
+| `codex` | The newest `rate_limits` reading, by its own timestamp, across the newest rollouts under `$CODEX_HOME/sessions`, each read from its last megabyte. An out-of-credits reading throttles the seat with the note `out of credits`, and a later reading recovers it. A reached limit is judged only by the windows of the reading that reports it. A named limit (`primary` or `secondary`) stands until its own window has rolled, and with no usable window of its own it stands until a newer reading clears it. Windows borrowed from an older reading only draw the bars | Nothing |
 | `agy` | `agy -p /quota`, cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
 | `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
 
 Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
 seat ignores `meter` and scores by free slots. A reset that has passed reads as a fresh window and is marked `rolled`.
-A reset that is present but is not a finite number, one that is far past or far ahead, a window of no sensible length and a
-percent that is not a finite number are no data. A reset that is missing or null is a window that has not started. A score that is not finite after the weight is applied, such as `1e308` with `weight: 2`, is a failed meter. Meters
+A value a meter reports that cannot be read is a failed meter: a reset or percent that is not a finite number, a reset far
+past or far ahead, a window that is not a table, and for agy a percent that is not a number or a reset that is not a time. A
+window of no sensible length, or one with no used percent, is no data. A reset that is missing or null, or that agy prints as
+1970, is a window that has not started. A score that is not finite after the weight is applied, such as `1e308` with `weight: 2`, is a failed meter. Meters
 are read together under one 12 second deadline, and a meter that is late is a failed one: its process group is killed and its
 scratch folder removed before the read returns, so it leaves nothing behind. A hung agy holds up only seats that run the
 same agy command. A meter command gets no stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
 
-Spawn reads the scores before it takes any lock, and runs only the meters of seats that serve a model in the role's band,
-so a slow meter or picker never holds a lock. That holds in every room mode except local-only, where the picker never
+Spawn reads the scores before it takes any lock, and runs only the meters of seats that serve a model in the role's band and may take its work, so a read-only seat is not read
+for a role that writes. A slow meter or picker never holds a lock. That holds in every room mode except local-only, where the picker never
 runs. If a room's mode changes while a spawn waits, so that it needs scores it did not read, the spawn leaves the locks and
 reads them first. Load and free slots are still read under the locks. `weight` must be a finite number above 0, and
 `unknown_score` and `spread_penalty` must be finite, with `spread_penalty` not negative.

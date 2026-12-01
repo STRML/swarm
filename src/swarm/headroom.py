@@ -79,21 +79,41 @@ def finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def window(period, length_h, now=None):
-    """One window as a dict, or None. A reset that has passed rolls forward by whole windows and reads as fresh.
+class Unreadable(ValueError):
+    """A value a meter reported that is there and cannot be read. That is a failed meter, never a window not started."""
 
-    A window of no sensible length, a reset that is present but is not a finite number or is absurd, or a used percent that is
-    not a finite number is no data. A reset that is missing or null is a window that has not started."""
-    if not isinstance(period, dict) or not finite(length_h) or not MIN_WINDOW_HOURS <= length_h <= MAX_WINDOW_HOURS:
+
+def reading_of(period, keys):
+    """The first of `keys` that holds a value, as a float: None when none does, Unreadable when it is not a finite number."""
+    for key in keys:
+        value = period.get(key)
+        if value is None:
+            continue
+        if not finite(value):
+            raise Unreadable(f"{key} is {str(value)[:40]!r}, not a number")
+        return float(value)
+    return None
+
+
+def window(period, length_h, now=None):
+    """One window as a dict, or None for no data. A reset that has passed rolls forward by whole windows and reads as fresh.
+
+    A period that is missing, or has no used percent, or a window of no sensible length is no data. A value that is there
+    and cannot be read (a used percent or a reset that is not a finite number or is absurd, or a period that is not a
+    table) raises Unreadable. A reset that is missing or null is a window that has not started."""
+    if period is None:
+        return None
+    if not isinstance(period, dict):
+        raise Unreadable(f"a window that is {str(period)[:40]!r}, not a table")
+    if not finite(length_h) or not MIN_WINDOW_HOURS <= length_h <= MAX_WINDOW_HOURS:
         return None
     now = time.time() if now is None else now
-    used = next((float(period[k]) for k in ("used_percentage", "used_percent", "utilization") if finite(period.get(k))), None)
-    given = period.get("resets_at")
-    if given is not None and not finite(given):
+    used = reading_of(period, ("used_percentage", "used_percent", "utilization"))
+    if used is None:
         return None
-    reset = None if given is None else float(given)
-    if used is None or (reset is not None and abs(reset - now) > MAX_RESET_SKEW_SECS):
-        return None
+    reset = reading_of(period, ("resets_at",))
+    if reset is not None and abs(reset - now) > MAX_RESET_SKEW_SECS:
+        raise Unreadable(f"resets_at {reset:g} is not a time near now")
     used = min(max(used, 0.0), 100.0)
     rolled = reset is not None and reset <= now
     if rolled:
@@ -167,6 +187,13 @@ def broken(note):
     return {"windows": [], "note": note, "failed": True}
 
 
+def named_window(key, period, length_h, now):
+    try:
+        return window(period, length_h, now)
+    except Unreadable as exc:
+        raise Unreadable(f"{key}: {exc}") from None
+
+
 def read_claude(seat_cfg, now):
     path = claude_cache_path(claude_account(seat_cfg))
     try:
@@ -179,7 +206,7 @@ def read_claude(seat_cfg, now):
         return broken(f"unreadable status line cache {path}")
     if limits is not None and not isinstance(limits, dict):
         return broken(f"status line cache {path} has rate_limits that are not a table")
-    windows = [w for key, hours in CLAUDE_WINDOWS if (w := window((limits or {}).get(key), hours, now))]
+    windows = [w for key, hours in CLAUDE_WINDOWS if (w := named_window(key, (limits or {}).get(key), hours, now))]
     return {"windows": windows, "age_s": age, "note": "" if windows else "no rate_limits in the status line cache"}
 
 
@@ -233,17 +260,27 @@ def codex_windows(limits, now):
     for key, default_minutes in (("primary", 300), ("secondary", 10080)):
         period = limits.get(key)
         minutes = period.get("window_minutes") if isinstance(period, dict) else None
-        named[key] = window(period, (minutes if finite(minutes) and minutes > 0 else default_minutes) / 60.0, now)
+        named[key] = named_window(key, period, (minutes if finite(minutes) and minutes > 0 else default_minutes) / 60.0, now)
     return {key: w for key, w in named.items() if w}
 
 
-def limit_is_current(reached, named):
-    """Whether a reached limit still holds: not once the window it belongs to has rolled over."""
+def readable_windows(limits, now):
+    try:
+        return codex_windows(limits, now)
+    except Unreadable:
+        return {}
+
+
+def limit_is_current(reached, own):
+    """Whether a reached limit still holds, judged only by `own`, the usable windows of the reading that reports it.
+
+    A named limit stands until its own window has rolled, and with no usable window of its own it stands until a newer
+    reading clears it. Any other limit stands until every window of its reading has rolled, or while it has none."""
     if not reached:
         return False
-    if reached in named:
-        return not named[reached]["rolled"]
-    return not (named and all(w["rolled"] for w in named.values()))
+    if reached in ("primary", "secondary"):
+        return reached not in own or not own[reached]["rolled"]
+    return not (own and all(w["rolled"] for w in own.values()))
 
 
 def read_codex(now):
@@ -262,11 +299,17 @@ def read_codex(now):
     readings.sort(key=lambda reading: (reading[0], reading[1]))
     latest = readings[-1][2]
     reached = str(latest.get("rate_limit_reached_type") or "")
-    named = next((windows for windows in (codex_windows(limits, now) for _, _, limits in reversed(readings)) if windows), {})
-    entry = {"windows": list(named.values()), "age_s": now - max(mtime_ for _, mtime_, _ in readings), "note": ""}
+    try:
+        own, unreadable = codex_windows(latest, now), None
+    except Unreadable as exc:
+        own, unreadable = {}, exc
+    bars = own or next((w for w in (readable_windows(limits, now) for _, _, limits in reversed(readings[:-1])) if w), {})
+    entry = {"windows": list(bars.values()), "age_s": now - max(mtime_ for _, mtime_, _ in readings), "note": ""}
     if "credits_depleted" in reached:
         return {**entry, "note": "out of credits", "throttled": True}
-    if limit_is_current(reached, named):
+    if unreadable:
+        raise unreadable
+    if limit_is_current(reached, own):
         entry["limit_reached"] = reached
         entry["note"] = f"rate limit reached ({reached})"
     if not entry["windows"] and not entry.get("limit_reached"):
@@ -275,11 +318,11 @@ def read_codex(now):
 
 
 def agy_epoch(text):
-    """The reset time, or None for a window that has not started (agy prints 1970)."""
+    """The reset time, or None for a window that has not started (agy prints 1970). A time that cannot be read is Unreadable."""
     try:
         return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")) or None
     except ValueError:
-        return None
+        raise Unreadable(f"reset {text[:40]!r} is not a time like 2026-12-04T00:00:00Z") from None
 
 
 def run_bounded(argv, timeout, **options):
@@ -371,8 +414,10 @@ def read_agy(seat_cfg, pool, now):
     windows = []
     for line in text.splitlines():
         parts = line.split("\t")
-        if len(parts) != 4 or parts[0] != pool or parts[1] not in AGY_WINDOWS or not parts[2].rstrip("%").isdigit():
+        if len(parts) != 4 or parts[0] != pool or parts[1] not in AGY_WINDOWS:
             continue
+        if not parts[2].rstrip("%").isdigit():
+            raise Unreadable(f"{parts[1]} is {parts[2][:20]!r}, not a percent")
         windows.append(window(
             {"used_percent": 100 - int(parts[2].rstrip("%")), "resets_at": agy_epoch(parts[3])}, AGY_WINDOWS[parts[1]], now
         ))
@@ -486,6 +531,8 @@ def read_safely(cfg, name, now):
     """One seat's reading. Whatever its meter does, the other seats are unaffected."""
     try:
         return read_cloud(cfg, name, now)
+    except Unreadable as exc:
+        return failed_reading(meter_of(cfg["seats"][name])[0], f"unreadable value in the reading: {exc}"[:160])
     except Exception as exc:  # noqa: BLE001
         return failed_reading(meter_of(cfg["seats"][name])[0], f"meter failed: {type(exc).__name__}: {exc}"[:120])
 
@@ -533,11 +580,13 @@ def readings(cfg, r=None):
 
 
 def seats_in_band(cfg, role):
-    """The seats that serve a model in the role's band, or None when the role has no usable band (read every seat)."""
+    """The seats a pick for the role can choose from: cloud seats that serve a model in its band and may take its work, or
+    None when the role has no usable band (read every seat)."""
     band = cfg["roles"].get(role)
     if not band or not all(isinstance(band.get(key), (int, float)) for key in ("min", "max")):
         return None
-    return {seat for model in cfg["models"] if band["min"] <= model["index"] <= band["max"] for seat in model["seats"]}
+    return {seat for model in cfg["models"] if band["min"] <= model["index"] <= band["max"]
+            for seat in model["seats"] if swarm_config.eligible(cfg, band, seat)}
 
 
 def scores(cfg, seats=None):

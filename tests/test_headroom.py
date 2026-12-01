@@ -91,10 +91,12 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(rolled["used"], 0.0)
         self.assertTrue(0 < rolled["left_h"] <= 168)
 
-    def test_absurd_resets_and_windows_of_no_sensible_length_are_no_data(self):
+    def test_an_absurd_reset_is_unreadable_and_a_window_of_no_sensible_length_is_no_data(self):
         now = time.time()
+        for reset in (-1e20, 1e20):
+            with self.subTest(reset=reset), self.assertRaises(headroom.Unreadable):
+                headroom.window(self.period(resets_at=reset), 168, now)
         for period, length in (
-            (self.period(resets_at=-1e20), 168), (self.period(resets_at=1e20), 168),
             (self.period(resets_at=now - 10), 1e-12), (self.period(resets_at=now - 10), 0),
             (self.period(), -5), (self.period(), 1e12), (self.period(), float("nan")),
         ):
@@ -103,10 +105,21 @@ class WindowTest(unittest.TestCase):
                 self.assertIsNone(headroom.window(period, length, now))
                 self.assertLess(time.monotonic() - started, 1)
 
-    def test_a_reset_that_is_present_but_unusable_makes_the_window_no_data(self):
-        for reset in (float("nan"), float("inf"), float("-inf"), True, False, "1900000000", [1], {"a": 1}, b"1"):
-            with self.subTest(reset=reset):
-                self.assertIsNone(headroom.window(self.period(resets_at=reset), 168))
+    def test_a_value_that_is_present_but_cannot_be_read_is_unreadable_never_not_started(self):
+        for reset in (float("nan"), float("inf"), float("-inf"), True, False, "1900000000", "", [1], {"a": 1}, b"1"):
+            with self.subTest(reset=reset), self.assertRaises(headroom.Unreadable):
+                headroom.window(self.period(resets_at=reset), 168)
+        for used in (float("nan"), float("inf"), True, "40", "", [1], {"a": 1}):
+            with self.subTest(used=used), self.assertRaises(headroom.Unreadable):
+                headroom.window({"used_percentage": used, "resets_at": time.time() + 3600}, 168)
+        for period in ("x", 5, [1], True):
+            with self.subTest(period=period), self.assertRaises(headroom.Unreadable):
+                headroom.window(period, 168)
+
+    def test_a_missing_window_is_no_data_and_not_an_error(self):
+        for period in (None, {}, {"resets_at": time.time() + 3600}, {"used_percentage": None}):
+            with self.subTest(period=period):
+                self.assertIsNone(headroom.window(period, 168))
 
     def test_a_missing_or_null_reset_is_still_a_window_that_has_not_started(self):
         for period in ({"used_percentage": 40}, {"used_percentage": 40, "resets_at": None}):
@@ -262,17 +275,21 @@ class ClaudeMeterTest(CliCase):
         self.put_claude("claude-work", self.limits())
         self.assertIsNotNone(self.seats()["omp"]["score"])
 
-    def test_a_cache_with_non_finite_numbers_scores_null(self):
+    def test_a_cache_with_non_finite_numbers_is_a_failed_meter(self):
         self.use(CLAUDE + SECTION)
         self.put_claude("claude-work", '{"rate_limits": {"seven_day": {"used_percentage": NaN, "resets_at": Infinity}}}')
-        self.assertIsNone(self.seats()["claude"]["score"])
+        self.assertEqual(self.seats()["claude"]["score"], FAILED)
 
-    def test_a_cache_whose_reset_is_not_a_usable_number_scores_null_whatever_else_it_says(self):
+    def test_a_cache_whose_reset_or_percent_cannot_be_read_is_a_failed_meter_whatever_else_it_says(self):
         self.use(CLAUDE + SECTION)
-        for reset in ("Infinity", "NaN", '"soon"', "true", "[1]", "1e999"):
-            with self.subTest(reset=reset):
-                self.put_claude("claude-work", '{"rate_limits": {"seven_day": {"used_percentage": 0, "resets_at": %s}}}' % reset)
-                self.assertIsNone(self.seats()["claude"]["score"])
+        for field in ('"used_percentage": 0, "resets_at": %s', '"used_percentage": %s, "resets_at": null'):
+            for value in ("Infinity", "NaN", '"soon"', "true", "[1]", "1e999"):
+                with self.subTest(field=field, value=value):
+                    window_json = "{" + field % value + "}"
+                    self.put_claude("claude-work", '{"rate_limits": {"seven_day": %s}}' % window_json)
+                    seat = self.seats()["claude"]
+                    self.assertEqual(seat["score"], FAILED)
+                    self.assertIn("seven_day", seat["note"])
 
     def test_the_pace_comes_from_the_headroom_section(self):
         self.use(CLAUDE + "headroom: {daily_pct: 7}\n")
@@ -404,13 +421,58 @@ class CodexMeterTest(CliCase):
         self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", limits)], 10)
         self.assertEqual(self.seats()["codex"]["score"], "throttled")
 
-    def test_a_codex_reset_that_is_not_a_usable_number_leaves_no_window(self):
+    def test_a_codex_reset_that_cannot_be_read_is_a_failed_meter(self):
         self.use(self.CONFIG)
         event = json.loads(rollout(time.time()))
         for key in ("primary", "secondary"):
             event["payload"]["rate_limits"][key]["resets_at"] = "soon"
         self.put_rollout([json.dumps(event)])
-        self.assertIsNone(self.seats()["codex"]["score"])
+        self.assertEqual(self.seats()["codex"]["score"], FAILED)
+
+    def test_an_older_reading_that_cannot_be_read_does_not_fail_a_newer_good_one(self):
+        self.use(self.CONFIG)
+        bad = self.healthy()
+        bad["secondary"]["resets_at"] = "soon"
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T05:00:00.000Z", bad), ("2026-12-01T06:00:00.000Z", self.healthy())], 10)
+        self.assertTrue(math.isfinite(self.seats()["codex"]["score"]))
+
+    def put_pair(self, older, newer):
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T05:00:00.000Z", older), ("2026-12-01T15:00:00.000Z", newer)], 10)
+
+    def test_a_windowless_reached_limit_is_not_cleared_by_the_windows_of_an_older_reading(self):
+        self.use(self.CONFIG)
+        older = self.healthy()
+        older["primary"]["resets_at"] = int(time.time() - 3600)
+        older["secondary"]["used_percent"] = 10
+        for reached in ("primary", "secondary", "rate_limit_reached"):
+            with self.subTest(reached=reached):
+                self.put_pair(older, {"primary": None, "secondary": None, "rate_limit_reached_type": reached})
+                self.assertEqual(self.seats()["codex"]["score"], "throttled")
+
+    def test_a_named_limit_is_judged_only_by_its_own_window(self):
+        self.use(self.CONFIG)
+        limits = self.healthy()
+        limits["primary"]["resets_at"] = int(time.time() - 3600)
+        limits["secondary"] = None
+        limits["rate_limit_reached_type"] = "secondary"
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", limits)], 10)
+        self.assertEqual(self.seats()["codex"]["score"], "throttled")
+
+    def test_a_newer_reading_without_the_limit_clears_it_and_borrowed_windows_only_draw_the_bars(self):
+        self.use(self.CONFIG)
+        self.put_pair(self.healthy(), {"primary": None, "secondary": None, "rate_limit_reached_type": None})
+        seat = self.seats()["codex"]
+        self.assertTrue(math.isfinite(seat["score"]))
+        self.assertTrue(seat["windows"])
+
+    def test_an_unnamed_limit_is_cleared_when_every_window_of_its_own_reading_has_rolled(self):
+        self.use(self.CONFIG)
+        limits = self.healthy()
+        limits["rate_limit_reached_type"] = "rate_limit_reached"
+        for key in ("primary", "secondary"):
+            limits[key]["resets_at"] = int(time.time() - 3600)
+        self.put_stamped("rollout-a.jsonl", [("2026-12-01T06:00:00.000Z", limits)], 10)
+        self.assertTrue(math.isfinite(self.seats()["codex"]["score"]))
 
     def test_a_reached_limit_with_no_windows_throttles(self):
         self.use(self.CONFIG)
@@ -558,6 +620,23 @@ class AgyMeterTest(CliCase):
         self.assertEqual(readings["agy"]["score"], FAILED)
         self.assert_left_nothing(pids, cwds)
 
+    def test_a_reset_or_percent_agy_prints_but_swarm_cannot_read_is_a_failed_meter(self):
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        for percent, reset in (("100%", "soon"), ("100%", "invalid"), ("100%", "N/A"), ("100%", "2026-12-04T00:00:00.000Z"),
+                               ("100%", ""), ("lots", week), ("%", week), ("-5%", week), ("1e2%", week)):
+            with self.subTest(percent=percent, reset=reset):
+                body = f"Gemini Models\tWeekly Limit Remaining\t{percent}\t{reset}\n"
+                quota = self.script("quota.tsv", body, executable=False)
+                self.use(self.config(self.fake_agy(f"cat {quota}")))
+                shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
+                self.assertEqual(self.seats()["agy"]["score"], FAILED)
+
+    def test_a_window_agy_has_not_started_is_not_started_and_not_an_error(self):
+        body = "Gemini Models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+        quota = self.script("quota.tsv", body, executable=False)
+        self.use(self.config(self.fake_agy(f"cat {quota}")))
+        self.assertTrue(math.isfinite(self.seats()["agy"]["score"]))
+
     def test_the_quota_cache_is_keyed_by_the_command_so_two_agys_never_share_one(self):
         first = self.script("quota-a.tsv", self.quota(), executable=False)
         week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
@@ -578,6 +657,36 @@ class AgyMeterTest(CliCase):
     def test_output_that_is_not_a_quota_table_scores_as_a_failed_meter(self):
         self.use(self.config(self.fake_agy("echo hello")))
         self.assertEqual(self.seats()["agy"]["score"], FAILED)
+
+
+class SeatsInBandTest(unittest.TestCase):
+    EXAMPLE = os.path.join(os.path.dirname(__file__), os.pardir, "examples", "config.yaml")
+
+    def cfg(self):
+        return swarm_config.load(self.EXAMPLE)
+
+    def test_a_writing_role_does_not_read_the_meter_of_a_read_only_seat(self):
+        cfg = self.cfg()
+        for role in ("worker", "deep", "simple"):
+            with self.subTest(role=role):
+                self.assertNotIn("agy", headroom.seats_in_band(cfg, role))
+
+    def test_a_role_that_allows_read_only_seats_reads_them(self):
+        self.assertIn("agy", headroom.seats_in_band(self.cfg(), "verifier"))
+
+    def test_the_seats_read_are_exactly_the_seats_a_pick_can_choose_from(self):
+        cfg = self.cfg()
+        everyone = {name: 1.0 for name in cfg["seats"]}
+        for role, band in cfg["roles"].items():
+            with self.subTest(role=role):
+                candidates = {c[2] for c in swarm_config.candidates(cfg, band, everyone)}
+                self.assertEqual(headroom.seats_in_band(cfg, role), candidates)
+
+    def test_local_seats_and_unknown_seat_names_are_not_read(self):
+        cfg = swarm_config.load(self.EXAMPLE)
+        cfg["models"] = [{"model": "m", "index": 50, "seats": ["gpu", "nobody", "claude"]}]
+        cfg["seats"]["gpu"] = {"kind": "cmd", "local": True}
+        self.assertEqual(headroom.seats_in_band(cfg, "worker"), {"claude"})
 
 
 class CommandMeterTest(CliCase):

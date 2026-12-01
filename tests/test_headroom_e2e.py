@@ -222,6 +222,40 @@ class HeadroomSpawnE2E(SwarmE2E):
         )
         self.assertEqual(self.spawn("--as", "w2")["harness"], "broken")
 
+    def picker_config(self, text):
+        picker = os.path.join(self.tmp, "picker.py")
+        with open(picker, "w") as f:
+            f.write(text)
+        self.use(self.config(fast=1, slow=1, extra=f"picker: ['{sys.executable}', '{picker}']\n"))
+
+    def test_a_picker_that_prints_no_object_fails_the_spawn_once_and_quickly(self):
+        runs = os.path.join(self.tmp, "picker-runs")
+        for body in ("null", "[1]", "5", "'nonsense'"):
+            with self.subTest(body=body):
+                self.picker_config(f"open({runs!r}, 'a').write('x')\nprint({body})\n")
+                started = time.monotonic()
+                res = subprocess.run(
+                    [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", "--as", "w9"],
+                    capture_output=True, text=True, env=self.env, timeout=60,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("picker", res.stderr)
+                self.assertNotIn("kept changing", res.stderr)
+                self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(len(read_file(runs)), 4)
+
+    def test_a_picker_score_that_is_not_a_score_counts_as_failed_and_is_named_on_stderr(self):
+        self.picker_config("print('{\"fast\": NaN, \"slow\": 3}')\n")
+        res = subprocess.run(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", "--as", "w1"],
+            capture_output=True, text=True, env=self.env, timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.pids.append(out["pid"])
+        self.assertEqual(out["harness"], "slow")
+        self.assertEqual(res.stderr.count("fast"), 1)
+
     def test_a_throttled_seat_is_skipped(self):
         self.use(self.config(fast="throttled", slow=-5, extra=SECTION))
         self.assertEqual(self.spawn("--as", "w1")["harness"], "slow")
