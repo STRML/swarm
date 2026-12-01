@@ -4,9 +4,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
+
+import redis
 
 from swarm import config as swarm_config
 from swarm import spawn, worker
@@ -319,6 +322,21 @@ class SeatOutputTest(unittest.TestCase):
                 mock.patch.dict(worker.SEATS, {"omp": lambda *_: (["omp"], None, {})}):
             worker.Worker.invoke(w, "prompt", "sid")
         self.assertEqual(seen["stdin"], "")
+
+    def test_heartbeat_outlives_a_redis_error(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.r, w.room, w.agent, w.heartbeat_secs = None, "r", "w1", 0.01
+        done, beats = threading.Event(), []
+
+        def touch(*_):
+            beats.append(1)
+            if len(beats) == 1:
+                raise redis.ConnectionError("blip")
+            done.set()
+
+        with mock.patch.object(worker.store, "touch_presence", touch):
+            w.heartbeat(done)
+        self.assertEqual(len(beats), 2)
 
     def test_prompts_use_plain_swarm_matching_claude_allowlist(self):
         w = types.SimpleNamespace(agent="w1", room="r", coordinator="coordinator")
