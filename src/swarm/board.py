@@ -205,6 +205,7 @@ ROSTER_ROWS = 2
 HIVE_ROWS = 18
 HIVE_DETAIL_ROWS = 2
 MIN_POST_ROWS = 6
+COMPACT_POST_ROWS = 3
 MIN_MESSAGE_ROWS = 4
 DETAIL_LABEL = 14
 DETAIL_ROWS = 11
@@ -1327,10 +1328,7 @@ class BoardState:
     def message_visible(self):
         return self.show_message or self.zoom or self.show_log or self.show_graph
 
-    def cycle_focus(self):
-        if self.hive_alone:
-            return
-        panes = [p for p in PANES if p != "message" or self.message_visible]
+    def cycle_focus(self, panes):
         index = panes.index(self.focus) if self.focus in panes else -1
         self.focus = panes[(index + 1) % len(panes)]
 
@@ -2283,9 +2281,6 @@ class Pane(Panel, can_focus=True):
             return super().render_line(y)
         return Strip(self.pixels[y]) if y < len(self.pixels) else Strip.blank(self.size.width, self.rich_style)
 
-    def on_resize(self, event):
-        self.screen.render_all()
-
     def on_click(self, event):
         self.screen.click_pane(self.id, event.get_content_offset(self))
 
@@ -2300,7 +2295,7 @@ class Pane(Panel, can_focus=True):
 
 class BoardScreen(Screen):
     DEFAULT_CSS = """
-    BoardScreen { background: #0b0e14; color: #c9d1d9; }
+    BoardScreen { background: #0b0e14; color: #c9d1d9; overflow: hidden hidden; }
     BoardScreen Rule { margin: 0; color: #21262d; }
     #top { height: auto; }
     #banner { height: 1; background: #102418; color: #7ee787; }
@@ -2308,8 +2303,7 @@ class BoardScreen(Screen):
     #detail { padding-top: 1; padding-left: 1; }
     #roster, #posts, #message { border-left: outer #21262d; }
     #roster.active-pane, #posts.active-pane, #message.active-pane { border-left: outer #58a6ff; }
-    #posts-sec { height: 2fr; }
-    #msg-sec { height: 3fr; }
+    #roster-label, #comms-bus, #posts-label, #message-label, #status, #hints { height: 1; }
     #posts, #message { height: 1fr; }
     #bottom { dock: bottom; height: auto; }
     #compose, #search { height: 1; }
@@ -2387,7 +2381,7 @@ class BoardScreen(Screen):
         with Vertical(id="top"):
             yield Panel(id="header")
             yield Panel(id="banner")
-            yield Rule()
+            yield Rule(id="roster-rule")
             yield Panel(id="roster-label")
             yield Pane(id="roster", rows_fit=True)
             yield Panel(id="detail")
@@ -2447,14 +2441,14 @@ class BoardScreen(Screen):
             with self.app.batch_update():
                 self.draw_roster(now)
                 if fast_frame or working:
-                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
-                if had_pulse or has_pulse:
+                    self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.app.size.width, now), layout=False)
+                if (had_pulse or has_pulse) and self.query_one("#posts-sec").display:
                     width, height = self.pane_size("posts")
-                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
+                    self.query_one("#posts", Pane).update(posts_view(st, width, height, now), layout=False)
                 if st.finished() and (has_shimmer or (st.finished_at is not None and (now - st.finished_at) < SHIMMER_SECONDS + 0.25)):
                     self.query_one("#banner", Static).update(mission_banner(st, now))
-                if st.show_graph:
-                    self.render_message(now)
+                if st.show_graph and self.query_one("#msg-sec").display:
+                    self.render_message(*self.pane_size("message"), now)
         except NoMatches:
             return
 
@@ -2506,100 +2500,143 @@ class BoardScreen(Screen):
 
     def render_panes(self):
         st, now = self.state, time.time()
+        width, height = self.app.size
+        room = max(height - 3 - int(st.typing), 0)
+        posts, message = self.query_one("#posts", Pane), self.query_one("#message", Pane)
+        posts_width = max(width - posts.styles.gutter.width, 1)
+        message_width = max(width - message.styles.gutter.width, 1)
         with self.app.batch_update():
-            self.apply_layout()
-            self.query_one("#header", Static).update(header_text(st))
-            if st.finished():
-                self.query_one("#banner", Static).update(mission_banner(st, now))
-            st.roster_rows = self.fit_roster_rows()
-            st.hive_rows = self.fit_hive_rows()
-            self.draw_roster(now)
-            self.query_one("#roster", Pane).styles.height = st.hive_rows if st.hive_shown else "auto"
-            self.query_one("#roster-label", Static).update(roster_label(st))
-            detail = hive_detail if st.hive_shown else steady_detail
-            self.query_one("#detail", Static).update(detail(st, self.pane_size("detail")[0], now))
-            self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.size.width or 80, now))
-            width, height = self.pane_size("posts")
-            self.query_one("#posts", Pane).update(posts_view(st, width, height, now))
-            self.query_one("#posts-label", Static).update(posts_label(st))
-            self.render_message(now)
-            self.query_one("#status", Static).update(footer_status(st, now))
+            if not st.zoom:
+                room = self.layout_top(width, room, now)
+            post_rows, message_rows = self.split_panes(room, message_width)
+            self.apply_layout(post_rows, message_rows)
+            if not st.zoom:
+                self.draw_roster(now)
+                self.query_one("#roster-label", Static).update(roster_label(st), layout=False)
+            if post_rows:
+                self.query_one("#comms-bus", Static).update(comms_bus_view(st, width, now), layout=False)
+                posts.update(posts_view(st, posts_width, post_rows - 2, now), layout=False)
+                self.query_one("#posts-label", Static).update(posts_label(st), layout=False)
+            if message_rows:
+                self.render_message(message_width, message_rows - 2, now)
+            self.query_one("#status", Static).update(footer_status(st, now), layout=False)
 
-    def render_message(self, now):
-        width, height = self.pane_size("message")
+    def render_message(self, width, height, now):
         if self.state.show_log:
             label, body = log_view(self.state, width, height)
         elif self.state.show_graph:
             label, body = graph_view(self.state, width, height, now)
         else:
             label, body = message_view(self.state, width, height, now)
-        self.query_one("#message-label", Static).update(label)
-        self.query_one("#message", Pane).update(body)
-        self.fit_message()
+        self.query_one("#message-label", Static).update(label, layout=False)
+        self.query_one("#message", Pane).update(body, layout=False)
 
-    def outer_height(self, name):
-        widget = self.query_one(f"#{name}")
-        return widget.outer_size.height if widget.display else 0
+    def layout_top(self, width, room, now):
+        st = self.state
+        header = self.query_one("#header", Panel)
+        header.update(header_text(st), layout=False)
+        banner = int(st.finished())
+        compact_posts = 0 if st.hive_alone else COMPACT_POST_ROWS + 2
+        rule = self.query_one("#roster-rule")
+        rule.display = room >= banner + compact_posts + 3
+        chrome = banner + 1 + int(rule.display)
+        header_limit = max(room - chrome - compact_posts, 1)
+        header_rows = min(header.visual.get_height(header.styles, width), header_limit)
+        header.styles.height = header_rows
+        if banner:
+            self.query_one("#banner", Static).update(mission_banner(st, now), layout=False)
+        room = max(room - header_rows - chrome, 0)
 
-    def fit_roster_rows(self):
-        """Every roster row that fits once the other panes keep their minimum, and never fewer than ROSTER_ROWS."""
+        roster = self.query_one("#roster", Pane)
+        detail = self.query_one("#detail", Panel)
+        roster_width = max(width - roster.styles.gutter.width, 1)
+        detail_width = max(width - detail.styles.gutter.width, 1)
+        reserved = 0 if st.hive_alone else MIN_POST_ROWS + 2
+        if reserved and st.message_visible:
+            reserved += MIN_MESSAGE_ROWS + 2
+        spare = max(room - reserved, 0)
+        hive_space = max(spare - HIVE_DETAIL_ROWS, 0)
+        if not st.hive_alone:
+            hive_space = max(hive_space - 1, 0)
+        st.hive_rows = hive_space if st.hive_alone else min(max(hive_space * 3 // 5, HIVE_ROWS), hive_space)
+        scene = hive.build(st, roster_width, st.hive_rows) if st.view == "hive" else None
+        st.hive_shown = scene is not None
+        if st.hive_shown:
+            detail.update(hive_detail(st, detail_width, now), layout=False)
+            roster_rows, detail_rows = st.hive_rows, HIVE_DETAIL_ROWS
+        else:
+            detail.update(steady_detail(st, detail_width, now), layout=False)
+            detail_rows = detail.visual.get_height(detail.styles, detail_width) + detail.styles.gutter.height
+            roster_rows, detail_rows = self.fit_cards(room - compact_posts, spare, detail_rows)
+        roster.display, detail.display = roster_rows > 0, detail_rows > 0
+        roster.styles.height, detail.styles.height = roster_rows, detail_rows
+        return room - roster_rows - detail_rows
+
+    def fit_cards(self, limit, spare, detail):
         st = self.state
         total = -(-len(st.active()) // CARD_COLUMNS)
-        chrome = sum(self.outer_height(n) for n in ("header", "banner", "roster-label", "detail", "bottom")) + 1
-        posts = MIN_POST_ROWS + 2
-        message = MIN_MESSAGE_ROWS + 2 if st.message_visible else 0
-        spare = self.size.height - chrome - posts - message - len(retired_lines(st, 80))
-        return clamp(spare // (CARD_LINES + 1), min(total, ROSTER_ROWS), max(total, 1))
-
-    def fit_hive_rows(self):
-        """Rows for the hive: all that is left when it stands alone, else about half of what the other panes can spare."""
-        st = self.state
-        if st.view != "hive":
-            return 0
-        chrome = sum(self.outer_height(n) for n in ("header", "banner", "roster-label", "bottom")) + 1 + HIVE_DETAIL_ROWS
-        spare = self.size.height - chrome
-        if st.hive_alone:
-            return max(spare, 0)
-        spare -= MIN_POST_ROWS + 3 + (MIN_MESSAGE_ROWS + 2 if st.message_visible else 0)
-        return clamp(max(int(spare * 0.6), HIVE_ROWS), 0, max(spare, 0))
+        retired = int(bool(st.retired()))
+        stride = CARD_LINES + 1
+        preferred = min(total, ROSTER_ROWS)
+        preferred_height = preferred * stride - 1 + 2 * retired if preferred else 1
+        if preferred_height + detail <= spare:
+            budget = spare - detail
+            st.roster_rows = min(total, max((budget - retired) // stride, preferred))
+        else:
+            detail = 0
+            single_row = stride - 1 + 2 * retired if total else 1
+            budget = max(spare, min(single_row, limit))
+            st.roster_rows = min(preferred, max((budget + 1 - 2 * retired) // stride, 0))
+        roster = st.roster_rows * stride - 1 + 2 * retired if st.roster_rows else int(budget > 0 and (retired or not total))
+        return roster, detail
 
     def draw_roster(self, now):
-        """The hive when it is on and fits, else the cards."""
         st, pane = self.state, self.query_one("#roster", Pane)
-        width = self.pane_size("roster")[0]
-        scene = hive.build(st, width, st.hive_rows) if st.view == "hive" else None
-        st.hive_shown = scene is not None
-        if scene is None:
-            pane.update(roster_view(st, width, now))
-        else:
-            pane.draw(scene.frame(st, now))
-
-    def fit_message(self):
-        """Size the message pane to its text; posts take the rest, down to MIN_POST_ROWS. Short screens keep the CSS split.
-
-        So does browsing: a size that follows the selection moves the posts under the mouse."""
-        st, section = self.state, self.query_one("#msg-sec")
-        if st.zoom or st.show_log or st.show_graph or st.browsing:
-            section.styles.height = None
+        if not pane.display or st.zoom:
             return
-        pool = self.outer_height("posts-sec") + self.outer_height("msg-sec")
-        posts = min(len(st.visible()), MIN_POST_ROWS) + 2
-        wanted = max(st.msg_lines, MIN_MESSAGE_ROWS) + 2
-        height = min(wanted, pool - posts)
-        section.styles.height = height if height >= MIN_MESSAGE_ROWS + 2 else None
+        width = max(self.app.size.width - pane.styles.gutter.width, 1)
+        if st.hive_shown:
+            pane.draw(st.hive_scene[1].frame(st, now))
+        else:
+            pane.update(roster_view(st, width, now), layout=False)
 
-    def apply_layout(self):
+    def split_panes(self, room, message_width):
+        st = self.state
+        if st.zoom:
+            return 0, room
+        if st.hive_alone:
+            return 0, 0
+        posts_min, message_min = MIN_POST_ROWS + 2, MIN_MESSAGE_ROWS + 2
+        if not st.message_visible or room < posts_min + message_min:
+            return room, 0
+        if st.show_log or st.show_graph or st.browsing:
+            message = room - (room * 2 // 5)
+            if self.app.size.width >= 120 and self.app.size.height >= 50:
+                posts_min = COMPACT_POST_ROWS + 2
+        else:
+            post = st.selected_post()
+            message = len(message_lines(st, post, message_width)) + 2 if post is not None else message_min
+            if self.app.size.width >= 120 and self.app.size.height >= 50:
+                posts_min = min(max(len(st.visible()), 1), MIN_POST_ROWS) + 2
+        message = clamp(message, message_min, room - posts_min)
+        return room - message, message
+
+    def apply_layout(self, post_rows, message_rows):
         st = self.state
         self.query_one("#top").display = not st.zoom
         self.query_one("#banner").display = st.finished() and not st.zoom
-        self.query_one("#posts-sec").display = not st.zoom and not st.hive_alone
-        self.query_one("#msg-sec").display = st.message_visible and not st.hive_alone
+        for name, rows in (("posts-sec", post_rows), ("msg-sec", message_rows)):
+            section = self.query_one(f"#{name}")
+            section.display = rows > 0
+            section.styles.height = rows
         self.query_one("#compose").display = st.composing
         self.query_one("#search").display = st.searching
         to_label = Text("to ", style=f"bold {BLUE}")
         to_label.append_text(recipients_text(st.compose_to, st.color, st.knows) if st.compose_to != "all" else Text("all", style=f"bold {BLUE}"))
         to_label.append(" › ", style=f"bold {BLUE}")
         self.query_one("#compose-to", Static).update(to_label)
+        if post_rows and ((st.focus == "message" and not message_rows) or (st.focus == "roster" and not self.query_one("#roster").display)):
+            st.focus = "posts"
         for pane_id in PANES:
             self.query_one(f"#{pane_id}").set_class(pane_id == st.focus, "active-pane")
         target = "compose-input" if st.composing else "search-input" if st.searching else st.focus
@@ -2916,8 +2953,11 @@ class BoardScreen(Screen):
         if self.state.searching:
             self.action_search_next(1)
             return
-        self.state.cycle_focus()
-        self.refresh_board()
+        panes = [name for name, section in zip(PANES, ("top", "posts-sec", "msg-sec"))
+                 if self.query_one(f"#{section}").display and self.query_one(f"#{name}").display]
+        if panes:
+            self.state.cycle_focus(panes)
+            self.refresh_board()
 
     def action_move_horiz(self, delta):
         if self.state.focus == "roster":

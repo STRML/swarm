@@ -1,4 +1,5 @@
 """Pilot tests for `swarm board` (SwarmBoard) against an in-memory fakeredis."""
+import copy
 import os
 import random
 import tempfile
@@ -10,11 +11,13 @@ try:
     import fakeredis
     import redis
     from textual import events
+    from textual.visual import Visual, visualize
 except ImportError:  # pragma: no cover
     fakeredis = None
 
 from swarm import board, store
 from swarm.pixels import QUADRANTS
+from swarm.settings import Settings
 
 ROOM = "swarm-test"
 SIZE = (120, 50)
@@ -78,6 +81,55 @@ class BoardCase(unittest.IsolatedAsyncioTestCase):
 
     def stream(self):
         return [fields for _, fields in self.r.xrange(store.k_stream(ROOM))]
+
+    def assert_panes_above_footer(self, app):
+        footer = app.query_one("#bottom").region
+        self.assertEqual(footer.bottom, app.size.height)
+        self.assertGreaterEqual(footer.y, 0)
+        last = 0
+        for name in ("top", "posts-sec", "msg-sec"):
+            widget = app.query_one(f"#{name}")
+            if widget.display:
+                self.assertGreaterEqual(widget.region.y, last, name)
+                self.assertLessEqual(widget.region.bottom, footer.y, name)
+                last = widget.region.bottom
+                end = widget.region.y
+                for child in widget.children:
+                    if child.display:
+                        self.assertGreaterEqual(child.region.y, end, child.id)
+                        self.assertLessEqual(child.region.bottom, last, child.id)
+                        end = child.region.bottom
+
+    def assert_pane_rows(self, app, now):
+        st = copy.copy(app.state)
+        screen = app.board._compositor.render_strips()
+        for name, section in zip(board.PANES, ("top", "posts-sec", "msg-sec")):
+            pane = app.query_one(f"#{name}")
+            if not (pane.display and app.query_one(f"#{section}").display):
+                continue
+            width, height = pane.size
+            if name == "roster" and st.hive_shown:
+                scene = board.hive.build(st, width, height)
+                self.assertIsNotNone(scene)
+                expected = [board.Strip(row) for row in scene.frame(st, now)]
+            else:
+                if name == "roster":
+                    content = board.roster_view(st, width, now)
+                elif name == "posts":
+                    content = board.posts_view(st, width, height, now)
+                elif st.show_log:
+                    _, content = board.log_view(st, width, height)
+                elif st.show_graph:
+                    _, content = board.graph_view(st, width, height, now)
+                else:
+                    _, content = board.message_view(st, width, height, now)
+                expected = Visual.to_strips(pane, visualize(pane, content), width, height, pane.visual_style)
+            content_region = pane.content_region
+            drawn = screen[content_region.y:content_region.bottom]
+            self.assertEqual(len(drawn), height, name)
+            actual = [row.crop(content_region.x, content_region.right).text for row in drawn]
+            wanted = [row.adjust_cell_length(width).text for row in expected[:height]]
+            self.assertEqual(actual, wanted + [" " * width] * (height - len(wanted)), name)
 
 
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
@@ -981,14 +1033,77 @@ class MouseTests(BoardCase):
     async def test_panes_never_run_under_the_footer(self):
         for i in range(10, 20):
             self.post(i, "w1", "all", "\n".join(f"line {n}" for n in range(20)))
-        for height in (26, 30, 36, 50):
-            with self.subTest(height=height):
+        for members, heights in ((3, (26, 30, 36, 50)), (10, (24, 28, 30))):
+            self.add_workers(*(f"w{i}" for i in range(2, members - 1)))
+            with self.subTest(members=members):
                 app = self.make_app()
-                async with app.run_test(size=(80, height)) as pilot:
+                async with app.run_test(size=(80, heights[0])) as pilot:
                     await self.load(app, pilot)
+                    for height in heights:
+                        await pilot.resize_terminal(80, height)
+                        await self.settle(pilot)
+                        with self.subTest(height=height):
+                            self.assert_panes_above_footer(app)
+                    if members == 10:
+                        for key, panel in (("z", "message"), ("l", "message"), ("g", "message"),
+                                           ("m", "compose"), ("slash", "search")):
+                            await pilot.resize_terminal(80, 24)
+                            await pilot.press(key)
+                            await self.settle(pilot)
+                            with self.subTest(mode=key):
+                                self.assert_panes_above_footer(app)
+                                self.assertGreater(app.query_one(f"#{panel}").region.height, 0)
+                            await pilot.press(key if key in ("z", "l", "g") else "escape")
+
+    async def test_compact_layout_keeps_posts_and_restores_panes_as_space_returns(self):
+        self.add_workers(*(f"w{i}" for i in range(2, 9)))
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            for height, detail, roster_rows, message in ((50, True, 4, True), (30, False, 2, True),
+                                                          (24, False, 1, True), (20, False, 1, False)):
+                with self.subTest(height=height):
+                    await pilot.resize_terminal(120 if height == 50 else 80, height)
                     await self.settle(pilot)
-                    footer = app.query_one("#bottom").region.y
-                    self.assertLessEqual(app.query_one("#msg-sec").region.bottom, footer)
+                    self.assertEqual(app.query_one("#detail").display, detail)
+                    self.assertEqual(app.query_one("#roster").size.height, roster_rows * 5 - 1)
+                    self.assertEqual(app.query_one("#msg-sec").display, message)
+            await pilot.press("m")
+            await pilot.resize_terminal(40, 12)
+            await self.settle(pilot)
+            self.assert_panes_above_footer(app)
+            self.assertEqual(app.query_one("#posts").size.height, 3)
+            await pilot.press("escape")
+            await pilot.resize_terminal(*SIZE)
+            await self.settle(pilot)
+            self.assertTrue(app.query_one("#detail").display)
+            self.assertTrue(app.query_one("#msg-sec").display)
+
+    async def test_seeded_resizes_keep_every_drawn_pane_in_sync(self):
+        now = time.time()
+        for seed in (2, 5, 31):
+            rng = random.Random(seed)
+            self.r.flushall()
+            count = rng.randrange(31)
+            self.add_workers(*(f"w{i}" for i in range(count)))
+            for i in range(13 if count else 0):
+                self.post(i, f"w{i % count}", "all", "first line\n" + "漢字 wide " * (i + 1))
+            app = board.SwarmBoard(self.r, ROOM, interval=0, settings=Settings(view=rng.choice(("cards", "hive"))))
+            clock = mock.Mock(wraps=time)
+            clock.time.return_value = now
+            with mock.patch.object(board, "time", clock):
+                async with app.run_test(size=SIZE) as pilot:
+                    await self.load(app, pilot)
+                    for step in range(6):
+                        size = (rng.randint(40, 200), rng.randint(12, 60))
+                        key = rng.choice(("z", "l", "g", "m", "slash", "v", "enter", "space"))
+                        keys = ("escape", key) if app.state.typing else (key,)
+                        await pilot.press(*keys)
+                        await pilot.resize_terminal(*size)
+                        await self.settle(pilot)
+                        with self.subTest(seed=seed, step=step, members=count, size=size, key=key):
+                            self.assert_panes_above_footer(app)
+                            self.assert_pane_rows(app, now)
 
     async def test_scrolling_back_through_posts_keeps_every_pane_in_place(self):
         self.add_workers("w2", "w3")
@@ -1327,6 +1442,18 @@ class HelpAndArchiveBoardTests(BoardCase):
             await pilot.press("escape")
             await pilot.press("escape")
         self.assertEqual(app.return_value, board.PICKER_ARCHIVED)
+
+    async def test_finished_archive_keeps_panes_above_the_footer(self):
+        aid = self.seed_archive()
+        for i in range(2, 10):
+            self.r.hset(store.archive_member(aid, f"w{i}"), mapping={"role": "worker", "state": "waiting"})
+        app = board.SwarmBoard(self.r, "old-swarm", interval=0, archive_id=aid)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, lambda: len(app.state.posts) == 2)
+            await pilot.pause()
+            self.assertTrue(app.query_one("#banner").display)
+            self.assert_panes_above_footer(app)
+            self.assertGreaterEqual(app.query_one("#posts").size.height, 3)
 
     async def test_escape_unwinds_overlays_then_returns_to_picker(self):
         app = self.make_app()
