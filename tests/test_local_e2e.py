@@ -236,7 +236,7 @@ class LocalE2E(SwarmE2E):
         self.run_swarm("stop", "a1", "done")
         self.wait_for(lambda: self.member("a1").get("state") == "retired")
         self.assertEqual(self.seat_row(self.room_b)["free"], 1)
-        args = types.SimpleNamespace(room=self.room, agent="a1", role="worker", workspace=None, group=None)
+        args = types.SimpleNamespace(room=self.room, agent="a1", role="worker", workspace=None, group=None, track=None)
         with mock.patch.dict(os.environ, {"SWARM_STATE_DIR": os.path.join(self.tmp, "state")}):
             spawn.join_or_rejoin(self.r, args, {"harness": "gpu", "model": MODEL, "effort": None})
         self.assertEqual(self.member("a1")["state"], "waiting")
@@ -254,7 +254,7 @@ class LocalE2E(SwarmE2E):
 
         args = types.SimpleNamespace(
             url=URL, room=self.room, room_given=True, agent="s1", harness=None, model=None, effort=None, role="simple",
-            group=None, workspace=None, brief=None, frm="coordinator", base=None,
+            group=None, workspace=None, brief=None, frm="coordinator", base=None, track=None,
         )
         env = {"SWARM_STATE_DIR": os.path.join(self.tmp, "state"), "SWARM_CONFIG": self.env["SWARM_CONFIG"]}
         with mock.patch.dict(os.environ, env), mock.patch.object(spawn, "refuse_if_sandboxed"), \
@@ -315,6 +315,16 @@ class LocalE2E(SwarmE2E):
         explicit = self.spawn_ok("--as", "w2", "--harness", "gpu", "--model", MODEL)
         self.assertEqual(explicit["harness"], "gpu")
         self.assertFalse(os.path.exists(self.marker))
+
+    def test_a_track_survives_the_pool_locks_on_a_spawn_and_a_respawn(self):
+        self.use(self.config(capacity=2))
+        self.run_swarm("local", "only")
+        first = self.spawn_ok("--as", "w1", "--track", "parser")
+        self.assertEqual(self.member("w1")["track"], "parser")
+        os.kill(first["pid"], signal.SIGKILL)
+        self.wait_for(lambda: subprocess.run(["kill", "-0", str(first["pid"])], capture_output=True).returncode)
+        self.spawn_ok("--as", "w1", "--track", "lexer")
+        self.assertEqual((self.member("w1")["track"], self.member("w1")["state"]), ("lexer", "waiting"))
 
     def test_an_unknown_mode_in_redis_is_treated_as_only(self):
         self.use(self.config())

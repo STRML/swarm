@@ -30,8 +30,9 @@ to the current directory name outside git.
 
 | Command | Purpose |
 |---|---|
-| `swarm join --as ID [--replay] [--group G]... [--role R] [--harness H] [--model M] [--workspace DIR]` | Register presence and set read cursor (`now`, or start with `--replay`) |
+| `swarm join --as ID [--replay] [--group G]... [--role R] [--track TITLE] [--harness H] [--model M] [--workspace DIR]` | Register presence and set read cursor (`now`, or start with `--replay`) |
 | `swarm state --as ID (working\|waiting\|retired) [--doing TEXT]` | Update roster status line |
+| `swarm verify <agent> [--undo]` | Mark a member's work as verified, so its track counts it as done on the hive |
 | `swarm usage --as ID [--tokens-in N] [--tokens-cached N] [--tokens-out N] [--cost USD]` | Add turn token and cost totals |
 | `swarm title [TEXT]` | Print or set the room title |
 | `swarm roster [--archive ID]` | List all members (including absent/retired), role, model, state, and groups |
@@ -45,7 +46,7 @@ to the current directory name outside git.
 
 | Command | Purpose |
 |---|---|
-| `swarm spawn --room R --as ID [--role worker] [--harness SEAT] [--model M] [--effort E] [--group G]... [--workspace DIR] [--base REF] [--brief FILE\|-] [--from coordinator]` | Pick seat, join with a replay capped at the newest 20 group and `all` posts, post brief, launch detached worker. Exits `3` when the member already runs, `4` inside a macOS sandbox and `5` when the room's local mode forbids every candidate seat or a named local seat is full or down |
+| `swarm spawn --room R --as ID [--role worker] [--track TITLE] [--harness SEAT] [--model M] [--effort E] [--group G]... [--workspace DIR] [--base REF] [--brief FILE\|-] [--from coordinator]` | Pick seat, join with a replay capped at the newest 20 group and `all` posts, post brief, launch detached worker. Exits `3` when the member already runs, `4` inside a macOS sandbox and `5` when the room's local mode forbids every candidate seat or a named local seat is full or down |
 | `swarm headroom [--json \| --scores \| --pick ROLE]` | Show each seat's spare-quota score, meter, age and notes. `--scores` prints a picker-style object, `--pick` the seat a spawn would choose |
 | `swarm headroom tee [--account NAME] -- CMD...` | Status line wrapper: save the JSON that carries `rate_limits`, then run `CMD` with the same stdin and pass its output and exit code through |
 | `swarm headroom detect [--json]` | Read-only inventory: harnesses on `PATH`, Claude config directory names, Codex catalog, and local servers answering `/v1/models` on 127.0.0.1 |
@@ -55,6 +56,7 @@ to the current directory name outside git.
 | `swarm stop [--room R] [--from coordinator] <agent> [REASON]` | Retire a single worker cleanly (`__SHUTDOWN__` to `<agent>` + stop sentinel) |
 | `swarm logs [--room R] [agent] [-n 50] [-f]` | List available worker logs (when `agent` is omitted) or tail `<state_dir>/<room>/<agent>.log` (`log` alias) |
 | `swarm` / `swarm board [--room R \| --archived \| --archive ID] [--bell]` | Open the tabbed room picker (or live/archived board directly); `--bell` enables alerts; non-TTY or `--json` lists rooms |
+| `swarm view (hive\|cards) [--room R \| --archive ID] [--bell]` | Open the board with that roster view for this run. `hive` fills the screen |
 | `swarm init [--force] [--link-skills]` | Scaffold `~/.config/swarm/config.yaml` from detected harnesses on `PATH` and optionally link the bundled skills (`swarm`, `swarm-rooms`, `swarm-headroom`) |
 | `swarm doctor` | Verify Redis reachability, config validity, seat binaries on `PATH` and the probe of each local seat |
 
@@ -66,6 +68,7 @@ to the current directory name outside git.
 | `SWARM_ROOM` | `main` | Default room when `--room` is omitted |
 | `SWARM_KEY_PREFIX` | `swarm` | Redis key prefix (set `bus` to read legacy `messagebus` rooms) |
 | `SWARM_CONFIG` | `~/.config/swarm/config.yaml` | Seat/model/role config path (falls back to `~/.config/messagebus/swarm.yaml`) |
+| `SWARM_BOARD_SETTINGS` | `~/.config/swarm/board.json` | Board preferences set in the settings pane |
 | `SWARM_STATE_DIR` | `~/.local/state/swarm` | Worker PID locks, session ids, logs, and stop sentinels |
 | `SWARM_ARCHIVE_IDLE_HOURS` | `6` | Idle cutoff for auto-archive sweep (`0` disables) |
 | `SWARM_ARCHIVE_RETAIN_DAYS` | `7` | Archive retention TTL before Redis expires it |
