@@ -55,10 +55,9 @@ class RoomDotE2E(CliE2E):
         res = self.at(cwd, *flags, "send", "--from", "a", "--json", "hi", **env)
         return json.loads(res.stdout)["room"]
 
-    def test_worker_without_room_must_name_it_explicitly(self):
-        missing = self.at(self.tmp, "send", "--from", "w1", "hi", rc=2, SWARM_AGENT="w1")
-        self.assertIn("SWARM_ROOM", missing.stderr)
-        self.assertEqual(self.sent_room(self.tmp, "--room", self.room, SWARM_AGENT="w1"), self.room)
+    def test_explicit_room_works_without_room_env(self):
+        result = self.at(self.tmp, "send", "--room", self.room, "--from", "w1", "--json", "hi", SWARM_AGENT="w1")
+        self.assertEqual(json.loads(result.stdout)["room"], self.room)
 
     def test_repo_and_its_subdirectory_resolve_to_the_repo_basename(self):
         repo = self.repo(self.room)
@@ -529,6 +528,63 @@ class InitE2E(CliE2E):
             self.rules.read_text(),
             'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait"]], decision="allow")\n',
         )
+
+    def test_init_note_treats_outside_links_and_oversized_rules_as_missing(self):
+        self.install("codex")
+        outside = Path(self.tmp) / "outside"
+        outside.mkdir()
+        rule = b'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait"]], decision="allow")\n'
+        target = outside / "default.rules"
+        target.write_bytes(rule)
+        self.rules.parent.parent.mkdir()
+        self.rules.parent.symlink_to(outside, target_is_directory=True)
+        self.assertIn("swarm init --codex-rule", self.init().stdout)
+        self.rules.parent.unlink()
+        self.rules.parent.mkdir()
+        self.rules.symlink_to(target)
+        self.assertIn("swarm init --codex-rule", self.init("--force").stdout)
+        self.rules.unlink()
+        with self.rules.open("wb") as output:
+            output.write(rule)
+            output.truncate(2 * 1024 * 1024)
+        self.assertIn("swarm init --codex-rule", self.init("--force").stdout)
+        self.assertEqual(target.read_bytes(), rule)
+
+    def test_concurrent_first_rule_installs_report_the_same_config(self):
+        barrier = Path(self.tmp) / "install-barrier"
+        barrier.mkdir()
+        script = """
+import pathlib, sys, time
+from swarm import cli, setup
+barrier = pathlib.Path(sys.argv[1])
+install = setup.codex_rule.install
+def synchronized_install():
+    (barrier / sys.argv[2]).touch()
+    deadline = time.monotonic() + 10
+    while len(list(barrier.iterdir())) < 2:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("test did not reach the install barrier")
+        time.sleep(.01)
+    return install()
+setup.codex_rule.install = synchronized_install
+sys.exit(cli.main(["init", "--codex-rule", "--json"]))
+"""
+        commands = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(barrier), str(i)],
+                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for i in range(2)
+        ]
+        self.procs.extend(commands)
+        reports = []
+        for command in commands:
+            out, err = command.communicate(timeout=DEADLINE)
+            self.assertEqual(command.returncode, 0, out + err)
+            reports.append(json.loads(out))
+        self.assertEqual([report["config"] for report in reports], [self.config, self.config])
+        self.assertEqual(sum("seats" in report for report in reports), 1)
+        self.assertEqual(self.rules.read_bytes().count(b"prefix_rule("), 1)
 
     def test_codex_rule_append_preserves_bytes_and_mode_across_retries(self):
         self.write(self.config, "mine: true\n")

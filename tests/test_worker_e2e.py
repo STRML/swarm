@@ -76,7 +76,8 @@ FAKE_SEAT = textwrap.dedent("""\
     if os.environ.get("FAKE_STREAM_ONLY"):
         sys.exit(0)
     if os.environ.get("FAKE_NO_POST"):
-        print(json.dumps({"type": "result", "result": "final answer from the seat", "session_id": "s",
+        text = os.environ.get("FAKE_FINAL_TEXT", "final answer from the seat")
+        print(json.dumps({"type": "result", "result": text, "session_id": "s",
                           "usage": {"input_tokens": 1, "output_tokens": 1}}))
         sys.exit(0)
     subprocess.run([sys.executable, "-m", "swarm", "--url", os.environ["SWARM_REDIS_URL"],
@@ -361,14 +362,16 @@ class TimedOutCodexE2E(SwarmE2E):
         self.assertEqual(resume[:2], ["exec", "resume"])
         self.assertIn("t-1", resume)
 
-    def test_worker_shell_routes_short_commands_and_refuses_a_filtered_room(self):
+    def test_worker_shell_routes_explicit_commands_even_with_filtered_identity(self):
         self.start_codex(textwrap.dedent("""\
             import json, os, shlex, subprocess, sys
             prompt = sys.stdin.read()
-            command = shlex.quote(sys.executable) + ' -m swarm send --to coord "from shell"'
+            reply = prompt.splitlines()[-1].removeprefix("Reply on the board: ")
+            command = shlex.quote(sys.executable) + " -m " + reply.replace("<who>", "coord").replace('"text"', '"from shell"')
             env = dict(os.environ)
             if "filter-room" in prompt:
                 env.pop("SWARM_ROOM")
+                env.pop("SWARM_AGENT")
             result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True, timeout=5)
             with open(os.environ["FAKE_LOG"], "a") as f:
                 f.write(json.dumps({"prompt": prompt, "rc": result.returncode, "err": result.stderr}) + "\\n")
@@ -381,12 +384,11 @@ class TimedOutCodexE2E(SwarmE2E):
         self.wait_for(lambda: self.member().get("turns") == "2")
         first, second = self.seat_calls()
         self.assertEqual(first["rc"], 0)
-        self.assertEqual(second["rc"], 2)
-        self.assertIn("SWARM_ROOM", second["err"])
-        self.assertIn('swarm send --to <who> "text"', first["prompt"])
+        self.assertEqual(second["rc"], 0, second["err"])
+        self.assertIn(f'swarm send --room {self.room} --from w1 --to <who> "text"', first["prompt"])
         self.assertIn("--body-file .tmp/", first["prompt"])
         self.assertEqual(first["prompt"].splitlines()[-1], second["prompt"].splitlines()[-1])
-        self.assertEqual(sum(p["body"] == "from shell" for p in self.posts()), 1)
+        self.assertEqual(sum(p["body"] == "from shell" for p in self.posts()), 2)
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
@@ -637,6 +639,15 @@ class SwarmWorkerE2E(SwarmE2E):
         self.assertEqual(p.wait(timeout=15), 0)
         self.assertEqual(self.member()["state"], "retired")
         self.assertEqual(self.member()["doing"], "Epic shipped: PR 63")
+
+    def test_worker_fallback_preserves_shutdown_text_without_a_stop_signal(self):
+        self.start_worker(FAKE_NO_POST="1", FAKE_FINAL_TEXT=f"  {store.SHUTDOWN}  ")
+        self.swarm("send", "--from", "coord", "--to", "w1", "report sentinel")
+        reply = self.wait_for(lambda: next((p for p in self.posts() if p["from"] == "w1"), None))
+        self.assertEqual(reply["to"], "coord")
+        self.assertEqual(reply["kind"], "auto")
+        self.assertIn(store.SHUTDOWN, reply["body"])
+        self.assertFalse(store.is_stop(reply))
 
     def test_worker_posts_final_text_when_seat_did_not_post(self):
         self.start_worker(FAKE_NO_POST="1")

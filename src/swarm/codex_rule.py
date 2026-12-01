@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,6 +14,8 @@ from swarm.config import codex_home
 VERBS = ("send", "poll", "state", "tail", "roster", "wait")
 RULE = f'prefix_rule(pattern=["swarm", {json.dumps(VERBS)}], decision="allow")'.encode("ascii")
 MISSING = "missing (swarm init --codex-rule)"
+MAX_RULE_BYTES = 1024 * 1024
+MAX_RULE_FILES = 64
 
 
 def rules_path():
@@ -40,6 +43,7 @@ def _replace_rule(directory, name, data, mode):
             os.fchmod(output.fileno(), mode)
             os.fsync(output.fileno())
         os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
     finally:
         try:
             os.unlink(temporary, dir_fd=directory)
@@ -47,17 +51,48 @@ def _replace_rule(directory, name, data, mode):
             pass
 
 
+@contextlib.contextmanager
+def _rule_directory(home, path, *, create=False):
+    if create:
+        home.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(home, flags)
+    try:
+        for part in path.relative_to(home).parts:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                else:
+                    os.fsync(directory)
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _read_rule(directory, name, limit=None):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as existing:
+        info = os.fstat(existing.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Codex rules must be a regular file")
+        if limit is not None and (info.st_size > limit or info.st_nlink != 1):
+            raise ValueError("Codex rules exceed the inspection limit or have multiple links")
+        data = existing.read() if limit is None else existing.read(info.st_size + 1)
+        if limit is not None and len(data) != info.st_size:
+            raise ValueError("Codex rules changed while reading")
+        return data, stat.S_IMODE(info.st_mode)
+
+
 def _append_rule(directory, name):
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        data, mode = _read_rule(directory, name)
     except FileNotFoundError:
         data, mode = b"", 0o600
-    else:
-        with os.fdopen(fd, "rb") as existing:
-            info = os.fstat(existing.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("Codex rules must be a regular file")
-            data, mode = existing.read(), stat.S_IMODE(info.st_mode)
     if _contains_rule(data):
         return "already present in"
     separator = b"\n" if data and not data.endswith(b"\n") else b""
@@ -72,25 +107,15 @@ def install():
     home = path.parent.parent.resolve()
     _inside_home(path.parent, home)
     target = _inside_home(path, home)
-    home.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    directory = os.open(home, flags)
-    try:
-        for part in target.parent.relative_to(home).parts:
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(part, dir_fd=directory)
-            child = os.open(part, flags, dir_fd=directory)
-            os.close(directory)
-            directory = child
+    with _rule_directory(home, target.parent, create=True) as directory:
         # Lock the directory, which keeps its inode across atomic replacements.
         fcntl.flock(directory, fcntl.LOCK_EX)
         action = _append_rule(directory, target.name)
-    finally:
-        os.close(directory)
     return (
         f"{action} {path}. Allows swarm {', '.join(VERBS)} outside the Codex sandbox without review. "
-        "This grants Redis room messaging, roster changes, and reads across rooms and archives. "
-        "File posts can read up to 1 MiB under the current directory. Use a trusted Swarm installation."
+        "This grants messaging, cursor and roster changes, and reads across rooms and archives on the configured Redis. "
+        "File posts can read up to 1 MiB under the current directory. "
+        "Workers cannot use send to stop members or speak for others. Use a trusted Swarm installation."
     )
 
 
@@ -100,23 +125,45 @@ def _policy_check(binary, *args):
     )
 
 
+def _read_policies():
+    rules = rules_path().parent
+    home = rules.parent.resolve()
+    directory = _inside_home(rules, home)
+    contents = {}
+    remaining = MAX_RULE_BYTES
+    with _rule_directory(home, directory) as folder, os.scandir(folder) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".rules"):
+                continue
+            if len(contents) >= MAX_RULE_FILES:
+                raise ValueError("too many Codex rules files")
+            target = _inside_home(directory / entry.name, home)
+            with _rule_directory(home, target.parent) as source:
+                data, _ = _read_rule(source, target.name, remaining)
+            contents[entry.name] = data
+            remaining -= len(data)
+    return contents
+
+
 def status(binary):
-    files = sorted(path for path in rules_path().parent.glob("*.rules") if path.is_file())
-    if binary and files:
+    try:
+        contents = _read_policies()
+    except (OSError, ValueError, RuntimeError):
+        return MISSING
+    if binary and contents:
         try:
             if _policy_check(binary, "--help").returncode == 0:
-                return _effective_status(binary, files)
+                # Pass private copies so the checker sees exactly the validated bytes.
+                with tempfile.TemporaryDirectory(prefix="swarm-policy-") as directory:
+                    paths = [Path(directory) / name for name in sorted(contents)]
+                    for path in paths:
+                        path.write_bytes(contents[path.name])
+                    return _effective_status(binary, paths)
         except FileNotFoundError:
             pass
         except (OSError, subprocess.TimeoutExpired):
             return "overridden"
-    for path in files:
-        try:
-            if _contains_rule(path.read_bytes()):
-                return "ok"
-        except OSError:
-            continue
-    return MISSING
+    return "ok" if any(map(_contains_rule, contents.values())) else MISSING
 
 
 def _effective_status(binary, files):

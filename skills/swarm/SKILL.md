@@ -22,7 +22,8 @@ Run `swarm doctor` before starting a new installation. If a Codex seat needs the
 `tail`, `roster`, and `wait` run outside the Codex sandbox without review. This permits messaging,
 cursor and roster updates, and reads across rooms and archives. File posts are limited to 1 MiB
 under the current directory. A Redis URL override must come before the verb, outside the allow rule.
-Use a Swarm executable and package stored outside the worker workspace.
+Use a Swarm executable and package stored outside the worker workspace. Keep `SWARM_AGENT` in
+the Codex tool shell so worker commands enforce identity and refuse stop signals.
 
 ## 1. Plan
 
@@ -99,9 +100,7 @@ it exits `4` before joining anyone, because children inherit the sandbox).
 
 Arm a watcher for `coordinator` before waiting on workers: `swarm --room "$R" wait --as coordinator --timeout 1800`
 as a background task, or `skills/rooms/scripts/watch.sh coordinator "$R"`. Exit `10` is a timeout, not a verdict: check
-`roster`, then re-arm. Workers post results as plain `msg` (or `auto`), so a bare `wait` is the safe default. Add
-`--kind done,question,system` only when every brief tells its worker to finish with `swarm send --kind done` and to ask
-with `--kind question`: a post of any other kind is skipped and not delivered later. Tell the user they can monitor live with:
+`roster`, then re-arm. Workers post results as plain `msg` (or `auto`), so a bare `wait` receives those reports. A `--kind` filter consumes posts it skips. Tell the user they can monitor live with:
 
 ```bash
 swarm board --room "$R"
@@ -134,7 +133,7 @@ When the verifier passes a worker's track, mark it with `swarm --room "$R" verif
 Once every track is verified and proof (commit SHAs, test output, PR URLs) is on the board, end the swarm:
 
 ```bash
-swarm --room "$R" send --from coordinator --to all --kind done "Auth refactor landed and verified."
+swarm done --room "$R" --from coordinator "Auth refactor landed and verified."
 ```
 
 Every worker retires (`state=retired`) and exits cleanly. `swarm board` marks the room `✓ finished`.

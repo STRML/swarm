@@ -83,6 +83,9 @@ def cmd_send(r, args):
     if args.kind in store.WORKER_KINDS:
         print(f"swarm send: --kind {args.kind} is reserved for swarm worker's own posts", file=sys.stderr)
         return 2
+    if getattr(args, "worker_agent", None) is not None and store.is_stop({"body": body, "kind": args.kind}):
+        print("swarm send: workers cannot send stop signals", file=sys.stderr)
+        return 2
     receipt = _post(
         r,
         args.room,
@@ -891,22 +894,19 @@ def build_parser():
     shared = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS, allow_abbrev=False)
     shared.add_argument("--json", action="store_true", help="machine-readable output")
     commands = parser.add_subparsers(dest="cmd")
-    worker_agent = os.environ.get("SWARM_AGENT") or None
-    worker_identity = {"default": worker_agent, "required": worker_agent is None}
 
     def command(name, help_text, *, agent=False, topic=False, aliases=()):
         options = commands.add_parser(name, aliases=aliases, parents=[shared], help=help_text, allow_abbrev=False)
         room_type = store.named_room_arg if name in codex_rule.VERBS else store.room_arg
         options.add_argument("--room", type=room_type, default=argparse.SUPPRESS, help="room name")
         if agent:
-            identity = worker_identity if name in ("poll", "state", "wait") else {"required": True}
-            options.add_argument("--as", dest="as_agent", type=store.ident, help="your agent id", **identity)
+            options.add_argument("--as", dest="as_agent", type=store.ident, required=True, help="your agent id")
         if topic:
             options.add_argument("--topic", type=store.ident, help="only deliver messages with this exact topic")
         return options
 
     options = command("send", "publish a message to a room")
-    options.add_argument("--from", dest="frm", type=store.ident, help="your agent id", **worker_identity)
+    options.add_argument("--from", dest="frm", type=store.ident, required=True, help="your agent id")
     options.add_argument(
         "--to", type=store.recipients, default="all",
         help="comma list of agent ids, @name (agent or group) and 'all' (default all)",
@@ -1065,10 +1065,31 @@ DISPATCH = {
 }
 
 
+def _uses_room(args):
+    if args.cmd in ("doctor", "init", "rates", "ratings", "rooms", "board", "view", "unarchive"):
+        return False
+    if getattr(args, "archive", None) or getattr(args, "idle_hours", None) is not None:
+        return False
+    if args.cmd in ("logs", "log"):
+        return args.agent is not None or bool(os.environ.get("SWARM_ROOM"))
+    return True
+
+
+def _worker_scope_error(args):
+    if args.worker_agent is None or args.cmd not in ("send", "poll", "wait", "state"):
+        return None
+    identity = args.frm if args.cmd == "send" else args.as_agent
+    if identity != args.worker_agent:
+        return "worker identity must match SWARM_AGENT"
+    worker_room = os.environ.get("SWARM_ROOM")
+    if worker_room and worker_room != store.REPO_ROOM and args.room != worker_room:
+        return "worker room must match SWARM_ROOM"
+    return None
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     args.room_given = args.room is not None
-    args.room = args.room or store.env_room(named_only=args.cmd in codex_rule.VERBS)
 
     if args.cmd is None:
         if not args.json and sys.stdin.isatty() and sys.stdout.isatty():
@@ -1076,6 +1097,13 @@ def main(argv=None):
         else:
             args.cmd = "rooms"
             args.archived = False
+
+    if not args.room_given and _uses_room(args):
+        args.room = store.env_room(named_only=args.cmd in codex_rule.VERBS)
+    args.worker_agent = os.environ.get("SWARM_AGENT")
+    if error := _worker_scope_error(args):
+        print(f"swarm {args.cmd}: {error}", file=sys.stderr)
+        return 2
 
     if args.cmd == "ratings":
         from swarm import ratings_fetch

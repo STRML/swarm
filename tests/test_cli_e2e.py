@@ -232,6 +232,60 @@ class SendE2E(CliE2E):
                 self.assertIn(error, result.stderr)
                 self.assertEqual(self.stored(), [])
 
+    def test_worker_send_cannot_stop_members_or_spoof_a_sender(self):
+        self.join("coordinator", "--role", "coordinator")
+        cases = (
+            (("--from", "verifier", "--kind", "verdict", "PASS"), "", "SWARM_AGENT"),
+            (("--from", "coordinator", "--kind", "done", "finished"), "", "SWARM_AGENT"),
+            (("--from", "worker", "--kind", "done", "finished"), "", "stop"),
+            (("--from", "worker", "--to", "coordinator", store.SHUTDOWN), "", "stop"),
+            (("--from", "worker", "--reply-to", "1-0", "-"), f"  {store.SHUTDOWN}\n", "stop"),
+            (("--from", "worker"), store.SHUTDOWN, "stop"),
+            (("--from", "worker", "--room", self.room + "-elsewhere", "hello"), "", "SWARM_ROOM"),
+        )
+        for args, stdin, reason in cases:
+            with self.subTest(args=args):
+                result = self.cli("send", *args, stdin=stdin, SWARM_AGENT="worker")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(reason, result.stderr)
+        result = self.cli("send", "--from", "coordinator", "--kind", "done", "finished", SWARM_AGENT="coordinator")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        with open(os.path.join(self.tmp, "body"), "w") as body_file:
+            body_file.write(f"  {store.SHUTDOWN}\n")
+        result = subprocess.run(
+            [sys.executable, "-m", "swarm", "send", "--from", "worker", "--body-file", "body"],
+            cwd=self.tmp, input="", capture_output=True, text=True, env=dict(self.env, SWARM_AGENT="worker"),
+            timeout=DEADLINE,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("stop", result.stderr)
+        self.assertEqual(self.stored(), [])
+        self.assertEqual(self.stored(self.room + "-elsewhere"), [])
+        good = self.cli("send", "--from", "verifier", "--kind", "verdict", "PASS", SWARM_AGENT="verifier")
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual([(row["from"], row["kind"]) for row in self.stored()], [("verifier", "verdict")])
+
+    def test_worker_cannot_read_or_change_state_as_another_member(self):
+        self.join("coordinator", "--role", "coordinator")
+        cursor = self.cursor("coordinator")
+        self.send("unread", "--to", "coordinator")
+        for args, reason in (
+            (("poll", "--as=coordinator"), "SWARM_AGENT"),
+            (("wait", "--as", "coordinator", "--timeout", "1"), "SWARM_AGENT"),
+            (("state", "--as", "coordinator", "retired"), "SWARM_AGENT"),
+            (("state", "--as", "worker", "--room", self.room + "-elsewhere", "retired"), "SWARM_ROOM"),
+        ):
+            with self.subTest(args=args):
+                result = self.cli(*args, SWARM_AGENT="worker")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(reason, result.stderr)
+        self.assertEqual(self.cursor("coordinator"), cursor)
+        self.assertNotEqual(self.member("coordinator").get("state"), "retired")
+        self.assertFalse(self.member("worker").get("state"))
+        good = self.cli("state", "--as", "worker", "waiting", SWARM_AGENT="worker")
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(self.member("worker").get("state"), "waiting")
+
     def test_topic_reply_to_and_question_kind_reach_readers(self):
         parent = self.send("parent")
         child = self.send("why?", "--topic", "api", "--reply-to", parent, "--kind", "question", "--to", "dev,qa")
@@ -661,6 +715,16 @@ class PruneE2E(CliE2E):
 
 
 class DoctorAndFlagsE2E(CliE2E):
+    def test_roomless_commands_are_available_to_a_worker_without_a_room(self):
+        for argv in (("doctor", "--json"), ("init", "--json"), ("rates", "--json"), ("rooms", "--json"), ("--json",)):
+            with self.subTest(argv=argv):
+                result = self.cli(*argv, SWARM_AGENT="worker", SWARM_ROOM="")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                json.loads(result.stdout)
+        for argv in (("board",), ("view", "hive")):
+            result = self.cli("--url", DEAD_URL, *argv, SWARM_AGENT="worker", SWARM_ROOM="")
+            self.assertIn("cannot reach Redis", result.stderr)
+
     def test_doctor_reports_legacy_url_parsing_and_workspace_executable(self):
         self.env["PATH"] = self.tmp
         binary = os.path.join(self.tmp, "swarm")

@@ -166,7 +166,11 @@ def run_init(args):
         except (OSError, ValueError, RuntimeError) as exc:
             return refuse(f"cannot update {codex_rule.rules_path()}: {exc}")
         if keep_config and not args.link_skills:
-            print(json.dumps(rule_info, indent=2) if args.json else f"codex rule: {rule_info['codex_rule']}")
+            if args.json:
+                print(json.dumps({"config": existing, **rule_info}, indent=2))
+            else:
+                print(f"config:  kept {existing}")
+                print(f"codex rule: {rule_info['codex_rule']}")
             return 0
 
     path = existing if keep_config else target_path()
@@ -175,11 +179,15 @@ def run_init(args):
         seats = starter_seats(detected)
         try:
             write_config(path, render_config(seats), args.force)
+        except FileExistsError as exc:
+            if not args.codex_rule or args.force:
+                return refuse(f"cannot write {path}: {exc.strerror}")
         except OSError as exc:
             if rule_info:
                 print(json.dumps(rule_info, indent=2) if args.json else f"codex rule: {rule_info['codex_rule']}")
             return refuse(f"cannot write {path}: {exc.strerror}")
-        config_info["seats"] = list(seats)
+        else:
+            config_info["seats"] = list(seats)
 
     if existing != path:
         notes.insert(0, f"{existing} is left untouched; {path} now takes precedence")

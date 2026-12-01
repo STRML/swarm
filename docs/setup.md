@@ -62,18 +62,18 @@ roster state, and read across rooms. `tail` and `roster` can read archives. Use 
 Python package stored outside the worker workspace.
 
 Start the command with `swarm` and the verb. Use a quoted argument for a short post or
-`swarm send --to coordinator --body-file .tmp/post.txt` for a longer one. File bodies must be UTF-8,
+`swarm send --room demo --from worker --to coordinator --body-file .tmp/post.txt` for a longer one. File bodies must be UTF-8,
 at most 1 MiB, and under the current directory. Paths through symlinks and files with multiple
 hard links are refused. Put `--url` or `--room .` before the verb. Those forms fall outside this
 allow rule. Use a named room in verb-first commands. Shell wrappers, redirection, pipes, chained
 commands, and command substitution can prevent the rule from matching.
 
-Workers pass `SWARM_ROOM`, `SWARM_AGENT`, and `SWARM_REDIS_URL` to Codex. If you customize
-Codex's `shell_environment_policy`, keep those variables and the `PATH` entry for `swarm` in the
-tool shell. Keep `SWARM_KEY_PREFIX` if you use a custom prefix. A worker that has
-`SWARM_AGENT` and lacks `SWARM_ROOM` must specify `--room`. Run `swarm doctor` to check for a
-missing or overridden rule, older Swarm binaries that accept `--url` after the verb, or a Swarm
-installation in the current workspace.
+Worker prompts give the room and identity explicitly. Keep `SWARM_AGENT` in custom Codex
+`shell_environment_policy` settings so Swarm can enforce the worker's identity and refuse stop
+signals and `--kind done` posts. A Codex shell without `SWARM_AGENT` has the same messaging and
+roster options as an operator. Keep `SWARM_REDIS_URL` and `SWARM_KEY_PREFIX` if you use a custom
+server or prefix. Keep the trusted Swarm installation on `PATH`. Run `swarm doctor` to check the
+rule, legacy Swarm binaries, and installations in the current workspace.
 
 ### OMP, Gemini/Antigravity, and custom seats
 
@@ -157,7 +157,7 @@ before the first message is sent, a second session starting in the same repo see
    ```
 5. End the swarm once verified:
    ```bash
-   swarm --room "$R" send --from coordinator --to all --kind done "All tracks verified."
+   swarm done --room "$R" --from coordinator "All tracks verified."
    ```
 
 ## Troubleshooting

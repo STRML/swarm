@@ -217,7 +217,7 @@ class Worker:
         result = self.invoke(prompt, sid)
         if result.returncode and sid and resume_failed(result.stderr):
             self.drop_session()
-            note = "Your previous session could not be resumed. Run `swarm tail -n 20` to catch up.\n\n"
+            note = f"Previous session unavailable. Run `swarm tail --room {self.room} -n 20` to catch up.\n\n"
             result = self.invoke(note + prompt, "")
         return result
 
@@ -337,6 +337,8 @@ class Worker:
         elif self.replies_on_stdout() or not self.posted_since(head):
             raw = "" if parsed["session"] else result.stdout
             body = (parsed["text"] or raw or "").strip()
+            if body == store.SHUTDOWN:
+                body = f"`{body}`"
             if not is_silent_reply(body):
                 self.post(senders(msgs), body or "(no output)", kind=auto_kind(msgs))
         self.set_state("waiting")
@@ -374,7 +376,7 @@ class Worker:
 
     def reply_command(self):
         body = '"text"' if self.seat["kind"] == "codex" else "-"
-        return f"swarm send --to <who> {body}"
+        return f"swarm send --room {self.room} --from {self.agent} --to <who> {body}"
 
     def system_prompt(self):
         text = default_worker_prompt()

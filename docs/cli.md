@@ -28,7 +28,9 @@ room if you pass `--room` or set `SWARM_ROOM`.
 | `11` | Delivered batch includes `__SHUTDOWN__` |
 
 For spawned workers, `inbox` also honors the replay cap of 20 earlier group and `all` posts.
-Workers can omit `--from` on `send` and `--as` on `poll`, `state`, and `wait` with `SWARM_AGENT` set.
+Worker commands name their room and sender explicitly. When `SWARM_AGENT` is present, `send`, `poll`,
+`state`, and `wait` require that identity and honor the worker's configured room. Worker sends refuse shutdown
+bodies and `--kind done`. Use a regular message to report completion.
 
 ## Membership & rooms
 
@@ -68,7 +70,7 @@ Workers can omit `--from` on `send` and `--as` on `poll`, `state`, and `wait` wi
 |---|---|---|
 | `SWARM_REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis connection URL |
 | `SWARM_ROOM` | `main` | Default room when `--room` is omitted |
-| `SWARM_AGENT` | *(unset)* | Worker ID. Requires `SWARM_ROOM` or an explicit `--room`. |
+| `SWARM_AGENT` | *(unset)* | Worker identity checked by `send`, `poll`, `state`, and `wait`. |
 | `SWARM_KEY_PREFIX` | `swarm` | Redis key prefix (set `bus` to read legacy `messagebus` rooms) |
 | `SWARM_CONFIG` | `~/.config/swarm/config.yaml` | Seat/model/role config path (falls back to `~/.config/messagebus/swarm.yaml`) |
 | `SWARM_BOARD_SETTINGS` | `~/.config/swarm/board.json` | Board preferences set in the settings pane |
