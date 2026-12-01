@@ -4,16 +4,19 @@ import codecs
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 
-from swarm import __version__, rates, ratings, store
+from swarm import __version__, codex_rule, rates, ratings, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
 DONE_SUMMARY = "Swarm finished."
 FOLLOW_POLL_SECONDS = 0.1
+MAX_BODY_BYTES = 1024 * 1024
 
 
 def _post(r, room, frm, to, body, **fields):
@@ -28,13 +31,64 @@ def _read_body(body):
     return (sys.stdin.read() if use_stdin else body or "").strip()
 
 
+def _open_body_file(path):
+    path = Path(path)
+    if path.is_absolute():
+        try:
+            path = path.relative_to(Path.cwd())
+        except ValueError as exc:
+            raise ValueError("body file must be inside the current directory") from exc
+    if not path.parts or ".." in path.parts:
+        raise ValueError("body file must be inside the current directory")
+    directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def _read_body_file(path):
+    fd = _open_body_file(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        if info.st_nlink != 1:
+            raise ValueError("body file must have exactly one link")
+        if info.st_size > MAX_BODY_BYTES:
+            raise ValueError("body file is too large (limit 1 MiB)")
+        with os.fdopen(fd, "rb", closefd=False) as body:
+            data = body.read(info.st_size + 1)
+        if len(data) != info.st_size:
+            raise ValueError("body file changed while reading")
+        return data.decode("utf-8").strip()
+    finally:
+        os.close(fd)
+
+
 def cmd_send(r, args):
-    body = _read_body(args.body)
+    body_file = getattr(args, "body_file", None)
+    try:
+        body = _read_body(args.body) if body_file is None else _read_body_file(body_file)
+    except (OSError, ValueError) as exc:
+        print(f"swarm send: cannot read body: {exc}", file=sys.stderr)
+        return 2
     if not body:
         print("swarm send: empty body", file=sys.stderr)
         return 2
     if args.kind in store.WORKER_KINDS:
         print(f"swarm send: --kind {args.kind} is reserved for swarm worker's own posts", file=sys.stderr)
+        return 2
+    if body == store.SHUTDOWN:
+        print("swarm send: use swarm stop to stop a member", file=sys.stderr)
+        return 2
+    done_report = args.kind == "done"
+    if done_report and r.hget(store.k_member(args.room, args.frm), "role") == "coordinator":
+        print("swarm send: use swarm done to finish the swarm", file=sys.stderr)
         return 2
     receipt = _post(
         r,
@@ -45,6 +99,7 @@ def cmd_send(r, args):
         kind=args.kind,
         topic=args.topic or "",
         reply_to=args.reply_to or "",
+        done_report=done_report,
     )
     for mention in store.unknown_mentions(r, args.room, args.to):
         print(
@@ -71,7 +126,8 @@ def cmd_done(r, args):
             "so workers will not retire; pass --from <coordinator id>",
             file=sys.stderr,
         )
-    receipt = _post(r, args.room, args.frm, "all", body or DONE_SUMMARY, kind="done")
+    receipt = r.xadd(store.k_stream(args.room), store.finish_fields(args.frm, body or DONE_SUMMARY))
+    store.touch_presence(r, args.room, args.frm)
     print(
         json.dumps({"id": receipt, "room": args.room, "kind": "done"})
         if args.json else f"sent {receipt} to room={args.room} to=all (done)"
@@ -711,6 +767,16 @@ def cmd_doctor(args):
     except SystemExit as exc:
         report["config"]["error"] = str(exc)
 
+    codex_seats = [seat for seat in report["seats"].values() if seat["kind"] == "codex"]
+    if codex_seats:
+        report["codex_rule"] = codex_rule.status(codex_seats[0]["path"])
+        swarm_binary = shutil.which("swarm")
+        if report["codex_rule"] != codex_rule.MISSING and codex_rule.legacy_swarm(swarm_binary):
+            report["codex_rule"] = "unsafe: upgrade swarm"
+        report["warnings"] = codex_rule.workspace_warnings(swarm_binary)
+        if report["codex_rule"] != codex_rule.MISSING:
+            report["codex_rule_scope"] = codex_rule.SCOPE
+
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -725,6 +791,12 @@ def cmd_doctor(args):
             for name, s in report["seats"].items():
                 status = s["path"] if s["found"] else (f"not on PATH ({s['binary']})" if s["binary"] else "env SWARM_SEAT_CMD")
                 print(f"  {name:<12} ({s['kind']:<6})  {status}")
+        if "codex_rule" in report:
+            print(f"codex rule: {report['codex_rule']}")
+        if "codex_rule_scope" in report:
+            print(report["codex_rule_scope"])
+        for warning in report.get("warnings", ()):
+            print(f"warning: {warning}")
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
 
 
@@ -829,13 +901,14 @@ def build_parser():
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--version", action="version", version=f"swarm {__version__}")
 
-    shared = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
-    shared.add_argument("--room", type=store.room_arg, help="room name, or . for this git repository's name")
+    shared = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS, allow_abbrev=False)
     shared.add_argument("--json", action="store_true", help="machine-readable output")
     commands = parser.add_subparsers(dest="cmd")
 
     def command(name, help_text, *, agent=False, topic=False, aliases=()):
         options = commands.add_parser(name, aliases=aliases, parents=[shared], help=help_text, allow_abbrev=False)
+        options.add_argument("--room", type=store.room_arg, default=argparse.SUPPRESS,
+                             help="room name, or . for this git repository's name")
         if agent:
             options.add_argument("--as", dest="as_agent", type=store.ident, required=True, help="your agent id")
         if topic:
@@ -851,7 +924,9 @@ def build_parser():
     options.add_argument("--topic", type=store.ident, help="optional topic slug ([A-Za-z0-9._-]+)")
     options.add_argument("--reply-to", default="", help="message id you're replying to")
     options.add_argument("--kind", default="msg", help="msg|question|answer|system|done (default msg)")
-    options.add_argument("body", nargs="?", help="message text, or '-' / piped stdin")
+    body = options.add_mutually_exclusive_group()
+    body.add_argument("body", nargs="?", help="message text, or '-' / piped stdin")
+    body.add_argument("--body-file", metavar="PATH", help="read the message from a regular UTF-8 file")
 
     options = command("done", "end the swarm: post --kind done to all")
     options.add_argument(
@@ -970,6 +1045,7 @@ def build_parser():
     options.add_argument(
         "--link-skills", action="store_true", help="symlink the bundled skills into your harness skills directories"
     )
+    options.add_argument("--codex-rule", action="store_true", help="allow Swarm room commands outside the Codex sandbox")
     return parser
 
 
@@ -999,10 +1075,30 @@ DISPATCH = {
 }
 
 
+def _uses_room(args):
+    if args.cmd in ("doctor", "init", "rates", "ratings", "rooms", "board", "view", "unarchive"):
+        return False
+    if getattr(args, "archive", None) or getattr(args, "idle_hours", None) is not None:
+        return False
+    if args.cmd in ("logs", "log"):
+        return args.agent is not None or bool(os.environ.get("SWARM_ROOM"))
+    return True
+
+
+def _worker_scope_error(args):
+    if args.worker_agent is None or args.cmd not in codex_rule.VERBS:
+        return None
+    if not args.room_given and not os.environ.get("SWARM_ROOM"):
+        return "workers need --room or SWARM_ROOM"
+    identity = args.frm if args.cmd == "send" else getattr(args, "as_agent", args.worker_agent)
+    if identity != args.worker_agent:
+        return "worker identity must match SWARM_AGENT"
+    return None
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     args.room_given = args.room is not None
-    args.room = args.room or store.env_room()
 
     if args.cmd is None:
         if not args.json and sys.stdin.isatty() and sys.stdout.isatty():
@@ -1010,6 +1106,13 @@ def main(argv=None):
         else:
             args.cmd = "rooms"
             args.archived = False
+
+    args.worker_agent = os.environ.get("SWARM_AGENT")
+    if error := _worker_scope_error(args):
+        print(f"swarm {args.cmd}: {error}", file=sys.stderr)
+        return 2
+    if not args.room_given and _uses_room(args):
+        args.room = store.env_room()
 
     if args.cmd == "ratings":
         from swarm import ratings_fetch

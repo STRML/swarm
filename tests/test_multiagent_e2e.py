@@ -7,6 +7,8 @@ from decimal import Decimal
 
 from redis.connection import parse_url
 
+from swarm import store
+
 try:
     from tests.test_worker_e2e import URL, SwarmE2E, redis_up
 except ModuleNotFoundError:
@@ -116,14 +118,16 @@ class MultiAgentE2E(SwarmE2E):
                 with self.subTest(agent=agent):
                     self.assertEqual([post["id"] for post in self.poll(agent)], [briefs[group], broadcast])
 
-        self.send("lead", "all", "__SHUTDOWN__")
-        self.send("lead", "all", "Previous swarm finished", "--kind", "done")
+        stream = store.k_stream(self.room, prefix=self.env["SWARM_KEY_PREFIX"])
+        self.r.xadd(stream, store.make_fields("lead", "all", store.SHUTDOWN))
+        self.cli("done", "--from", "lead", "Previous swarm finished")
         followup = self.send("lead", "@backend", "New backend work")
         self.cli("join", "--as", "late", "--role", "worker", "--replay", "--group", "backend")
         self.assertEqual([post["id"] for post in self.poll("late")], [briefs["backend"], broadcast, followup])
 
-        done = self.send("lead", "all", "Current swarm finished", "--kind", "done")
-        shutdown = self.send("lead", "all", "__SHUTDOWN__")
+        result = self.cli("done", "--json", "--from", "lead", "Current swarm finished")
+        done = json.loads(result.stdout)["id"]
+        shutdown = self.r.xadd(stream, store.make_fields("lead", "all", store.SHUTDOWN))
         self.assertEqual([post["id"] for post in self.poll("late", expected=11)], [done, shutdown])
 
     def test_usage_accumulates_across_turns_for_each_agent(self):

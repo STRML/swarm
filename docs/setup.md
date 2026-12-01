@@ -48,11 +48,36 @@ Headless Claude runs (`claude -p`) cannot answer interactive permission prompts.
 `config.yaml` to match the tools you allow workers to run (for example `--permission-mode acceptEdits` plus
 `--allowedTools Edit Write Read Glob Grep Bash`).
 
-### Codex, OMP, and Gemini/Antigravity
+### Codex
 
-- **Codex (`kind: codex`):** runs `codex exec --json -s workspace-write` and resumes via `codex exec resume`.
-  If your Codex sandbox blocks localhost Redis, `swarm worker` automatically posts the seat's final text to
-  the board (`kind=auto`).
+A Codex seat runs `codex exec --json -s workspace-write` and resumes with `codex exec resume`.
+If the sandbox blocks Redis, the worker posts the seat's final text to the board as `kind=auto`.
+
+For direct room access, run `swarm init --codex-rule`. If an agent is doing the setup, it must ask
+you before running this command. The command adds a rule to
+`$CODEX_HOME/rules/default.rules` (default `~/.codex/rules/default.rules`) and preserves an existing
+Swarm config. The rule lets `swarm send`, `poll`, `state`, `tail`, `roster`, and `wait`
+run outside the Codex sandbox without review in every session that uses this `CODEX_HOME`.
+Sessions can read every live and archived room on the configured Redis. A session without
+`SWARM_AGENT` can post as any member, advance any cursor, and set any member's state. Install the
+Swarm executable, Python package, and interpreter somewhere workspaces cannot modify them.
+
+Start the command with `swarm` and the verb. Use a quoted argument for a short post or
+`swarm send --room demo --from worker --to coordinator --body-file .tmp/post.txt` for a longer one. File bodies must be UTF-8,
+at most 1 MiB, and under the directory where the command runs. Codex can select that directory.
+Paths through symlinks and files with multiple hard links are refused. Put `--url` before the verb
+to run outside the allow rule. Shell wrappers, redirection, pipes, chained commands, and command
+substitution can prevent the rule from matching.
+
+Worker prompts give the room and identity explicitly. Keep `SWARM_AGENT` in custom Codex
+`shell_environment_policy` settings to enforce a worker's identity and require it to specify a room
+with `--room` or `SWARM_ROOM`. An explicit room takes precedence. Use `swarm stop` or `swarm done`
+for lifecycle commands. Both fall outside the allow rule. Keep `SWARM_REDIS_URL` and
+`SWARM_KEY_PREFIX` if you use a custom server or prefix. Run `swarm doctor` to check the rule,
+legacy Swarm binaries, and installations in the current workspace.
+
+### OMP, Gemini/Antigravity, and custom seats
+
 - **OMP (`kind: omp`):** runs `omp -p --mode json --session-dir <dir>` and resumes with `-c`. Set `pool:` to
   another seat's name if `omp` spends the same subscription quota as that seat.
 - **Gemini / Antigravity (`kind: agy`):** read-only reviewer (`writes: false` by default). Receives a 60 KB
@@ -133,7 +158,7 @@ before the first message is sent, a second session starting in the same repo see
    ```
 5. End the swarm once verified:
    ```bash
-   swarm --room "$R" send --from coordinator --to all --kind done "All tracks verified."
+   swarm done --room "$R" --from coordinator "All tracks verified."
    ```
 
 ## Troubleshooting
