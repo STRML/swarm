@@ -193,10 +193,10 @@ class DoneE2E(WorkerRoomE2E):
 
     def test_json_and_flags_work_before_and_after_the_subcommand(self):
         self.lead()
-        flags = ("--url", URL, "--room", self.room, "--json")
+        flags = ("--room", self.room, "--json")
         for argv in ((*flags, "done", "before"), ("done", "after", *flags)):
             with self.subTest(argv=argv):
-                res = self.cli(*argv, SWARM_REDIS_URL=DEAD_URL)
+                res = self.cli("--url", URL, *argv, SWARM_REDIS_URL=DEAD_URL)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 last_id = self.r.xrevrange(store.k_stream(self.room), count=1)[0][0]
                 self.assertEqual(json.loads(res.stdout), {"id": last_id, "room": self.room, "kind": "done"})
@@ -231,7 +231,7 @@ class StopE2E(WorkerRoomE2E):
 
     def test_json_from_and_flags_after_the_subcommand(self):
         self.join("w1")
-        res = self.cli("stop", "w1", "--from", "lead", "--json", "--url", URL, "--room", self.room)
+        res = self.cli("--url", URL, "stop", "w1", "--from", "lead", "--json", "--room", self.room)
         self.assertEqual(res.returncode, 0, res.stderr)
         [(msg_id, fields)] = self.r.xrange(store.k_stream(self.room))
         self.assertEqual(json.loads(res.stdout), {"stopped": "w1", "room": self.room, "id": msg_id})
