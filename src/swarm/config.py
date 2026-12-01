@@ -11,7 +11,7 @@ import shlex
 
 import yaml
 
-from swarm import rates, ratings
+from swarm import isolate, rates, ratings
 
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
@@ -19,6 +19,9 @@ DEFAULT_CLAUDE_FLAGS = (
     "Bash(cat:*) Bash(mkdir:*)"
 )
 KINDS = ("claude", "codex", "omp", "agy", "cmd")
+LOCAL_KINDS = ("omp", "codex", "claude", "cmd")
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+HOURS_RE = re.compile(r"(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})")
 DEFAULT_SEATS = {
     "claude": {"kind": "claude", "launcher": ["claude"]},
     "codex": {"kind": "codex"},
@@ -45,26 +48,194 @@ def read_file(path):
         return yaml.safe_load(f) or {}
 
 
+def check_seat(name, entry):
+    if entry.get("kind") not in KINDS:
+        raise SystemExit(f"swarm config: seat '{name}' has kind {entry.get('kind')!r}; use one of {KINDS}")
+    launcher = entry.get("launcher")
+    if launcher is not None and not (isinstance(launcher, list) and launcher and all(isinstance(a, str) for a in launcher)):
+        raise SystemExit(f"swarm config: seats.{name}.launcher must be a non-empty list of strings, got {launcher!r}")
+    if launcher is not None:
+        isolate.refuse_terminator(launcher, f"swarm config: seats.{name}.launcher")
+    command = entry.get("command")
+    if entry["kind"] == "agy" and isinstance(command, list):
+        isolate.refuse_terminator(command, f"swarm config: seats.{name}.command")
+    if not is_local(entry):
+        return
+    if entry["local"] is not True:
+        raise SystemExit(f"swarm config: seats.{name}.local must be true or false, got {entry['local']!r}")
+    if entry["kind"] not in LOCAL_KINDS:
+        raise SystemExit(f"swarm config: seats.{name} is a {entry['kind']} seat; local seats are one of {LOCAL_KINDS}")
+    probe = entry.get("probe")
+    if probe is not None and not (isinstance(probe, str) and probe.startswith(("http://", "https://"))):
+        raise SystemExit(f"swarm config: seats.{name}.probe must be an http or https URL, got {probe!r}")
+    capacity = entry.get("capacity", 1)
+    if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 1:
+        raise SystemExit(f"swarm config: seats.{name}.capacity must be a whole number of at least 1, got {capacity!r}")
+
+
+ENDPOINT_KINDS = ("claude", "codex")
+HARNESS_KINDS = ("claude", "codex", "omp")
+WRAPPERS = frozenset((
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "env", "nohup", "caffeinate", "nice", "ionice", "time",
+    "timeout", "stdbuf", "exec", "command", "setsid", "script", "xargs", "sudo", "doas", "unbuffer", "arch", "chroot",
+))
+
+
+def check_local_launcher(name, entry):
+    """A local seat's optional launcher is one word naming the user's own wrapper script or binary, never a shell or a
+    program that runs another command, whose arguments swarm could not check."""
+    launcher = entry.get("launcher")
+    if launcher is None:
+        return
+    word = launcher[0] if len(launcher) == 1 else ""
+    if len(launcher) != 1 or not word or any(c.isspace() for c in word) or os.path.basename(word) in WRAPPERS:
+        raise SystemExit(
+            f"swarm config: seats.{name}.launcher on a local {entry['kind']} seat must be exactly one word with no spaces, "
+            f"naming your own wrapper script or the {entry['kind']} binary, and not a shell or a wrapper such as env, nohup or sh; "
+            f"got {launcher!r}. Swarm sets the endpoint or profile itself: drop the launcher, or put the rest in your script"
+        )
+
+
+def check_endpoint(name, kind, entry):
+    endpoint = entry.get("endpoint")
+    if not isinstance(endpoint, str):
+        raise SystemExit(
+            f"swarm config: seats.{name} is a local {kind} seat, so it needs seats.{name}.endpoint, the http or https URL "
+            f"of your server. Got {endpoint!r}"
+        )
+    try:
+        text, host = isolate.parse_endpoint(endpoint)
+    except ValueError as exc:
+        raise SystemExit(f"swarm config: seats.{name}.endpoint {endpoint!r} is refused: {exc}") from None
+    vendor = isolate.vendor_host(host)
+    if vendor:
+        raise SystemExit(
+            f"swarm config: seats.{name}.endpoint {endpoint!r} is on {vendor}, a cloud vendor's host. "
+            "A local seat must point at your own server"
+        )
+    entry["endpoint"] = text
+
+
+def check_claude_flags(flags, read_files):
+    try:
+        isolate.refuse_terminator(flags, "the flags")
+        isolate.split_settings(flags, read_files)
+    except SystemExit as exc:
+        raise SystemExit(f"swarm config: claude_flags: {exc}") from None
+    return flags
+
+
+def check_local_harness(name, entry, models):
+    """A local claude, codex or omp seat says where its server is, and swarm points the harness there itself.
+
+    claude and codex declare `endpoint`, which swarm hands the harness through flags and settings that outrank anything
+    inherited, in an environment stripped of other providers (see isolate.py). omp declares `profile`, which swarm passes as --profile, and serves only models named
+    <provider>/<model>. Nothing in a launcher can undo that."""
+    kind = entry["kind"]
+    check_local_launcher(name, entry)
+    if kind in ENDPOINT_KINDS:
+        check_endpoint(name, kind, entry)
+        return
+    profile = entry.get("profile")
+    if not (isinstance(profile, str) and profile and not any(c.isspace() for c in profile)):
+        raise SystemExit(
+            f"swarm config: seats.{name} is a local omp seat, so it needs seats.{name}.profile, the name of an omp profile whose "
+            f"providers are all local; swarm passes it as --profile. Got {profile!r}"
+        )
+    served = [m["model"] for m in models if name in (m.get("seats") or [])]
+    if not served:
+        raise SystemExit(f"swarm config: seats.{name} is a local omp seat, so it must serve at least one model, named <provider>/<model>")
+    for model in served:
+        problem = isolate.omp_model_problem(str(model))
+        if problem:
+            raise SystemExit(f"swarm config: seats.{name} is a local omp seat, and its model {model!r} {problem}")
+
+
+def check_local_keys(seats, models):
+    for name, entry in seats.items():
+        local_harness = is_local(entry) and entry["kind"] in HARNESS_KINDS
+        for key, kinds in (("endpoint", ("claude", "codex")), ("profile", ("omp",))):
+            if key in entry and not (local_harness and entry["kind"] in kinds):
+                raise SystemExit(
+                    f"swarm config: seats.{name}.{key} is only for a local {' or '.join(kinds)} seat (local: true)"
+                )
+        if local_harness:
+            check_local_harness(name, entry, models)
+
+
+def check_pools(seats):
+    sizes = {}
+    for name, entry in seats.items():
+        if not is_local(entry):
+            continue
+        pool_name, size = entry.get("pool", name), entry.get("capacity", 1)
+        if sizes.setdefault(pool_name, size) != size:
+            raise SystemExit(f"swarm config: seats in pool {pool_name} disagree on capacity ({sizes[pool_name]} and {size})")
+
+
+def minutes_of(text, key):
+    match = HOURS_RE.fullmatch(text.strip()) if isinstance(text, str) else None
+    if not match:
+        raise SystemExit(f"swarm config: {key} entry {text!r} must look like '18:00-09:00'")
+    start_h, start_m, end_h, end_m = map(int, match.groups())
+    if max(start_h, end_h) > 23 or max(start_m, end_m) > 59 or (start_h, start_m) == (end_h, end_m):
+        raise SystemExit(f"swarm config: {key} entry {text!r} needs real times and different start and end")
+    return start_h * 60 + start_m, end_h * 60 + end_m
+
+
+def parse_local(raw):
+    """The `local:` section: which roles may use local seats by default, and when."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise SystemExit(f"swarm config: local must be a mapping, got {raw!r}")
+    roles, hours, days, below = (raw.get(k) for k in ("roles", "hours", "days", "below"))
+    for key, value in (("roles", roles), ("hours", hours), ("days", days)):
+        if value is not None and not isinstance(value, list):
+            raise SystemExit(f"swarm config: local.{key} must be a list, got {value!r}")
+    if below is not None and (isinstance(below, bool) or not isinstance(below, (int, float))):
+        raise SystemExit(f"swarm config: local.below must be a number, got {below!r}")
+    unknown = [d for d in days or [] if not isinstance(d, str) or d.lower() not in DAYS]
+    if unknown:
+        raise SystemExit(f"swarm config: local.days has {unknown!r}; use {', '.join(DAYS)}")
+    return {
+        "roles": [str(role) for role in roles or []],
+        "hours": [minutes_of(text, "local.hours") for text in hours or []],
+        "days": frozenset(DAYS.index(d.lower()) for d in days or []),
+        "below": None if below is None else float(below),
+    }
+
+
 def load(path=None):
     raw = read_file(path or config_path())
     seats = dict(raw.get("seats") or DEFAULT_SEATS)
     seats.setdefault("cmd", DEFAULT_SEATS["cmd"])
     for name, entry in seats.items():
-        if entry.get("kind") not in KINDS:
-            raise SystemExit(f"swarm config: seat '{name}' has kind {entry.get('kind')!r}; use one of {KINDS}")
+        check_seat(name, entry)
+    check_pools(seats)
+    check_local_keys(seats, raw.get("models") or [])
     return {
         "seats": seats,
         "picker": raw.get("picker"),
         "models": raw.get("models") or [],
         "roles": raw.get("roles") or {},
+        "local": parse_local(raw.get("local")),
         "rates": rates.parse(raw.get("rates") or {}),
         "ratings_key_command": key_command(raw.get("ratings_key_command")),
         "unknown_score": float(raw.get("unknown_score", 0)),
         "spread_penalty": float(raw.get("spread_penalty", 10)),
         "pareto_weight": float(raw.get("pareto_weight", 30)),
         "pareto_margin": float(raw.get("pareto_margin", 5)),
-        "claude_flags": shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS),
+        "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats)),
     }
+
+
+def has_local_claude(seats):
+    return any(is_local(entry) and entry["kind"] == "claude" for entry in seats.values())
+
+
+def is_local(seat_cfg):
+    return "local" in seat_cfg and seat_cfg["local"] is not False
 
 
 def key_command(value):
@@ -90,7 +261,7 @@ def pool(cfg, name):
 
 
 def candidates(cfg, band, scores, load=None):
-    """(headroom score, model index, seat name, model entry) for every seat serving a model in the band.
+    """(headroom score, model index, seat name, model entry) for every cloud seat serving a model in the band.
 
     `load` counts live members per pool; each one docks its pool by spread_penalty so parallel spawns spread
     across seats rather than piling onto whichever seat a cached quota reading favors.
@@ -102,11 +273,32 @@ def candidates(cfg, band, scores, load=None):
             continue
         for name in model["seats"]:
             seat_cfg = cfg["seats"].get(name)
-            score = seat_score(cfg, scores, name) if seat_cfg else None
+            if not seat_cfg or is_local(seat_cfg):
+                continue
+            score = seat_score(cfg, scores, name)
             if score is None or (band.get("writes", True) and not writes(seat_cfg)):
                 continue
             score -= cfg.get("spread_penalty", 0) * load.get(pool(cfg, name), 0)
             out.append((score, model["index"], name, model))
+    return out
+
+
+def local_candidates(cfg, band, local_scores, model=None):
+    """Like `candidates` for local seats: the band minimum is waived and a seat's own free-slot score is used.
+
+    `local_scores` holds a score per local seat that is up and has a free slot; others are not candidates."""
+    out = []
+    for entry in cfg["models"]:
+        if entry["index"] > band["max"] or (model and not model_matches(entry["model"], model)):
+            continue
+        for name in entry["seats"]:
+            seat_cfg = cfg["seats"].get(name)
+            score = local_scores.get(name)
+            if not seat_cfg or not is_local(seat_cfg) or score is None:
+                continue
+            if band.get("writes", True) and not writes(seat_cfg):
+                continue
+            out.append((score, entry["index"], name, entry))
     return out
 
 
@@ -155,14 +347,31 @@ def prefer_pareto(cfg, found):
     ]
 
 
-def choose(cfg, role, scores, load=None):
-    """Pick by headroom among models in the role's band, strongly preferring the Pareto line of cost per task."""
+def best(found):
+    """The candidate with the most headroom, then the highest index, then the lowest cost per task."""
+    _, _, name, model, _ = max(found, key=lambda c: (c[0], c[1], c[4]))
+    return {"harness": name, "model": model["model"], "effort": model.get("effort")}
+
+
+def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None):
+    """Pick by headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
+
+    Cloud candidates are docked for cost. Local seats join undocked when `local_scores` is given, and with `local_below`
+    only when no cloud seat's undocked headroom is above it."""
     band = role_band(cfg, role)
     found = candidates(cfg, band, scores, load)
-    if not found:
+    docked = prefer_pareto(cfg, found)
+    if local_scores and (local_below is None or max((c[0] for c in found), default=local_below) <= local_below):
+        docked += [(*c, 0.0) for c in local_candidates(cfg, band, local_scores, local_model)]
+    if not docked:
         raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")
-    _, _, name, model, _ = max(prefer_pareto(cfg, found), key=lambda c: (c[0], c[1], c[4]))
-    return {"harness": name, "model": model["model"], "effort": model.get("effort")}
+    return best(docked)
+
+
+def choose_local(cfg, role, local_scores, model=None):
+    """The best local seat for the role, or None when none is up with a free slot."""
+    found = [(*c, 0.0) for c in local_candidates(cfg, role_band(cfg, role), local_scores, model)]
+    return best(found) if found else None
 
 
 def codex_home():
@@ -180,6 +389,15 @@ def codex_catalog():
         raise SystemExit(f"swarm config: cannot read the Codex model catalog {path}: {exc!r}; name a full model")
 
 
+def version_pattern(model):
+    return re.compile(r"(\d+(?:\.\d+)*)".join(re.escape(part) for part in model.split("*")))
+
+
+def model_matches(listed, model):
+    """Whether `model` is the config's `listed` model, or the version its `*` stands for."""
+    return listed == model or bool(model and "*" in listed and version_pattern(listed).fullmatch(model))
+
+
 def resolve_model(cfg, seat_name, model):
     """Replace `*` in a Codex model with its newest version: `gpt-*-sol` becomes the highest numbered gpt-<n>-sol."""
     if not model or "*" not in model:
@@ -189,7 +407,7 @@ def resolve_model(cfg, seat_name, model):
     kind = seat(cfg, seat_name)["kind"]
     if kind != "codex":
         raise SystemExit(f"swarm config: model '{model}' uses '*', which only codex seats resolve (seat '{seat_name}' is {kind})")
-    pattern = re.compile(r"(\d+(?:\.\d+)*)".join(re.escape(part) for part in model.split("*")))
+    pattern = version_pattern(model)
     matches = [(m.group(1), slug) for slug in codex_catalog() if (m := pattern.fullmatch(slug))]
     if not matches:
         raise SystemExit(f"swarm config: no model matches '{model}' in the Codex catalog")

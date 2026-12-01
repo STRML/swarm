@@ -29,6 +29,9 @@ dead connections fail fast rather than hanging silently.
 - **Termination:** On SIGTERM or SIGHUP, `swarm worker` sends SIGTERM to its seat's process group, kills what is left after
   5 seconds, saves the session and usage the seat printed, releases the pid lock and exits `128` plus the signal
   number. The respawned worker resumes the session, gets the posts again, and is told to check what it already did.
+  Sessions are saved per seat (and for a local seat per model), so a session made by a version that keyed them by member only
+  is not resumed. A worker that finds no session for a member whose record shows earlier turns starts a new one and tells
+  it to read the board to catch up.
   Use `swarm stop` to let the turn finish. SIGKILL cannot be caught, so it leaves the seat running.
 - **Presence heartbeat:** While a seat runs, a daemon thread refreshes `<prefix>:presence:<room>:<agent>` (90s TTL)
   every 30s. If a worker dies hard, presence expires and the board shows `✕ gone`.

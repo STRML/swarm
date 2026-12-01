@@ -10,7 +10,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
-from swarm import __version__, codex_rule, rates, ratings, store
+from swarm import __version__, codex_rule, local, rates, ratings, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
@@ -729,15 +729,25 @@ def cmd_logs(args):
 
 # ---- doctor ----------------------------------------------------------------
 
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
+
+
+def launcher_binary(launcher):
+    """The program a launcher runs: its first word, after `env`, its options and any VAR=value words."""
+    i = 0
+    if os.path.basename(launcher[0]) == "env":
+        i = 1
+        while i < len(launcher) and (launcher[i].startswith("-") or "=" in launcher[i]):
+            i += 2 if launcher[i] in ENV_OPTIONS_WITH_VALUE else 1
+    return launcher[i] if i < len(launcher) else None
+
+
 def seat_binary(seat_cfg):
     kind = seat_cfg["kind"]
-    if kind == "claude":
-        launcher = seat_cfg.get("launcher") or ["claude"]
-        return launcher[-1] if launcher[0] == "env" else launcher[0]
-    if kind in ("agy", "cmd"):
-        cmd = seat_cfg.get("command") or ([kind] if kind == "agy" else [])
-        return cmd[0] if cmd else None
-    return kind
+    if kind in ("claude", "omp", "codex"):
+        return launcher_binary(seat_cfg.get("launcher") or [kind])
+    cmd = seat_cfg.get("command") or ([kind] if kind == "agy" else [])
+    return cmd[0] if cmd else None
 
 
 def cmd_doctor(args):
@@ -764,6 +774,10 @@ def cmd_doctor(args):
             binary = seat_binary(entry)
             found = shutil.which(binary) if binary else None
             report["seats"][name] = {"kind": entry["kind"], "binary": binary, "found": bool(found), "path": found}
+            report["seats"][name].update({key: entry[key] for key in ("endpoint", "profile") if key in entry})
+        for name, (up, reason) in local.probe_all(cfg).items():
+            if cfg["seats"][name].get("probe"):
+                report["seats"][name]["probe"] = {"up": up, "reason": reason}
     except SystemExit as exc:
         report["config"]["error"] = str(exc)
 
@@ -790,7 +804,9 @@ def cmd_doctor(args):
             print("seats:")
             for name, s in report["seats"].items():
                 status = s["path"] if s["found"] else (f"not on PATH ({s['binary']})" if s["binary"] else "env SWARM_SEAT_CMD")
-                print(f"  {name:<12} ({s['kind']:<6})  {status}")
+                probe = f"  probe {'up' if s['probe']['up'] else 'down (' + s['probe']['reason'] + ')'}" if "probe" in s else ""
+                target = f"  endpoint {s['endpoint']}" if "endpoint" in s else f"  profile {s['profile']}" if "profile" in s else ""
+                print(f"  {name:<12} ({s['kind']:<6})  {status}{target}{probe}")
         if "codex_rule" in report:
             print(f"codex rule: {report['codex_rule']}")
         if "codex_rule_scope" in report:
@@ -1007,6 +1023,9 @@ def build_parser():
     options = command("roster", "list members with role, model, state, groups and presence")
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
 
+    options = command("local", "show or set the room's local inference mode: prefer, only or off")
+    options.add_argument("mode", nargs="?", choices=(*local.MODES, "off"), help="omit to show the mode, seats and free slots")
+
     options = command("spawn", "pick a seat, join a member, post its brief and start its worker")
     options.add_argument("--as", dest="agent", type=store.ident, required=True, help="member id")
     options.add_argument("--harness", help="seat name from config; omit to pick by role band and quota")
@@ -1072,6 +1091,7 @@ DISPATCH = {
     "verify": cmd_verify,
     "title": cmd_title,
     "roster": cmd_roster,
+    "local": local.cmd_local,
 }
 
 

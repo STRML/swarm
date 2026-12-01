@@ -264,10 +264,10 @@ class RunningTotalUsageE2E(SwarmE2E):
                 self.take_turn(1)
                 self.assertEqual(float(self.take_turn(2)["cost_usd"]), 1.0)
 
-    def seed_session(self):
+    def seed_session(self, seat="fake"):
         folder = os.path.join(self.env["SWARM_STATE_DIR"], self.room)
         os.makedirs(folder)
-        with open(os.path.join(folder, "w1.session"), "w") as f:
+        with open(os.path.join(folder, f"w1.{seat}.session"), "w") as f:
             f.write("sess-1")
 
     def test_claude_cost_is_the_session_total_and_a_new_session_adds_to_it(self):
