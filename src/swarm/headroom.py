@@ -1,11 +1,13 @@
-"""Built-in headroom: how much of each seat's quota will go unused, and `swarm headroom tee` to feed it.
+"""Built-in headroom: how much of each seat's quota will go unused, live cached readings, and `swarm headroom tee`.
 
 A seat's score is the share of its long window left unused at reset at a usual pace:
 free% - daily_pct * days left. Short windows only gate: any window with under floor_pct free makes the seat
 "throttled". A seat with no data scores null. Each seat reads a meter, chosen by `meter:` or by its kind:
 
-  claude   the status line JSON that `swarm headroom tee` cached for the seat's config directory
-  codex    the newest rate_limits in $CODEX_HOME/sessions
+  claude   the status line JSON that `swarm headroom tee` cached for the seat's config directory,
+           refreshed live with `claude -p /usage` when older than refresh_minutes
+  codex    the newest rate_limits in $CODEX_HOME/sessions, refreshed live with `codex app-server`
+           when older than refresh_minutes
   agy      `agy -p /quota`, cached for five minutes
   command  {command: [...]} prints one JSON number, null or "throttled"
 
@@ -32,11 +34,13 @@ import time
 import urllib.request
 
 from swarm import config as swarm_config
-from swarm import blocks, local, store
+from swarm import blocks, local, store, usage_live
 
 DEFAULT_DAILY = 14.0
 DEFAULT_FLOOR = 5.0
+DEFAULT_REFRESH_MINUTES = 10.0
 LONG_HOURS = 24.0
+LIVE_READ_TIMEOUT = usage_live.LIVE_READ_TIMEOUT
 AGY_CACHE_SECS = 300
 AGY_TIMEOUT = 10
 AGY_FAIL_SECS = 120
@@ -67,16 +71,21 @@ LOCAL_SERVERS = (
 )
 ACCOUNT_RE = re.compile(r"[^A-Za-z0-9._-]")
 AGY_LOCKS = {}
-LIVE_PROCS = set()
-REGISTRY_LOCK = threading.Lock()
+LIVE_PROCS = usage_live.LIVE_PROCS
+REGISTRY_LOCK = usage_live.REGISTRY_LOCK
 LATE_JOIN_SECS = 3
 
 
 # ---- scores ---------------------------------------------------------------------------------------
 
 def finite(value):
-    """A real number: not a bool, NaN or infinity, which JSON lets through."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A real number: not a bool, NaN, infinity or an integer too large for a float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 class Unreadable(ValueError):
@@ -164,12 +173,18 @@ def account_from_dir(path):
 
 
 def claude_account(seat_cfg):
-    """The account a claude meter reads: `account:`, else the seat launcher's CLAUDE_CONFIG_DIR, else the caller's."""
+    """The account a claude meter reads: `account:`, else launcher CLAUDE_CONFIG_DIR / `claude-*` wrapper, else caller's."""
     if seat_cfg.get("account"):
         return normalize_account(seat_cfg["account"])
-    for part in seat_cfg.get("launcher") or []:
-        if part.startswith("CLAUDE_CONFIG_DIR="):
-            return account_from_dir(part.partition("=")[2])
+    launcher = seat_cfg.get("launcher") or []
+    configured = usage_live.launcher_env_var(launcher, "CLAUDE_CONFIG_DIR")
+    if configured is not None:
+        return account_from_dir(configured)
+    if usage_live.launcher_unsets(launcher, "CLAUDE_CONFIG_DIR"):
+        return "claude"
+    binary = os.path.basename(usage_live.launcher_binary(launcher) or "")
+    if binary.startswith("claude-") and len(binary) > len("claude-"):
+        return normalize_account(binary)
     return account_from_dir(os.environ.get("CLAUDE_CONFIG_DIR") or "claude")
 
 
@@ -194,20 +209,122 @@ def named_window(key, period, length_h, now):
         raise Unreadable(f"{key}: {exc}") from None
 
 
-def read_claude(seat_cfg, now):
-    path = claude_cache_path(claude_account(seat_cfg))
+def join_notes(*notes):
+    return "; ".join(n for n in notes if n)
+
+
+def claude_extra_limits(best_limits, live_limits, now):
+    """Named model limits (such as Fable's weekly limit) from the live read, overlaid by any in the winning read."""
+    merged = {**(live_limits or {}), **(best_limits or {})}
+    standard = {key for key, _ in CLAUDE_WINDOWS}
+    out = {}
+    for key, period in merged.items():
+        if key in standard or not isinstance(period, dict):
+            continue
+        minutes = period.get("window_minutes")
+        hours = (minutes if finite(minutes) and minutes > 0 else 168.0 * 60) / 60.0
+        w = named_window(key, period, hours, now)
+        if w:
+            out[key.lower()] = w
+    return out
+
+
+def needed_limits_for(cfg, seat_name, account):
+    """Named model limits (e.g. `fable`) referenced by any model served by this Claude account."""
+    if not cfg:
+        return set()
+    seats_for_acct = {
+        n for n, s in (cfg.get("seats") or {}).items()
+        if not swarm_config.is_local(s) and meter_of(s)[0] == "claude" and claude_account(s) == account
+    }
+    if seat_name:
+        seats_for_acct.add(seat_name)
+    return {
+        m["limit"].lower()
+        for m in (cfg.get("models") or [])
+        if isinstance(m, dict) and m.get("limit") and any(s in seats_for_acct for s in (m.get("seats") or ()))
+    }
+
+
+def read_claude(
+    seat_cfg, now, *, seat_name=None, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None,
+):
+    account = claude_account(seat_cfg)
+    path = claude_cache_path(account)
+    session_limits, session_age, session_corrupt, session_empty = None, float("inf"), None, False
     try:
-        age = now - os.path.getmtime(path)
-        with open(path) as f:
-            limits = json.load(f).get("rate_limits")
+        session_age = max(0.0, now - os.path.getmtime(path))
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise AttributeError("not a table")
+        raw_limits = data.get("rate_limits")
+        if raw_limits is not None and not isinstance(raw_limits, dict):
+            session_corrupt = broken(f"status line cache {path} has rate_limits that are not a table")
+        elif raw_limits:
+            session_limits = raw_limits
+        else:
+            session_empty = True
     except OSError:
-        return missing(f"no status line cache at {path}; wrap your status line with `swarm headroom tee`")
+        pass
     except (ValueError, AttributeError):
-        return broken(f"unreadable status line cache {path}")
-    if limits is not None and not isinstance(limits, dict):
-        return broken(f"status line cache {path} has rate_limits that are not a table")
-    windows = [w for key, hours in CLAUDE_WINDOWS if (w := named_window(key, (limits or {}).get(key), hours, now))]
-    return {"windows": windows, "age_s": age, "note": "" if windows else "no rate_limits in the status line cache"}
+        session_corrupt = broken(f"unreadable status line cache {path}")
+
+    live_path = usage_live.claude_live_paths(cache_dir(), account)[0]
+    live_limits, live_age = usage_live.read_claude_live_cache(live_path, now)
+
+    if live_limits and (not session_limits or live_age <= session_age):
+        best_limits, best_age, best_source = live_limits, live_age, "live"
+    elif session_limits:
+        best_limits, best_age, best_source = session_limits, session_age, "session"
+    else:
+        best_limits, best_age, best_source = None, float("inf"), None
+
+    cadence = refresh_seconds(cfg) if refresh_s is None else refresh_s
+    can_live = (cadence > 0) if allow_live is None else allow_live
+    needed = needed_limits_for(cfg, seat_name, account)
+    stale_needed = (
+        bool(needed)
+        and any(lim not in (session_limits or {}) for lim in needed)
+        and (live_age > cadence or cadence == 0)
+    )
+    need_live = (
+        not swarm_config.is_local(seat_cfg)
+        and (force or (can_live and (best_age > cadence or cadence == 0 or stale_needed)))
+    )
+    refresh_note, refresh_status = "", ("fresh" if best_limits else "skipped")
+    if need_live:
+        new_limits, refresh_note, refresh_status = usage_live.refresh_claude(
+            cache_dir(), seat_cfg, cfg, account, claude_account, now,
+            timeout=LIVE_READ_TIMEOUT, deadline=deadline, refresh_s=cadence, force=force, started_at=started_at,
+        )
+        if new_limits:
+            live_limits = new_limits
+            best_limits, best_age, best_source = new_limits, 0.0, "live"
+
+    if best_limits is None:
+        if session_corrupt:
+            return {**session_corrupt, "refresh_status": refresh_status}
+        if session_empty:
+            return {
+                "windows": [], "age_s": session_age, "source": "session",
+                "note": join_notes("no rate_limits in the status line cache", refresh_note),
+                "refresh_status": refresh_status,
+            }
+        note = f"no status line cache at {path}; wrap your status line with `swarm headroom tee`"
+        return {**missing(join_notes(note, refresh_note)), "refresh_status": refresh_status}
+
+    windows = [w for key, hours in CLAUDE_WINDOWS if (w := named_window(key, best_limits.get(key), hours, now))]
+    extra = claude_extra_limits(best_limits, live_limits, now)
+    base_note = "" if windows else "no rate_limits in the status line cache"
+    return {
+        "windows": windows,
+        "limits": extra,
+        "age_s": best_age,
+        "source": best_source,
+        "note": join_notes(base_note, refresh_note),
+        "refresh_status": refresh_status,
+    }
 
 
 def find(obj, key):
@@ -248,11 +365,10 @@ def codex_readings(path):
     return out
 
 
-def mtime(path):
-    try:
-        return os.path.getmtime(path)
-    except OSError:
-        return 0.0
+mtime = usage_live.mtime
+run_bounded = usage_live.run_bounded
+kill_group = usage_live.kill_group
+kill_live = usage_live.kill_live
 
 
 def codex_windows(limits, now):
@@ -283,48 +399,93 @@ def limit_is_current(reached, own):
     return not (own and all(w["rolled"] for w in own.values()))
 
 
-def reading_time(stamp, modified):
-    try:
-        date = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        return date.replace(tzinfo=date.tzinfo or datetime.timezone.utc).timestamp()
-    except (ValueError, OverflowError, OSError):
-        return modified
-
-
-def read_codex(now, *, recovered_at=0, home=None):
-    """The newest reading by its own timestamp across the newest rollouts, not by file time: a resumed older rollout must not
-    hide a newer one. An out-of-credits reading has no windows and throttles the seat whatever older windows say, and a later
-    reading without it recovers. The bars come from the newest reading that has windows."""
-    home = home or swarm_config.codex_home()
+def read_codex(seat_cfg, now, *, cfg=None, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None, recovered_at=0):
+    """The newest reading by its own timestamp across the newest rollouts and any saved live read, not by file time: a
+    resumed older rollout must not hide a newer one. A reading older than refresh_minutes is refreshed live via
+    `codex app-server`. An out-of-credits or ordinaryUsageAllowed=false reading throttles the seat whatever older
+    windows say, and a later reading without it recovers."""
+    home = usage_live.codex_home_for(seat_cfg)
+    argv = usage_live.codex_live_cmd(seat_cfg, cfg)
+    live_path = usage_live.codex_live_paths(cache_dir(), home, argv)[0]
     pattern = os.path.join(home, "sessions", "*", "*", "*", "*.jsonl")
     readings = []
+    order = 0
     for path in sorted(glob.glob(pattern), key=mtime, reverse=True)[:CODEX_FILES]:
+        file_mtime = mtime(path)
         try:
-            readings += [(stamp, mtime(path), limits) for stamp, limits in codex_readings(path)]
+            for stamp, limits in codex_readings(path):
+                ts = usage_live.parse_iso_epoch(stamp)
+                readings.append((file_mtime if ts is None else ts, stamp, file_mtime, order, limits, "session"))
+                order += 1
         except OSError:
             continue
+    cached = usage_live.read_codex_live_cache(live_path)
+    if cached is not None:
+        live_ts, live_limits = cached
+        readings.append((live_ts, "", live_ts, order, live_limits, "live"))
+        order += 1
+    readings.sort(key=lambda reading: (reading[0], reading[1], reading[2], reading[3]))
+
+    best_age = max(0.0, now - readings[-1][0]) if readings else float("inf")
+    cadence = refresh_seconds(cfg) if refresh_s is None else refresh_s
+    can_live = (cadence > 0) if allow_live is None else allow_live
+    need_live = (
+        not swarm_config.is_local(seat_cfg)
+        and (force or (can_live and (best_age > cadence or cadence == 0)))
+    )
+    refresh_note, refresh_status = "", ("fresh" if readings else "skipped")
+    if need_live:
+        fresh, refresh_note, refresh_status = usage_live.refresh_codex(
+            cache_dir(), seat_cfg, cfg, now, codex_windows,
+            timeout=LIVE_READ_TIMEOUT, deadline=deadline, refresh_s=cadence, force=force, started_at=started_at,
+        )
+        if fresh is not None:
+            live_ts, live_limits = fresh
+            readings.append((live_ts, "", live_ts, order, live_limits, "live"))
+            readings.sort(key=lambda reading: (reading[0], reading[1], reading[2], reading[3]))
+
     if not readings:
-        return missing(f"no rate_limits in recent Codex sessions under {home}")
-    readings.sort(key=lambda reading: (reading[0], reading[1]))
-    stamp, modified, latest = readings[-1]
+        note = f"no rate_limits in recent Codex sessions under {home}"
+        return {**missing(join_notes(note, refresh_note)), "refresh_status": refresh_status}
+
+    latest_ts, _, _, _, latest, latest_source = readings[-1]
     reached = str(latest.get("rate_limit_reached_type") or "")
-    if "credits_depleted" in reached and recovered_at > reading_time(stamp, modified):
-        return missing("credit access recovered; waiting for an updated Codex reading")
+    ordinary_blocked = latest.get("ordinary_usage_allowed") is False
     try:
         own, unreadable = codex_windows(latest, now), None
     except Unreadable as exc:
         own, unreadable = {}, exc
-    bars = own or next((w for w in (readable_windows(limits, now) for _, _, limits in reversed(readings[:-1])) if w), {})
-    entry = {"windows": list(bars.values()), "age_s": now - max(mtime_ for _, mtime_, _ in readings), "note": ""}
+    bars = own or next((w for w in (readable_windows(limits, now) for _, _, _, _, limits, _ in reversed(readings[:-1])) if w), {})
+    entry = {
+        "windows": list(bars.values()),
+        "age_s": max(0.0, now - latest_ts),
+        "source": latest_source,
+        "note": "",
+        "refresh_status": refresh_status,
+    }
     if "credits_depleted" in reached:
-        return {**entry, "note": "out of credits", "throttled": True}
+        if recovered_at > latest_ts:
+            return {**entry, "windows": [], "note": join_notes(
+                "credit access recovered; waiting for an updated Codex reading", refresh_note,
+            )}
+        return {**entry, "note": join_notes("out of credits", refresh_note), "throttled": True}
+    if ordinary_blocked:
+        reason = f"ordinary usage not allowed ({reached})" if reached else "ordinary usage not allowed"
+        return {**entry, "note": join_notes(reason, refresh_note), "throttled": True}
     if unreadable:
         raise unreadable
     if limit_is_current(reached, own):
         entry["limit_reached"] = reached
-        entry["note"] = f"rate limit reached ({reached})"
+        entry["note"] = join_notes(f"rate limit reached ({reached})", refresh_note)
+    else:
+        entry["note"] = refresh_note
+    if latest_source == "live" and latest.get("ordinary_usage_allowed") is True and not own:
+        earlier = (reading[4] for reading in readings[:-1])
+        if any("credits_depleted" in str(limits.get("rate_limit_reached_type") or "") for limits in earlier):
+            entry["windows"] = []
     if not entry["windows"] and not entry.get("limit_reached"):
-        return missing(f"no usable windows in the newest Codex rate_limits under {home}")
+        note = f"no usable windows in the newest Codex rate_limits under {home}"
+        return {**entry, "note": join_notes(note, refresh_note)}
     return entry
 
 
@@ -334,39 +495,6 @@ def agy_epoch(text):
         return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")) or None
     except ValueError:
         raise Unreadable(f"reset {text[:40]!r} is not a time like 2026-12-04T00:00:00Z") from None
-
-
-def run_bounded(argv, timeout, **options):
-    """Run a command with no stdin and kill its whole process group at the timeout, so a child that keeps the output
-    pipes open cannot outlive it. Raises subprocess.TimeoutExpired, or OSError when it cannot start."""
-    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            encoding="utf-8", errors="replace", start_new_session=True, **options)
-    with REGISTRY_LOCK:
-        LIVE_PROCS.add(proc)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_group(proc)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=2)
-        raise
-    finally:
-        with REGISTRY_LOCK:
-            LIVE_PROCS.discard(proc)
-    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
-
-
-def kill_group(proc):
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
-
-
-def kill_live():
-    """Kill every meter command still running, so one that missed the deadline leaves no process behind."""
-    with REGISTRY_LOCK:
-        procs = list(LIVE_PROCS)
-    for proc in procs:
-        kill_group(proc)
 
 
 def agy_lock(command):
@@ -380,48 +508,94 @@ def agy_cache_paths(command):
     return os.path.join(cache_dir(), f"agy-quota-{key}.tsv"), os.path.join(cache_dir(), f"agy-failed-{key}")
 
 
-def agy_quota_text(command, now):
-    """(agy's quota table, age in seconds) from the cache while it is under five minutes old, else asked for again.
+def read_cached_text(path, now):
+    try:
+        age = max(0.0, now - os.path.getmtime(path))
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(), age
+    except OSError:
+        return "", float("inf")
 
-    One thread asks at a time for each command, so several seats that run one agy start one `agy` between them, and a failure is remembered for
-    AGY_FAIL_SECS so a hung agy does not make every seat and every run wait. ("", 0) when agy cannot say."""
+
+def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, force=False, started_at=None):
+    """(agy's quota table, age in seconds, note, status) from cache while fresh, else asked for again.
+
+    One thread asks at a time for each command, so several seats that run one agy start one `agy` between them, and a
+    failure is remembered for AGY_FAIL_SECS so a hung agy does not make every seat and every run wait."""
     cache, failed = agy_cache_paths(command)
+    lock_path = f"{cache}.lock"
     with agy_lock(command):
-        age = now - mtime(cache)
-        if age < AGY_CACHE_SECS:
-            with contextlib.suppress(OSError):
-                with open(cache, encoding="utf-8", errors="replace") as f:
-                    return f.read(), age
-        if now - mtime(failed) < AGY_FAIL_SECS:
-            return "", 0
-        try:
-            with tempfile.TemporaryDirectory() as folder:
-                out = run_bounded([*command, "-p", "/quota"], AGY_TIMEOUT, cwd=folder)
-        except (OSError, subprocess.TimeoutExpired):
-            return remember_failure(failed), 0
-        if out.returncode or "Remaining" not in out.stdout:
-            return remember_failure(failed), 0
-        try:
-            os.makedirs(os.path.dirname(cache), exist_ok=True)
-            temp = f"{cache}.{os.getpid()}"
-            with open(temp, "w", encoding="utf-8") as f:
-                f.write(out.stdout)
-            os.replace(temp, cache)
-        except OSError:
-            pass
-        return out.stdout, 0
+        old_text, old_age = read_cached_text(cache, now)
+        if force and started_at is not None and old_text and mtime(cache) >= started_at:
+            return old_text, 0.0, "", "refreshed"
+        if force and started_at is not None and mtime(failed) >= started_at:
+            if old_text:
+                return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
+            return "", 0, "", "failed"
+        if not force and not allow_live:
+            return (old_text, old_age, "", "fresh") if old_text else ("", 0, "live refresh disabled", "skipped")
+        if not force and old_text and old_age < max_age:
+            return old_text, old_age, "", "fresh"
+        if not force and now - mtime(failed) < AGY_FAIL_SECS:
+            if old_text:
+                return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed"
+            return "", 0, "", "failed"
+
+        def fetch():
+            try:
+                with tempfile.TemporaryDirectory() as folder:
+                    returncode, stdout, overflow = usage_live.run_bounded_stdout(
+                        [*command, "-p", "/quota"], AGY_TIMEOUT, max_bytes=usage_live.MAX_LIVE_STDOUT, cwd=folder,
+                    )
+            except (OSError, subprocess.TimeoutExpired):
+                remember_failure(failed)
+                if old_text:
+                    return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
+                return "", 0, "", "failed"
+            if overflow:
+                remember_failure(failed)
+                msg = f"live read output exceeded {usage_live.MAX_LIVE_STDOUT // 1024} KB"
+                return (old_text, old_age, msg, "failed") if old_text else ("", 0, msg, "failed")
+            if returncode or "Remaining" not in stdout:
+                remember_failure(failed)
+                if old_text:
+                    return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
+                return "", 0, "", "failed"
+            try:
+                usage_live.atomic_write_text(cache, stdout)
+            except OSError as exc:
+                return stdout, 0.0, f"cannot write cache {cache}: {exc.strerror or exc}", "failed"
+            usage_live.clear_failure(failed)
+            return stdout, 0.0, "", "refreshed"
+
+        if old_text:
+            with usage_live.try_refresh_lock(lock_path) as (acquired, lock_err):
+                if lock_err:
+                    return old_text, old_age, lock_err, "failed"
+                if not acquired:
+                    return old_text, old_age, "", "busy"
+                recheck_text, recheck_age = read_cached_text(cache, time.time())
+                if recheck_text and not force and recheck_age < max_age:
+                    return recheck_text, recheck_age, "", "fresh"
+                return fetch()
+        return fetch()
 
 
 def remember_failure(path):
     with contextlib.suppress(OSError):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        open(path, "w").close()
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        usage_live.atomic_write_text(path, "")
     return ""
 
 
-def read_agy(seat_cfg, pool, now):
+def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, force=False, started_at=None):
     command = list(seat_cfg.get("command") or ["agy"])
-    text, age = agy_quota_text(command, now)
+    cfg_refresh = refresh_seconds(cfg) if refresh_s is None else refresh_s
+    can_live = (cfg_refresh > 0) if allow_live is None else allow_live
+    max_age = cfg_refresh if (refresh_s is not None and can_live) else (min(AGY_CACHE_SECS, cfg_refresh) if cfg_refresh > 0 else 0)
+    text, age, refresh_note, status = agy_quota_text(
+        command, now, max_age=max_age, allow_live=can_live, force=force, started_at=started_at,
+    )
     windows = []
     for line in text.splitlines():
         parts = line.split("\t")
@@ -434,11 +608,15 @@ def read_agy(seat_cfg, pool, now):
         ))
     windows = [w for w in windows if w]
     if windows:
-        return {"windows": windows, "age_s": age, "note": ""}
+        return {"windows": windows, "age_s": age, "source": "live", "note": refresh_note, "refresh_status": status}
+    if not force and not can_live:
+        return {**missing("live refresh disabled; no cached agy quota"), "refresh_status": status}
     note = f"`agy -p /quota` gave no {pool} windows"
-    if now - mtime(agy_cache_paths(command)[1]) < AGY_FAIL_SECS:
+    if refresh_note:
+        note = join_notes(note, refresh_note)
+    elif now - mtime(agy_cache_paths(command)[1]) < AGY_FAIL_SECS:
         note += f"; a failed agy is remembered for {AGY_FAIL_SECS}s before it is asked again"
-    return broken(note)
+    return {**broken(note), "refresh_status": status}
 
 
 def meter_marker(command):
@@ -487,57 +665,93 @@ def meter_of(seat_cfg):
 
 
 def settings(cfg):
-    section = cfg.get("headroom") or {}
+    section = (cfg or {}).get("headroom") or {}
     return section.get("daily_pct", DEFAULT_DAILY), section.get("floor_pct", DEFAULT_FLOOR)
 
 
-def summarize(entry, meter, value, note="", failed=False):
+def refresh_minutes(cfg):
+    section = (cfg or {}).get("headroom") or {}
+    return float(section.get("refresh_minutes", DEFAULT_REFRESH_MINUTES))
+
+
+def refresh_seconds(cfg):
+    return refresh_minutes(cfg) * 60.0
+
+
+def summarize(entry, meter, value, note="", failed=False, limits=None, status=None):
     windows = entry.get("windows", [])
-    return {
+    out = {
         "meter": meter,
         "score": FAILED if failed else value,
         "failed": failed,
         "rolled": any(w["rolled"] for w in windows),
         "age_s": entry.get("age_s"),
+        "source": None if failed else entry.get("source"),
         "note": note or entry.get("note", ""),
         "windows": [{k: w[k] for k in ("length_h", "used", "left_h", "rolled")} for w in windows],
+        "limits": limits or {},
     }
+    if status is not None:
+        out["status"] = status
+    return out
 
 
-def failed_reading(meter, note):
-    return summarize({}, meter, None, note, failed=True)
+def failed_reading(meter, note, status=None):
+    return summarize({}, meter, None, note, failed=True, status=status)
 
 
-def finish(meter, entry, value):
+def finish(meter, entry, value, limits=None, status=None):
     """The reading for a computed score. A score that is not a finite number is a failed meter."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isfinite(value):
-        return failed_reading(meter, "meter score is not a finite number")
-    return summarize(entry, meter, value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and not finite(value):
+        return failed_reading(meter, "meter score is not a finite number", status=status)
+    return summarize(entry, meter, value, limits=limits, status=status)
 
 
-def codex_meter(cfg, name, now):
-    seat_cfg = cfg["seats"][name]
-    pool = blocks.Key("pool", swarm_config.pool(cfg, name))
-    home = next((part.partition("=")[2] for part in (seat_cfg.get("launcher") or ()) if part.startswith("CODEX_HOME=")), None)
-    return read_codex(now, recovered_at=blocks.codex_recovered_at(pool), home=home)
+def scored_limits(entry, daily, floor, weight):
+    out = {}
+    for name, w in (entry.get("limits") or {}).items():
+        val = weighted(score({"windows": [w]}, daily, floor), weight)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and not finite(val):
+            val = FAILED
+        out[name] = {**{k: w[k] for k in ("length_h", "used", "left_h", "rolled")}, "score": val}
+    return out
 
 
-def read_cloud(cfg, name, now):
+def read_cloud(
+    cfg, name, now,
+    *, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None, include_status=False,
+):
     seat_cfg = cfg["seats"][name]
     meter, argument = meter_of(seat_cfg)
     daily, floor = settings(cfg)
     weight = seat_cfg.get("weight", 1)
+    if not refresh_seconds(cfg):
+        allow_live, force = False, False
     if meter == "command":
+        if include_status:
+            return summarize({}, meter, None, "command meter is not cached", status="skipped")
         value, note, failed = read_command(argument, now)
-        return failed_reading(meter, note) if failed else finish(meter, {}, weighted(value, weight))
+        return failed_reading(meter, note) if failed else finish(meter, {"source": "live"}, weighted(value, weight))
     entry = {
-        "claude": lambda: read_claude(seat_cfg, now),
-        "codex": lambda: codex_meter(cfg, name, now),
-        "agy": lambda: read_agy(seat_cfg, argument or AGY_POOL, now),
-    }.get(meter, lambda: missing("no meter configured"))()
+        "claude": lambda: read_claude(
+            seat_cfg, now, seat_name=name, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
+            deadline=deadline, force=force, started_at=started_at,
+        ),
+        "codex": lambda: read_codex(
+            seat_cfg, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
+            deadline=deadline, force=force, started_at=started_at,
+            recovered_at=blocks.codex_recovered_at(blocks.Key("pool", swarm_config.pool(cfg, name))),
+        ),
+        "agy": lambda: read_agy(
+            seat_cfg, argument or AGY_POOL, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
+            force=force, started_at=started_at,
+        ),
+    }.get(meter, lambda: {**missing("no meter configured"), "refresh_status": "skipped"})()
+    status = entry.get("refresh_status", "skipped") if include_status else None
     if entry.get("failed"):
-        return failed_reading(meter, entry["note"])
-    return finish(meter, entry, weighted(score(entry, daily, floor), weight))
+        return failed_reading(meter, entry["note"], status="failed" if include_status else None)
+    limits = scored_limits(entry, daily, floor, weight)
+    return finish(meter, entry, weighted(score(entry, daily, floor), weight), limits=limits, status=status)
 
 
 def read_local(row):
@@ -545,31 +759,33 @@ def read_local(row):
             "capacity": row["capacity"], "used": row["used"], "free": row["free"]}
 
 
-def read_safely(cfg, name, now):
+def read_safely(cfg, name, now, **opts):
     """One seat's reading. Whatever its meter does, the other seats are unaffected."""
+    status = "failed" if opts.get("include_status") else None
     try:
-        return read_cloud(cfg, name, now)
+        return read_cloud(cfg, name, now, **opts)
     except Unreadable as exc:
-        return failed_reading(meter_of(cfg["seats"][name])[0], f"unreadable value in the reading: {exc}"[:160])
+        return failed_reading(meter_of(cfg["seats"][name])[0], f"unreadable value in the reading: {exc}"[:160], status=status)
     except Exception as exc:  # noqa: BLE001
-        return failed_reading(meter_of(cfg["seats"][name])[0], f"meter failed: {type(exc).__name__}: {exc}"[:120])
+        return failed_reading(meter_of(cfg["seats"][name])[0], f"meter failed: {type(exc).__name__}: {exc}"[:120], status=status)
 
 
-def read_clouds(cfg, now, seats=None):
+def read_clouds(cfg, now, seats=None, **opts):
     """{seat: reading} for the cloud seats (only `seats`, when given), read together under one deadline.
 
     A meter that is late is a failed meter."""
     names = [name for name, seat_cfg in cfg["seats"].items()
              if not swarm_config.is_local(seat_cfg) and (seats is None or name in seats)]
     results = {}
+    deadline = time.monotonic() + METER_DEADLINE
+    call_opts = {**opts, "deadline": deadline}
 
     def read(name):
-        results[name] = read_safely(cfg, name, now)
+        results[name] = read_safely(cfg, name, now, **call_opts)
 
     threads = [threading.Thread(target=read, args=(name,), daemon=True) for name in names]
     for thread in threads:
         thread.start()
-    deadline = time.monotonic() + METER_DEADLINE
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
     behind = [name for name, thread in zip(names, threads) if thread.is_alive()]
@@ -578,7 +794,53 @@ def read_clouds(cfg, now, seats=None):
         for thread in threads:
             thread.join(LATE_JOIN_SECS)
     late = f"meter did not answer within {METER_DEADLINE}s"
-    return {name: failed_reading(meter_of(cfg["seats"][name])[0], late) if name in behind else results[name] for name in names}
+    status = "failed" if opts.get("include_status") else None
+    return {
+        name: failed_reading(meter_of(cfg["seats"][name])[0], late, status=status) if name in behind else results[name]
+        for name in names
+    }
+
+
+def refresh_target_key(cfg, name):
+    """Deduplication key for seats sharing one live cache, so `refresh` fetches each account once."""
+    seat_cfg = cfg["seats"][name]
+    meter, _ = meter_of(seat_cfg)
+    if meter == "claude":
+        return ("claude", claude_account(seat_cfg))
+    if meter == "codex":
+        return ("codex", usage_live.codex_home_for(seat_cfg), tuple(usage_live.codex_live_cmd(seat_cfg, cfg)))
+    if meter == "agy":
+        return ("agy", tuple(seat_cfg.get("command") or ["agy"]))
+    return ("other", name)
+
+
+def refresh_clouds(cfg, if_older=None):
+    """Refresh every cloud seat's live cache (skipping those fresher than `if_older` minutes when given)."""
+    now = time.time()
+    force = if_older is None
+    refresh_s = 0.0 if if_older is None else float(if_older) * 60.0
+    names = [name for name, seat_cfg in cfg["seats"].items() if not swarm_config.is_local(seat_cfg)]
+    primary_for_key, primary, shared = {}, [], []
+    for name in names:
+        key = refresh_target_key(cfg, name)
+        if key in primary_for_key:
+            shared.append((name, key))
+        else:
+            primary_for_key[key] = name
+            primary.append(name)
+    opts = {"refresh_s": refresh_s, "allow_live": True, "force": force, "started_at": now, "include_status": True}
+    rows = read_clouds(cfg, now, seats=set(primary), **opts)
+    if shared:
+        shared_opts = {"refresh_s": refresh_s, "allow_live": False, "force": False, "started_at": now, "include_status": True}
+        shared_rows = read_clouds(cfg, time.time(), seats={name for name, _ in shared}, **shared_opts)
+        for name, key in shared:
+            lead = rows[primary_for_key[key]]
+            row = shared_rows[name]
+            row["status"] = lead.get("status", row.get("status"))
+            if lead.get("status") == "failed" and lead.get("note") and lead["note"] not in row["note"]:
+                row["note"] = join_notes(row["note"], lead["note"])
+            rows[name] = row
+    return {name: rows[name] for name in names}
 
 
 def readings(cfg, r=None):
@@ -607,9 +869,18 @@ def seats_in_band(cfg, role):
             for seat in model["seats"] if swarm_config.eligible(cfg, band, seat)}
 
 
+def flatten_scores(seats):
+    out = {}
+    for name, reading in seats.items():
+        out[name] = reading["score"]
+        for limit_name, info in (reading.get("limits") or {}).items():
+            out[f"{name}:{limit_name}"] = info["score"]
+    return out
+
+
 def scores(cfg, seats=None):
-    """{seat: score} for the cloud seats, in the format a `picker` prints. Local seats are scored by swarm.local."""
-    return {name: reading["score"] for name, reading in read_clouds(cfg, time.time(), seats).items()}
+    """{seat: score} (plus seat:limit for named model limits) for the cloud seats, in the format a `picker` prints."""
+    return flatten_scores(read_clouds(cfg, time.time(), seats))
 
 
 # ---- tee ---------------------------------------------------------------------------------------------
@@ -746,11 +1017,16 @@ def until(hours):
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 48 * 60 else f"{minutes // 1440}d"
 
 
+def format_window(w, prefix=""):
+    label = f"{w['length_h']:g}h" if w["length_h"] < 24 else f"{round(w['length_h'] / 24)}d"
+    lead = f"{prefix} {label}" if prefix else label
+    return f"{lead} {w['used']:.0f}% used, resets {until(w['left_h'])}" + (" (rolled)" if w["rolled"] else "")
+
+
 def describe_windows(reading):
-    parts = []
-    for w in reading["windows"]:
-        label = f"{w['length_h']:g}h" if w["length_h"] < 24 else f"{round(w['length_h'] / 24)}d"
-        parts.append(f"{label} {w['used']:.0f}% used, resets {until(w['left_h'])}" + (" (rolled)" if w["rolled"] else ""))
+    parts = [format_window(w) for w in reading["windows"]]
+    for name, w in sorted((reading.get("limits") or {}).items()):
+        parts.append(format_window(w, name.capitalize()))
     return "; ".join(parts)
 
 
@@ -762,13 +1038,40 @@ def score_text(value):
 
 def print_table(seats):
     line = store.terminal_line
-    print("\t".join(("SEAT", "KIND", "METER", "SCORE", "AGE", "WINDOWS", "NOTE")))
+    print("\t".join(("SEAT", "KIND", "METER", "SCORE", "AGE", "SOURCE", "WINDOWS", "NOTE")))
     for name, reading in seats.items():
         detail = describe_windows(reading) or (f"{reading['used']}/{reading['capacity']} slots used" if "capacity" in reading else "")
         print("\t".join(line(text) for text in (
-            name, reading["kind"], reading["meter"] or "-", score_text(reading["score"]), ago(reading["age_s"]), detail or "-",
-            reading["note"] or "-",
+            name, reading["kind"], reading["meter"] or "-", score_text(reading["score"]),
+            ago(reading["age_s"]), reading.get("source") or "-", detail or "-", reading["note"] or "-",
         )))
+
+
+def show_blocks(cfg, rows):
+    for name, marks in swarm_config.blocks_for(cfg).items():
+        if name in rows:
+            reasons = "; ".join(dict.fromkeys(mark.reason for _, mark in marks))
+            rows[name]["note"] = join_notes(f"blocked: {reasons}", rows[name]["note"])
+
+
+def run_refresh(args):
+    if_older = getattr(args, "if_older", None)
+    if if_older is not None and (not finite(if_older) or if_older < 0):
+        sys.stderr.write(f"swarm headroom refresh: --if-older must be a finite number >= 0, got {if_older!r}\n")
+        return 2
+    cfg = swarm_config.load()
+    rows = refresh_clouds(cfg, if_older=if_older)
+    show_blocks(cfg, rows)
+    if args.json:
+        print(json.dumps(rows))
+        return 0
+    line = store.terminal_line
+    for name, row in rows.items():
+        print("\t".join(line(text) for text in (
+            name, row.get("status") or "-", score_text(row["score"]),
+            ago(row["age_s"]), row.get("source") or "-", row["note"] or "-",
+        )))
+    return 0
 
 
 def pick(cfg, role, r):
@@ -795,6 +1098,8 @@ def run(args):
         report = detect()
         print(json.dumps(report)) if args.json else print_detect(report)
         return 0
+    if args.action == "refresh":
+        return run_refresh(args)
     cfg = swarm_config.load()
     r = connect_if_local(args, cfg)
     if args.pick:
@@ -802,14 +1107,12 @@ def run(args):
         return 0
     seats = readings(cfg, r)
     if args.scores:
-        print(json.dumps({name: reading["score"] for name, reading in seats.items()}))
+        print(json.dumps(flatten_scores(seats)))
         return 0
-    for name, marks in swarm_config.blocks_for(cfg).items():
-        reasons = "; ".join(dict.fromkeys(mark.reason for _, mark in marks))
-        seats[name]["note"] = f"blocked: {reasons}"
+    show_blocks(cfg, seats)
     daily, floor = settings(cfg)
     if args.json:
-        print(json.dumps({"daily_pct": daily, "floor_pct": floor, "seats": seats}))
+        print(json.dumps({"daily_pct": daily, "floor_pct": floor, "refresh_minutes": refresh_minutes(cfg), "seats": seats}))
         return 0
     print_table(seats)
     print(f"(pace {daily:g}%/day, floor {floor:g}%; the score is the share of the long window unused at reset)")

@@ -1091,8 +1091,84 @@ worker.Worker.report_wake_error = report
         result = json.loads(self.run_cli("headroom", "--pick", "worker").stdout)
         self.assertEqual(result["harness"], "billing-b")
 
-    def test_codex_meter_drops_only_depletion_older_than_verified_recovery(self):
+    def test_overdue_mark_preserves_named_limit_throttle(self):
+        self.cfg["seats"]["billing-b"]["pool"] = "separate"
+        self.cfg["models"] = [
+            {"model": "expensive", "index": 56, "seats": ["billing-a"], "limit": "fable"},
+            {"model": "cheap", "index": 55, "seats": ["billing-b"]},
+        ]
+        scores = {"billing-a": 100, "billing-a:fable": "throttled", "billing-b": 80}
+        self.cfg["picker"] = [sys.executable, "-c", f"print({json.dumps(scores)!r})"]
+        self.write_config()
+        for agent, seat in (("w1", "billing-a"), ("w2", "billing-b")):
+            proc, _ = self.blocked(agent=agent, seat=seat)
+            proc.kill()
+            proc.wait(timeout=4)
+        now = time.time()
+        for path in self.mark_files():
+            mark = json.loads(path.read_text())
+            mark.update(created_at=now - 1200, next_probe_at=now - 500, delay=300)
+            path.write_text(json.dumps(mark))
+        self.assertEqual(json.loads(self.run_cli("headroom", "--pick", "worker").stdout)["harness"], "billing-b")
+        self.cfg["models"].pop()
+        self.write_config()
+        self.assertEqual(json.loads(self.run_cli("headroom", "--pick", "worker").stdout)["harness"], "billing-a")
+        self.run_cli("unblock", "billing-a")
+        refused = self.run_cli("headroom", "--pick", "worker", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("no unthrottled seat", refused.stderr)
+
+    def test_codex_recovery_and_newer_live_read_supersede_depletion(self):
         self.cfg["headroom"] = {}
+        self.cfg["seats"].pop("billing-b")
+        for model in self.cfg["models"]:
+            model["seats"] = ["billing-a"]
+        self.write_config()
+        home = self.root / "codex-home"
+        self.env.update(CODEX_HOME=str(home), FAKE_ACCOUNT_AGENT="meter")
+        self.account_mode("depleted", "meter")
+        proc, _ = self.blocked()
+        proc.kill()
+        proc.wait(timeout=4)
+
+        def meter():
+            return json.loads(self.run_cli("--json", "headroom").stdout)["seats"]["billing-a"]
+
+        def refresh():
+            return json.loads(self.run_cli("--json", "headroom", "refresh").stdout)["billing-a"]
+
+        reading = refresh()
+        self.assertEqual(reading["score"], "throttled")
+        self.assertEqual(reading["source"], "live")
+        self.assertIsNotNone(reading["age_s"])
+        self.assertIn(f"blocked: {CREDITS}", reading["note"])
+        self.run_cli("unblock", "billing-a")
+        reading = meter()
+        self.assertEqual(reading["source"], "live")
+        self.assertIsNone(reading["score"])
+
+        folder = home / "sessions" / "2026" / "12" / "01"
+        folder.mkdir(parents=True)
+        now = time.time()
+        reading = {
+            "rate_limit_reached_type": "workspace_owner_credits_depleted",
+            "primary": {"used_percent": 99, "window_minutes": 300, "resets_at": now + 3600},
+        }
+        (folder / "rollout.jsonl").write_text(json.dumps({
+            "timestamp": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            "payload": {"rate_limits": reading},
+        }) + "\n")
+        reading = meter()
+        self.assertEqual(reading["source"], "session")
+        self.assertEqual(reading["score"], "throttled")
+        self.account_mode("ready", "meter")
+        reading = refresh()
+        self.assertEqual(reading["source"], "live")
+        self.assertIsNotNone(reading["age_s"])
+        self.assertIsNone(reading["score"])
+
+    def test_codex_meter_drops_only_depletion_older_than_verified_recovery(self):
+        self.cfg["headroom"] = {"refresh_minutes": 0}
         self.cfg["seats"]["billing-b"].update(pool="separate", launcher=None)
         self.write_config()
         home = self.root / "codex-home"
@@ -1124,7 +1200,7 @@ worker.Worker.report_wake_error = report
                 self.assertEqual(meter(seat)["score"], "throttled")
 
     def test_manual_unblock_makes_codex_pickable_until_a_new_depletion(self):
-        self.cfg["headroom"] = {}
+        self.cfg["headroom"] = {"refresh_minutes": 0}
         self.cfg["models"] = [{"model": "expensive", "index": 56, "seats": ["billing-a"]}]
         self.write_config()
         home = self.root / "codex-home"
