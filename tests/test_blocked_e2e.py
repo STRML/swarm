@@ -263,7 +263,7 @@ class BillingWorkerE2E(BlockedRoom):
     def test_done_stop_and_shutdown_retire_blocked_members(self):
         for index, command in enumerate((
             ("stop", "w1", "--from", "coord"),
-            ("send", "--from", "coord", "--to", "w2", "__SHUTDOWN__"),
+            ("shutdown post",),
             ("done", "--from", "coord", "end room"),
         ), start=1):
             with self.subTest(command=command[0]):
@@ -271,7 +271,10 @@ class BillingWorkerE2E(BlockedRoom):
                 proc = self.launch(agent)
                 self.send(f"waiting work for {agent}", agent)
                 self.assertEqual(self.wait_for(lambda: self.own_posts(agent))[0]["kind"], "blocked")
-                self.run_cli(*command)
+                if command[0] == "shutdown post":
+                    self.r.xadd(store.k_stream(self.room), store.make_fields("coord", agent, store.SHUTDOWN))
+                else:
+                    self.run_cli(*command)
                 self.assertEqual(proc.wait(timeout=4), 0)
                 self.assertEqual(self.member(agent)["state"], "retired")
                 self.assertEqual(len(self.seat_calls()), 1)
