@@ -107,12 +107,31 @@ class Worker:
         if sid:
             with open(self.path("session"), "w") as f:
                 f.write(sid)
+            with open(self.path("session.made-by"), "w") as f:
+                json.dump({"harness": self.harness, "model": self.model}, f)
 
     def drop_session(self):
+        for name in ("session", "session.made-by"):
+            try:
+                os.remove(self.path(name))
+            except FileNotFoundError:
+                pass
+
+    def drop_foreign_session(self):
+        """Start fresh when the saved session was made on another seat, or for a local seat on another model.
+
+        A session resumes with the harness and model it began with, so a member respawned on a local seat must not pick
+        up a cloud conversation. A session with no record is kept on a cloud seat and dropped on a local one."""
+        if not self.session():
+            return
         try:
-            os.remove(self.path("session"))
-        except FileNotFoundError:
-            pass
+            made = json.loads(read_text(self.path("session.made-by")))
+        except (OSError, ValueError):
+            made = None
+        local_seat = swarm_config.is_local(self.seat)
+        same = isinstance(made, dict) and made.get("harness") == self.harness and (not local_seat or made.get("model") == self.model)
+        if not same and (made is not None or local_seat):
+            self.drop_session()
 
     def session_totals(self):
         try:
@@ -374,9 +393,13 @@ class Worker:
     def run(self):
         self.lock()
         try:
-            return self.refuse_if_not_local() or self.loop()
+            return self.refuse_if_not_local() or self.start()
         finally:
             self.unlock()
+
+    def start(self):
+        self.drop_foreign_session()
+        return self.loop()
 
     def refuse_if_not_local(self):
         """In a local-only room a worker whose seat or model is not local retires at once, with a post saying why."""
@@ -488,7 +511,8 @@ def codex_seat(w, prompt, sid):
 def omp_seat(w, prompt, sid):
     session_dir = w.path("omp")
     if sid:
-        return [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, "-c", prompt], None, base_env(w, sid)
+        model = ["--model", w.model] if w.model else []
+        return [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, "-c", prompt], None, base_env(w, sid)
     w._new_sid = session_dir
     model = ["--model", w.model] if w.model else []
     argv = [*launcher(w, "omp"), "-p", "--mode", "json", "--session-dir", session_dir, *model, w.system_prompt() + "\n\n" + prompt]

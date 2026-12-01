@@ -263,6 +263,39 @@ class LocalE2E(SwarmE2E):
             self.assertEqual(spawn.run_spawn(args), 0)
         self.assertEqual(len(reads), 1)
 
+    def stop_and_wait(self, agent="w1"):
+        self.swarm("stop", agent, "switching seats")
+        self.wait_for(lambda: self.member(agent).get("state") == "retired")
+
+    def wake(self, count, agent="w1"):
+        self.swarm("send", "--from", "coord", "--to", agent, f"wake {count}")
+        self.wait_for(lambda: self.member(agent).get("turns") == str(count))
+
+    def test_a_session_is_resumed_on_the_same_seat_and_dropped_on_another(self):
+        self.use(self.config(capacity=2))
+        self.spawn_ok("--as", "w1", "--harness", "cloud", "--model", "cloud-1")
+        self.wake(1)
+        self.stop_and_wait()
+        self.spawn_ok("--as", "w1", "--harness", "cloud", "--model", "cloud-1")
+        self.wake(2)
+        self.stop_and_wait()
+        self.spawn_ok("--as", "w1", "--harness", "gpu", "--model", MODEL)
+        self.wake(3)
+        self.assertEqual([call["session"] for call in self.seat_calls()], ["", "sess-1", ""])
+
+    def test_a_local_seat_drops_a_session_with_another_model_or_no_record_but_a_cloud_seat_keeps_one(self):
+        self.use(self.config(capacity=2))
+        session = os.path.join(self.tmp, "state", self.room, "w1.session")
+        os.makedirs(os.path.dirname(session))
+        with open(session, "w") as f:
+            f.write("old-session")
+        self.spawn_ok("--as", "w1", "--harness", "cloud", "--model", "cloud-1")
+        self.wake(1)
+        self.stop_and_wait()
+        self.spawn_ok("--as", "w1", "--harness", "gpu", "--model", MODEL)
+        self.wake(2)
+        self.assertEqual([call["session"] for call in self.seat_calls()], ["old-session", ""])
+
     def test_a_retired_member_frees_its_slot(self):
         self.use(self.config(capacity=1))
         self.fill_the_pool()
