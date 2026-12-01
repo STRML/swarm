@@ -427,6 +427,14 @@ class InspectE2E(CliE2E):
         )
         self.assertEqual(self.side_state(), before)
 
+    def test_a_long_wait_keeps_the_agent_present(self):
+        self.join("w1")
+        self.start("wait", "--as", "w1", "--timeout", "15")
+        key = store.k_presence(self.room, "w1")
+        time.sleep(2)  # past the touch that starts the wait
+        self.r.delete(key)  # what TTL expiry does
+        self.wait_for(lambda: self.r.exists(key), timeout=5)
+
     def test_agents_lists_only_present_members_of_this_room(self):
         self.assertEqual(
             self.run_swarm("agents").stdout, f"(no agents present in room={self.room})\n"
