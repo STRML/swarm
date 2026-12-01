@@ -8,7 +8,7 @@ from datetime import datetime
 from unittest import mock
 
 from swarm import config as swarm_config
-from swarm import local, worker
+from swarm import cli, local, worker
 
 try:
     from tests.probe_server import ProbeServer, closed_port_url
@@ -93,6 +93,31 @@ class LocalConfigTest(unittest.TestCase):
         ):
             with self.subTest(new=new):
                 self.refuses(BASE.replace(old, new), key)
+
+    def test_a_local_claude_or_codex_seat_needs_a_launcher_that_is_not_the_bare_binary(self):
+        for kind in ("claude", "codex"):
+            for launcher in ("", ", launcher: [%s]" % kind):
+                with self.subTest(kind=kind, launcher=launcher):
+                    text = f"seats:\n  edge: {{kind: {kind}, local: true{launcher}}}\n"
+                    with self.assertRaises(SystemExit) as caught:
+                        load(text)
+                    self.assertIn("seats.edge", str(caught.exception))
+                    self.assertIn("launcher", str(caught.exception))
+        ok = "seats:\n  edge: {kind: claude, local: true, launcher: [env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]}\n"
+        self.assertTrue(swarm_config.is_local(load(ok)["seats"]["edge"]))
+
+    def test_a_local_omp_seat_needs_a_launcher_or_models_with_a_provider_prefix(self):
+        seat = "seats:\n  edge: {kind: omp, local: true}\nmodels:\n  - {model: %s, index: 48, seats: [edge]}\n"
+        for model in ("deepseek-v4", "gpt-5"):
+            with self.subTest(model=model), self.assertRaises(SystemExit) as caught:
+                load(seat % model)
+            self.assertIn("seats.edge", str(caught.exception))
+        with self.assertRaises(SystemExit):
+            load("seats:\n  edge: {kind: omp, local: true}\n")
+        with self.assertRaises(SystemExit):
+            load("seats:\n  edge: {kind: omp, local: true, launcher: [omp]}\nmodels:\n  - {model: m, index: 1, seats: [edge]}\n")
+        self.assertIn("edge", load(seat % "gpu-box/deepseek-v4")["seats"])
+        self.assertIn("edge", load(seat.replace("local: true", "local: true, launcher: [omp, --profile, local]") % "deepseek-v4")["seats"])
 
     def test_seats_sharing_a_pool_agree_on_its_capacity(self):
         text = BASE.replace(
@@ -270,6 +295,35 @@ class ProbeTest(unittest.TestCase):
         )
         self.assertEqual(local.probe_all(cfg), {"a": (True, ""), "b": (True, ""), "c": (True, "")})
         self.assertEqual(self.server.hits, 1)
+
+
+class ProbeDeadlineTest(unittest.TestCase):
+    def test_a_name_that_never_resolves_cannot_hold_the_probe_past_its_deadline(self):
+        started = time.monotonic()
+        with mock.patch("socket.getaddrinfo", side_effect=lambda *args, **kwargs: time.sleep(10)):
+            up, reason = local.probe("http://gpu-box.invalid:8080/health")
+        self.assertFalse(up)
+        self.assertIn("timed out", reason)
+        self.assertLess(time.monotonic() - started, 3)
+
+
+class SeatBinaryTest(unittest.TestCase):
+    def test_the_binary_is_the_first_word_after_env_its_options_and_assignments(self):
+        for launcher, expected in (
+            (["env", "X=1", "omp", "--profile", "p"], "omp"),
+            (["env", "-u", "FOO", "X=1", "Y=2", "claude"], "claude"),
+            (["env", "-i", "codex", "exec"], "codex"),
+            (["omp", "--profile", "p"], "omp"),
+            (["/opt/bin/wrapper"], "/opt/bin/wrapper"),
+            (["env", "X=1"], None),
+        ):
+            with self.subTest(launcher=launcher):
+                self.assertEqual(cli.seat_binary({"kind": "omp", "launcher": launcher}), expected)
+
+    def test_without_a_launcher_it_is_the_kind(self):
+        self.assertEqual(cli.seat_binary({"kind": "codex"}), "codex")
+        self.assertEqual(cli.seat_binary({"kind": "agy"}), "agy")
+        self.assertIsNone(cli.seat_binary({"kind": "cmd"}))
 
 
 class LauncherTest(unittest.TestCase):

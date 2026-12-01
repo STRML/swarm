@@ -65,6 +65,27 @@ def check_seat(name, entry):
         raise SystemExit(f"swarm config: seats.{name}.capacity must be a whole number of at least 1, got {capacity!r}")
 
 
+def check_launchers(seats, models):
+    """A local seat must not be able to run the cloud harness: its launcher (or an omp model prefix) names the endpoint."""
+    for name, entry in seats.items():
+        kind = entry["kind"]
+        bare = entry.get("launcher") in (None, [kind])
+        if not (is_local(entry) and kind in ("claude", "codex", "omp") and bare):
+            continue
+        if kind != "omp":
+            raise SystemExit(
+                f"swarm config: seats.{name} is a local {kind} seat with no launcher, so it would run the cloud {kind}; "
+                f"set seats.{name}.launcher to the command that reaches your endpoint, such as [env, SOME_BASE_URL=..., {kind}]"
+            )
+        served = [m["model"] for m in models if name in (m.get("seats") or [])]
+        if not served or not all("/" in model for model in served):
+            raise SystemExit(
+                f"swarm config: seats.{name} is a local omp seat with no launcher, so it needs models named "
+                f"<provider>/<model> from a local provider (found {served or 'none'}); or set seats.{name}.launcher "
+                "to an omp profile with local providers only"
+            )
+
+
 def check_pools(seats):
     sizes = {}
     for name, entry in seats.items():
@@ -115,6 +136,7 @@ def load(path=None):
     for name, entry in seats.items():
         check_seat(name, entry)
     check_pools(seats)
+    check_launchers(seats, raw.get("models") or [])
     return {
         "seats": seats,
         "picker": raw.get("picker"),
