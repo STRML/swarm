@@ -679,23 +679,10 @@ def cmd_logs(args):
 
 # ---- doctor ----------------------------------------------------------------
 
-ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir", "-S", "--split-string")
-
-
-def launcher_binary(launcher):
-    """The program a launcher runs: its first word, after `env`, its options and any VAR=value words."""
-    words, i = list(launcher), 0
-    if words[0] == "env":
-        i = 1
-        while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
-            i += 2 if words[i] in ENV_OPTIONS_WITH_VALUE else 1
-    return words[i] if i < len(words) else None
-
-
 def seat_binary(seat_cfg):
     kind = seat_cfg["kind"]
     if kind in ("claude", "omp", "codex"):
-        return launcher_binary(seat_cfg.get("launcher") or [kind])
+        return swarm_config.parse_launcher(seat_cfg.get("launcher") or [kind])[1]
     cmd = seat_cfg.get("command") or ([kind] if kind == "agy" else [])
     return cmd[0] if cmd else None
 
@@ -937,12 +924,23 @@ DISPATCH = {
 }
 
 
+OPTIONS_WITH_VALUE = ("--url", "--room", "--account", "--pick")
+
+
 def split_tee_command(argv):
-    """`swarm headroom tee [--account A] -- CMD ARGS...`: the wrapped command keeps its own flags."""
-    if "--" in argv and "headroom" in argv[: argv.index("--")] and "tee" in argv[: argv.index("--")]:
-        cut = argv.index("--")
-        return argv[:cut], argv[cut + 1:]
-    return argv, []
+    """`swarm headroom tee [--account A] -- CMD ARGS...`: the wrapped command keeps its own flags and words.
+
+    Only a command that is `headroom tee` (its first two non-option words) splits at `--`."""
+    if "--" not in argv:
+        return argv, []
+    cut, words, i = argv.index("--"), [], 0
+    while i < cut:
+        if argv[i] in OPTIONS_WITH_VALUE:
+            i += 1
+        elif not argv[i].startswith("-"):
+            words.append(argv[i])
+        i += 1
+    return (argv[:cut], argv[cut + 1:]) if words[:2] == ["headroom", "tee"] else (argv, [])
 
 
 def main(argv=None):

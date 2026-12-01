@@ -65,6 +65,18 @@ class HeadroomSpawnE2E(SwarmE2E):
         self.use(self.config(fast=4, slow=30, extra=SECTION))
         self.assertEqual(self.spawn("--as", "w2")["harness"], "slow")
 
+    def test_a_bare_headroom_key_turns_the_built_in_scores_on(self):
+        self.use(self.config(fast=1, slow=30, extra="headroom:\n"))
+        self.assertEqual(self.spawn("--as", "w1")["harness"], "slow")
+
+    def test_words_that_look_like_the_tee_command_are_just_arguments_to_other_commands(self):
+        res = subprocess.run(
+            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "send", "--from", "headroom", "--to", "tee", "--", "hello"],
+            capture_output=True, text=True, env=self.env, timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([p["body"] for p in self.posts()], ["hello"])
+
     def test_the_spread_penalty_still_applies_to_built_in_scores(self):
         self.use(self.config(fast=20, slow=15, extra=SECTION))
         self.assertEqual(self.spawn("--as", "w1")["harness"], "fast")

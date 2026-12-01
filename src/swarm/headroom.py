@@ -13,13 +13,16 @@ Local seats (`local: true`) score by free slots instead; see swarm.local.
 """
 import calendar
 import concurrent.futures
+import contextlib
 import datetime
 import glob
 import http.client
 import json
+import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,8 +37,11 @@ DEFAULT_DAILY = 14.0
 DEFAULT_FLOOR = 5.0
 LONG_HOURS = 24.0
 AGY_CACHE_SECS = 300
-AGY_TIMEOUT = 20
-COMMAND_TIMEOUT = 20
+AGY_TIMEOUT = 10
+AGY_FAIL_SECS = 120
+COMMAND_TIMEOUT = 10
+METER_DEADLINE = 12  # all meters together, well under the 60s spawn lock
+FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 CODEX_TAIL_BYTES = 1_000_000
 CODEX_FILES = 5
 CLAUDE_WINDOWS = (("five_hour", 5.0), ("seven_day", 168.0))
@@ -59,17 +65,20 @@ AGY_LOCK = threading.Lock()
 
 # ---- scores ---------------------------------------------------------------------------------------
 
+def finite(value):
+    """A real number: not a bool, NaN or infinity, which JSON lets through."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def window(period, length_h, now=None):
     """One window as a dict, or None. A reset that has passed rolls forward by whole windows and reads as fresh."""
     if not isinstance(period, dict) or length_h <= 0:
         return None
     now = time.time() if now is None else now
-    used = next((float(period[k]) for k in ("used_percentage", "used_percent", "utilization")
-                 if isinstance(period.get(k), (int, float)) and not isinstance(period.get(k), bool)), None)
+    used = next((float(period[k]) for k in ("used_percentage", "used_percent", "utilization") if finite(period.get(k))), None)
     if used is None:
         return None
-    reset = period.get("resets_at")
-    reset = float(reset) if isinstance(reset, (int, float)) and not isinstance(reset, bool) else None
+    reset = float(period["resets_at"]) if finite(period.get("resets_at")) else None
     rolled = reset is not None and reset <= now
     if rolled:
         while reset <= now:
@@ -107,15 +116,19 @@ def cache_dir():
     return os.path.join(store.state_root(), ".headroom")
 
 
+def normalize_account(name):
+    """The name a cache is saved and read under: path-safe, without the leading dot of `.claude-work`."""
+    return ACCOUNT_RE.sub("-", str(name).lstrip(".")) or "claude"
+
+
 def account_from_dir(path):
-    name = ACCOUNT_RE.sub("-", os.path.basename(path.rstrip("/")).lstrip("."))
-    return name or "claude"
+    return normalize_account(os.path.basename(path.rstrip("/")))
 
 
 def claude_account(seat_cfg):
     """The account a claude meter reads: `account:`, else the seat launcher's CLAUDE_CONFIG_DIR, else the caller's."""
     if seat_cfg.get("account"):
-        return seat_cfg["account"]
+        return normalize_account(seat_cfg["account"])
     for part in seat_cfg.get("launcher") or []:
         if part.startswith("CLAUDE_CONFIG_DIR="):
             return account_from_dir(part.partition("=")[2])
@@ -215,27 +228,44 @@ def agy_epoch(text):
         return None
 
 
+def run_bounded(argv, timeout, **options):
+    """Run a command with no stdin and kill its whole process group at the timeout, so a child that keeps the output
+    pipes open cannot outlive it. Raises subprocess.TimeoutExpired, or OSError when it cannot start."""
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            encoding="utf-8", errors="replace", start_new_session=True, **options)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=2)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def agy_quota_text(command, now):
     """(agy's quota table, age in seconds) from the cache while it is under five minutes old, else asked for again.
 
-    One thread asks at a time, so several agy seats start one `agy` between them. ("", 0) when agy cannot say."""
+    One thread asks at a time, so several agy seats start one `agy` between them, and a failure is remembered for
+    AGY_FAIL_SECS so a hung agy does not make every seat and every run wait. ("", 0) when agy cannot say."""
     cache = os.path.join(cache_dir(), "agy-quota.tsv")
+    failed = os.path.join(cache_dir(), "agy-failed")
     with AGY_LOCK:
-        try:
-            age = now - os.path.getmtime(cache)
-            if age < AGY_CACHE_SECS:
+        age = now - mtime(cache)
+        if age < AGY_CACHE_SECS:
+            with contextlib.suppress(OSError):
                 with open(cache, encoding="utf-8", errors="replace") as f:
                     return f.read(), age
-        except OSError:
-            pass
+        if now - mtime(failed) < AGY_FAIL_SECS:
+            return "", 0
         try:
             with tempfile.TemporaryDirectory() as folder:
-                out = subprocess.run([*command, "-p", "/quota"], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True,
-                                     encoding="utf-8", errors="replace", timeout=AGY_TIMEOUT)
+                out = run_bounded([*command, "-p", "/quota"], AGY_TIMEOUT, cwd=folder)
         except (OSError, subprocess.TimeoutExpired):
-            return "", 0
+            return remember_failure(failed), 0
         if out.returncode or "Remaining" not in out.stdout:
-            return "", 0
+            return remember_failure(failed), 0
         try:
             os.makedirs(os.path.dirname(cache), exist_ok=True)
             temp = f"{cache}.{os.getpid()}"
@@ -245,6 +275,13 @@ def agy_quota_text(command, now):
         except OSError:
             pass
         return out.stdout, 0
+
+
+def remember_failure(path):
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+    return ""
 
 
 def read_agy(seat_cfg, pool, now):
@@ -263,7 +300,7 @@ def read_agy(seat_cfg, pool, now):
 def read_command(command):
     """(score, note) from a meter command's last output line: a JSON number, null or "throttled"."""
     try:
-        out = subprocess.run(list(command), capture_output=True, encoding="utf-8", errors="replace", timeout=COMMAND_TIMEOUT)
+        out = run_bounded(list(command), COMMAND_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"meter {command[0]} did not run: {type(exc).__name__}"
     lines = out.stdout.strip().splitlines()
@@ -273,7 +310,7 @@ def read_command(command):
         value = json.loads(lines[-1])
     except ValueError:
         return None, f"meter {command[0]} printed {lines[-1][:40]!r}, not a number, null or \"throttled\""
-    if value is None or value == "throttled" or (isinstance(value, (int, float)) and not isinstance(value, bool)):
+    if value is None or value == "throttled" or finite(value):
         return value if value is None or isinstance(value, str) else float(value), ""
     return None, f"meter {command[0]} printed {lines[-1][:40]!r}, not a number, null or \"throttled\""
 
@@ -335,10 +372,21 @@ def read_safely(cfg, name, now):
 
 
 def read_clouds(cfg, now):
-    """{seat: reading} for the cloud seats, read together so one slow meter does not wait on the others."""
+    """{seat: reading} for the cloud seats, read together under one deadline. A meter that is late reads null."""
     names = [name for name, seat_cfg in cfg["seats"].items() if not swarm_config.is_local(seat_cfg)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names))) as executor:
-        return dict(zip(names, executor.map(lambda name: read_safely(cfg, name, now), names)))
+    results = {}
+
+    def read(name):
+        results[name] = read_safely(cfg, name, now)
+
+    threads = [threading.Thread(target=read, args=(name,), daemon=True) for name in names]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + METER_DEADLINE
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    late = f"meter did not answer within {METER_DEADLINE}s"
+    return {name: results.get(name) or summarize({}, meter_of(cfg["seats"][name])[0], None, late) for name in names}
 
 
 def readings(cfg, r=None):
@@ -365,43 +413,67 @@ def scores(cfg):
 # ---- tee ---------------------------------------------------------------------------------------------
 
 def save_status_line(account, raw):
-    """Keep a status line JSON that carries rate_limits. Anything else, or a failed write, changes nothing."""
+    """Keep the `rate_limits` of a status line JSON, and nothing else of it, readable by the owner only.
+
+    Anything without rate_limits, or a failed write, changes nothing."""
     try:
-        if not isinstance((json.loads(raw) or {}).get("rate_limits"), dict):
+        limits = (json.loads(raw) or {}).get("rate_limits")
+        if not isinstance(limits, dict):
             return
         path = claude_cache_path(account)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         temp = f"{path}.{os.getpid()}"
-        with open(temp, "wb") as f:
-            f.write(raw)
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump({"rate_limits": limits}, f)
         os.replace(temp, path)
     except (OSError, ValueError, AttributeError):
         pass
+
+
+def run_child(command, raw):
+    """Run the wrapped status line command with `raw` on its stdin and hand it any stop signal this process gets."""
+    child = None
+
+    def forward(signum, _frame):
+        if child:
+            child.send_signal(signum)
+
+    previous = {sig: signal.signal(sig, forward) for sig in FORWARDED_SIGNALS}
+    try:
+        try:
+            child = subprocess.Popen(command, stdin=subprocess.PIPE)
+        except OSError as exc:
+            sys.stderr.write(f"swarm headroom tee: cannot run {command[0]}: {exc.strerror}\n")
+            return 127
+        child.communicate(raw)
+        return child.returncode if child.returncode >= 0 else 128 - child.returncode
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def run_tee(args):
     if not args.tail:
         sys.stderr.write("swarm headroom tee: give your status line command after `--`, as in `swarm headroom tee -- cship`\n")
         return 2
-    account = args.account or claude_account({})
-    if ACCOUNT_RE.search(account):
-        sys.stderr.write(f"swarm headroom tee: --account {account!r} may only hold letters, digits, dots, underscores and hyphens\n")
-        return 2
+    account = normalize_account(args.account) if args.account else claude_account({})
     raw = sys.stdin.buffer.read()
     save_status_line(account, raw)
-    try:
-        result = subprocess.run(args.tail, input=raw)
-    except OSError as exc:
-        sys.stderr.write(f"swarm headroom tee: cannot run {args.tail[0]}: {exc.strerror}\n")
-        return 127
-    return result.returncode if result.returncode >= 0 else 128 - result.returncode
+    return run_child(args.tail, raw)
 
 
 # ---- detect --------------------------------------------------------------------------------------------
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def server_models(port):
-    """Model ids from an OpenAI-style /v1/models on 127.0.0.1, or None when nothing sensible answers."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    """Model ids from an OpenAI-style /v1/models on 127.0.0.1, or None when nothing sensible answers.
+
+    A redirect is not followed: this only looks at what listens on the local port."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     try:
         with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=DETECT_TIMEOUT) as response:
             body = json.loads(response.read(DETECT_BYTES))

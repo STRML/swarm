@@ -64,7 +64,7 @@ roles:
 #   roles: [simple]
 #   hours: ["18:00-09:00"]   # a range may cross midnight
 #   days: [sat, sun]         # count all day, in addition to hours
-#   below: 20
+#   below: 20                # with no hours or days: local seats only when no cloud seat scores above this
 
 # Optional: let swarm score each seat's spare quota itself, with no picker script. A seat scores the
 # share of its long window unused at reset at this pace; a window under floor_pct free throttles it.

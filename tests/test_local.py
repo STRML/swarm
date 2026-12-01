@@ -106,6 +106,27 @@ class LocalConfigTest(unittest.TestCase):
         ok = "seats:\n  edge: {kind: claude, local: true, launcher: [env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]}\n"
         self.assertTrue(swarm_config.is_local(load(ok)["seats"]["edge"]))
 
+    def test_a_launcher_that_still_reaches_the_cloud_binary_is_refused(self):
+        refused = (
+            ("claude", "[env, claude]"), ("claude", "[/usr/local/bin/claude]"), ("claude", "[env, SOME=1, claude]"),
+            ("claude", "[claude, --settings, local.json]"), ("codex", "[env, codex]"), ("codex", "[/opt/bin/codex]"),
+            ("omp", "[env, omp]"),
+        )
+        allowed = (
+            ("claude", "[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]"),
+            ("claude", "[env, -u, X, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, /opt/bin/claude]"),
+            ("claude", "[local-claude.sh]"), ("codex", "[env, OPENAI_BASE_URL=http://gpu-box.local:8080/v1, codex]"),
+            ("codex", "[codex, -c, model_provider=local]"), ("codex", "[/opt/bin/codex, --profile, local]"),
+            ("omp", "[omp, --profile, local]"), ("omp", "[/opt/bin/omp, --profile, local]"),
+        )
+        for kind, launcher in refused:
+            with self.subTest(refused=launcher), self.assertRaises(SystemExit) as caught:
+                load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")
+            self.assertIn("seats.edge", str(caught.exception))
+        for kind, launcher in allowed:
+            with self.subTest(allowed=launcher):
+                self.assertIn("edge", load(f"seats:\n  edge: {{kind: {kind}, local: true, launcher: {launcher}}}\n")["seats"])
+
     def test_a_local_omp_seat_needs_a_launcher_or_models_with_a_provider_prefix(self):
         seat = "seats:\n  edge: {kind: omp, local: true}\nmodels:\n  - {model: %s, index: 48, seats: [edge]}\n"
         for model in ("deepseek-v4", "gpt-5"):
@@ -189,6 +210,10 @@ class OfferTest(unittest.TestCase):
     def test_outside_the_window_it_may_only_below_the_threshold(self):
         section = "local: {roles: [simple], hours: ['18:00-09:00'], below: 20}"
         self.assertEqual(self.offer(section, "simple", at(TUESDAY, 12)), (True, 20.0))
+
+    def test_below_with_no_hours_or_days_means_always_outside_the_window(self):
+        self.assertEqual(self.offer("local: {roles: [simple], below: 20}", "simple", at(TUESDAY, 12)), (True, 20.0))
+        self.assertEqual(self.offer("local: {roles: [simple], below: 20}", "simple", at(SATURDAY, 3)), (True, 20.0))
 
     def test_outside_the_window_without_below_it_may_not(self):
         section = "local: {roles: [simple], hours: ['18:00-09:00']}"
@@ -308,6 +333,13 @@ class ProbeDeadlineTest(unittest.TestCase):
 
 
 class SeatBinaryTest(unittest.TestCase):
+    def test_a_launcher_is_split_into_assignments_binary_and_arguments(self):
+        self.assertEqual(
+            swarm_config.parse_launcher(["env", "-u", "A", "X=1", "/opt/omp", "--profile", "p"]),
+            (["X=1"], "/opt/omp", ["--profile", "p"]),
+        )
+        self.assertEqual(swarm_config.parse_launcher(["codex"]), ([], "codex", []))
+
     def test_the_binary_is_the_first_word_after_env_its_options_and_assignments(self):
         for launcher, expected in (
             (["env", "X=1", "omp", "--profile", "p"], "omp"),

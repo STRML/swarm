@@ -76,7 +76,7 @@ Then ask when they like to use it, and write the matching config:
 |---|---|
 | Always for some roles | `local: {roles: [simple]}` |
 | At set hours or days | add `hours: ["18:00-09:00"]` and `days: [sat, sun]` to `local` |
-| Only when cloud runs low | add `below: 20` to `local`, and a `headroom:` section so cloud seats have scores |
+| Only when cloud runs low | `local: {roles: [simple], below: 20}` with no hours or days, and a `headroom:` section so cloud seats have scores |
 | Only on request | no `local` section. The user runs `/swarm local` or `swarm --room R local prefer` |
 
 Explain the room modes once: `prefer` takes a free local seat for any role, and `only` allows nothing else.

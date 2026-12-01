@@ -55,7 +55,7 @@ When `swarm spawn` runs without `--harness`:
 
 ## Built-in headroom
 
-Add a `headroom:` section and swarm scores each seat without an external script. A configured `picker` still wins.
+Add a `headroom:` section (a bare `headroom:` with no keys counts) and swarm scores each seat without an external script. A configured `picker` still wins.
 The `headroom` skill (linked as `swarm-headroom` by `swarm init --link-skills`) walks you through the setup.
 
 ```yaml
@@ -84,7 +84,9 @@ left`. A seat that is ahead of pace scores low or below zero. A window with unde
 
 Each seat uses the meter of its kind unless `meter:` says otherwise. `omp` and `cmd` seats have none by default. A local
 seat ignores `meter` and scores by free slots. A reset that has passed reads as a fresh window and is marked `rolled`.
-A missing, unreadable or failing meter gives `null` for that seat only, with a note in the table.
+A missing, unreadable or failing meter gives `null` for that seat only, with a note in the table. A reading that is
+not a finite number (`NaN`, `Infinity`) is junk. Meters are read together under one 12 second deadline, so a spawn does
+not wait on a slow one, and a meter command gets no stdin. A failed `agy -p /quota` is remembered for two minutes.
 
 ### Commands
 
@@ -96,7 +98,7 @@ A missing, unreadable or failing meter gives `null` for that seat only, with a n
 | `swarm headroom detect [--json]` | Harnesses on PATH, Claude config directory names, whether Codex has a model catalog, and which usual local servers answer |
 | `swarm headroom tee [--account NAME] -- CMD...` | Saves a status line's JSON, then runs `CMD` |
 
-`detect` only reads. It asks `/v1/models` on 127.0.0.1 at ports 1234 (LM Studio), 11434 (Ollama), 8080 (llama.cpp),
+`detect` only reads and does not follow redirects. It asks `/v1/models` on 127.0.0.1 at ports 1234 (LM Studio), 11434 (Ollama), 8080 (llama.cpp),
 11234 (mlx-serve) and 8012 and 8000 (oMLX), together, with one-second timeouts, and lists the model ids it gets.
 
 ### Feeding the claude meter
@@ -108,9 +110,10 @@ account's `settings.json`:
 "statusLine": {"type": "command", "command": "swarm headroom tee -- <your status line command>"}
 ```
 
-`tee` saves the JSON to `<state dir>/.headroom/claude/<account>.json` when it holds `rate_limits`, then runs your
-command with the same stdin and passes its output and exit code through. The account is `--account`, else the name of
-`CLAUDE_CONFIG_DIR`. A command that is missing exits `127` with no output. A cache that cannot be written, or input that
+`tee` saves only the `rate_limits` of that JSON, readable by you alone, to `<state dir>/.headroom/claude/<account>.json`.
+Then it runs your command with the same stdin and passes its output and exit code through. A stop signal (`SIGTERM`,
+`SIGINT` or `SIGHUP`) that reaches `tee` is passed to your command. The account is `--account`, else the name of
+`CLAUDE_CONFIG_DIR`, with any leading dot dropped, so `.claude-work` is `claude-work`. A seat's `account:` is read the same way. A command that is missing exits `127` with no output. A cache that cannot be written, or input that
 is not JSON, never changes what your status line prints.
 
 ## Newest models
@@ -152,10 +155,17 @@ local:
 Any seat kind except `agy` can be local. `omp`, `codex` and `claude` seats take a `launcher`, the command prefix that
 reaches the local endpoint. A claude seat uses `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]`.
 
-A bare `claude`, `codex` or `omp` would call the cloud, so the config load refuses a local seat of those kinds that
-could. A local `claude` or `codex` seat needs a `launcher` other than the bare binary. A local `omp` seat needs a
-`launcher` too, such as an omp profile, or every model it serves must be named `<provider>/<model>`, as in
-`gpu-box/deepseek-v4`, so omp resolves a provider. The error names the seat.
+A launcher that still reaches the cloud binary would defeat local-only, so the config load refuses a local `claude`,
+`codex` or `omp` seat whose launcher does. The binary is the first word after `env`, its options and its `VAR=value`
+words. Swarm compares its basename with the kind, so `[env, claude]` and `/usr/local/bin/claude` count as bare.
+
+| Kind | The launcher must |
+|---|---|
+| `claude` | Set `ANTHROPIC_BASE_URL`, as in `[env, ANTHROPIC_BASE_URL=http://gpu-box.local:8080, claude]` |
+| `codex` | Add a `VAR=value` word or an argument after the binary, such as `[codex, -c, model_provider=local]` |
+| `omp` | Do the same, such as `[omp, --profile, local]`. A bare `omp` passes only when every model it serves is named `<provider>/<model>`, as in `gpu-box/deepseek-v4`, so omp resolves a provider |
+
+A wrapper script with another name is your word: swarm cannot see inside it. The error names the seat.
 
 | Seat key | Meaning |
 |---|---|
@@ -190,7 +200,8 @@ starts a worker. Your own open coordinator session is not a spawn and is not aff
 `5` and a system post. Setting `only` does not stop cloud workers that already run. The command lists them and prints the
 `swarm stop` line for each. Stop them yourself.
 
-A cloud seat with no quota reading scores `unknown_score`. With the default of `0` it counts as not above `local.below`,
+With `local.below` and neither hours nor days, every time counts as outside the window, so local seats join only
+when the cloud runs low. A cloud seat with no quota reading scores `unknown_score`. With the default of `0` it counts as not above `local.below`,
 so without a `picker`, `below` admits local seats at any hour.
 
 `local.hours` are local wall clock times. A range may cross midnight, so `18:00-09:00` covers the night. The start is

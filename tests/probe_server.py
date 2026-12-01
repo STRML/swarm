@@ -10,6 +10,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         time.sleep(self.server.delay)
         self.server.hits += 1
         self.send_response(self.server.status)
+        if self.server.location:
+            self.send_header("Location", self.server.location)
         self.end_headers()
         try:
             self.wfile.write(self.server.body)
@@ -29,6 +31,7 @@ class ProbeServer(http.server.ThreadingHTTPServer):
         self.delay = delay
         self.hits = 0
         self.body = body
+        self.location = None
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property

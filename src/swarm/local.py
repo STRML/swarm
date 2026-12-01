@@ -63,12 +63,20 @@ def in_window(local_cfg, now):
     )
 
 
+def window_open(local_cfg, now):
+    """Whether local seats are open to their roles outright. With neither hours nor days they are open unless `below`
+    is set, which makes every time outside the window so local seats join only when the cloud runs low."""
+    if not local_cfg["hours"] and not local_cfg["days"]:
+        return local_cfg["below"] is None
+    return in_window(local_cfg, now)
+
+
 def default_offer(cfg, role, now):
     """(may use local seats, cloud score at or below which it may) for a room with no mode set."""
     local_cfg = cfg["local"]
     if role not in local_cfg["roles"]:
         return False, None
-    if in_window(local_cfg, now):
+    if window_open(local_cfg, now):
         return True, None
     return local_cfg["below"] is not None, local_cfg["below"]
 
@@ -266,7 +274,7 @@ def default_report(cfg, now):
         "hours": [f"{clock(start)}-{clock(end)}" for start, end in local_cfg["hours"]],
         "days": [swarm_config.DAYS[day] for day in sorted(local_cfg["days"])],
         "below": local_cfg["below"],
-        "in_window": in_window(local_cfg, now),
+        "in_window": window_open(local_cfg, now),
     }
 
 

@@ -1,7 +1,9 @@
 """Built-in headroom: window scores, the claude, codex and agy meters, the status-line tee and local server detection."""
+import contextlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -10,6 +12,7 @@ import time
 import unittest
 from unittest import mock
 
+from swarm import config as swarm_config
 from swarm import headroom
 
 try:
@@ -110,6 +113,17 @@ class CliCase(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)["seats"]
 
+    def cfg(self):
+        return swarm_config.load(self.env["SWARM_CONFIG"])
+
+    def inproc(self, **patches):
+        """Environment and module settings for calling swarm.headroom in this process against the test's dirs."""
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.dict(os.environ, {"SWARM_STATE_DIR": self.state, "CODEX_HOME": self.codex}))
+        for name, value in patches.items():
+            stack.enter_context(mock.patch.object(headroom, name, value))
+
     def put_claude(self, account, limits, age_s=0):
         path = os.path.join(self.state, ".headroom", "claude", f"{account}.json")
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -192,6 +206,16 @@ class ClaudeMeterTest(CliCase):
         self.use("seats:\n  omp: {kind: omp, meter: claude, account: claude-work}\n" + SECTION)
         self.put_claude("claude-work", self.limits())
         self.assertIsNotNone(self.seats()["omp"]["score"])
+
+    def test_an_account_written_with_its_leading_dot_finds_the_saved_cache(self):
+        self.use("seats:\n  omp: {kind: omp, meter: claude, account: .claude-work}\n" + SECTION)
+        self.put_claude("claude-work", self.limits())
+        self.assertIsNotNone(self.seats()["omp"]["score"])
+
+    def test_a_cache_with_non_finite_numbers_scores_null(self):
+        self.use(CLAUDE + SECTION)
+        self.put_claude("claude-work", '{"rate_limits": {"seven_day": {"used_percentage": NaN, "resets_at": Infinity}}}')
+        self.assertIsNone(self.seats()["claude"]["score"])
 
     def test_the_pace_comes_from_the_headroom_section(self):
         self.use(CLAUDE + "headroom: {daily_pct: 7}\n")
@@ -342,6 +366,21 @@ class AgyMeterTest(CliCase):
         os.utime(cache, (stamp, stamp))
         self.assertAlmostEqual(self.seats()["agy"]["age_s"], 240, delta=20)
 
+    def test_a_hung_agy_is_remembered_so_the_next_seat_and_the_next_run_do_not_wait(self):
+        agy = self.fake_agy("exec sleep 30")
+        self.use(f"seats:\n  one: {{kind: agy, command: ['{agy}']}}\n  two: {{kind: agy, command: ['{agy}']}}\n" + SECTION)
+        self.inproc(AGY_TIMEOUT=1)
+        started = time.monotonic()
+        readings = headroom.read_clouds(self.cfg(), time.time())
+        first = time.monotonic() - started
+        self.assertLess(first, 8)
+        self.assertEqual([readings[name]["score"] for name in ("one", "two")], [None, None])
+        self.assertIn("agy", readings["two"]["note"])
+        started = time.monotonic()
+        headroom.read_clouds(self.cfg(), time.time())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.calls(), 1)
+
     def test_a_missing_agy_scores_null(self):
         self.use(self.config(os.path.join(self.tmp, "no-such-agy")))
         self.assertIsNone(self.seats()["agy"]["score"])
@@ -390,6 +429,48 @@ class CommandMeterTest(CliCase):
             with self.subTest(seat=name):
                 self.assertIsNone(seats[name]["score"])
                 self.assertTrue(seats[name]["note"])
+
+    def test_non_finite_numbers_are_junk(self):
+        self.use(
+            "seats:\n" + self.seat("nan", 'print("NaN")') + self.seat("inf", 'print("Infinity")')
+            + self.seat("ninf", 'print("-Infinity")') + self.seat("huge", 'print("1e999")') + SECTION
+        )
+        for name, seat in self.seats().items():
+            if name != "cmd":
+                with self.subTest(seat=name):
+                    self.assertIsNone(seat["score"])
+                    self.assertTrue(seat["note"])
+
+    def test_a_meter_never_reads_swarms_stdin(self):
+        self.use("seats:\n" + self.seat("reader", "import sys; sys.stdin.read(); print(5)") + SECTION)
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "swarm", "--json", "headroom"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=self.env,
+        )
+        self.addCleanup(proc.kill)
+        out = proc.stdout.read()
+        self.assertEqual(json.loads(out)["seats"]["reader"]["score"], 5.0)
+
+    def test_all_meters_share_one_deadline_and_a_late_one_scores_null_with_a_note(self):
+        self.use(
+            "seats:\n" + self.seat("slow", "import time; time.sleep(6); print(1)") + self.seat("quick", "print(7)") + SECTION
+        )
+        self.inproc(METER_DEADLINE=1)
+        started = time.monotonic()
+        readings = headroom.read_clouds(self.cfg(), time.time())
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(readings["quick"]["score"], 7.0)
+        self.assertIsNone(readings["slow"]["score"])
+        self.assertIn("did not answer", readings["slow"]["note"])
+
+    def test_a_meter_that_leaves_a_child_holding_its_output_cannot_outlive_its_timeout(self):
+        body = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); print(2)"
+        self.use("seats:\n" + self.seat("sticky", "import time; time.sleep(20)") + self.seat("good", body) + SECTION)
+        self.inproc(COMMAND_TIMEOUT=1)
+        started = time.monotonic()
+        readings = headroom.read_clouds(self.cfg(), time.time())
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertIsNone(readings["sticky"]["score"])
 
     def test_a_meter_that_prints_bytes_that_are_not_text_scores_null_and_the_command_survives(self):
         self.use(
@@ -476,6 +557,12 @@ class ConfigTest(CliCase):
             with self.subTest(key=key):
                 self.refuses(text, key)
 
+    def test_a_bare_headroom_key_is_the_section_with_its_defaults(self):
+        self.use("headroom:\nseats:\n  a: {kind: cmd}\n")
+        self.assertEqual(self.cfg()["headroom"], {})
+        self.use("seats:\n  a: {kind: cmd}\n")
+        self.assertIsNone(self.cfg()["headroom"])
+
     def test_without_a_headroom_section_the_command_still_reads_the_meters(self):
         self.use("seats:\n  claude: {kind: claude}\n")
         res = self.swarm("--json", "headroom")
@@ -496,7 +583,8 @@ class TeeTest(CliCase):
         res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout, "LINE:" + self.PAYLOAD)
-        self.assertEqual(read(self.cache()), self.PAYLOAD)
+        self.assertEqual(json.loads(read(self.cache())), {"rate_limits": json.loads(self.PAYLOAD)["rate_limits"]})
+        self.assertEqual(stat.S_IMODE(os.stat(self.cache()).st_mode), 0o600)
 
     def test_the_account_is_named_or_taken_from_the_config_dir(self):
         self.swarm("headroom", "tee", "--account", "claude-work", "--", *self.printer(), stdin=self.PAYLOAD)
@@ -506,9 +594,45 @@ class TeeTest(CliCase):
 
     def test_a_payload_without_rate_limits_leaves_the_last_good_cache(self):
         self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD)
+        saved = read(self.cache())
         res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=json.dumps({"model": "x"}))
         self.assertEqual(res.stdout, 'LINE:{"model": "x"}')
-        self.assertEqual(read(self.cache()), self.PAYLOAD)
+        self.assertEqual(read(self.cache()), saved)
+
+    def test_only_the_rate_limits_are_kept_never_the_rest_of_the_status_line_json(self):
+        payload = json.dumps({"session_id": "s-1", "cwd": "/somewhere/private", "rate_limits": {"seven_day": {"used_percentage": 1}}})
+        self.swarm("headroom", "tee", "--", *self.printer(), stdin=payload)
+        saved = read(self.cache())
+        self.assertNotIn("private", saved)
+        self.assertNotIn("session_id", saved)
+
+    def test_an_account_named_with_its_leading_dot_is_saved_under_the_name_readers_use(self):
+        self.swarm("headroom", "tee", "--account", ".claude-work", "--", *self.printer(), stdin=self.PAYLOAD)
+        self.assertTrue(os.path.exists(self.cache("claude-work")))
+
+    def test_stop_signals_reach_the_wrapped_command(self):
+        marker = os.path.join(self.tmp, "got-signal")
+        body = (
+            "import signal, sys, time\n"
+            f"def handle(signum, _frame):\n    open({marker!r}, 'w').write(str(signum))\n    sys.exit(3)\n"
+            "for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n    signal.signal(sig, handle)\n"
+            "print('ready', flush=True)\ntime.sleep(30)\n"
+        )
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig.name):
+                if os.path.exists(marker):
+                    os.remove(marker)
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "swarm", "headroom", "tee", "--", *self.printer(body)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=self.env,
+                )
+                self.addCleanup(proc.kill)
+                proc.stdin.write(self.PAYLOAD)
+                proc.stdin.close()
+                self.assertEqual(proc.stdout.readline().strip(), "ready")
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=90), 3)
+                self.assertEqual(read(marker), str(int(sig)))
 
     def test_input_that_is_not_json_still_reaches_the_command_and_is_not_saved(self):
         res = self.swarm("headroom", "tee", "--", *self.printer(), stdin="plain text")
@@ -562,6 +686,16 @@ class DetectTest(CliCase):
         found = headroom.detect_servers([("Missing", server.server_address[1]), ("Junk", junk.server_address[1]), ("Closed", 9)])
         self.assertEqual([entry["up"] for entry in found], [False, False, False])
         self.assertEqual([entry["models"] for entry in found], [[], [], []])
+
+    def test_a_redirect_is_not_followed(self):
+        target = ProbeServer(body=self.models("secret-model"))
+        self.addCleanup(target.stop)
+        redirecting = ProbeServer(status=302)
+        redirecting.location = f"http://127.0.0.1:{target.server_address[1]}/v1/models"
+        self.addCleanup(redirecting.stop)
+        found = headroom.detect_servers([("Redirector", redirecting.server_address[1])])
+        self.assertEqual((found[0]["up"], found[0]["models"]), (False, []))
+        self.assertEqual(target.hits, 0)
 
     def test_servers_are_asked_together_with_one_second_timeouts(self):
         slow = [ProbeServer(delay=3) for _ in range(4)]
