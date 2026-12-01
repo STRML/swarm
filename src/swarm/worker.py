@@ -226,17 +226,23 @@ class Worker:
         done = threading.Event()
         watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done), daemon=True)
         with open(paths["stdin"]) as sin, open(paths["stdout"], "w") as sout, open(paths["stderr"], "w") as serr:
-            proc = subprocess.Popen(argv, stdin=sin, stdout=sout, stderr=serr, env=env, cwd=self.workspace, start_new_session=True)
+            proc = None
             try:
+                with exit_signals_held():
+                    proc = subprocess.Popen(
+                        argv, stdin=sin, stdout=sout, stderr=serr, env=env, cwd=self.workspace, start_new_session=True
+                    )
                 watcher.start()
                 idle = self.wait_until_idle(proc, [paths["stdout"], paths["stderr"]])
             except (SystemExit, KeyboardInterrupt):
-                stop(proc)
+                if proc:
+                    stop(proc)
                 with contextlib.suppress(Exception):  # nothing may replace the exit
                     self.keep_cut_off_turn(read_text(paths["stdout"]))
                 raise
             finally:
-                kill(proc)
+                if proc:
+                    kill(proc)
                 done.set()
                 if watcher.is_alive():
                     watcher.join()
@@ -616,6 +622,23 @@ def stop(proc):
         proc.wait(timeout=STOP_GRACE_SECS)
     signal_group(proc, signal.SIGKILL)
     proc.wait()
+
+
+@contextlib.contextmanager
+def exit_signals_held():
+    """Deliver a stop signal only once the block is done, so a seat that is starting has an owner to kill it."""
+    held = []
+    usual = {}
+    for sig in (*EXIT_SIGNALS, signal.SIGINT):
+        if signal.getsignal(sig) not in (signal.SIG_IGN, signal.SIG_DFL):
+            usual[sig] = signal.signal(sig, lambda signum, _frame: held.append(signum))
+    try:
+        yield
+    finally:
+        for sig, handler in usual.items():
+            signal.signal(sig, handler)
+    if held:
+        signal.raise_signal(held[0])
 
 
 def exit_on_signal(signum, _frame):

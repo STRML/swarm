@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -362,6 +363,32 @@ class SeatOutputTest(unittest.TestCase):
             peak = tracemalloc.get_traced_memory()[1]
         self.assertEqual(model, "gpt-new")
         self.assertLess(peak, 2_000_000)
+
+    def test_a_stop_that_lands_while_the_seat_starts_still_kills_it(self):
+        class StartingPopen:
+            pid, returncode = 4242, None
+
+            def __init__(self, *_, **__):
+                signal.raise_signal(signal.SIGTERM)
+
+            def wait(self, timeout=None):
+                self.returncode = -9
+
+            def poll(self):
+                return self.returncode
+
+        w = worker.Worker.__new__(worker.Worker)
+        w.seat, w.workspace, w.seat_timeout = {"kind": "omp"}, None, 5
+        w.watch_model = w.keep_cut_off_turn = lambda *_: None
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        signal.signal(signal.SIGTERM, worker.exit_on_signal)
+        with mock.patch.object(worker.subprocess, "Popen", StartingPopen), \
+                mock.patch.object(worker.os, "killpg") as killed, \
+                mock.patch.dict(worker.SEATS, {"omp": lambda *_: (["omp"], None, {})}), \
+                self.assertRaises(SystemExit):
+            worker.Worker.invoke(w, "prompt", "sid")
+        killed.assert_any_call(4242, signal.SIGTERM)
 
     def test_prompts_use_plain_swarm_matching_claude_allowlist(self):
         w = types.SimpleNamespace(agent="w1", room="r", coordinator="coordinator")

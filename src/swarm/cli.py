@@ -128,10 +128,10 @@ def cmd_poll(r, args):
 
 
 def cmd_wait(r, args):
-    store.touch_presence(r, args.room, args.as_agent)
     deadline = time.monotonic() + args.timeout
     messages = []
     while not messages:
+        store.touch_presence(r, args.room, args.as_agent)
         seconds_left = deadline - time.monotonic()
         if seconds_left <= 0:
             break
