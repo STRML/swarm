@@ -289,7 +289,7 @@ What swarm does not enforce: what the agent does inside a turn. A shell command 
 project's `.mcp.json`, a project hook, or a subagent or an auxiliary model role (smol, slow, plan) an omp profile starts on
 a cloud model can all reach the network. A local claude seat runs with an empty user config directory, so it does not see
 your `permissions.allow` rules, user hooks, user MCP servers or memory files, and it may ask for a permission your own
-sessions already have. A `launcher` script of your own is your word too. Keep the project's tools local if you need the whole
+sessions already have. A reviewer measured a local omp seat's traffic: on a turn omp contacts model catalogs and registries (`registry.npmjs.org`, `catalog.stencil.so` and others), and it honors inherited proxy variables for its own endpoint. Swarm prevents neither. A `launcher` script of your own is your word too. Keep the project's tools local if you need the whole
 turn local.
 
 `endpoint` and `profile` are only for local seats of those kinds. The config load refuses a local seat that lacks them, and the
