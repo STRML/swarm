@@ -1079,6 +1079,24 @@ class MouseTests(BoardCase):
             self.assertTrue(app.query_one("#detail").display)
             self.assertTrue(app.query_one("#msg-sec").display)
 
+    async def test_tiny_terminals_keep_the_board_running(self):
+        self.add_workers(*(f"w{i}" for i in range(2, 9)))
+        for view in ("cards", "hive"):
+            for key in (None, "m", "l", "z"):
+                app = board.SwarmBoard(self.r, ROOM, interval=0, settings=Settings(view=view))
+                async with app.run_test(size=SIZE) as pilot:
+                    await self.load(app, pilot)
+                    if key:
+                        await pilot.press(key)
+                    for size in ((300, 8), (80, 7), (40, 6), (80, 4), (20, 3)):
+                        with self.subTest(view=view, key=key, size=size):
+                            await pilot.resize_terminal(*size)
+                            await self.settle(pilot)
+                            self.assertEqual(app.size, size)
+                    await pilot.resize_terminal(*SIZE)
+                    await self.settle(pilot)
+                    self.assert_panes_above_footer(app)
+
     async def test_seeded_resizes_keep_every_drawn_pane_in_sync(self):
         now = time.time()
         for seed in (2, 5, 31):

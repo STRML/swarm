@@ -1956,6 +1956,8 @@ def posts_view(state, width, height, now):
     state.post_rows, state.line_seqs = None, []
     if not visible:
         return Text("no posts yet", style=DIM)
+    if height <= 0:
+        return Text()
     stamp_w = max(len(fmt_when(p.ms, now)) for p in (state.posts[0], state.posts[-1]))
     cell_w = min(max(natural_cell_width(p) for p in state.posts), SENDER_CELL_WIDTH)
     widths = (len(str(len(state.posts))), cell_w, stamp_w, width, now)
