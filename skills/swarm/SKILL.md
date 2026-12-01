@@ -15,6 +15,17 @@ and retire the swarm when verified.
 plan ─▶ room + title ─▶ worktrees ─▶ spawn members ─▶ watch + answer ─▶ verify ─▶ done
 ```
 
+## Setup
+
+Run `swarm doctor` before starting a new installation. If a Codex seat needs the optional
+`swarm init --codex-rule`, ask the user before running it. The rule lets `send`, `poll`, `state`,
+`tail`, `roster`, and `wait` run outside the Codex sandbox without review in every session using
+that `CODEX_HOME`. All live and archived rooms on the configured Redis can be read. Without
+`SWARM_AGENT`, a session can post as any member, move any cursor, and set any member's state.
+File posts can read up to 1 MiB below the directory where the command runs. Use a Swarm executable,
+package, and interpreter that workspaces cannot modify. Keep `SWARM_AGENT` in worker shells.
+Use `swarm stop` or `swarm done` for lifecycle commands outside the allow rule.
+
 ## 1. Plan
 
 Split the work into 2-6 independent tracks touching different files. Give each worker its own worktree and a
@@ -120,9 +131,7 @@ it exits `4` before joining anyone, because children inherit the sandbox).
 
 Arm a watcher for `coordinator` before waiting on workers: `swarm --room "$R" wait --as coordinator --timeout 1800`
 as a background task, or `skills/rooms/scripts/watch.sh coordinator "$R"`. Exit `10` is a timeout, not a verdict: check
-`roster`, then re-arm. Workers post results as plain `msg` (or `auto`), so a bare `wait` is the safe default. Add
-`--kind done,question,system` only when every brief tells its worker to finish with `swarm send --kind done` and to ask
-with `--kind question`: a post of any other kind is skipped and not delivered later. Tell the user they can monitor live with:
+`roster`, then re-arm. Workers post results as plain `msg` (or `auto`), so a bare `wait` receives those reports. A `--kind` filter consumes posts it skips. Tell the user they can monitor live with:
 
 ```bash
 swarm board --room "$R"
@@ -155,7 +164,7 @@ When the verifier passes a worker's track, mark it with `swarm --room "$R" verif
 Once every track is verified and proof (commit SHAs, test output, PR URLs) is on the board, end the swarm:
 
 ```bash
-swarm --room "$R" send --from coordinator --to all --kind done "Auth refactor landed and verified."
+swarm done --room "$R" --from coordinator "Auth refactor landed and verified."
 ```
 
 Every worker retires (`state=retired`) and exits cleanly. `swarm board` marks the room `✓ finished`.

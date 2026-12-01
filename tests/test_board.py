@@ -664,7 +664,7 @@ class ComposeTests(BoardCase):
 
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
 class FinishTests(BoardCase):
-    PROMPT = f'Finish swarm "{ROOM}" (--kind done to all)? press y to confirm, esc cancels'
+    PROMPT = f'Finish swarm "{ROOM}" (swarm done)? press y to confirm, esc cancels'
 
     async def test_d_then_y_posts_done_from_coordinator(self):
         app = self.make_app()

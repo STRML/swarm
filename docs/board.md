@@ -34,7 +34,7 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
   (`sender ▸ @recipient ══▸▸●`) whenever a message lands, and sweeps a subtle radar pulse while units are working.
 - **Heat sparkline & victory shimmer:** the posts header renders a heat-colored activity sparkline
   (`▁▂▄▆█`, blue → cyan → emerald → gold), elapsed mission duration, and `[bell]` when alerts are enabled.
-  When `--kind done` lands, a `✓ MISSION COMPLETE` banner sweeps a specular highlight across the summary.
+  When a swarm completion lands, a `✓ MISSION COMPLETE` banner sweeps across the summary.
 - **Tactical Comms Map (`g`):** toggle an agent-to-agent flow graph with proportional colored routes, active
   traffic pulses, and per-unit activity bars.
 - The focused pane gets a `#58a6ff` left accent bar. Click any pane or press `tab` to switch focus.
@@ -127,7 +127,7 @@ or messages.
 | `l` | Toggle live log peek for selected member (`esc` or `l` closes) | - |
 | `g` | Toggle tactical comms map (agent-to-agent flow graph; `esc` or `g` closes) | - |
 | `s` then `y` | Stop selected worker (`__SHUTDOWN__` + stop sentinel) | - |
-| `d` then `y` | Finish swarm (`--kind done` to `all`; any other key cancels) | - |
+| `d` then `y` | Finish swarm (same event as `swarm done`). Any other key cancels. | - |
 | `c` | Copy selected post body (or selected member's workspace path) to clipboard | - |
 | `t` | Isolate `reply_to` thread for selected post (`t` or `esc` clears) | - |
 | `a` | Toggle terminal alert bell (rings on questions, crashes, and done) | Archive selected live room |

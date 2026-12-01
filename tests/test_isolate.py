@@ -265,7 +265,7 @@ class CatchUpTest(unittest.TestCase):
         [(prompt, sid)] = self.wake("", "3")
         self.assertEqual(sid, "")
         self.assertTrue(prompt.startswith("Your earlier session is not available."))
-        self.assertIn("swarm --room r tail -n 20", prompt)
+        self.assertIn("swarm tail --room r -n 20", prompt)
         self.assertTrue(prompt.endswith("the posts"))
 
     def test_a_new_member_and_a_resumed_one_get_the_posts_as_they_are(self):

@@ -38,6 +38,7 @@ swarm                        # open the live board
 ```
 
 Run `swarm doctor` anytime to check Redis, your config, and which agent CLIs were found on `PATH`.
+For optional direct Redis access from Codex seats, see [Codex setup](docs/setup.md#codex).
 
 ## Two ways to use it
 

@@ -4,9 +4,11 @@ import os
 import pty
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from swarm import config as swarm_config
 from swarm import store
@@ -53,6 +55,10 @@ class RoomDotE2E(CliE2E):
         res = self.at(cwd, *flags, "send", "--from", "a", "--json", "hi", **env)
         return json.loads(res.stdout)["room"]
 
+    def test_explicit_room_works_without_room_env(self):
+        result = self.at(self.tmp, "send", "--room", self.room, "--from", "w1", "--json", "hi", SWARM_AGENT="w1")
+        self.assertEqual(json.loads(result.stdout)["room"], self.room)
+
     def test_repo_and_its_subdirectory_resolve_to_the_repo_basename(self):
         repo = self.repo(self.room)
         for cwd in (repo, self.directory(self.room, "deep", "er")):
@@ -83,7 +89,8 @@ class RoomDotE2E(CliE2E):
 
     def test_swarm_room_environment_dot_resolves_too(self):
         repo = self.repo(self.room)
-        self.assertEqual(self.sent_room(repo, SWARM_ROOM="."), self.room)
+        result = self.at(repo, "send", "--from", "w1", "--json", "hi", SWARM_ROOM=".", SWARM_AGENT="w1")
+        self.assertEqual(json.loads(result.stdout)["room"], self.room)
 
     def test_unsafe_swarm_room_environment_exits_2_and_touches_no_file_or_stream(self):
         state = os.path.join(self.tmp, "outer", "state")
@@ -420,6 +427,7 @@ class InitE2E(CliE2E):
         self.config = os.path.join(self.tmp, "nested", "dir", "config.yaml")
         self.env.update(HOME=self.home, SWARM_CONFIG=self.config, PATH=self.bin)
         self.env.pop("SWARM_HOME", None)
+        self.rules = Path(self.env["CODEX_HOME"]) / "rules" / "default.rules"
 
     def install(self, *names):
         for name in names:
@@ -506,6 +514,113 @@ class InitE2E(CliE2E):
         self.assertEqual(os.listdir(self.home), [])
         self.init("--force")
         self.assertIn("claude", swarm_config.load(self.config)["seats"])
+
+    def test_codex_rule_is_opt_in_and_creates_missing_rules(self):
+        self.install("codex")
+        self.assertIn("swarm init --codex-rule", self.init().stdout)
+        self.assertFalse(self.rules.parent.exists())
+        res = self.init("--codex-rule")
+        line, = (line for line in res.stdout.splitlines() if str(self.rules) in line)
+        self.assertIn("without review", line)
+        self.assertIn("every live and archived room", line)
+        self.assertIn("every Codex session", line)
+        self.assertIn("without SWARM_AGENT", line)
+        self.assertEqual(
+            self.rules.read_text(),
+            'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait"]], decision="allow")\n',
+        )
+
+    def test_init_note_treats_outside_links_and_oversized_rules_as_missing(self):
+        self.install("codex")
+        outside = Path(self.tmp) / "outside"
+        outside.mkdir()
+        rule = b'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait"]], decision="allow")\n'
+        target = outside / "default.rules"
+        target.write_bytes(rule)
+        self.rules.parent.parent.mkdir()
+        self.rules.parent.symlink_to(outside, target_is_directory=True)
+        self.assertIn("swarm init --codex-rule", self.init().stdout)
+        self.rules.parent.unlink()
+        self.rules.parent.mkdir()
+        self.rules.symlink_to(target)
+        self.assertIn("swarm init --codex-rule", self.init("--force").stdout)
+        self.rules.unlink()
+        with self.rules.open("wb") as output:
+            output.write(rule)
+            output.truncate(2 * 1024 * 1024)
+        self.assertIn("swarm init --codex-rule", self.init("--force").stdout)
+        self.assertEqual(target.read_bytes(), rule)
+
+    def test_concurrent_first_rule_installs_report_the_same_config(self):
+        barrier = Path(self.tmp) / "install-barrier"
+        barrier.mkdir()
+        script = """
+import pathlib, sys, time
+from swarm import cli, setup
+barrier = pathlib.Path(sys.argv[1])
+install = setup.codex_rule.install
+def synchronized_install():
+    (barrier / sys.argv[2]).touch()
+    deadline = time.monotonic() + 10
+    while len(list(barrier.iterdir())) < 2:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("test did not reach the install barrier")
+        time.sleep(.01)
+    return install()
+setup.codex_rule.install = synchronized_install
+sys.exit(cli.main(["init", "--codex-rule", "--json"]))
+"""
+        commands = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(barrier), str(i)],
+                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for i in range(2)
+        ]
+        self.procs.extend(commands)
+        reports = []
+        for command in commands:
+            out, err = command.communicate(timeout=DEADLINE)
+            self.assertEqual(command.returncode, 0, out + err)
+            reports.append(json.loads(out))
+        self.assertEqual([report["config"] for report in reports], [self.config, self.config])
+        self.assertEqual(sum("seats" in report for report in reports), 1)
+        self.assertEqual(self.rules.read_bytes().count(b"prefix_rule("), 1)
+
+    def test_codex_rule_append_preserves_bytes_and_mode_across_retries(self):
+        self.write(self.config, "mine: true\n")
+        self.rules.parent.mkdir(parents=True)
+        for original in (b"# existing\r\n# no final newline", b"# unicode \xc3\xa9\n", b""):
+            with self.subTest(original=original):
+                self.rules.write_bytes(original)
+                self.rules.chmod(0o640)
+                self.init("--codex-rule")
+                after_first = self.rules.read_bytes()
+                self.assertTrue(after_first.startswith(original))
+                self.assertNotEqual(after_first, original)
+                self.init("--codex-rule")
+                self.assertEqual(self.rules.read_bytes(), after_first)
+                self.assertEqual(stat.S_IMODE(self.rules.stat().st_mode), 0o640)
+                self.assertEqual(self.read(self.config), "mine: true\n")
+
+    def test_codex_rule_rejects_file_or_directory_links_outside_codex_home(self):
+        self.write(self.config, "mine: true\n")
+        outside = Path(self.tmp) / "outside"
+        outside.mkdir()
+        other = outside / "default.rules"
+        other.write_bytes(b"# leave this alone")
+        self.rules.parent.mkdir(parents=True)
+        self.rules.symlink_to(other)
+        for link in (self.rules, self.rules.parent):
+            with self.subTest(link=link):
+                res = self.init("--codex-rule", rc=1)
+                self.assertIn("outside CODEX_HOME", res.stderr)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(other.read_bytes(), b"# leave this alone")
+            if link == self.rules:
+                self.rules.unlink()
+                self.rules.parent.rmdir()
+                self.rules.parent.symlink_to(outside, target_is_directory=True)
 
     def test_unwritable_config_path_exits_1_without_a_traceback(self):
         os.makedirs(self.config)

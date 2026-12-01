@@ -220,7 +220,7 @@ class Worker:
                 store.touch_presence(self.r, self.room, self.agent)
 
     def catch_up_note(self, reason):
-        return f"{reason} Run `swarm --room {self.room} tail -n 20` to catch up.\n\n"
+        return f"{reason} Run `swarm tail --room {self.room} -n 20` to catch up.\n\n"
 
     def has_earlier_turns(self):
         return int(self.r.hget(store.k_member(self.room, self.agent), "turns") or 0) > 0
@@ -232,7 +232,7 @@ class Worker:
         result = self.invoke(prompt, sid)
         if result.returncode and sid and resume_failed(result.stderr):
             self.drop_session()
-            result = self.invoke(self.catch_up_note("Your previous session could not be resumed.") + prompt, "")
+            result = self.invoke(self.catch_up_note("Previous session unavailable.") + prompt, "")
         return result
 
     def invoke(self, prompt, sid):
@@ -354,6 +354,8 @@ class Worker:
         elif self.replies_on_stdout() or not self.posted_since(head):
             raw = "" if parsed["session"] else result.stdout
             body = (parsed["text"] or raw or "").strip()
+            if body == store.SHUTDOWN:
+                body = f"`{body}`"
             if not is_silent_reply(body):
                 self.post(senders(msgs), body or "(no output)", kind=auto_kind(msgs))
         self.set_state("waiting")
@@ -386,8 +388,12 @@ class Worker:
         for m in msgs:
             topic = f" [{m['topic']}]" if m["topic"] else ""
             lines += [f"--- {m['id']} from {m['from']} to {m['to']}{topic}", m["body"], ""]
-        lines.append(f"Reply on the board: swarm --room {self.room} send --from {self.agent} --to <who> -")
+        lines.append(f"Reply on the board: {self.reply_command()}")
         return "\n".join(lines)
+
+    def reply_command(self):
+        body = '"text"' if self.seat["kind"] == "codex" else "-"
+        return f"swarm send --room {self.room} --from {self.agent} --to <who> {body}"
 
     def system_prompt(self):
         text = default_worker_prompt()
@@ -397,6 +403,12 @@ class Worker:
             text.replace("{AGENT}", self.agent)
             .replace("{ROOM}", self.room)
             .replace("{COORDINATOR}", self.coordinator)
+            .replace("{REPLY}", self.reply_command())
+            .replace("{BODY_GUIDE}", (
+                "Write long posts in the workspace's .tmp/ folder. Use `--body-file .tmp/post.txt`. "
+                "Quote short bodies. Avoid heredocs, pipes, &&, and $(...)."
+                if self.seat["kind"] == "codex" else "Pass the body on stdin."
+            ))
         )
 
     # ---- main loop -----------------------------------------------------------

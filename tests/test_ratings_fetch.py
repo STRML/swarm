@@ -84,7 +84,7 @@ class FetchTests(unittest.TestCase):
             return json.load(f)
 
     def test_every_page_is_read_and_each_effort_becomes_one_rating(self):
-        text = self.fetch()
+        text = self.fetch(SWARM_AGENT="worker", SWARM_ROOM="")
         self.assertEqual([path for path, _ in self.server.seen], ["/models?page=1", "/models?page=2"])
         self.assertEqual({key for _, key in self.server.seen}, {"k-secret"})
         self.assertEqual(self.saved()["models"], {
