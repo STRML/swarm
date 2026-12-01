@@ -11,7 +11,7 @@ import shlex
 
 import yaml
 
-from swarm import rates, ratings
+from swarm import blocks, rates, ratings
 
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
@@ -89,20 +89,24 @@ def pool(cfg, name):
     return (cfg["seats"].get(name) or {}).get("pool", name)
 
 
-def candidates(cfg, band, scores, load=None):
+def candidates(cfg, band, scores, load=None, *, marked=None, recovery=False):
     """(headroom score, model index, seat name, model entry) for every seat serving a model in the band.
 
     `load` counts live members per pool; each one docks its pool by spread_penalty so parallel spawns spread
     across seats rather than piling onto whichever seat a cached quota reading favors.
     """
     load = load or {}
+    marked = blocks_for(cfg) if marked is None else marked
     out = []
     for model in cfg["models"]:
         if not band["min"] <= model["index"] <= band["max"]:
             continue
         for name in model["seats"]:
             seat_cfg = cfg["seats"].get(name)
-            score = seat_score(cfg, scores, name) if seat_cfg else None
+            marks = marked.get(name, ())
+            if bool(marks) != recovery or any(not mark.overdue() for _, mark in marks):
+                continue
+            score = (0 if recovery else seat_score(cfg, scores, name)) if seat_cfg else None
             if score is None or (band.get("writes", True) and not writes(seat_cfg)):
                 continue
             score -= cfg.get("spread_penalty", 0) * load.get(pool(cfg, name), 0)
@@ -155,12 +159,35 @@ def prefer_pareto(cfg, found):
     ]
 
 
+def blocks_for(cfg):
+    cache = {}
+    result = {}
+    for name in cfg["seats"]:
+        marks = []
+        for key in blocks.keys_for(name, pool(cfg, name)):
+            if key not in cache:
+                cache[key] = blocks.read(key)
+            if cache[key] is not None:
+                marks.append((key, cache[key]))
+        if marks:
+            result[name] = marks
+    return result
+
+
 def choose(cfg, role, scores, load=None):
     """Pick by headroom among models in the role's band, strongly preferring the Pareto line of cost per task."""
     band = role_band(cfg, role)
-    found = candidates(cfg, band, scores, load)
+    marked = blocks_for(cfg)
+    found = candidates(cfg, band, scores, load, marked=marked)
     if not found:
-        raise SystemExit(f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}")
+        found = candidates(cfg, band, scores, load, marked=marked, recovery=True)
+    if not found:
+        message = f"swarm config: no unthrottled seat serves a model with index {band['min']}-{band['max']}"
+        if marked:
+            blocked = {key: mark for marks in marked.values() for key, mark in marks}
+            names = ", ".join(f"{key.scope} {key.name}: {mark.reason}" for key, mark in blocked.items())
+            message += f". Blocked: {names}"
+        raise SystemExit(message)
     _, _, name, model, _ = max(prefer_pareto(cfg, found), key=lambda c: (c[0], c[1], c[4]))
     return {"harness": name, "model": model["model"], "effort": model.get("effort")}
 
@@ -204,6 +231,24 @@ def band_model(cfg, role, seat_name):
         return {}
     served = [m for m in cfg["models"] if seat_name in m["seats"] and low <= m["index"] <= high]
     return min(served, key=lambda m: m["index"], default={})
+
+
+def probe_model(cfg, role, seat_name):
+    band = cfg["roles"].get(role) or {}
+    choices = [
+        model for model in cfg["models"]
+        if seat_name in model["seats"] and band.get("min", math.inf) <= model["index"] <= band.get("max", -math.inf)
+    ]
+
+    def price(entry):
+        try:
+            model = resolve_model(cfg, seat_name, entry["model"])
+        except SystemExit:
+            return math.inf, entry["index"]
+        rate = rates.lookup(model, cfg["rates"])
+        return (rates.agent_cost(rate) if rate is not None else math.inf, entry["index"])
+
+    return min(choices, key=price, default={})
 
 
 def seat(cfg, name):

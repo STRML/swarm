@@ -439,13 +439,14 @@ def deliverable(
     return all(msg[field] == wanted for field, wanted in filters if wanted)
 
 
-def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=()):
+def read_from_cursor(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=(), *, cursor=None):
     """Read one batch of posts beyond the agent's cursor, leaving the cursor where it is.
 
     Returns (posts to deliver, id of the last entry examined or None). The caller saves that id as the new cursor
     once it has handled the batch. `block_ms` of None returns immediately.
     """
-    cursor = r.get(k_cursor(room, agent)) or "0-0"
+    if cursor is None:
+        cursor = r.get(k_cursor(room, agent)) or "0-0"
     groups = r.smembers(k_groups(room, agent))
     replay_floor, backlog_floor = r.hmget(k_member(room, agent), PRIVATE_FIELDS)
     reply = r.xread({k_stream(room): cursor}, count=count, block=block_ms)
@@ -765,8 +766,8 @@ def present_counts(r, prefix=None):
     return counts
 
 
-def working_counts(r, prefix=None):
-    """Number of currently-present members with state=='working' per room."""
+def room_state_counts(r, prefix=None):
+    """Count present, working, and blocked members in a single pass over presence keys."""
     p = prefix or key_prefix()
     pairs = []
     for key in r.scan_iter(match=f"{p}:presence:*:*", count=SCAN_COUNT):
@@ -780,9 +781,15 @@ def working_counts(r, prefix=None):
         pipe.hget(k_member(room, agent, p), "state")
     counts = {}
     for (room, _), state in zip(pairs, pipe.execute()):
-        if state == "working":
-            counts[room] = counts.get(room, 0) + 1
+        room_counts = counts.setdefault(room, {"present": 0, "working": 0, "blocked": 0})
+        room_counts["present"] += 1
+        if state in ("working", "blocked"):
+            room_counts[state] += 1
     return counts
+
+
+def working_counts(r, prefix=None):
+    return {room: counts["working"] for room, counts in room_state_counts(r, prefix).items() if counts["working"]}
 
 
 def ms_of(stream_id):
@@ -797,12 +804,12 @@ def list_rooms(r, prefix=None):
     """Every room with a stream or live presence, newest activity first (title, messages, last_activity, present)."""
     p = prefix or key_prefix()
     stream_prefix = k_stream("", p)
-    present = present_counts(r, p)
+    counts = room_state_counts(r, p)
     stream_names = {
         n for n in (key[len(stream_prefix):] for key in r.scan_iter(match=k_stream("*", p), count=SCAN_COUNT))
         if _ID_RE.match(n)
     }
-    names = sorted(stream_names | {n for n in present if _ID_RE.match(n)})
+    names = sorted(stream_names | {n for n in counts if _ID_RE.match(n)})
     if not names:
         return []
     pipe = r.pipeline()
@@ -821,7 +828,7 @@ def list_rooms(r, prefix=None):
             "messages": length,
             "last_activity_ms": last_ms,
             "last_activity": iso_from_ms(last_ms),
-            "present": present.get(name, 0),
+            **counts.get(name, dict.fromkeys(("present", "working", "blocked"), 0)),
         })
     return sorted(rows, key=lambda row: (row["last_activity_ms"] or 0, row["present"]), reverse=True)
 

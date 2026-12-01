@@ -233,7 +233,7 @@ SPARK_BUCKETS = 8
 BUDGET_BAR_WIDTH = 6
 PREVIEW_MIN_HEIGHT = 9
 PREVIEW_MIN_TERMINAL = 22
-ALERT_KINDS = frozenset({"question", "system", "done"})
+ALERT_KINDS = frozenset({"question", "system", "done", "blocked"})
 ERROR_STYLE = "bold #ff7b72"
 GONE_STYLE = "#f85149"
 LOG_TAIL_LINES = 200
@@ -348,7 +348,10 @@ ARCHIVE_BOARD_HELP = (
         ("q", "Quit"),
     )),
 )
-KIND_TAGS = {"done": ("✓ done", f"bold {GREEN}"), "system": ("⚙", DIM), "question": ("?", "bold #e3b341")}
+KIND_TAGS = {
+    "done": ("✓ done", f"bold {GREEN}"), "system": ("⚙", DIM), "question": ("?", "bold #e3b341"),
+    "blocked": (hive.BLOCKED_GLYPH, f"bold {hive.BLOCKED_HEX}"),
+}
 PANES = ("roster", "posts", "message")
 CONSOLE = Console(file=io.StringIO(), width=200)
 TOKEN = re.compile(
@@ -792,7 +795,7 @@ def recipients_text(to, color_of, known, max_width=None):
 
 
 def preview_roster(state, width):
-    badges = {"working": "●", "waiting": "◐", "gone": "✕"}
+    badges = {"working": "●", "waiting": "◐", "gone": "✕", "blocked": hive.BLOCKED_GLYPH}
     retired = 0
     tokens = []
     for name in state.roster():
@@ -802,7 +805,8 @@ def preview_roster(state, width):
         if status == "retired":
             retired += 1
             continue
-        token = Text(f"{badges.get(status, '○')} {name}", style=state.color(name))
+        color = hive.BLOCKED_HEX if status == "blocked" else state.color(name)
+        token = Text(f"{badges.get(status, '○')} {name}", style=color)
         token.truncate(width, overflow="ellipsis")
         tokens.append(token)
     if not tokens and not retired:
@@ -1208,7 +1212,7 @@ class BoardState:
     def status(self, name):
         info = self.info(name)
         state = store.shown_state(info.get("state"), info.get("present", True))
-        return state if state in ("retired", "gone", "working") else "waiting"
+        return state if state in ("retired", "gone", "working", "blocked") else "waiting"
 
     def verified(self, name):
         return bool(self.info(name).get("verified"))
@@ -1668,10 +1672,12 @@ def roster_label(state):
 
 
 def status_text(state, name, now):
+    status = state.status(name)
+    if status == "blocked":
+        return Text(f"{hive.BLOCKED_GLYPH} blocked", style=f"bold {hive.BLOCKED_HEX}")
     if now - state.recent_speakers.get(name, 0) < PULSE_SECONDS:
         p = ease_out((now - state.recent_speakers[name]) / PULSE_SECONDS)
         return Text("▸ posted", style=Style(color=lerp_hex("#7ee787", state.color(name), p), bold=True))
-    status = state.status(name)
     if status == "gone":
         return Text("✕ gone", style=GONE_STYLE)
     if status == "retired":
@@ -3198,6 +3204,8 @@ def room_cells(row, now, working=0, unread=0, radar_frame=0):
         present = Text(f"{glyph} {working}/{row['present']}", style=Style(color=col, bold=True), justify="right")
     else:
         present = Text(str(row["present"]), style=GREEN if row["present"] else DIM, justify="right")
+    if blocked := row.get("blocked", 0):
+        present.append(f" {hive.BLOCKED_GLYPH}{blocked}", style=f"bold {hive.BLOCKED_HEX}")
     title = ellipsize(store.terminal_line(row["title"]), TITLE_WIDTH)
     msgs = Text(str(row["messages"]), justify="right")
     if unread > 0:
@@ -3525,7 +3533,8 @@ class PickerScreen(Screen):
             self.sweep_due = False
 
     def fetch_live_rooms(self):
-        return store.list_rooms(self.r), store.working_counts(self.r)
+        rows = store.list_rooms(self.r)
+        return rows, {row["room"]: row["working"] for row in rows if row["working"]}
 
     def note_swept(self, swept):
         if swept:

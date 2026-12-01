@@ -8,7 +8,7 @@ import sys
 import time
 from collections import defaultdict, deque
 
-from swarm import __version__, rates, ratings, store
+from swarm import __version__, blocks, rates, ratings, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
@@ -397,7 +397,7 @@ def cmd_rooms(r, args):
     else:
         report_swept(store.sweep_idle(r, store.archive_idle_hours(), store.archive_retain_seconds()))
         rows = store.list_rooms(r)
-        columns = ("room", "title", "messages", "last_activity", "present")
+        columns = ("room", "title", "messages", "last_activity", "present", "working", "blocked")
     if args.json:
         print(json.dumps(rows))
         return 0
@@ -691,6 +691,26 @@ def seat_binary(seat_cfg):
     return kind
 
 
+def cmd_unblock(args):
+    cfg = swarm_config.load()
+    swarm_config.seat(cfg, args.seat)
+    removed = []
+    try:
+        for key in blocks.keys_for(args.seat, swarm_config.pool(cfg, args.seat)):
+            if blocks.read(key) is not None and blocks.remove(key):
+                removed.append({"scope": key.scope, "name": key.name})
+    except OSError as exc:
+        print(f"swarm unblock: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"seat": args.seat, "removed": removed}))
+    elif removed:
+        print("Removed block for " + ", ".join(f"{mark['scope']} {mark['name']}" for mark in removed))
+    else:
+        print(f"No block mark for {args.seat}.")
+    return 0
+
+
 def cmd_doctor(args):
     report = {
         "redis": {"url": args.url, "ok": False},
@@ -711,10 +731,15 @@ def cmd_doctor(args):
     try:
         cfg = swarm_config.load(cfg_path)
         report["config"]["ok"] = True
+        marked = swarm_config.blocks_for(cfg)
         for name, entry in sorted(cfg["seats"].items()):
             binary = seat_binary(entry)
             found = shutil.which(binary) if binary else None
             report["seats"][name] = {"kind": entry["kind"], "binary": binary, "found": bool(found), "path": found}
+            if name in marked:
+                report["seats"][name]["blocked"] = [
+                    {"scope": key.scope, "name": key.name, "reason": mark.reason} for key, mark in marked[name]
+                ]
     except SystemExit as exc:
         report["config"]["error"] = str(exc)
 
@@ -732,6 +757,9 @@ def cmd_doctor(args):
             for name, s in report["seats"].items():
                 status = s["path"] if s["found"] else (f"not on PATH ({s['binary']})" if s["binary"] else "env SWARM_SEAT_CMD")
                 print(f"  {name:<12} ({s['kind']:<6})  {status}")
+                for mark in s.get("blocked", ()):
+                    reason = store.terminal_line(mark["reason"])
+                    print(f"    Blocked ({mark['scope']} {mark['name']}). {reason} Run swarm unblock {name} to retry.")
     return 0 if report["redis"]["ok"] and report["config"]["ok"] else 1
 
 
@@ -924,8 +952,8 @@ def build_parser():
         options.add_argument(f"--{field}", help=f"record this member's {field} for the roster")
     command("agents", "list agents currently present in a room")
 
-    options = command("state", "set your roster state: working, waiting or retired", agent=True)
-    options.add_argument("state", choices=("working", "waiting", "retired"))
+    options = command("state", "set your roster state: working, waiting, blocked, or retired", agent=True)
+    options.add_argument("state", choices=("working", "waiting", "blocked", "retired"))
     options.add_argument("--doing", help="one line on what you are doing now, shown on the board")
     options = command("verify", "mark a member's work as verified, so its track counts it as done")
     options.add_argument("agent", type=store.ident, help="member id")
@@ -938,6 +966,8 @@ def build_parser():
     command("title", "print or set the room title").add_argument("text", nargs="?")
     options = command("roster", "list members with role, model, state, groups and presence")
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
+
+    command("unblock", "remove the seat and quota pool block marks").add_argument("seat")
 
     options = command("spawn", "pick a seat, join a member, post its brief and start its worker")
     options.add_argument("--as", dest="agent", type=store.ident, required=True, help="member id")
@@ -1025,6 +1055,8 @@ def main(argv=None):
         return cmd_rates(args)
     if args.cmd == "doctor":
         return cmd_doctor(args)
+    if args.cmd == "unblock":
+        return cmd_unblock(args)
     if args.cmd in ("logs", "log"):
         return cmd_logs(args)
     if args.cmd == "init":

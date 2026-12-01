@@ -6,6 +6,8 @@ Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump s
 
 ## Roster & animated avatars
 
+The orange `⊘` badge marks a blocked worker on the roster and in the hive. The room picker shows the number of blocked workers beside the working count.
+
 - Cards display a 4x5 animated Unicode avatar matched from each member's `model` (preferred) or `harness`, a
   `1`–`9` unit hotkey badge, a braille spinner + breathing accent while working, an RGB-eased speaking pulse
   (`▸ posted`) + celebration frame when a new post lands, and a proportional budget bar (`━━━╸──`) comparing each

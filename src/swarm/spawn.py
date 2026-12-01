@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from swarm import config as swarm_config
-from swarm import store
+from swarm import blocks, store
 
 PICKER_TIMEOUT = 20  # safely under the 60s spawn lock timeout
 
@@ -40,8 +40,15 @@ def room_load(r, cfg, room, agent):
     return load
 
 
-def pick_seat(cfg, args, r):
+def pick_seat(cfg, args, r, scores=None):
     if args.harness:
+        swarm_config.seat(cfg, args.harness)
+        if found := blocks.find(args.harness, swarm_config.pool(cfg, args.harness)):
+            key, mark = found
+            raise SystemExit(
+                f"swarm spawn: {key.scope} {key.name} blocked: {mark.reason}. "
+                f"To retry manually, run swarm unblock {args.harness}."
+            )
         entry = {} if args.model else swarm_config.band_model(cfg, args.role, args.harness)
         seat = {
             "harness": args.harness,
@@ -51,7 +58,7 @@ def pick_seat(cfg, args, r):
     elif args.model and "*" in args.model:
         raise SystemExit(f"swarm spawn: --model '{args.model}' needs --harness, because only codex seats resolve '*'")
     else:
-        chosen = swarm_config.choose(cfg, args.role, headroom(cfg), room_load(r, cfg, args.room, args.agent))
+        chosen = swarm_config.choose(cfg, args.role, headroom(cfg) if scores is None else scores, room_load(r, cfg, args.room, args.agent))
         seat = {
             "harness": chosen["harness"],
             "model": args.model or chosen["model"],
@@ -180,9 +187,10 @@ def run_spawn(args):
     refuse_if_running(args.room, args.agent)
     cfg = swarm_config.load()
     r = store.connect(args.url)
+    scores = None if args.harness else headroom(cfg)
     # Pick and join under one per-room lock so parallel spawns see each other and spread across seats.
     with r.lock(store.k_spawn_lock(args.room), timeout=60, blocking_timeout=60):
-        seat = pick_seat(cfg, args, r)
+        seat = pick_seat(cfg, args, r, scores)
         swarm_config.seat(cfg, seat["harness"])
         join_or_rejoin(r, args, seat)
     post_brief(r, args)

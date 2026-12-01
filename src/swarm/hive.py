@@ -18,6 +18,8 @@ BG, CELL, EDGE = (11, 14, 20), (18, 23, 33), (42, 50, 64)
 HONEY, PICKED = (58, 42, 14), (31, 51, 77)
 TITLE, MUTED, GOLD, RED, GREEN = (230, 237, 243), (139, 148, 158), (242, 204, 96), (248, 81, 73), (126, 231, 135)
 GHOST = (89, 96, 106)
+BLOCKED_GLYPH = "⊘"
+BLOCKED_HEX = "#f0883e"
 MIN_RADIUS = 10
 LOOP = 40  # frames until the colors repeat; matches the board's AVATAR_LOOP
 BEAM_SECONDS = 1.4
@@ -56,7 +58,7 @@ MINI_FLAP = (
     *MINI[2:],
 )
 CROWN = ("y.y.y", "yyryy")
-STATUS_ORDER = {"working": 0, "waiting": 1, "gone": 2, "retired": 3}
+STATUS_ORDER = {"working": 0, "blocked": 1, "waiting": 2, "gone": 3, "retired": 4}
 
 
 class Track(NamedTuple):
@@ -88,6 +90,8 @@ def palette(color, mood):
     body = rgb(color)
     if mood in ("gone", "retired"):
         body = mix(BG, GHOST, 0.9)
+    if mood == "blocked":
+        body = rgb(BLOCKED_HEX)
     if mood == "waiting":
         body = mix(body, BG, 0.4)
     if mood == "posted":
@@ -403,7 +407,7 @@ class Hive:
     def draw_bee(self, canvas, state, spot, now):
         status = state.status(spot.name)
         posted = now - state.recent_speakers.get(spot.name, 0) < 0.7
-        colors = palette(state.color(spot.name), "posted" if posted else status)
+        colors = palette(state.color(spot.name), "posted" if posted and status != "blocked" else status)
         phase = sum(map(ord, spot.name))
         busy = status == "working"
         flap = busy and ((state.frame + phase) // 2) % 2
@@ -422,7 +426,10 @@ class Hive:
     @staticmethod
     def draw_badge(canvas, state, spot, status):
         """A mark over the stinger for members that are done, asleep or gone."""
-        mark = ("✓", GREEN) if state.verified(spot.name) else {"gone": ("✕", RED), "waiting": ("z", MUTED)}.get(status)
+        badges = {"gone": ("✕", RED), "waiting": ("z", MUTED), "blocked": (BLOCKED_GLYPH, rgb(BLOCKED_HEX))}
+        mark = badges.get(status)
+        if status != "blocked" and state.verified(spot.name):
+            mark = ("✓", GREEN)
         if mark:
             canvas.label(spot.x + (4 if spot.mini else 6) + 0.5, spot.y // 2 + (0 if spot.mini else 1), mark[0], mark[1], True)
 

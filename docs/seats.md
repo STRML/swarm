@@ -37,6 +37,19 @@ When `swarm spawn` runs without `--harness`:
    (default `10`). Seats sharing one subscription set the same `pool` name so they share the penalty. Respawning a dead
    member does not count its own previous seat against itself.
 
+## Recover a blocked seat
+
+When a harness reports exhausted credits, an authentication failure, or a disabled plan, the worker enters
+**blocked** and posts the reason to its coordinator. Billing blocks apply to the quota pool. Authentication
+and plan blocks apply to the individual seat. The worker saves pending messages for its next turn.
+
+To clear a block after restoring the account, run `swarm unblock SEAT`, where `SEAT` is the name in your
+config. This clears marks for that seat and its shared quota pool. `swarm doctor` shows the reason for each mark.
+
+Workers also test blocked seats in an empty temporary directory. The first probe is due after 15 minutes
+(`SWARM_BLOCK_PROBE_SECS`). After a failure, the delay doubles up to two hours. When a probe is overdue by more
+than its delay, automatic spawns can use the seat as a last choice and probe before processing any work.
+
 ## Effort
 
 `effort` on a model entry, or `spawn --effort`, reaches the seat as follows. Without it, the harness uses its own default.
