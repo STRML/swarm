@@ -27,7 +27,7 @@ AUTO = "auto"
 ECHO = store.ECHO
 SILENT_REPLY = "NO_REPLY"
 # Usage these seats report as a running total for the whole session, so a resumed turn repeats the earlier ones.
-SESSION_TOTALS = {"claude": ("cost",), "codex": ("in", "cached", "out")}
+SESSION_TOTALS = {"claude": ("cost",), "codex": ("in", "cached", "out"), "agy": ("in", "cached", "out")}
 RESUME_FAILED = ("no conversation found", "session not found", "could not resume", "no session")
 AGY_NOTE = (
     "You cannot run tools or read files in this seat: do not call any tool. Everything you can see is in "
@@ -547,10 +547,10 @@ def json_objects(text):
 
 
 def usage_tokens(usage):
-    """(fresh in, cache reads, out). Claude separates cache reads; Codex and agy count them inside input."""
-    embedded_cached = (usage.get("cached_input_tokens") or 0) + (usage.get("cache_read_tokens") or 0)
+    """(fresh in, cache reads, out). Claude and agy separate cache reads; Codex counts them inside input."""
+    embedded_cached = usage.get("cached_input_tokens") or 0
     fresh = (usage.get("input_tokens") or 0) - embedded_cached + (usage.get("cache_creation_input_tokens") or 0)
-    cached = (usage.get("cache_read_input_tokens") or 0) + embedded_cached
+    cached = (usage.get("cache_read_input_tokens") or 0) + (usage.get("cache_read_tokens") or 0) + embedded_cached
     return fresh, cached, usage.get("output_tokens") or 0
 
 
