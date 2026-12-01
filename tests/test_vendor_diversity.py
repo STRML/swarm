@@ -116,12 +116,12 @@ class VendorFunctionTest(unittest.TestCase):
         self.assertEqual(swarm_config.vendor(BASE_CFG, "omp-a", "google/gemini-2.5-pro"), "google")
         self.assertEqual(swarm_config.vendor(BASE_CFG, "claude-a", "Claude-Sonnet-5-5"), "anthropic")
 
-    def test_unknown_model_or_none_falls_back_to_seat_kind(self):
+    def test_unknown_model_or_none_falls_back_to_the_seat_kinds_vendor(self):
         self.assertEqual(swarm_config.vendor(BASE_CFG, "omp-a", "deepseek/deepseek-v4"), "omp")
         self.assertEqual(swarm_config.vendor(BASE_CFG, "cmd", "smart-1"), "cmd")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "claude-a", "opus"), "claude")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "codex", None), "codex")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "agy", ""), "agy")
+        self.assertEqual(swarm_config.vendor(BASE_CFG, "claude-a", "opus"), "anthropic")
+        self.assertEqual(swarm_config.vendor(BASE_CFG, "codex", None), "openai")
+        self.assertEqual(swarm_config.vendor(BASE_CFG, "agy", ""), "google")
 
     def test_local_seat_is_always_its_own_vendor(self):
         cfg = {

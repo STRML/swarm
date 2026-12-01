@@ -134,6 +134,7 @@ def parse_headroom(raw):
 
 DEFAULT_VENDOR_PENALTY = 5.0
 DEFAULT_VERIFIER_VENDOR_PENALTY = 40.0
+KIND_VENDORS = {"claude": "anthropic", "codex": "openai", "agy": "google"}
 MODEL_VENDORS = (
     ("claude-", "anthropic"),
     ("gpt-", "openai"),
@@ -474,7 +475,7 @@ def limit_for_model(cfg, name, entry, override):
 
 
 def vendor(cfg, seat_name, model=None):
-    """Vendor of a candidate or member: 'local' for local seats, from the model name, else the seat kind."""
+    """Vendor of a candidate or member: 'local' for local seats, from the model name, else the seat kind's."""
     seat_cfg = (cfg.get("seats") or {}).get(seat_name) or {}
     if is_local(seat_cfg):
         return "local"
@@ -482,7 +483,8 @@ def vendor(cfg, seat_name, model=None):
     for prefix, name in MODEL_VENDORS:
         if base.startswith(prefix):
             return name
-    return seat_cfg.get("kind") or seat_name or None
+    kind = seat_cfg.get("kind")
+    return KIND_VENDORS.get(kind, kind) or seat_name or None
 
 
 def role_allowed(entry, role):
