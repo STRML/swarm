@@ -40,6 +40,9 @@ AGY_NOTE = (
     "this prompt, including the workspace snapshot at the end. Your whole reply is posted to the board for you."
 )
 SNAPSHOT_LIMIT = 60_000
+RELOAD = object()
+RELOAD_PROBE = "import sys; from swarm import cli, worker, config; config.seat(config.load(), sys.argv[1])"
+RELOAD_PROBE_TIMEOUT = 60
 AGY_ARGV_LIMIT = 120_000  # below Linux MAX_ARG_STRLEN (128 KiB) and macOS ARG_MAX
 MODEL_POLL_SECS = 1
 MODEL_RECHECK_SECS = 15
@@ -234,6 +237,10 @@ class Worker:
         self.resumed_session = ""
         self.cold_rotating = False
         self.wake_omitted = None
+        self.loaded = on_disk()
+        self.refused_reload = None
+        self.reload_check_secs = float(os.environ.get("SWARM_RELOAD_CHECK_SECS", "30"))
+        self.next_reload_check = time.monotonic() + self.reload_check_secs
         os.makedirs(self.state_dir, exist_ok=True)
 
     # ---- files: pid lock, session id, stop sentinels -------------------------
@@ -940,9 +947,29 @@ class Worker:
             return (text.splitlines() or ["stopped"])[0][:200]
         return "stopped"
 
+    def reload_due(self):
+        """True between turns when swarm's code or config changed on disk and the new version loads."""
+        now = time.monotonic()
+        if now < self.next_reload_check:
+            return False
+        self.next_reload_check = now + self.reload_check_secs
+        current = on_disk()
+        if current in (self.loaded, self.refused_reload):
+            return False
+        ok, detail = loads_cleanly(self.harness)
+        if ok:
+            return True
+        self.refused_reload = current
+        with contextlib.suppress(redis.RedisError):
+            self.post(self.coordinator, f"{self.agent}: swarm changed on disk but does not load, so I keep running the "
+                                        f"version I started with: {detail}", kind="system")
+        return False
+
     def loop(self):
         waiting_blocked = False
         while not self.should_stop():
+            if self.reload_due():
+                return RELOAD
             marks = self.current_blocks()
             if marks or time.monotonic() < self.block_retry_at:
                 waiting_blocked = True
@@ -1699,4 +1726,49 @@ def run_worker(args):
             signal.signal(sig, exit_on_signal)
     cfg = swarm_config.load()
     swarm_config.seat(cfg, args.harness)
-    return Worker(args, cfg).run()
+    code = Worker(args, cfg).run()
+    if code is not RELOAD:
+        return code
+    print(f"swarm worker: {args.agent}: swarm changed on disk, reloading", flush=True)
+    try:
+        os.execv(sys.executable, sys.orig_argv)
+    except OSError as exc:
+        print(f"swarm worker: {args.agent}: could not restart ({exc}); carrying on in this process", flush=True)
+        return run_worker(args)
+
+
+def code_files():
+    """Swarm's own source and prompts, as (path, mtime, size): what a running worker has loaded."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    found = []
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in names:
+            if name.endswith((".py", ".md")):
+                with contextlib.suppress(OSError):
+                    info = os.stat(os.path.join(folder, name))
+                    found.append((os.path.join(folder, name), info.st_mtime_ns, info.st_size))
+    return tuple(sorted(found))
+
+
+def on_disk():
+    path = swarm_config.config_path()
+    try:
+        info = os.stat(path)
+        config = (path, info.st_mtime_ns, info.st_size)
+    except OSError:
+        config = (path, None, None)
+    return code_files(), config
+
+
+def loads_cleanly(harness):
+    """(True, "") when a fresh interpreter can import swarm and load the config, with this seat, as they are on disk."""
+    try:
+        check = subprocess.run(
+            [sys.executable, "-c", RELOAD_PROBE, harness], capture_output=True, text=True, timeout=RELOAD_PROBE_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    lines = (check.stderr or check.stdout).strip().splitlines()
+    return check.returncode == 0, lines[-1] if lines else f"exit {check.returncode}"
