@@ -79,6 +79,10 @@ class SearchAndNotesCli(CliE2E):
         self.run_swarm("unarchive", aid)
         self.assertEqual(self.run_swarm("notes", "--as", "w1").stdout.strip(), "chose plan B; next: wire the parser")
 
+        empty = self.run_swarm("notes", "--as", "w1", "-", stdin="", rc=2)
+        self.assertIn("--clear", empty.stderr)
+        self.assertEqual(self.run_swarm("notes", "--as", "w1").stdout.strip(), "chose plan B; next: wire the parser")
+
         self.run_swarm("notes", "--as", "w1", "--clear")
         self.assertEqual(self.run_swarm("notes", "--as", "w1").stdout.strip(), "(no notes)")
         self.run_swarm("notes", "--as", "w1", "back again")
@@ -134,6 +138,7 @@ class FreshSessionPrompt(unittest.TestCase):
         self.assertEqual(sid, "")
         self.assert_memory(prompt)
         self.assertIn(transcript, prompt)
+        self.assertNotIn("starts over", prompt)
 
     def test_failover_gets_notes_and_search(self):
         self.w.read_failover_note = lambda: "You moved from seat a to seat b (quota)."
@@ -154,6 +159,16 @@ class FreshSessionPrompt(unittest.TestCase):
         prompt = self.prompts[0][1]
         self.assertIn("no notes", prompt.lower())
         self.assertIn(f"swarm search --room {self.room} --agent w1", prompt)
+
+    def test_a_resumed_large_session_is_nudged_in_its_prompt(self):
+        self.w.save_session("big")
+        with open(self.w.context_path(), "w", encoding="utf-8") as f:
+            json.dump({"session": "big", "ended_at": time.time(), "peak_context": 400000}, f)
+        self.w.run_seat("MAIL", incoming_ids=set())
+        sid, prompt = self.prompts[0]
+        self.assertEqual(sid, "big")
+        self.assertTrue(prompt.startswith("Your conversation holds 400,000 tokens"))
+        self.assertTrue(prompt.endswith("MAIL"))
 
     def test_large_session_is_nudged_to_keep_notes(self):
         self.w.save_session("big")

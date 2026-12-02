@@ -59,7 +59,7 @@ you before running this command. The command adds a rule to
 Swarm config. The rule lets `swarm send`, `poll`, `state`, `tail`, `roster`, `wait`, `search`, and `notes`
 run outside the Codex sandbox without review in every session that uses this `CODEX_HOME`.
 Sessions can read every live and archived room on the configured Redis. A session without
-`SWARM_AGENT` can post as any member, advance any cursor, and set any member's state and notes. Install the
+`SWARM_AGENT` can post as any member, advance any cursor, and set any member's state and notes. Run it again after an upgrade that adds commands to the rule (`search` and `notes` were added). Install the
 Swarm executable, Python package, and interpreter somewhere workspaces cannot modify them.
 
 Start the command with `swarm` and the verb. Use a quoted argument for a short post or

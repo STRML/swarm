@@ -609,9 +609,9 @@ def member_context(r, room, agent, groups=(), *, max_posts=3, scan_cap=MEMBER_CO
 
 def involves(post, agent, groups=()):
     """True when `agent` wrote the post or it names the agent or one of its groups; a post to `all` does not count."""
-    if post["from"] == agent:
-        return True
-    return not {agent, "@" + agent, *("@" + group for group in groups)}.isdisjoint(post["to"].split(","))
+    to = post["to"]
+    targets = to.split(",")
+    return post["from"] == agent or names_agent(to, agent) or any("@" + group in targets for group in groups)
 
 
 def search_posts(r, stream_key, matches, *, agent=None, groups=(), limit=20):

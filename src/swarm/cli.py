@@ -273,6 +273,9 @@ def cmd_notes(r, args):
     except (OSError, ValueError) as exc:
         print(f"swarm notes: cannot read notes: {exc}", file=sys.stderr)
         return 2
+    if not notes:
+        print("swarm notes: empty notes; use --clear to delete them", file=sys.stderr)
+        return 2
     size = len(notes.encode("utf-8"))
     if size > store.NOTES_MAX_BYTES:
         print(
@@ -282,7 +285,7 @@ def cmd_notes(r, args):
         )
         return 2
     store.save_notes(r, room, agent, notes)
-    print(f"saved {size:,} bytes of notes for {agent}" if notes else f"cleared the notes of {agent}")
+    print(f"saved {size:,} bytes of notes for {agent}")
     return 0
 
 

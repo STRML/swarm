@@ -567,7 +567,10 @@ class Worker:
             "(drop --agent to search every post) and read a reply chain with "
             f"`swarm thread --room {self.room} <id>`. Keep your notes current with `{self.notes_command()}`."
         )
-        if transcript := old_transcript(self, old_sid):
+        transcript = ""
+        with contextlib.suppress(Exception):
+            transcript = old_transcript(self, old_sid)
+        if transcript:
             parts.append(f"Your previous conversation is saved at {transcript}; search it for what you never posted.")
         return "\n\n".join(parts)
 
@@ -625,6 +628,8 @@ class Worker:
             prompt = self.cold_context_prefix(failover_reason, incoming_ids=incoming_ids) + prompt
         elif not sid and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + self.memory_note() + "\n\n" + prompt
+        elif sid:
+            prompt = self.notes_nudge() + prompt
         self.resumed_session = sid
         result = self.invoke(prompt, sid)
         if (
@@ -784,7 +789,7 @@ class Worker:
             threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
             self.start_quota_refresh()
             cut_off_note = self.take_cut_off_note()
-            prompt = cut_off_note + self.notes_nudge() + self.render(msgs)
+            prompt = cut_off_note + self.render(msgs)
             result = self.run_seat(
                 prompt, retry=retry, cut_off=bool(cut_off_note), incoming_ids={m["id"] for m in msgs},
             )
