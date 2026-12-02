@@ -117,6 +117,11 @@ spread_penalty: 10
 verifier_vendor_penalty: 40
 vendor_penalty: 5
 
+# Token-saving worker defaults (0 disables any setting):
+# cold_minutes: 60             # start a fresh session after this many idle minutes when context exceeded cold_context_tokens
+# cold_context_tokens: 150000  # largest single model call of the last turn (Claude / omp); local seats, retries and cut-off turns keep theirs
+# coalesce_seconds: 3          # quiet window (capped at 10s total) to batch rapid mail into one wake; never delays stop/done/local-only
+
 # Extra flags passed to every `claude` seat (headless runs cannot answer prompts).
 claude_flags: >-
   --permission-mode acceptEdits

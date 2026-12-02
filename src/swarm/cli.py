@@ -90,6 +90,11 @@ def cmd_send(r, args):
     if done_report and r.hget(store.k_member(args.room, args.frm), "role") == "coordinator":
         print("swarm send: use swarm done to finish the swarm", file=sys.stderr)
         return 2
+    doing = getattr(args, "doing", None)
+    member_key = store.k_member(args.room, args.frm)
+    if doing is not None and not r.exists(member_key):
+        print(f"swarm send: no member '{args.frm}' in room={args.room}", file=sys.stderr)
+        return 1
     receipt = _post(
         r,
         args.room,
@@ -101,6 +106,8 @@ def cmd_send(r, args):
         reply_to=args.reply_to or "",
         done_report=done_report,
     )
+    if doing is not None and r.exists(member_key):
+        r.hset(member_key, "doing", doing)
     for mention in store.unknown_mentions(r, args.room, args.to):
         print(
             f"swarm send: warning: no agent or group '@{mention}' in room={args.room} yet; "
@@ -988,6 +995,7 @@ def build_parser():
     options.add_argument("--topic", type=store.ident, help="optional topic slug ([A-Za-z0-9._-]+)")
     options.add_argument("--reply-to", default="", help="message id you're replying to")
     options.add_argument("--kind", default="msg", help="msg|question|answer|system|done (default msg)")
+    options.add_argument("--doing", help="also update your roster doing text in the same call")
     body = options.add_mutually_exclusive_group()
     body.add_argument("body", nargs="?", help="message text, or '-' / piped stdin")
     body.add_argument("--body-file", metavar="PATH", help="read the message from a regular UTF-8 file")
