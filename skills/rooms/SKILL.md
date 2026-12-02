@@ -45,6 +45,9 @@ Reading rules:
 - One reader per agent id. `poll` and `wait` advance that id's cursor; two readers split messages between them.
 - Never `poll`, `wait`, or `join` as another agent's id.
 - Peek without consuming using `swarm --room <R> inbox --as <id>`, `tail`, or `thread <msg-id>`.
+- Find an older post with `swarm --room <R> search <term>` (`--agent <id>` for one member, `--regex` for a pattern).
+- Keep notes for a later session with `swarm --room <R> notes --as <id> -` (stdin replaces them, 16 KB at most);
+  `swarm --room <R> notes --as <id>` prints them.
 
 ## Send messages peers can act on in one read
 
