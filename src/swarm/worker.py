@@ -6,8 +6,10 @@ so a brief posted before it started is still delivered. Each wake:
   record tokens/cost -> auto-post output if the seat didn't post -> state=waiting.
 Exit 0 on __SHUTDOWN__, coordinator `--kind done`, or stop file; exit 3 when this id is already running.
 """
+import argparse
 import collections
 import contextlib
+import datetime
 import glob
 import hashlib
 import importlib.resources
@@ -16,6 +18,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,6 +30,7 @@ import uuid
 import redis
 
 from swarm import config as swarm_config
+from swarm import spawn as swarm_spawn
 from swarm import blocks, headroom, isolate, local, rates, store, usage_live
 
 AUTO = "auto"
@@ -64,7 +68,13 @@ DRAIN_PAGE_SIZE = 500
 COLD_OWN_POSTS = 3
 COLD_POST_CHAR_LIMIT = 4000
 BRIEF_MAX_CHARS = 20_000
+FAILOVER_COOLDOWN_SECS = 3600
+HANDOFF_TIMEOUT = 10.0
 CODEX_WORKSPACE_DEPLETED = "workspace_owner_credits_depleted"
+
+
+class _FailoverStopped(Exception):
+    """A stop sentinel or stop/done post arrived while preparing failover."""
 CUT_OFF_NOTE = (
     "Your last turn on these posts was cut off when your worker was stopped. Check what you already did "
     "(commits, pushes, posts) before you repeat any of it.\n\n"
@@ -237,6 +247,7 @@ class Worker:
         self.resumed_session = ""
         self.cold_rotating = False
         self.wake_omitted = None
+        self.failover_tried = None
         self.loaded = on_disk()
         self.refused_reload = None
         self.reload_check_secs = float(os.environ.get("SWARM_RELOAD_CHECK_SECS", "30"))
@@ -250,21 +261,49 @@ class Worker:
 
     def lock(self):
         pid_file = self.path("pid")
+        handoff_from = os.environ.get("SWARM_HANDOFF_FROM", "").strip()
         try:
             other = int(open(pid_file).read().strip())
-            os.kill(other, 0)
-            sys.stderr.write(f"swarm worker: {self.agent} already running as pid {other}\n")
-            sys.exit(3)
+            if str(other) != handoff_from:
+                os.kill(other, 0)
+                sys.stderr.write(f"swarm worker: {self.agent} already running as pid {other}\n")
+                sys.exit(3)
         except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
             pass
-        with open(pid_file, "w") as f:
-            f.write(str(os.getpid()))
+        write_atomic(pid_file, str(os.getpid()))
 
     def unlock(self):
+        pid_file = self.path("pid")
         try:
-            os.remove(self.path("pid"))
-        except FileNotFoundError:
-            pass
+            if int(open(pid_file).read().strip()) != os.getpid():
+                return
+        except (FileNotFoundError, ValueError, OSError):
+            return
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(pid_file)
+
+    def signal_handoff_ready(self):
+        os.environ.pop("SWARM_HANDOFF_FROM", None)
+        ready_path = os.environ.pop("SWARM_HANDOFF_READY", "")
+        if ready_path:
+            write_atomic(ready_path, str(os.getpid()))
+
+    def failover_note_path(self):
+        return self.path("failover-note")
+
+    def read_failover_note(self):
+        if not hasattr(self, "state_dir"):
+            return ""
+        try:
+            return read_text(self.failover_note_path()).strip()
+        except OSError:
+            return ""
+
+    def clear_failover_note(self):
+        if not hasattr(self, "state_dir"):
+            return
+        with contextlib.suppress(FileNotFoundError, OSError):
+            os.remove(self.failover_note_path())
 
     def session_path(self):
         return self.path(f"{self.key}.session")
@@ -544,6 +583,8 @@ class Worker:
             self.cold_rotating = True
             sid = ""
             prompt = self.cold_context_prefix(reason, incoming_ids=incoming_ids) + prompt
+        elif not sid and (failover_reason := self.read_failover_note()):
+            prompt = self.cold_context_prefix(failover_reason, incoming_ids=incoming_ids) + prompt
         elif not sid and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + prompt
         self.resumed_session = sid
@@ -635,6 +676,8 @@ class Worker:
                 self.cold_rotating = False
             elif not rotating and hasattr(self, "state_dir"):
                 self.clear_cold_rotating()
+            if sid:
+                self.clear_failover_note()
         self.record_usage(self.turn_usage(parsed, resumed, save=commit_session), count_turn=count_turn)
         return parsed
 
@@ -734,6 +777,7 @@ class Worker:
         if result.returncode:
             self.report_crash(result)
             return True
+        self.clear_failover_note()
         if auto_reply:
             raw = "" if parsed["session"] else result.stdout
             body = (parsed["text"] or raw or "").strip()
@@ -918,7 +962,10 @@ class Worker:
     def run(self):
         self.lock()
         try:
-            return self.refuse_if_not_local() or self.loop()
+            if exit_code := self.refuse_if_not_local():
+                return exit_code
+            self.signal_handoff_ready()
+            return self.loop()
         finally:
             self.stop_quota_refresh()
             self.alert_cancelled.set()
@@ -974,6 +1021,15 @@ class Worker:
             if marks or time.monotonic() < self.block_retry_at:
                 waiting_blocked = True
                 try:
+                    if stopped := self.blocked_stop():
+                        return self.retire(stopped)
+                    if marks and self.should_attempt_failover(marks):
+                        if self.attempt_failover(marks):
+                            return 0
+                        if self.should_stop():
+                            break
+                        if stopped := self.blocked_stop():
+                            return self.retire(stopped)
                     if exit_code := self.refuse_if_not_local():
                         return exit_code
                     stopped, pending = self.wait_blocked(marks)
@@ -997,6 +1053,7 @@ class Worker:
                 time.sleep(min(1, self.wait_secs))
                 continue
             waiting_blocked = False
+            self.failover_tried = None
             self.check_stall()
             if finished := self.wait_ready(blocked_reason):
                 return self.retire(finished)
@@ -1006,6 +1063,190 @@ class Worker:
         with contextlib.suppress(redis.RedisError):
             self.set_state("retired", doing=self.stop_reason())
         return 0
+
+    def is_auto_seat(self):
+        return self.r.hget(store.k_member(self.room, self.agent), "auto_seat") == "1"
+
+    def failover_cooldown_active(self, now=None):
+        raw = self.r.hget(store.k_member(self.room, self.agent), "failover_at")
+        if not raw:
+            return False
+        try:
+            last = float(raw)
+        except ValueError:
+            return False
+        return ((time.time() if now is None else now) - last) < FAILOVER_COOLDOWN_SECS
+
+    def should_attempt_failover(self, marks, now=None):
+        if not self.cfg.get("failover") or not marks:
+            return False
+        if self.failover_tried == tuple(marks):
+            return False
+        if not any(not mark.overdue() for _, mark in marks):
+            return False
+        if not self.is_auto_seat() or self.failover_cooldown_active(now):
+            return False
+        return True
+
+    def failover_reason(self, marks):
+        parts = list(dict.fromkeys(
+            store.terminal_line(f"{mark.code}: {mark.reason}".strip() if mark.reason else mark.code)
+            for _, mark in marks if not mark.overdue()
+        ))
+        if parts:
+            return "; ".join(parts)
+        first = marks[0][1]
+        return store.terminal_line(first.reason or first.code)
+
+    def report_failover_error(self, exc):
+        detail = store.terminal_line(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
+        with contextlib.suppress(redis.RedisError):
+            self.post(self.coordinator, f"{self.agent}: failover from {self.harness} failed: {detail}", kind="system")
+
+    def wait_handoff_ready(self, proc, ready_path):
+        timeout = max(0.2, float(os.environ.get("SWARM_HANDOFF_TIMEOUT", str(HANDOFF_TIMEOUT))))
+        deadline = time.monotonic() + timeout
+        expected = str(proc.pid)
+        while time.monotonic() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                raise RuntimeError(f"replacement worker exited {rc} before starting")
+            try:
+                if read_text(ready_path).strip() == expected and proc.poll() is None:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.05)
+        raise TimeoutError(f"replacement worker did not start within {timeout:g}s")
+
+    def pending_stop(self):
+        """Return a pending stop/done post without advancing the saved cursor."""
+        msgs, _ = self.blocked_mail(lambda msg: store.is_stop(msg) and self.ends_swarm(msg))
+        return msgs[-1] if msgs else None
+
+    def attempt_failover(self, marks):
+        """Move a blocked role-spawned worker to another seat via the spawn path, with rollback on failure."""
+        self.failover_tried = tuple(marks)
+        member_key = store.k_member(self.room, self.agent)
+        member = self.r.hgetall(member_key)
+        if member.get("auto_seat") != "1" or not member.get("role"):
+            return False
+        groups = sorted(self.r.smembers(store.k_groups(self.room, self.agent)))
+        cursor = self.r.get(store.k_cursor(self.room, self.agent)) or "0-0"
+        brief, _ = store.member_context(self.r, self.room, self.agent, groups, max_posts=0)
+        need_brief = brief is not None and store.id_key(brief["id"]) <= store.id_key(cursor)
+        spawn_args = argparse.Namespace(
+            agent=self.agent,
+            room=self.room,
+            url=self.url,
+            harness=None,
+            model=None,
+            effort=None,
+            role=member["role"],
+            track=member.get("track") or "",
+            group=groups,
+            workspace=member.get("workspace") or self.workspace,
+            brief=None,
+            frm=self.coordinator,
+            base=os.environ.get("SWARM_BASE") or "",
+            room_given=True,
+        )
+        try:
+            seat, old_member = swarm_spawn.failover_pick_and_join(
+                self.cfg, spawn_args, self.r, datetime.datetime.now(), self.harness,
+            )
+        except swarm_spawn.LockBusy as exc:
+            self.failover_tried = None
+            self.report_failover_error(exc)
+            return False
+        except (swarm_spawn.NeedScores, SystemExit, local.Refused, redis.RedisError, OSError) as exc:
+            self.report_failover_error(exc)
+            return False
+        if not seat:
+            return False
+
+        reason = self.failover_reason(marks)
+        usage_path = self.path("usage")
+        usage_backup = None
+        if os.path.exists(usage_path):
+            with contextlib.suppress(OSError):
+                usage_backup = open(usage_path, "rb").read()
+        cut_off_path = self.path("cut-off")
+        had_cut_off = os.path.exists(cut_off_path)
+        ready_path = self.path(f"handoff.{os.getpid()}.ready")
+        sent_brief_id = None
+        proc = None
+        try:
+            new_seat_cfg = swarm_config.seat(self.cfg, seat["harness"])
+            new_key = session_key(seat["harness"], new_seat_cfg, seat["model"])
+            for target in (
+                self.path(f"{new_key}.session"),
+                self.path(f"{new_key}.context"),
+                self.path(f"{new_key}.cold"),
+                usage_path,
+                cut_off_path,
+                ready_path,
+            ):
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    os.remove(target)
+            if new_seat_cfg["kind"] == "omp":
+                shutil.rmtree(self.path(f"{new_key}.omp"), ignore_errors=True)
+            note = (
+                f"You moved from seat {self.harness} to {seat['harness']} ({reason}). "
+                "Your workspace files on disk are untouched."
+            )
+            write_atomic(self.failover_note_path(), note)
+            if need_brief:
+                sender = brief["from"] or self.coordinator
+                sent_brief_id = self.r.xadd(
+                    store.k_stream(self.room),
+                    store.make_fields(sender, "@" + self.agent, brief["body"], topic="brief"),
+                )
+            if self.should_stop() or self.pending_stop():
+                raise _FailoverStopped
+            proc, _log = swarm_spawn.launch_worker(
+                spawn_args,
+                seat,
+                extra_env={"SWARM_HANDOFF_FROM": str(os.getpid()), "SWARM_HANDOFF_READY": ready_path},
+            )
+            self.wait_handoff_ready(proc, ready_path)
+            with contextlib.suppress(FileNotFoundError, OSError):
+                os.remove(ready_path)
+            with contextlib.suppress(redis.RedisError):
+                self.post(
+                    self.coordinator,
+                    f"{self.agent} moved from {self.harness} to {seat['harness']}: {reason}",
+                    kind="system",
+                )
+            return True
+        except Exception as exc:
+            if proc is not None:
+                stop(proc)
+                with contextlib.suppress(OSError):
+                    write_atomic(self.path("pid"), str(os.getpid()))
+            for target in (ready_path, self.failover_note_path()):
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    os.remove(target)
+            if usage_backup is not None:
+                with contextlib.suppress(OSError):
+                    with open(usage_path, "wb") as f:
+                        f.write(usage_backup)
+            if had_cut_off:
+                with contextlib.suppress(OSError):
+                    with open(cut_off_path, "w"):
+                        pass
+            if sent_brief_id:
+                with contextlib.suppress(redis.RedisError):
+                    self.r.xdel(store.k_stream(self.room), sent_brief_id)
+            with contextlib.suppress(redis.RedisError):
+                pipe = self.r.pipeline()
+                pipe.delete(member_key)
+                if old_member:
+                    pipe.hset(member_key, mapping=old_member)
+                pipe.execute()
+            if not isinstance(exc, _FailoverStopped):
+                self.report_failover_error(exc)
+            return False
 
     def check_stall(self):
         now = time.monotonic()
@@ -1180,6 +1421,10 @@ class Worker:
                 if billing and self.account_defers_retry(*billing):
                     return
             if self.should_stop():
+                return
+            if local.get_mode(self.r, self.room) == "only" and local.only_violation(
+                self.cfg, self.room, self.harness, self.model
+            ):
                 return
             self.last_retry_at = time.monotonic()
             if self.wake_safely(msgs, retry=marks):
@@ -1587,6 +1832,18 @@ def exit_on_signal(signum, _frame):
     for sig in EXIT_SIGNALS:
         signal.signal(sig, signal.SIG_IGN)
     sys.exit(128 + signum)
+
+
+def write_atomic(path, text):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def read_text(path):

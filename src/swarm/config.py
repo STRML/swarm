@@ -327,6 +327,7 @@ def load(path=None):
         "cold_minutes": setting(raw, "cold_minutes", 60, minimum=0),
         "cold_context_tokens": setting(raw, "cold_context_tokens", 150_000, minimum=0),
         "coalesce_seconds": setting(raw, "coalesce_seconds", 3, minimum=0),
+        "failover": bool_setting(raw, "failover", False),
         "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats)),
     }
 
@@ -351,6 +352,14 @@ def alert_command(raw):
     value = raw.get("alert_command")
     if value is not None and not (isinstance(value, list) and value and all(isinstance(word, str) for word in value)):
         raise SystemExit("swarm config: alert_command must be a nonempty list of command arguments")
+    return value
+
+
+def bool_setting(raw, key, default=False):
+    """A boolean top-level setting (YAML true/false only)."""
+    value = raw.get(key, default)
+    if not isinstance(value, bool):
+        raise SystemExit(f"swarm config: {key} must be true or false, got {value!r}")
     return value
 
 

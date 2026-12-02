@@ -202,6 +202,25 @@ override the initial delay. If the worker cannot save a mark, it waits locally b
 When an account check or a successful turn clears a Codex billing mark, a depletion reading from before
 that recovery no longer throttles the seat.
 
+### Optional failover (`failover: true`)
+
+Automatic failover is off by default (`failover: false`). Set `failover: true` at the top level of `config.yaml` to move a
+blocked worker to another seat in the same role band automatically:
+
+- When a worker enters **blocked** on a mark that is not overdue, and it was spawned by role (without `--harness` and without
+  `--model`), it runs the same automatic pick `swarm spawn` makes (role band, headroom, block marks, vendor diversity docks,
+  and the room's local mode) for its role and track, with scores prefetched outside every lock.
+- If the pick chooses a different seat, swarm respawns the member on that seat under the same id, workspace, role, groups,
+  track and `SWARM_BASE`, re-sends its newest brief (if already behind its cursor) while keeping its unread mail, drops any
+  old session on the new seat so it starts fresh with the catch-up note (brief and recent own posts), and posts one line to
+  the coordinator: `<id> moved from <old-seat> to <new-seat>: <reason>`.
+- The old worker exits cleanly only after the replacement worker has taken over the pid lock and started; if the respawn
+  fails, the old worker rolls back, posts why, and stays blocked. `swarm roster`, the board, and stall detection immediately
+  show the new seat and no longer count the member as blocked.
+- **No ping-pong and pinned seats:** If the pick is the same seat or no seat qualifies, the worker stays blocked as usual. A
+  member fails over at most once per hour; a second block within the hour stays blocked. Local-only rooms pick only local
+  seats; a cloud worker that cannot move retires under the local-only rule. Members spawned with `--harness` or `--model` never fail over.
+
 ## Worker wake and session settings
 
 A few top-level settings in `config.yaml` trim redundant token spend across long-lived workers:
