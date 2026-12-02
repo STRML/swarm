@@ -41,7 +41,7 @@ AGY_NOTE = (
 )
 SNAPSHOT_LIMIT = 60_000
 RELOAD = object()
-RELOAD_PROBE = "from swarm import cli, worker, config; config.load()"
+RELOAD_PROBE = "import sys; from swarm import cli, worker, config; config.seat(config.load(), sys.argv[1])"
 RELOAD_PROBE_TIMEOUT = 60
 AGY_ARGV_LIMIT = 120_000  # below Linux MAX_ARG_STRLEN (128 KiB) and macOS ARG_MAX
 MODEL_POLL_SECS = 1
@@ -956,7 +956,7 @@ class Worker:
         current = on_disk()
         if current in (self.loaded, self.refused_reload):
             return False
-        ok, detail = loads_cleanly()
+        ok, detail = loads_cleanly(self.harness)
         if ok:
             return True
         self.refused_reload = current
@@ -1730,7 +1730,11 @@ def run_worker(args):
     if code is not RELOAD:
         return code
     print(f"swarm worker: {args.agent}: swarm changed on disk, reloading", flush=True)
-    os.execv(sys.executable, sys.orig_argv)
+    try:
+        os.execv(sys.executable, sys.orig_argv)
+    except OSError as exc:
+        print(f"swarm worker: {args.agent}: could not restart ({exc}); carrying on in this process", flush=True)
+        return run_worker(args)
 
 
 def code_files():
@@ -1757,11 +1761,11 @@ def on_disk():
     return code_files(), config
 
 
-def loads_cleanly():
-    """(True, "") when a fresh interpreter can import swarm and load the config as it is now on disk."""
+def loads_cleanly(harness):
+    """(True, "") when a fresh interpreter can import swarm and load the config, with this seat, as they are on disk."""
     try:
         check = subprocess.run(
-            [sys.executable, "-c", RELOAD_PROBE], capture_output=True, text=True, timeout=RELOAD_PROBE_TIMEOUT,
+            [sys.executable, "-c", RELOAD_PROBE, harness], capture_output=True, text=True, timeout=RELOAD_PROBE_TIMEOUT,
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

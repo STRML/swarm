@@ -10,14 +10,14 @@ from test_worker_e2e import SwarmE2E, redis_up
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class WorkerReloadE2E(SwarmE2E):
-    def start_logged_worker(self, agent="w1"):
+    def start_logged_worker(self, agent="w1", harness="cmd"):
         self.join_coordinator()
-        self.swarm("join", "--as", agent, "--replay", "--role", "worker", "--harness", "cmd")
+        self.swarm("join", "--as", agent, "--replay", "--role", "worker", "--harness", harness)
         self.worker_log = os.path.join(self.tmp, f"{agent}.out")
         out = open(self.worker_log, "w")
         self.addCleanup(out.close)
         p = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--url", self.env["SWARM_REDIS_URL"], "--room", self.room, "worker", agent, "cmd"],
+            [sys.executable, "-m", "swarm", "--url", self.env["SWARM_REDIS_URL"], "--room", self.room, "worker", agent, harness],
             env=dict(self.env, SWARM_RELOAD_CHECK_SECS="0.2"), stdout=out, stderr=subprocess.STDOUT,
         )
         self.procs.append(p)
@@ -53,6 +53,19 @@ class WorkerReloadE2E(SwarmE2E):
         self.assertNotIn("reloading", self.output())
         self.swarm("send", "--from", "coordinator", "--to", "w1", "still here")
         self.wait_for(lambda: any("still here" in c["prompt"] for c in self.seat_calls()))
+        self.assertIsNone(p.poll())
+
+
+    def test_a_config_that_drops_the_workers_own_seat_is_refused_and_the_worker_keeps_working(self):
+        self.write_config("seats:\n  mine: {kind: cmd}\n")
+        p = self.start_logged_worker(harness="mine")
+        self.wait_for(lambda: self.member().get("state") == "waiting")
+        self.write_config("seats:\n  other: {kind: cmd}\n")
+        self.wait_for(lambda: any("does not load" in f.get("body", "") for f in self.posts()))
+        self.assertIn("mine", next(f["body"] for f in self.posts() if "does not load" in f.get("body", "")))
+        self.assertNotIn("reloading", self.output())
+        self.swarm("send", "--from", "coordinator", "--to", "w1", "still mine")
+        self.wait_for(lambda: any("still mine" in c["prompt"] for c in self.seat_calls()))
         self.assertIsNone(p.poll())
 
 
