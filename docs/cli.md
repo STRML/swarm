@@ -16,6 +16,8 @@ Outside Git, Swarm uses the current directory name.
 | `swarm history [-n 1000] [--archive ID]` | Print the first `N` posts of a live or archived room, oldest first |
 | `swarm watch [-n 10] [--topic T]` | Live-follow a room (read-only observer, no presence or cursor changes) |
 | `swarm thread <msg-id>` | Print the full `reply_to` tree containing `<msg-id>` |
+| `swarm search TERM [--agent ID] [--regex] [-n 20] [--archive ID]` | Print the newest `N` posts whose body or topic contains `TERM` (case-insensitive), oldest first. `--agent` keeps posts that agent sent or that name it or one of its groups (in an archive, groups are not known, so only the agent itself); posts to `all` need no `--agent`. It reads back through the whole room when matches are rare |
+| `swarm notes --as ID [NOTES\|-\|--body-file PATH\|--clear]` | Print your notes, or replace them (16 KB at most). A worker whose session restarts gets its notes back in its first prompt; archive and unarchive carry them, `clear` deletes them |
 | `swarm prune [--keep 5000] [--force]` | Trim old stream entries (refuses if any cursor lags behind, unless `--force`) |
 
 `poll` and `wait` exit codes:
@@ -27,7 +29,7 @@ Outside Git, Swarm uses the current directory name.
 | `11` | Delivered batch includes `__SHUTDOWN__` |
 
 For spawned workers, `inbox` also honors the replay cap of 20 earlier group and `all` posts.
-When `SWARM_AGENT` is present, `send`, `poll`, `state`, `tail`, `roster`, and `wait` require
+When `SWARM_AGENT` is present, `send`, `poll`, `state`, `tail`, `roster`, `wait`, `search`, and `notes` require
 `--room` or `SWARM_ROOM`. An explicit room takes precedence. The identity in `--as` or `--from` must
 match `SWARM_AGENT` for these commands. Use `swarm stop` to stop a member and `swarm done` to finish a swarm.
 A non-coordinator's `swarm send --kind done` records a completion report.

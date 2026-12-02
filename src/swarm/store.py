@@ -41,6 +41,7 @@ PRIVATE_FIELDS = ("replay_floor", "backlog_floor", "auto_seat", "failover_at")
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
 MEMBER_CONTEXT_SCAN_CAP = 2000
+NOTES_MAX_BYTES = 16 * 1024
 
 # A post with this body tells its recipients to stop.
 SHUTDOWN = "__SHUTDOWN__"
@@ -154,6 +155,10 @@ def k_groups(room, agent, prefix=None):
 
 def k_meta(room, prefix=None):
     return _key("meta", room, prefix=prefix)
+
+
+def k_notes(room, agent, prefix=None):
+    return _key("notes", room, agent, prefix=prefix)
 
 
 def k_spawn_lock(room, prefix=None):
@@ -602,6 +607,45 @@ def member_context(r, room, agent, groups=(), *, max_posts=3, scan_cap=MEMBER_CO
     return direct_brief or fallback_brief, list(reversed(own))
 
 
+def involves(post, agent, groups=()):
+    """True when `agent` wrote the post or it names the agent or one of its groups; a post to `all` does not count."""
+    to = post["to"]
+    targets = to.split(",")
+    return post["from"] == agent or names_agent(to, agent) or any("@" + group in targets for group in groups)
+
+
+def search_posts(r, stream_key, matches, *, agent=None, groups=(), limit=20):
+    """The newest `limit` posts `matches` accepts (and that involve `agent`, when given), oldest first."""
+    found, upper = [], "+"
+    while len(found) < limit:
+        entries = r.xrevrange(stream_key, max=upper, count=BACKLOG_PAGE_SIZE)
+        if not entries:
+            break
+        for entry in entries:
+            post = fields_to_msg(*entry)
+            if (agent is None or involves(post, agent, groups)) and matches(post):
+                found.append(post)
+                if len(found) == limit:
+                    break
+        upper = f"({entries[-1][0]}"
+    return list(reversed(found))
+
+
+def save_notes(r, room, agent, text):
+    """Replace a member's notes; empty text deletes them."""
+    key = k_notes(room, agent)
+    if not text:
+        r.delete(key)
+        return
+    r.hset(key, mapping={"body": text, "at": f"{time.time():.3f}"})
+
+
+def load_notes(r, room, agent):
+    """(notes, unix time saved), or ("", 0.0) when the member has none."""
+    body, at = r.hmget(k_notes(room, agent), "body", "at")
+    return (body, float(at or 0)) if body else ("", 0.0)
+
+
 def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role=None, harness=None,
                 model=None, workspace=None, conversation=None, track=None):
     """Register presence, set cursor ('0-0' on replay, else stream head), and store member metadata.
@@ -749,7 +793,7 @@ while redis.call("EXISTS", arch_root .. archive_id .. ":" .. stream) == 1 do
   archive_id = room .. ":" .. string.format("%.0f", now)
 end
 local aprefix = arch_root .. archive_id .. ":"
-local keys = agent_keys(p, room, {"member", "groups"})
+local keys = agent_keys(p, room, {"member", "groups", "notes"})
 keys[#keys + 1] = stream
 local meta = p .. ":meta:" .. room
 if redis.call("EXISTS", meta) == 1 then keys[#keys + 1] = meta end
@@ -799,7 +843,7 @@ _LUA_CLEAR = _LUA_COMMON + """
 local p, room, force = ARGV[1], ARGV[2], ARGV[3] == "1"
 local present = #agent_keys(p, room, {"presence"})
 if present > 0 and not force then return {"present", present} end
-local keys = agent_keys(p, room, {"member", "groups", "cursor", "presence"})
+local keys = agent_keys(p, room, {"member", "groups", "notes", "cursor", "presence"})
 keys[#keys + 1] = p .. ":stream:" .. room
 keys[#keys + 1] = p .. ":meta:" .. room
 local removed = 0

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from swarm.config import codex_home
 
-VERBS = ("send", "poll", "state", "tail", "roster", "wait")
+VERBS = ("send", "poll", "state", "tail", "roster", "wait", "search", "notes")
 RULE = f'prefix_rule(pattern=["swarm", {json.dumps(VERBS)}], decision="allow")'.encode("ascii")
 MISSING = "missing (swarm init --codex-rule)"
 MAX_RULE_BYTES = 1024 * 1024
@@ -19,7 +19,7 @@ MAX_RULE_FILES = 64
 SCOPE = (
     "The rule covers every Codex session using this CODEX_HOME. It allows swarm "
     f"{', '.join(VERBS)} outside the sandbox without review. "
-    "A session without SWARM_AGENT can post as any member, move any cursor, and set any member's state "
+    "A session without SWARM_AGENT can post as any member, move any cursor, and set any member's state and notes "
     "on the configured Redis. Sessions can read every live and archived room. "
     "File posts read up to 1 MiB under the directory where the command runs. "
     "Use a Swarm executable, package, and interpreter that workspaces cannot modify. "

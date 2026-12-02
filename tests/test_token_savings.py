@@ -137,7 +137,7 @@ class SendDoingPromptAndRuleTest(unittest.TestCase):
             any("--doing" in line and "swarm send" in line for line in prompt.splitlines()),
             prompt,
         )
-        self.assertEqual(codex_rule.VERBS, ("send", "poll", "state", "tail", "roster", "wait"))
+        self.assertEqual(codex_rule.VERBS, ("send", "poll", "state", "tail", "roster", "wait", "search", "notes"))
 
 
 CLAUDE_COLD_SEAT = textwrap.dedent("""\
@@ -357,6 +357,8 @@ class TokenSavingsE2E(unittest.TestCase):
         self.assertTrue(os.path.exists(work_file))
         self.assertAlmostEqual(float(self.member()["cost_usd"]), 1.0)
 
+        self.assertEqual(self.swarm("notes", "--as", "w1", "REMEMBER: chose plan B").returncode, 0)
+
         # Age the saved context file by 65 minutes so next wake is a cold resume.
         ctx_path = os.path.join(self.state, self.room, "w1.c.context")
         self.assertTrue(os.path.exists(ctx_path), "worker must persist last-turn context metadata")
@@ -374,6 +376,9 @@ class TokenSavingsE2E(unittest.TestCase):
         self.assertIn(brief_text, second["prompt"])
         self.assertIn("progress turn 1", second["prompt"])
         self.assertIn("follow-up after break", second["prompt"])
+        self.assertIn("REMEMBER: chose plan B", second["prompt"])
+        self.assertIn(f"swarm search --room {self.room} --agent w1", second["prompt"])
+        self.assertIn(f"swarm notes --room {self.room} --as w1 -", second["prompt"])
         self.assertEqual(read_text(work_file), "work-on-disk")
         self.assertAlmostEqual(float(self.member()["cost_usd"]), 1.4)
 

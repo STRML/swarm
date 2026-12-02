@@ -548,7 +548,47 @@ class Worker:
             "(your workspace files on disk are untouched)."
         )
 
-    def cold_context_prefix(self, reason, incoming_ids=()):
+    def notes_command(self):
+        body = "--body-file .tmp/notes.md" if getattr(self, "seat", {}).get("kind") == "codex" else "-"
+        return f"swarm notes --room {self.room} --as {self.agent} {body}"
+
+    def memory_note(self, old_sid=""):
+        """What a fresh session gets back from the last one: the member's notes and where to look for the rest."""
+        notes, saved_at = "", 0.0
+        with contextlib.suppress(Exception):
+            notes, saved_at = store.load_notes(self.r, self.room, self.agent)
+        if notes:
+            age = max(0.0, time.time() - saved_at) / 60.0
+            parts = [f"Your notes, saved {age:.0f}m ago with `swarm notes`:\n{notes}"]
+        else:
+            parts = ["You had no notes saved with `swarm notes`."]
+        parts.append(
+            f"Find anything said in this room with `swarm search --room {self.room} --agent {self.agent} <term>` "
+            "(drop --agent to search every post) and read a reply chain with "
+            f"`swarm thread --room {self.room} <id>`. Keep your notes current with `{self.notes_command()}`."
+        )
+        transcript = ""
+        with contextlib.suppress(Exception):
+            transcript = old_transcript(self, old_sid)
+        if transcript:
+            parts.append(f"Your previous conversation is saved at {transcript}; search it for what you never posted.")
+        return "\n\n".join(parts)
+
+    def notes_nudge(self):
+        """A line asking a large session to save notes, since it starts over after `cold_minutes` idle."""
+        cold_minutes = getattr(self, "cold_minutes", 0.0)
+        cold_tokens = getattr(self, "cold_context_tokens", 0.0)
+        if cold_minutes <= 0 or cold_tokens <= 0 or swarm_config.is_local(getattr(self, "seat", {})):
+            return ""
+        _, _, peak = self.last_context()
+        if peak is None or peak <= cold_tokens:
+            return ""
+        return (
+            f"Your conversation holds {peak:,} tokens, so after {cold_minutes:.0f}m idle it starts over. "
+            f"Before this turn ends, save your decisions, state and next steps with `{self.notes_command()}`.\n\n"
+        )
+
+    def cold_context_prefix(self, reason, incoming_ids=(), old_sid=""):
         parts = [self.catch_up_note(reason).rstrip()]
         brief, own = None, []
         with contextlib.suppress(Exception):
@@ -572,6 +612,7 @@ class Worker:
                     body = body[:COLD_POST_CHAR_LIMIT] + "\n... (truncated)"
                 lines.append(f"--- {post['id']} to {post['to']}{topic}\n{body}")
             parts.append("\n\n".join(lines))
+        parts.append(self.memory_note(old_sid))
         return "\n\n".join(parts) + "\n\n"
 
     def run_seat(self, prompt, *, retry=None, cut_off=False, incoming_ids=()):
@@ -581,12 +622,14 @@ class Worker:
             # Keep the old session, context, and usage intact until a fresh turn succeeds and yields its session.
             self.mark_cold_rotating()
             self.cold_rotating = True
+            prompt = self.cold_context_prefix(reason, incoming_ids=incoming_ids, old_sid=sid) + prompt
             sid = ""
-            prompt = self.cold_context_prefix(reason, incoming_ids=incoming_ids) + prompt
         elif not sid and (failover_reason := self.read_failover_note()):
             prompt = self.cold_context_prefix(failover_reason, incoming_ids=incoming_ids) + prompt
         elif not sid and self.has_earlier_turns():
-            prompt = self.catch_up_note("Your earlier session is not available.") + prompt
+            prompt = self.catch_up_note("Your earlier session is not available.") + self.memory_note() + "\n\n" + prompt
+        elif sid:
+            prompt = self.notes_nudge() + prompt
         self.resumed_session = sid
         result = self.invoke(prompt, sid)
         if (
@@ -893,6 +936,7 @@ class Worker:
             .replace("{ROOM}", self.room)
             .replace("{COORDINATOR}", self.coordinator)
             .replace("{REPLY}", self.reply_command())
+            .replace("{NOTES}", self.notes_command())
             .replace("{BODY_GUIDE}", (
                 "Write long posts in the workspace's .tmp/ folder. Use `--body-file .tmp/post.txt`. "
                 "Quote short bodies. Avoid heredocs, pipes, &&, and $(...)."
@@ -1576,6 +1620,32 @@ def session_key(harness, seat, model):
     if swarm_config.is_local(seat):
         key += "-" + hashlib.sha1((model or "").encode()).hexdigest()[:10]
     return key
+
+
+def claude_config_dirs(w):
+    """Where a Claude seat may keep its sessions: its launcher's CLAUDE_CONFIG_DIR, its isolated home, then ours."""
+    for word in getattr(w, "seat", {}).get("launcher") or ():
+        if word.startswith("CLAUDE_CONFIG_DIR="):
+            yield word.split("=", 1)[1]
+    if isolated(getattr(w, "seat", {})):
+        yield isolate.claude_home(w)
+    yield os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def old_transcript(w, sid):
+    """The saved conversation of session `sid` on this seat, or "" when it cannot be found."""
+    seat = getattr(w, "seat", {})
+    if not sid:
+        return ""
+    kind = seat.get("kind")
+    if kind == "claude":
+        for base in claude_config_dirs(w):
+            pattern = os.path.join(glob.escape(os.path.expanduser(base)), "projects", "*", glob.escape(sid) + ".jsonl")
+            if hits := glob.glob(pattern):
+                return hits[0]
+    if kind == "omp" and os.path.isdir(directory := w.path(f"{w.key}.omp")):
+        return directory
+    return ""
 
 
 def launcher(w, default):
