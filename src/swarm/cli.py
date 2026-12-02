@@ -90,6 +90,11 @@ def cmd_send(r, args):
     if done_report and r.hget(store.k_member(args.room, args.frm), "role") == "coordinator":
         print("swarm send: use swarm done to finish the swarm", file=sys.stderr)
         return 2
+    doing = getattr(args, "doing", None)
+    member_key = store.k_member(args.room, args.frm)
+    if doing is not None and not r.exists(member_key):
+        print(f"swarm send: no member '{args.frm}' in room={args.room}", file=sys.stderr)
+        return 1
     receipt = _post(
         r,
         args.room,
@@ -101,9 +106,8 @@ def cmd_send(r, args):
         reply_to=args.reply_to or "",
         done_report=done_report,
     )
-    doing = getattr(args, "doing", None)
-    if doing is not None:
-        r.hset(store.k_member(args.room, args.frm), "doing", doing)
+    if doing is not None and r.exists(member_key):
+        r.hset(member_key, "doing", doing)
     for mention in store.unknown_mentions(r, args.room, args.to):
         print(
             f"swarm send: warning: no agent or group '@{mention}' in room={args.room} yet; "

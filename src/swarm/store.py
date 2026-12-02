@@ -40,6 +40,7 @@ ECHO = "echo"
 PRIVATE_FIELDS = ("replay_floor", "backlog_floor")
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
+MEMBER_CONTEXT_SCAN_CAP = 2000
 
 # A post with this body tells its recipients to stop.
 SHUTDOWN = "__SHUTDOWN__"
@@ -572,7 +573,7 @@ def backlog_floor_for(r, room, agent, groups, keep, head_id):
     return None
 
 
-def member_context(r, room, agent, groups=(), *, max_posts=3, scan_cap=2000):
+def member_context(r, room, agent, groups=(), *, max_posts=3, scan_cap=MEMBER_CONTEXT_SCAN_CAP):
     """(newest brief or None, last `max_posts` own non-system posts oldest-first) via paged, bounded reverse scan."""
     stream = k_stream(room)
     upper = "+"

@@ -565,6 +565,163 @@ class TokenSavingsE2E(unittest.TestCase):
         bad_state = self.swarm("send", "--from", "w1", "--to", "coord", "--state", "blocked", "hi")
         self.assertEqual(bad_state.returncode, 2)
 
+    def test_send_doing_refuses_non_member_and_creates_no_hash(self):
+        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        before_len = self.r.xlen(store.k_stream(self.room))
+        res = self.swarm("send", "--from", "ghost", "--to", "coord", "--doing", "lurking", "hello")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("no member 'ghost'", res.stderr)
+        self.assertEqual(self.r.exists(store.k_member(self.room, "ghost")), 0)
+        self.assertEqual(self.r.xlen(store.k_stream(self.room)), before_len)
+
+    # ---- PR 49 review blockers & hardening ----
+
+    def test_cold_rotation_keeps_session_and_context_on_failure_and_retries_fresh_with_prefix(self):
+        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.swarm("join", "--as", "w1", "--role", "worker")
+        self.swarm("send", "--from", "coord", "--to", "@w1", "--topic", "brief", "THE BRIEF TEXT")
+        self.swarm("send", "--from", "w1", "--to", "coord", "my last status post")
+
+        w = worker.Worker.__new__(worker.Worker)
+        w.r, w.room, w.agent, w.state_dir, w.key = self.r, self.room, "w1", self.tmp, "k"
+        w.coordinator = "coord"
+        w.seat = {"kind": "claude"}
+        w.cold_minutes, w.cold_context_tokens = 60.0, 150000.0
+        w.block_keys = ()
+        w.resumed_session = ""
+        w.has_earlier_turns = lambda: True
+        w.save_session("old-sid")
+        old_ctx = {"session": "old-sid", "ended_at": time.time() - 7200, "peak_context": 400000}
+        with open(w.context_path(), "w", encoding="utf-8") as f:
+            json.dump(old_ctx, f)
+        with open(w.path("usage"), "w", encoding="utf-8") as f:
+            json.dump({"session": "old-sid", "totals": {"cost": 1.0}}, f)
+
+        prompts = []
+        outcomes = [
+            subprocess.CompletedProcess(["claude"], 1, "", "auth failed 401"),
+            subprocess.CompletedProcess(["claude"], 124, "", "seat printed nothing"),
+            subprocess.CompletedProcess(
+                ["claude"], 0,
+                json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 5000, "output_tokens": 10}}}) + "\n"
+                + json.dumps({"type": "result", "result": "ok", "session_id": "new-sid", "total_cost_usd": 0.35,
+                              "usage": {"input_tokens": 5000, "output_tokens": 10}}),
+                "",
+            ),
+        ]
+
+        def fake_invoke(prompt, sid):
+            prompts.append((sid, prompt))
+            return outcomes[len(prompts) - 1]
+
+        w.invoke = fake_invoke
+
+        # Attempt 1: cold fresh turn fails -> old session, context, and usage must all stay intact.
+        r1 = w.run_seat("MAIL", retry=None, cut_off=False, incoming_ids=set())
+        self.assertEqual(r1.returncode, 1)
+        self.assertEqual(prompts[0][0], "")
+        self.assertIn("THE BRIEF TEXT", prompts[0][1])
+        self.assertIn("my last status post", prompts[0][1])
+        self.assertEqual(w.session(), "old-sid")
+        self.assertEqual(w.last_context()[0], "old-sid")
+        self.assertEqual(w.last_context()[2], 400000)
+
+        # Attempt 2: blocked retry / cut-off retry still starts fresh with the same prefix.
+        r2 = w.run_seat("MAIL", retry=("x",), cut_off=True, incoming_ids=set())
+        self.assertEqual(r2.returncode, 124)
+        self.assertEqual(prompts[1][0], "")
+        self.assertIn("THE BRIEF TEXT", prompts[1][1])
+        self.assertIn("my last status post", prompts[1][1])
+        self.assertEqual(w.session(), "old-sid")
+        self.assertEqual(w.last_context()[0], "old-sid")
+
+        # Attempt 3: fresh turn succeeds and yields new-sid -> now old session/context are replaced.
+        r3 = w.run_seat("MAIL", retry=("x",), cut_off=True, incoming_ids=set())
+        self.assertEqual(r3.returncode, 0)
+        self.assertEqual(prompts[2][0], "")
+        self.assertIn("THE BRIEF TEXT", prompts[2][1])
+        w.record_turn(r3.stdout, w.resumed_session, save=True)
+        self.assertEqual(w.session(), "new-sid")
+        self.assertEqual(w.last_context()[0], "new-sid")
+        self.assertEqual(w.last_context()[2], 5000)
+
+    def test_cold_context_prefix_notes_missing_brief_and_bounds_long_brief(self):
+        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.swarm("join", "--as", "w1", "--role", "worker")
+        w = worker.Worker.__new__(worker.Worker)
+        w.r, w.room, w.agent, w.coordinator = self.r, self.room, "w1", "coord"
+
+        # No brief in room -> prompt says so in one line.
+        no_brief_prefix = w.cold_context_prefix("Starting fresh.")
+        self.assertIn("no brief", no_brief_prefix.lower())
+
+        # Very long brief (25,000 chars) -> bounded at 20,000 chars with a truncation note.
+        long_brief = "A" * 25000
+        self.swarm("send", "--from", "coord", "--to", "@w1", "--topic", "brief", long_brief)
+        bounded_prefix = w.cold_context_prefix("Starting fresh.")
+        self.assertNotIn("A" * 20500, bounded_prefix)
+        self.assertIn("20,000", bounded_prefix)
+        self.assertIn("truncated", bounded_prefix.lower())
+
+    def test_drain_to_head_caps_posts_and_bytes_with_brief_direct_newest_first_and_omission_line(self):
+        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.swarm("join", "--as", "w1", "--role", "worker")
+        stream = store.k_stream(self.room)
+        # Seed a brief + 300 posts (150 @w1 direct posts and 150 'all' broadcasts).
+        self.r.xadd(stream, store.make_fields("coord", "@w1", "THE_ROOM_BRIEF", topic="brief"))
+        pipe = self.r.pipeline(transaction=False)
+        for i in range(300):
+            to = "@w1" if i % 2 == 0 else "all"
+            pipe.xadd(stream, store.make_fields("coord", to, f"payload-{i:03d}-" + ("x" * 200)))
+        pipe.execute()
+
+        w = worker.Worker.__new__(worker.Worker)
+        w.r, w.room, w.agent = self.r, self.room, "w1"
+        w.seat = {"kind": "cmd"}
+        delivered, last, _ = w.read_deliverable(block_ms=100)
+        delivered, last = w.drain_to_head(delivered, last)
+        head = self.r.xrevrange(stream, count=1)[0][0]
+        self.assertEqual(last, head)
+        self.assertLessEqual(len(delivered), 100)
+        self.assertEqual(delivered[0]["body"], "THE_ROOM_BRIEF")
+        # Direct posts after brief are newest first (298 before 296 before ...).
+        self.assertIn("payload-298-", delivered[1]["body"])
+        self.assertIn("payload-296-", delivered[2]["body"])
+        # No 'all' broadcasts when over cap.
+        self.assertTrue(all(m["to"] != "all" for m in delivered))
+        rendered = w.render(delivered)
+        self.assertIn("201", rendered)  # 301 total - 100 kept = 201 left out
+        self.assertIn("swarm tail", rendered)
+        self.assertIn("swarm inbox", rendered)
+        # Moving cursor to head means nothing is delivered twice.
+        w.commit(last)
+        again, _, _ = w.read_deliverable(block_ms=10)
+        self.assertEqual(again, [])
+
+    def test_drain_to_head_caps_at_200kb_even_with_fewer_than_100_posts(self):
+        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.swarm("join", "--as", "w1", "--role", "worker")
+        stream = store.k_stream(self.room)
+        # 40 direct posts of 10 KB each = 400 KB (> 200 KB cap, < 100 post cap).
+        pipe = self.r.pipeline(transaction=False)
+        for i in range(40):
+            pipe.xadd(stream, store.make_fields("coord", "@w1", f"big-{i:02d}-" + ("y" * 10000)))
+        pipe.execute()
+
+        w = worker.Worker.__new__(worker.Worker)
+        w.r, w.room, w.agent = self.r, self.room, "w1"
+        w.seat = {"kind": "cmd"}
+        delivered, last, _ = w.read_deliverable(block_ms=100)
+        delivered, last = w.drain_to_head(delivered, last)
+        total_bytes = sum(len(m["body"].encode("utf-8")) for m in delivered)
+        self.assertLessEqual(total_bytes, 200 * 1024)
+        self.assertLess(len(delivered), 40)
+        self.assertIn("big-39-", delivered[0]["body"])
+        rendered = w.render(delivered)
+        self.assertIn("left out", rendered)
+        self.assertIn("swarm tail", rendered)
+        self.assertIn("swarm inbox", rendered)
+
     # ---- Item 4: Coalescing ----
 
     def test_coalesce_batches_rapid_mail_and_ignores_unrelated_traffic(self):

@@ -6,6 +6,7 @@ so a brief posted before it started is still delivered. Each wake:
   record tokens/cost -> auto-post output if the seat didn't post -> state=waiting.
 Exit 0 on __SHUTDOWN__, coordinator `--kind done`, or stop file; exit 3 when this id is already running.
 """
+import collections
 import contextlib
 import glob
 import hashlib
@@ -54,8 +55,12 @@ CHILD_CLEANUP_TIMEOUT = 4
 IDLE_EXIT = 124
 COALESCE_MAX_SECS = 10.0
 COALESCE_POLL_MS = 200
+WAKE_MAX_POSTS = 100
+WAKE_MAX_BYTES = 200 * 1024
+DRAIN_PAGE_SIZE = 500
 COLD_OWN_POSTS = 3
 COLD_POST_CHAR_LIMIT = 4000
+BRIEF_MAX_CHARS = 20_000
 CODEX_WORKSPACE_DEPLETED = "workspace_owner_credits_depleted"
 CUT_OFF_NOTE = (
     "Your last turn on these posts was cut off when your worker was stopped. Check what you already did "
@@ -69,6 +74,122 @@ def default_worker_prompt():
         return importlib.resources.files("swarm").joinpath("prompts", "worker.md").read_text(encoding="utf-8")
     except (FileNotFoundError, ModuleNotFoundError):
         return ""
+
+
+def bound_brief(text, limit=BRIEF_MAX_CHARS):
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return f"{text[:limit]}\n... (brief truncated at {limit:,} characters; {omitted:,} more characters not shown)"
+
+
+def post_bytes(msg):
+    topic = f" [{msg['topic']}]" if msg.get("topic") else ""
+    header = f"--- {msg['id']} from {msg['from']} to {msg['to']}{topic}\n"
+    return len(header.encode("utf-8")) + len(msg["body"].encode("utf-8")) + 2
+
+
+class WakeCollector:
+    """Bounded collector for one wake: keeps everything under 100 posts / 200 KB, else brief + direct posts newest first."""
+
+    def __init__(self, worker, *, max_posts=WAKE_MAX_POSTS, max_bytes=WAKE_MAX_BYTES):
+        self.worker = worker
+        self.max_posts = max_posts
+        self.max_bytes = max_bytes
+        self.under_cap = True
+        self.buf = []
+        self.buf_bytes = 0
+        self.total_seen = 0
+        self.first_id = None
+        self.second_id = None
+        self.direct_brief = None
+        self.fallback_brief = None
+        self.direct_ring = collections.deque(maxlen=max_posts)
+        self.newest_stop = None
+        self.newest_post = None
+
+    def add_many(self, msgs):
+        agent = self.worker.agent
+        for msg in msgs:
+            self.total_seen += 1
+            if self.first_id is None:
+                self.first_id = msg["id"]
+            elif self.second_id is None:
+                self.second_id = msg["id"]
+            self.newest_post = msg
+            if store.is_stop(msg):
+                self.newest_stop = msg
+            named = store.names_agent(msg["to"], agent)
+            if named:
+                self.direct_ring.append(msg)
+            if msg.get("topic") == "brief":
+                if named:
+                    self.direct_brief = msg
+                else:
+                    self.fallback_brief = msg
+            if self.under_cap:
+                self.buf.append(msg)
+                self.buf_bytes += post_bytes(msg)
+                if len(self.buf) > self.max_posts or self.buf_bytes > self.max_bytes:
+                    self.under_cap = False
+                    self.buf = None
+
+    def _fit_single(self, msg):
+        if post_bytes(msg) <= self.max_bytes:
+            return msg
+        budget = max(256, self.max_bytes - 512)
+        body = msg["body"].encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+        return {**msg, "body": body + "\n... (post truncated to fit wake limit)"}
+
+    def finish(self):
+        if self.under_cap:
+            return list(self.buf), None
+        brief = self.direct_brief or self.fallback_brief
+        brief_from_drain = brief is not None
+        if brief is None:
+            with contextlib.suppress(Exception):
+                groups = self.worker.r.smembers(store.k_groups(self.worker.room, self.worker.agent))
+                brief, _ = store.member_context(self.worker.r, self.worker.room, self.worker.agent, groups, max_posts=0)
+        kept = []
+        kept_ids = set()
+        used_bytes = 0
+        if brief is not None:
+            bounded = {**brief, "body": bound_brief(brief["body"])}
+            bounded = self._fit_single(bounded)
+            kept.append(bounded)
+            kept_ids.add(bounded["id"])
+            used_bytes += post_bytes(bounded)
+        for msg in reversed(self.direct_ring):
+            if msg["id"] in kept_ids:
+                continue
+            if len(kept) >= self.max_posts:
+                break
+            size = post_bytes(msg)
+            if used_bytes + size > self.max_bytes:
+                if not kept or (len(kept) == 1 and brief is not None and used_bytes + 512 < self.max_bytes):
+                    continue
+                break
+            kept.append(msg)
+            kept_ids.add(msg["id"])
+            used_bytes += size
+        if self.newest_stop is not None and self.newest_stop["id"] not in kept_ids:
+            stop_msg = self._fit_single(self.newest_stop)
+            stop_size = post_bytes(stop_msg)
+            while kept and (len(kept) >= self.max_posts or used_bytes + stop_size > self.max_bytes):
+                dropped = kept.pop()
+                kept_ids.discard(dropped["id"])
+                used_bytes -= post_bytes(dropped)
+            kept.append(stop_msg)
+            kept_ids.add(stop_msg["id"])
+            used_bytes += stop_size
+        if not kept and self.newest_post is not None:
+            kept.append(self._fit_single(self.newest_post))
+            kept_ids.add(self.newest_post["id"])
+        external_brief = 1 if (brief is not None and not brief_from_drain and brief["id"] in kept_ids) else 0
+        kept_from_drain = len(kept) - external_brief
+        omitted = max(0, self.total_seen - kept_from_drain)
+        since_id = self.first_id if self.first_id not in kept_ids else (self.second_id or self.first_id)
+        return kept, ((omitted, since_id) if omitted > 0 else None)
 
 
 class Worker:
@@ -111,6 +232,8 @@ class Worker:
         self.coalesce_seconds = float(cfg.get("coalesce_seconds", 3))
         self.coalesce_max_secs = max(0.05, float(os.environ.get("SWARM_COALESCE_MAX_SECS", str(COALESCE_MAX_SECS))))
         self.resumed_session = ""
+        self.cold_rotating = False
+        self.wake_omitted = None
         os.makedirs(self.state_dir, exist_ok=True)
 
     # ---- files: pid lock, session id, stop sentinels -------------------------
@@ -142,6 +265,21 @@ class Worker:
     def context_path(self):
         return self.path(f"{self.key}.context")
 
+    def cold_path(self):
+        return self.path(f"{self.key}.cold")
+
+    def is_cold_rotating(self):
+        return os.path.exists(self.cold_path())
+
+    def mark_cold_rotating(self):
+        with contextlib.suppress(OSError):
+            with open(self.cold_path(), "w", encoding="utf-8"):
+                pass
+
+    def clear_cold_rotating(self):
+        with contextlib.suppress(FileNotFoundError, OSError):
+            os.remove(self.cold_path())
+
     def session(self):
         try:
             with open(self.session_path(), encoding="utf-8") as f:
@@ -168,7 +306,7 @@ class Worker:
                 json.dump({"session": sid, "ended_at": time.time(), "peak_context": int(peak_context)}, f)
 
     def drop_session(self):
-        for target in (self.session_path(), self.context_path(), self.path("usage")):
+        for target in (self.session_path(), self.context_path(), self.cold_path(), self.path("usage")):
             try:
                 os.remove(target)
             except FileNotFoundError:
@@ -181,7 +319,7 @@ class Worker:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return "", {}
 
-    def turn_usage(self, parsed, resumed):
+    def turn_usage(self, parsed, resumed, *, save=True):
         """`parsed` with session running totals cut down to this turn's share.
 
         A session resumed with no saved baseline counts as zero once: its total includes turns already recorded."""
@@ -191,7 +329,7 @@ class Worker:
             return parsed
         fields = [f for f in totals if parsed[f]]
         saved_sid, known = self.session_totals()
-        if saved_sid != sid:
+        if saved_sid != sid or not resumed:
             known = {}
         default = None if sid == resumed != saved_sid else 0
         if default is None and not fields:
@@ -200,8 +338,9 @@ class Worker:
         for field in fields:
             share = turn_share(parsed[field], known.get(field, default))
             usage[field] = share if field == "cost" else int(share)
-        with open(self.path("usage"), "w") as f:
-            json.dump({"session": sid, "totals": {**known, **{f: parsed[f] for f in fields}}}, f)
+        if save:
+            with open(self.path("usage"), "w") as f:
+                json.dump({"session": sid, "totals": {**known, **{f: parsed[f] for f in fields}}}, f)
         return usage
 
     def should_stop(self):
@@ -224,24 +363,27 @@ class Worker:
         pipe.hset(store.k_member(self.room, self.agent), mapping=fields)
         pipe.set(store.k_presence(self.room, self.agent), now, ex=store.PRESENCE_TTL)
 
-    def read_deliverable(self, cursor=None, block_ms=None):
+    def read_deliverable(self, cursor=None, block_ms=None, count=100):
         """Read one stream page from `cursor`, dropping non-stop echo posts."""
         msgs, last_seen, examined = store.read_cursor_batch(
-            self.r, self.room, self.agent, block_ms=block_ms, cursor=cursor,
+            self.r, self.room, self.agent, block_ms=block_ms, count=count, cursor=cursor,
         )
         msgs = [m for m in msgs if m["kind"] != ECHO or store.is_stop(m)]
         return msgs, last_seen, examined
 
-    def drain_to_head(self, delivered, cursor):
-        """Drain all entries already in the stream so backlog, unread mail, and a posted brief land in one wake."""
+    def drain_to_head(self, delivered, cursor, collector=None):
+        """Drain entries up to the stream head, capping one wake at WAKE_MAX_POSTS and WAKE_MAX_BYTES."""
+        collector = collector or WakeCollector(self)
+        collector.add_many(delivered)
         head = store.id_key(self.stream_head())
         while cursor and store.id_key(cursor) < head:
-            more, last_seen, _ = self.read_deliverable(cursor=cursor, block_ms=None)
+            more, last_seen, _ = self.read_deliverable(cursor=cursor, block_ms=None, count=DRAIN_PAGE_SIZE)
             if not last_seen:
                 break
-            delivered.extend(more)
+            collector.add_many(more)
             cursor = last_seen
-        return delivered, cursor
+        kept, self.wake_omitted = collector.finish()
+        return kept, cursor
 
     def coalesce_immediate(self, delivered):
         return (
@@ -250,7 +392,7 @@ class Worker:
             or local.get_mode(self.r, self.room) == "only"
         )
 
-    def coalesce(self, delivered, cursor):
+    def coalesce(self, delivered, cursor, collector=None):
         """After the first delivery, wait for `coalesce_seconds` of quiet (capped at `coalesce_max_secs` total)."""
         quiet = getattr(self, "coalesce_seconds", 0.0)
         if quiet <= 0 or self.coalesce_immediate(delivered):
@@ -267,8 +409,10 @@ class Worker:
             if last_seen:
                 cursor = last_seen
             if more:
-                delivered.extend(more)
-                delivered, cursor = self.drain_to_head(delivered, cursor)
+                if collector is None:
+                    collector = WakeCollector(self)
+                    collector.add_many(delivered)
+                delivered, cursor = self.drain_to_head(more, cursor, collector=collector)
                 if self.coalesce_immediate(delivered):
                     return delivered, cursor
                 quiet_deadline = min(time.monotonic() + quiet, max_deadline)
@@ -280,15 +424,16 @@ class Worker:
 
         Unrelated posts advance the cursor immediately; posts for this member are committed only after the wake
         completes, so a worker killed mid-wake receives them again on respawn. Once mail arrives, drain to the
-        stream head (so backlog and brief arrive together) and coalesce rapid follow-up mail.
+        stream head (capped at 100 posts / 200 KB) and coalesce rapid follow-up mail.
         """
         deadline = time.monotonic() + self.wait_secs
         while time.monotonic() < deadline:
             store.touch_presence(self.r, self.room, self.agent)
             delivered, last_seen, _ = self.read_deliverable(block_ms=store.BLOCK_CHUNK_MS)
             if delivered:
-                delivered, last_seen = self.drain_to_head(delivered, last_seen)
-                return self.coalesce(delivered, last_seen)
+                collector = WakeCollector(self)
+                delivered, last_seen = self.drain_to_head(delivered, last_seen, collector=collector)
+                return self.coalesce(delivered, last_seen, collector=collector)
             if last_seen:
                 self.commit(last_seen)
         return [], None
@@ -339,7 +484,8 @@ class Worker:
 
     def cold_rotation_reason(self, sid, *, retry=None, cut_off=False, now=None):
         """Reason to start a fresh session instead of resuming `sid`, or None to keep it."""
-        if not sid or retry or cut_off or swarm_config.is_local(getattr(self, "seat", {})):
+        in_progress = self.is_cold_rotating() if hasattr(self, "state_dir") else False
+        if not sid or ((retry or cut_off) and not in_progress) or swarm_config.is_local(getattr(self, "seat", {})):
             return None
         cold_minutes = getattr(self, "cold_minutes", 0.0)
         cold_tokens = getattr(self, "cold_context_tokens", 0.0)
@@ -362,8 +508,15 @@ class Worker:
         with contextlib.suppress(Exception):
             groups = self.r.smembers(store.k_groups(self.room, self.agent))
             brief, own = store.member_context(self.r, self.room, self.agent, groups, max_posts=COLD_OWN_POSTS)
-        if brief and brief["id"] not in incoming_ids:
-            parts.append(f"Your newest brief ({brief['id']} from {brief['from']}):\n{brief['body']}")
+        if brief:
+            if brief["id"] not in incoming_ids:
+                parts.append(f"Your newest brief ({brief['id']} from {brief['from']}):\n{bound_brief(brief['body'])}")
+        else:
+            coord = getattr(self, "coordinator", "coordinator")
+            parts.append(
+                f"No brief was found in the last {store.MEMBER_CONTEXT_SCAN_CAP:,} posts of room {self.room}; "
+                f"check `swarm history --room {self.room}` or ask @{coord} if you need it."
+            )
         if own:
             lines = ["Your recent posts (oldest first):"]
             for post in own:
@@ -377,8 +530,11 @@ class Worker:
 
     def run_seat(self, prompt, *, retry=None, cut_off=False, incoming_ids=()):
         sid = self.session()
+        self.cold_rotating = False
         if reason := self.cold_rotation_reason(sid, retry=retry, cut_off=cut_off):
-            self.drop_session()
+            # Keep the old session, context, and usage intact until a fresh turn succeeds and yields its session.
+            self.mark_cold_rotating()
+            self.cold_rotating = True
             sid = ""
             prompt = self.cold_context_prefix(reason, incoming_ids=incoming_ids) + prompt
         elif not sid and self.has_earlier_turns():
@@ -450,16 +606,29 @@ class Worker:
         """Save what a stopped turn printed, so the respawned worker resumes it and knows the turn may be half done."""
         with open(self.path("cut-off"), "w"):
             pass
+        if getattr(self, "cold_rotating", False):
+            self.record_turn(stdout, "", save=False)
+            return
         self.record_turn(stdout, self.session())
 
     def record_turn(self, stdout, resumed, *, save=True, count_turn=True):
         parsed = parse_output(stdout)
+        rotating = getattr(self, "cold_rotating", False)
         sid = parsed["session"] or self.created_session()
-        if save:
+        commit_session = save and (not rotating or bool(sid))
+        if commit_session:
             self.save_session(sid)
             if count_turn and parsed["peak_context"] is not None:
                 self.save_context(sid or resumed, parsed["peak_context"])
-        self.record_usage(self.turn_usage(parsed, resumed), count_turn=count_turn)
+            elif rotating and sid:
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    os.remove(self.context_path())
+            if rotating and sid:
+                self.clear_cold_rotating()
+                self.cold_rotating = False
+            elif not rotating and hasattr(self, "state_dir"):
+                self.clear_cold_rotating()
+        self.record_usage(self.turn_usage(parsed, resumed, save=commit_session), count_turn=count_turn)
         return parsed
 
     def created_session(self):
@@ -550,7 +719,8 @@ class Worker:
             return False
         if self.turn_started_at is not None:
             self.clear_blocks(self.turn_started_at, recovered=result.returncode == 0)
-        parsed = self.record_turn(result.stdout, resumed)
+        save_turn = not (getattr(self, "cold_rotating", False) and result.returncode != 0)
+        parsed = self.record_turn(result.stdout, resumed, save=save_turn)
         auto_reply = not result.returncode and (self.replies_on_stdout() or not self.posted_since(head))
         if (retry or blocked_reason) and self.turn_started_at is not None and not self.current_blocks():
             self.unblocked()
@@ -639,10 +809,23 @@ class Worker:
         pipe.execute()
 
     def render(self, msgs):
-        lines = [f"New posts for you on the swarm board (room {self.room}), oldest first:", ""]
+        omitted = getattr(self, "wake_omitted", None)
+        heading = (
+            f"New posts for you on the swarm board (room {self.room}), brief then direct posts newest first:"
+            if omitted else f"New posts for you on the swarm board (room {self.room}), oldest first:"
+        )
+        lines = [heading, ""]
         for m in msgs:
             topic = f" [{m['topic']}]" if m["topic"] else ""
             lines += [f"--- {m['id']} from {m['from']} to {m['to']}{topic}", m["body"], ""]
+        if omitted:
+            count, since_id = omitted
+            since = store.iso_from_ms(store.ms_of(since_id))
+            lines += [
+                f"({count:,} posts since {since} were left out; "
+                f"run `swarm tail --room {self.room} -n 50` or `swarm inbox --room {self.room} --as {self.agent}` to read them.)",
+                "",
+            ]
         lines.append(f"Reply on the board: {self.reply_command()}")
         return "\n".join(lines)
 
