@@ -3,6 +3,7 @@ import argparse
 import codecs
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -204,29 +205,84 @@ def cmd_wait(r, args):
     return _report_delivery(messages, args.json, "(timeout, no messages)")
 
 
-def cmd_tail(r, args):
-    stream_key = None
+def _read_stream(r, args):
+    """The live room's stream, or the `--archive` one; None (after a message) when that archive is gone."""
     archive = getattr(args, "archive", None)
-    if archive:
-        stream_key = store.archive_stream(archive)
-        if not r.exists(stream_key):
-            sys.stderr.write(f"swarm tail: no archive {store.terminal_line(archive)}\n")
-            return 1
+    if not archive:
+        return store.k_stream(args.room)
+    stream_key = store.archive_stream(archive)
+    if r.exists(stream_key):
+        return stream_key
+    sys.stderr.write(f"swarm {args.cmd}: no archive {store.terminal_line(archive)}\n")
+    return None
+
+
+def cmd_tail(r, args):
+    stream_key = _read_stream(r, args)
+    if stream_key is None:
+        return 1
     store.emit_recent(r, room=args.room, n=args.n, as_json=args.json, stream_key=stream_key)
     return 0
 
 
 def cmd_history(r, args):
-    archive = getattr(args, "archive", None)
-    if archive:
-        stream_key = store.archive_stream(archive)
-        if not r.exists(stream_key):
-            sys.stderr.write(f"swarm history: no archive {store.terminal_line(archive)}\n")
-            return 1
-    else:
-        stream_key = store.k_stream(args.room)
+    stream_key = _read_stream(r, args)
+    if stream_key is None:
+        return 1
     for entry in r.xrange(stream_key, count=args.n):
         store.emit(store.fields_to_msg(*entry), args.json)
+    return 0
+
+
+def cmd_search(r, args):
+    try:
+        pattern = re.compile(args.term if args.regex else re.escape(args.term), re.IGNORECASE)
+    except re.error as exc:
+        print(f"swarm search: bad --regex pattern: {exc}", file=sys.stderr)
+        return 2
+    stream_key = _read_stream(r, args)
+    if stream_key is None:
+        return 1
+    groups = r.smembers(store.k_groups(args.room, args.agent)) if args.agent and not args.archive else ()
+    found = store.search_posts(
+        r, stream_key, lambda post: bool(pattern.search(post["body"]) or pattern.search(post["topic"])),
+        agent=args.agent, groups=groups, limit=args.n,
+    )
+    if not found and not args.json:
+        print("(no matches)")
+    for post in found:
+        store.emit(post, args.json)
+    return 0
+
+
+def cmd_notes(r, args):
+    room, agent = args.room, args.as_agent
+    if args.clear:
+        store.save_notes(r, room, agent, "")
+        print(f"cleared the notes of {agent}")
+        return 0
+    if args.body is None and args.body_file is None:
+        notes, at = store.load_notes(r, room, agent)
+        if args.json:
+            print(json.dumps({"agent": agent, "room": room, "notes": notes, "at": at}))
+        else:
+            print(notes or "(no notes)")
+        return 0
+    try:
+        notes = _read_body(args.body) if args.body_file is None else _read_body_file(args.body_file)
+    except (OSError, ValueError) as exc:
+        print(f"swarm notes: cannot read notes: {exc}", file=sys.stderr)
+        return 2
+    size = len(notes.encode("utf-8"))
+    if size > store.NOTES_MAX_BYTES:
+        print(
+            f"swarm notes: {size:,} bytes is over the {store.NOTES_MAX_BYTES} byte limit; "
+            "keep decisions, state and next steps, and point at files for the rest",
+            file=sys.stderr,
+        )
+        return 2
+    store.save_notes(r, room, agent, notes)
+    print(f"saved {size:,} bytes of notes for {agent}" if notes else f"cleared the notes of {agent}")
     return 0
 
 
@@ -1036,6 +1092,18 @@ def build_parser():
     options = command("watch", "live-follow all messages in a room (read-only observer)", topic=True)
     options.add_argument("-n", type=int, default=10, help="show last N for context before following (default 10)")
 
+    options = command("search", "find posts by text, newest N shown oldest first")
+    options.add_argument("term", help="text to find in post bodies and topics (case-insensitive)")
+    options.add_argument("--agent", type=store.ident, help="only posts this agent sent or that name it or its groups")
+    options.add_argument("--regex", action="store_true", help="read TERM as a Python regular expression")
+    options.add_argument("-n", type=store.positive_int, default=20, help="newest N matches (default 20)")
+    options.add_argument("--archive", type=store.archive_id, help="search an archived room (<room>:<epoch-ms>)")
+    options = command("notes", "show or replace your notes, which a restarted session gets back", agent=True)
+    body = options.add_mutually_exclusive_group()
+    body.add_argument("body", nargs="?", help="new notes, or '-' for stdin; omit to print them")
+    body.add_argument("--body-file", metavar="PATH", help="read the new notes from a regular UTF-8 file")
+    body.add_argument("--clear", action="store_true", help="delete your notes")
+
     options = command("thread", "print the full reply_to thread containing a message id")
     options.add_argument("id", type=store.ident, help="a message id somewhere in the thread")
     command("inbox", "peek unread directed messages or questions; cursor untouched", agent=True)
@@ -1146,6 +1214,8 @@ DISPATCH = {
     "history": cmd_history,
     "watch": cmd_watch,
     "thread": cmd_thread,
+    "search": cmd_search,
+    "notes": cmd_notes,
     "inbox": cmd_inbox,
     "prune": cmd_prune,
     "rooms": cmd_rooms,

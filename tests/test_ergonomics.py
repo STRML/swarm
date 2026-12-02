@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from swarm import config as swarm_config
-from swarm import store
+from swarm import codex_rule, store
 try:
     from tests.test_cli_e2e import DEAD_URL, DEADLINE, CliE2E, LineStream
     from tests.test_worker_e2e import ROOT, SRC, URL, redis_up
@@ -597,14 +597,15 @@ class InitE2E(CliE2E):
         self.assertIn("without SWARM_AGENT", line)
         self.assertEqual(
             self.rules.read_text(),
-            'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait"]], decision="allow")\n',
+            'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait", "search", "notes"]], '
+            'decision="allow")\n',
         )
 
     def test_init_note_treats_outside_links_and_oversized_rules_as_missing(self):
         self.install("codex")
         outside = Path(self.tmp) / "outside"
         outside.mkdir()
-        rule = b'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait"]], decision="allow")\n'
+        rule = codex_rule.RULE + b"\n"
         target = outside / "default.rules"
         target.write_bytes(rule)
         self.rules.parent.parent.mkdir()
