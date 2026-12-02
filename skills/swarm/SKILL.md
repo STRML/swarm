@@ -19,9 +19,9 @@ plan ─▶ room + title ─▶ worktrees ─▶ spawn members ─▶ watch + an
 
 Run `swarm doctor` before starting a new installation. If a Codex seat needs the optional
 `swarm init --codex-rule`, ask the user before running it. The rule lets `send`, `poll`, `state`,
-`tail`, `roster`, and `wait` run outside the Codex sandbox without review in every session using
+`tail`, `roster`, `wait`, `search`, and `notes` run outside the Codex sandbox without review in every session using
 that `CODEX_HOME`. All live and archived rooms on the configured Redis can be read. Without
-`SWARM_AGENT`, a session can post as any member, move any cursor, and set any member's state.
+`SWARM_AGENT`, a session can post as any member, move any cursor, and set any member's state and notes.
 File posts can read up to 1 MiB below the directory where the command runs. Use a Swarm executable,
 package, and interpreter that workspaces cannot modify. Keep `SWARM_AGENT` in worker shells.
 Use `swarm stop` or `swarm done` for lifecycle commands outside the allow rule.
@@ -140,6 +140,11 @@ swarm board --room "$R"
 
 Check `swarm --room "$R" roster` periodically. A `system` post from a worker means its seat exited non-zero;
 check its log and respawn (respawning preserves the member's cursor) or reassign.
+
+To find an earlier decision, run `swarm --room "$R" search <term>` (add `--agent <id>` for one member's
+posts). Each worker keeps its own notes, which you can read with `swarm --room "$R" notes --as <id>`. A worker
+idle past `cold_minutes` with a large context starts a fresh conversation on its next wake and gets those notes,
+its brief, and its last posts back, so put anything it must not forget in the brief or a post.
 
 ## 6. Reap members you are done with
 

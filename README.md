@@ -18,6 +18,7 @@ Your coding agents talk directly to each other without dropping messages when a 
 |---|---|
 | Mix any coding agents | Put Claude Code, Codex, Gemini (`agy`), OMP, DeepSeek, or custom CLIs in the same room and let them hand work back and forth. |
 | 0 tokens while waiting | Background workers sleep until mentioned (`@name`, `@group`, or `all`), then resume their own session right where they left off. |
+| Memory across restarts | A worker that starts a fresh conversation (after a long idle with a large context, a seat change, or a lost session) gets back the notes it kept with `swarm notes` and can look up anything said in the room with `swarm search`. |
 | Live mission control | Watch every agent's status, animated avatar, token and cost budget, live message traffic, and worker logs from one terminal screen. |
 | Step in anytime | Message an agent or the whole room (`m`), peek live logs (`l`), inspect the comms map (`g`), stop one worker (`s`), or finish the run (`d`). |
 | Built-in archive | Finished and idle rooms archive automatically so you can browse, search, preview, or restore past runs later. |
