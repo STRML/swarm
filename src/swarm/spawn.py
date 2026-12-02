@@ -246,7 +246,9 @@ def join_or_rejoin(r, args, seat):
     A respawn keeps the existing cursor so work resumes where it stopped, clears any leftover stop sentinel, and
     advances replay_floor past earlier stop signals."""
     clear_stop_sentinel(args.room, args.agent)
-    if r.exists(store.k_member(args.room, args.agent)):
+    auto_seat = not getattr(args, "harness", None) and not getattr(args, "model", None)
+    member = store.k_member(args.room, args.agent)
+    if r.exists(member):
         last = r.xrevrange(store.k_stream(args.room), count=1)
         fields = {
             "role": args.role,
@@ -257,16 +259,20 @@ def join_or_rejoin(r, args, seat):
             "replay_floor": last[0][0] if last else "0-0",
             "state": "waiting",
         }
-        member = store.k_member(args.room, args.agent)
+        if auto_seat:
+            fields["auto_seat"] = "1"
         previous_seat, failure_id = r.hmget(member, "harness", "failure_id")
         pipe = r.pipeline()
         pipe.hset(member, mapping={k: v for k, v in fields.items() if v})
-        pipe.hdel(member, "verified", *store.FAILURE_FIELDS)
+        drop = ["verified", *store.FAILURE_FIELDS]
+        if not auto_seat:
+            drop.append("auto_seat")
+        pipe.hdel(member, *drop)
         if failure_id or previous_seat != seat["harness"]:
             pipe.hdel(member, "doing")
         pipe.execute()
         if not seat["model"]:
-            r.hdel(store.k_member(args.room, args.agent), "model")
+            r.hdel(member, "model")
         if args.group:
             r.sadd(store.k_groups(args.room, args.agent), *args.group)
         store.touch_presence(r, args.room, args.agent)
@@ -284,6 +290,8 @@ def join_or_rejoin(r, args, seat):
         model=seat["model"],
         workspace=args.workspace,
     )
+    if auto_seat:
+        r.hset(member, "auto_seat", "1")
 
 
 def post_brief(r, args):
@@ -293,7 +301,7 @@ def post_brief(r, args):
     r.xadd(store.k_stream(args.room), store.make_fields(args.frm, "@" + args.agent, text.strip(), topic="brief"))
 
 
-def start_worker(args, seat):
+def launch_worker(args, seat, *, extra_env=None):
     log = os.path.join(state_dir(args.room), f"{args.agent}.log")
     argv = [
         sys.executable, "-m", "swarm",
@@ -307,6 +315,8 @@ def start_worker(args, seat):
     env = dict(os.environ, SWARM_REDIS_URL=args.url, SWARM_ROOM=args.room, SWARM_COORDINATOR=args.frm)
     if args.base:
         env["SWARM_BASE"] = args.base
+    if extra_env:
+        env.update(extra_env)
     with open(log, "a") as out:
         proc = subprocess.Popen(
             argv,
@@ -316,6 +326,11 @@ def start_worker(args, seat):
             env=env,
             start_new_session=True,
         )
+    return proc, log
+
+
+def start_worker(args, seat):
+    proc, log = launch_worker(args, seat)
     return proc.pid, log
 
 
@@ -330,6 +345,32 @@ def pick_and_join(cfg, args, r, now):
                 swarm_config.seat(cfg, seat["harness"])
                 join_or_rejoin(r, args, seat)
             return seat
+        except NeedScores:
+            continue
+    raise NeedScores
+
+
+def failover_pick_and_join(cfg, args, r, now, current_seat):
+    """Pick another seat for a blocked role-spawned member using the spawn path and its locks.
+
+    Scores are prefetched outside every lock. Returns (seat, old_member) if another seat won and Redis
+    was updated, or (None, None) when the pick is the same seat or no seat qualifies."""
+    for _ in range(SCORE_ATTEMPTS):
+        scores = prefetch_scores(cfg, args, r)
+        try:
+            with spawn_locks(r, cfg, args, now) as mode:
+                try:
+                    seat = pick_seat(cfg, args, r, now, mode, scores)
+                except (SystemExit, local.Refused):
+                    return None, None
+                if seat["harness"] == current_seat:
+                    return None, None
+                swarm_config.seat(cfg, seat["harness"])
+                member_key = store.k_member(args.room, args.agent)
+                old_member = r.hgetall(member_key)
+                join_or_rejoin(r, args, seat)
+                r.hset(member_key, "failover_at", str(time.time()))
+            return seat, old_member
         except NeedScores:
             continue
     raise NeedScores

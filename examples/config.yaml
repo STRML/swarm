@@ -122,6 +122,9 @@ vendor_penalty: 5
 # cold_context_tokens: 150000  # largest single model call of the last turn (Claude / omp); local seats, retries and cut-off turns keep theirs
 # coalesce_seconds: 3          # quiet window (capped at 10s total) to batch rapid mail into one wake; never delays stop/done/local-only
 
+# Optional failover for blocked role-spawned workers (off by default; see docs/seats.md#recover-a-blocked-seat):
+# failover: true               # move a blocked role worker to another seat in the same band (at most once per hour; pinned seats stay blocked)
+
 # Extra flags passed to every `claude` seat (headless runs cannot answer prompts).
 claude_flags: >-
   --permission-mode acceptEdits

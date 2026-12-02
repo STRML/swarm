@@ -37,7 +37,7 @@ TOPIC_SCAN_CAP = 1000
 # Batch hint for Redis SCAN; default (10) causes hundreds of round trips on a populated db.
 SCAN_COUNT = 5000
 ECHO = "echo"
-PRIVATE_FIELDS = ("replay_floor", "backlog_floor")
+PRIVATE_FIELDS = ("replay_floor", "backlog_floor", "auto_seat", "failover_at")
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
 MEMBER_CONTEXT_SCAN_CAP = 2000
@@ -493,7 +493,7 @@ def read_cursor_batch(r, room, agent, block_ms=None, count=100, topic=None, repl
     if cursor is None:
         cursor = r.get(k_cursor(room, agent)) or "0-0"
     groups = r.smembers(k_groups(room, agent))
-    replay_floor, backlog_floor = r.hmget(k_member(room, agent), PRIVATE_FIELDS)
+    replay_floor, backlog_floor = r.hmget(k_member(room, agent), "replay_floor", "backlog_floor")
     reply = r.xread({k_stream(room): cursor}, count=count, block=block_ms)
     if not reply:
         return [], None, 0
