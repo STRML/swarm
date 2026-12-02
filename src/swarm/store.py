@@ -572,6 +572,35 @@ def backlog_floor_for(r, room, agent, groups, keep, head_id):
     return None
 
 
+def member_context(r, room, agent, groups=(), *, max_posts=3, scan_cap=2000):
+    """(newest brief or None, last `max_posts` own non-system posts oldest-first) via paged, bounded reverse scan."""
+    stream = k_stream(room)
+    upper = "+"
+    scanned = 0
+    direct_brief = None
+    fallback_brief = None
+    own = []
+    while scanned < scan_cap:
+        batch = min(BACKLOG_PAGE_SIZE, scan_cap - scanned)
+        entries = r.xrevrange(stream, max=upper, count=batch)
+        if not entries:
+            break
+        scanned += len(entries)
+        for entry in entries:
+            post = fields_to_msg(*entry)
+            if direct_brief is None and post["topic"] == "brief":
+                if names_agent(post["to"], agent):
+                    direct_brief = post
+                elif fallback_brief is None and addressed_to(post["to"], agent, groups):
+                    fallback_brief = post
+            if len(own) < max_posts and post["from"] == agent and post["kind"] != "system":
+                own.append(post)
+            if direct_brief is not None and len(own) >= max_posts:
+                return direct_brief, list(reversed(own))
+        upper = f"({entries[-1][0]}"
+    return direct_brief or fallback_brief, list(reversed(own))
+
+
 def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role=None, harness=None,
                 model=None, workspace=None, conversation=None, track=None):
     """Register presence, set cursor ('0-0' on replay, else stream head), and store member metadata.

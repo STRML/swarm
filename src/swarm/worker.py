@@ -52,6 +52,10 @@ MACOS_STALL_ALERT = (
 )
 CHILD_CLEANUP_TIMEOUT = 4
 IDLE_EXIT = 124
+COALESCE_MAX_SECS = 10.0
+COALESCE_POLL_MS = 200
+COLD_OWN_POSTS = 3
+COLD_POST_CHAR_LIMIT = 4000
 CODEX_WORKSPACE_DEPLETED = "workspace_owner_credits_depleted"
 CUT_OFF_NOTE = (
     "Your last turn on these posts was cut off when your worker was stopped. Check what you already did "
@@ -102,6 +106,11 @@ class Worker:
         self.wait_secs = max(0.05, float(os.environ.get("SWARM_WAIT_SECS", "60")))
         self.heartbeat_secs = float(os.environ.get("SWARM_HEARTBEAT_SECS", "30"))
         self.seat_timeout = float(os.environ.get("SWARM_SEAT_TIMEOUT", "7200"))
+        self.cold_minutes = float(cfg.get("cold_minutes", 60))
+        self.cold_context_tokens = float(cfg.get("cold_context_tokens", 150_000))
+        self.coalesce_seconds = float(cfg.get("coalesce_seconds", 3))
+        self.coalesce_max_secs = max(0.05, float(os.environ.get("SWARM_COALESCE_MAX_SECS", str(COALESCE_MAX_SECS))))
+        self.resumed_session = ""
         os.makedirs(self.state_dir, exist_ok=True)
 
     # ---- files: pid lock, session id, stop sentinels -------------------------
@@ -130,22 +139,40 @@ class Worker:
     def session_path(self):
         return self.path(f"{self.key}.session")
 
+    def context_path(self):
+        return self.path(f"{self.key}.context")
+
     def session(self):
         try:
-            return open(self.session_path()).read().strip()
+            with open(self.session_path(), encoding="utf-8") as f:
+                return f.read().strip()
         except FileNotFoundError:
             return ""
 
     def save_session(self, sid):
         if sid:
-            with open(self.session_path(), "w") as f:
+            with open(self.session_path(), "w", encoding="utf-8") as f:
                 f.write(sid)
 
-    def drop_session(self):
+    def last_context(self):
         try:
-            os.remove(self.session_path())
-        except FileNotFoundError:
-            pass
+            saved = json.loads(read_text(self.context_path()))
+            peak = saved.get("peak_context")
+            return str(saved["session"]), float(saved["ended_at"]), (None if peak is None else int(peak))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return "", 0.0, None
+
+    def save_context(self, sid, peak_context):
+        if sid and peak_context is not None:
+            with open(self.context_path(), "w", encoding="utf-8") as f:
+                json.dump({"session": sid, "ended_at": time.time(), "peak_context": int(peak_context)}, f)
+
+    def drop_session(self):
+        for target in (self.session_path(), self.context_path(), self.path("usage")):
+            try:
+                os.remove(target)
+            except FileNotFoundError:
+                pass
 
     def session_totals(self):
         try:
@@ -197,21 +224,71 @@ class Worker:
         pipe.hset(store.k_member(self.room, self.agent), mapping=fields)
         pipe.set(store.k_presence(self.room, self.agent), now, ex=store.PRESENCE_TTL)
 
+    def read_deliverable(self, cursor=None, block_ms=None):
+        """Read one stream page from `cursor`, dropping non-stop echo posts."""
+        msgs, last_seen, examined = store.read_cursor_batch(
+            self.r, self.room, self.agent, block_ms=block_ms, cursor=cursor,
+        )
+        msgs = [m for m in msgs if m["kind"] != ECHO or store.is_stop(m)]
+        return msgs, last_seen, examined
+
+    def drain_to_head(self, delivered, cursor):
+        """Drain all entries already in the stream so backlog, unread mail, and a posted brief land in one wake."""
+        head = store.id_key(self.stream_head())
+        while cursor and store.id_key(cursor) < head:
+            more, last_seen, _ = self.read_deliverable(cursor=cursor, block_ms=None)
+            if not last_seen:
+                break
+            delivered.extend(more)
+            cursor = last_seen
+        return delivered, cursor
+
+    def coalesce_immediate(self, delivered):
+        return (
+            self.should_stop()
+            or any(self.ends_swarm(m) for m in delivered)
+            or local.get_mode(self.r, self.room) == "only"
+        )
+
+    def coalesce(self, delivered, cursor):
+        """After the first delivery, wait for `coalesce_seconds` of quiet (capped at `coalesce_max_secs` total)."""
+        quiet = getattr(self, "coalesce_seconds", 0.0)
+        if quiet <= 0 or self.coalesce_immediate(delivered):
+            return delivered, cursor
+        first = time.monotonic()
+        max_deadline = first + getattr(self, "coalesce_max_secs", COALESCE_MAX_SECS)
+        quiet_deadline = min(first + quiet, max_deadline)
+        while True:
+            remaining = min(quiet_deadline, max_deadline) - time.monotonic()
+            if remaining <= 0:
+                return delivered, cursor
+            chunk_ms = min(COALESCE_POLL_MS, max(1, int(remaining * 1000)))
+            more, last_seen, _ = self.read_deliverable(cursor=cursor, block_ms=chunk_ms)
+            if last_seen:
+                cursor = last_seen
+            if more:
+                delivered.extend(more)
+                delivered, cursor = self.drain_to_head(delivered, cursor)
+                if self.coalesce_immediate(delivered):
+                    return delivered, cursor
+                quiet_deadline = min(time.monotonic() + quiet, max_deadline)
+            elif self.coalesce_immediate(delivered):
+                return delivered, cursor
+
     def wait(self):
         """Return (posts for this member, cursor to commit once handled).
 
         Unrelated posts advance the cursor immediately; posts for this member are committed only after the wake
-        completes, so a worker killed mid-wake receives them again on respawn.
+        completes, so a worker killed mid-wake receives them again on respawn. Once mail arrives, drain to the
+        stream head (so backlog and brief arrive together) and coalesce rapid follow-up mail.
         """
         deadline = time.monotonic() + self.wait_secs
         while time.monotonic() < deadline:
             store.touch_presence(self.r, self.room, self.agent)
-            delivered, last_seen = store.read_from_cursor(
-                self.r, self.room, self.agent, block_ms=store.BLOCK_CHUNK_MS,
-            )
-            delivered = [m for m in delivered if m["kind"] != ECHO or store.is_stop(m)]
+            delivered, last_seen, _ = self.read_deliverable(block_ms=store.BLOCK_CHUNK_MS)
             if delivered:
-                return delivered, last_seen
+                delivered, last_seen = self.drain_to_head(delivered, last_seen)
+                return self.coalesce(delivered, last_seen)
             if last_seen:
                 self.commit(last_seen)
         return [], None
@@ -260,10 +337,53 @@ class Worker:
     def has_earlier_turns(self):
         return int(self.r.hget(store.k_member(self.room, self.agent), "turns") or 0) > 0
 
-    def run_seat(self, prompt):
+    def cold_rotation_reason(self, sid, *, retry=None, cut_off=False, now=None):
+        """Reason to start a fresh session instead of resuming `sid`, or None to keep it."""
+        if not sid or retry or cut_off or swarm_config.is_local(getattr(self, "seat", {})):
+            return None
+        cold_minutes = getattr(self, "cold_minutes", 0.0)
+        cold_tokens = getattr(self, "cold_context_tokens", 0.0)
+        if cold_minutes <= 0 or cold_tokens <= 0:
+            return None
+        saved_sid, ended_at, peak = self.last_context()
+        if saved_sid != sid or peak is None or peak <= cold_tokens:
+            return None
+        idle_s = (time.time() if now is None else now) - ended_at
+        if idle_s <= cold_minutes * 60.0:
+            return None
+        return (
+            f"Starting a fresh session after {idle_s / 60.0:.0f}m idle with {peak:,} tokens of context "
+            "(your workspace files on disk are untouched)."
+        )
+
+    def cold_context_prefix(self, reason, incoming_ids=()):
+        parts = [self.catch_up_note(reason).rstrip()]
+        brief, own = None, []
+        with contextlib.suppress(Exception):
+            groups = self.r.smembers(store.k_groups(self.room, self.agent))
+            brief, own = store.member_context(self.r, self.room, self.agent, groups, max_posts=COLD_OWN_POSTS)
+        if brief and brief["id"] not in incoming_ids:
+            parts.append(f"Your newest brief ({brief['id']} from {brief['from']}):\n{brief['body']}")
+        if own:
+            lines = ["Your recent posts (oldest first):"]
+            for post in own:
+                topic = f" [{post['topic']}]" if post["topic"] else ""
+                body = post["body"]
+                if len(body) > COLD_POST_CHAR_LIMIT:
+                    body = body[:COLD_POST_CHAR_LIMIT] + "\n... (truncated)"
+                lines.append(f"--- {post['id']} to {post['to']}{topic}\n{body}")
+            parts.append("\n\n".join(lines))
+        return "\n\n".join(parts) + "\n\n"
+
+    def run_seat(self, prompt, *, retry=None, cut_off=False, incoming_ids=()):
         sid = self.session()
-        if not sid and self.has_earlier_turns():
+        if reason := self.cold_rotation_reason(sid, retry=retry, cut_off=cut_off):
+            self.drop_session()
+            sid = ""
+            prompt = self.cold_context_prefix(reason, incoming_ids=incoming_ids) + prompt
+        elif not sid and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + prompt
+        self.resumed_session = sid
         result = self.invoke(prompt, sid)
         if (
             result.returncode
@@ -273,6 +393,7 @@ class Worker:
             and resume_failed(result.stderr)
         ):
             self.drop_session()
+            self.resumed_session = ""
             result = self.invoke(self.catch_up_note("Previous session unavailable.") + prompt, "")
         return result
 
@@ -333,8 +454,11 @@ class Worker:
 
     def record_turn(self, stdout, resumed, *, save=True, count_turn=True):
         parsed = parse_output(stdout)
+        sid = parsed["session"] or self.created_session()
         if save:
-            self.save_session(parsed["session"] or self.created_session())
+            self.save_session(sid)
+            if count_turn and parsed["peak_context"] is not None:
+                self.save_context(sid or resumed, parsed["peak_context"])
         self.record_usage(self.turn_usage(parsed, resumed), count_turn=count_turn)
         return parsed
 
@@ -402,8 +526,12 @@ class Worker:
             resumed = self.session()
             threading.Thread(target=self.heartbeat, args=(stop,), daemon=True).start()
             self.start_quota_refresh()
-            prompt = self.take_cut_off_note() + self.render(msgs)
-            result = self.run_seat(prompt)
+            cut_off_note = self.take_cut_off_note()
+            prompt = cut_off_note + self.render(msgs)
+            result = self.run_seat(
+                prompt, retry=retry, cut_off=bool(cut_off_note), incoming_ids={m["id"] for m in msgs},
+            )
+            resumed = self.resumed_session
         except redis.RedisError as exc:
             if retry is None or self.turn_started_at is not None:
                 raise
@@ -1329,11 +1457,29 @@ def usage_of(obj):
     return fresh, usage.get("cacheRead") or 0, usage.get("output") or 0, None if cost is None else float(cost)
 
 
+def call_context_of(obj):
+    """Input context tokens of one model call, or None when the event is a sum or carries no per-call usage."""
+    if obj.get("type") == "assistant" and not obj.get("parent_tool_use_id"):
+        usage = (obj.get("message") or {}).get("usage")
+        if isinstance(usage, dict):
+            fresh, cached, _ = usage_tokens(usage)
+            total = fresh + cached
+            return total if total > 0 else None
+    usage = (omp_turn(obj) or {}).get("usage")
+    if isinstance(usage, dict):
+        total = (usage.get("input") or 0) + (usage.get("cacheWrite") or 0) + (usage.get("cacheRead") or 0)
+        return total if total > 0 else None
+    return None
+
+
 def parse_output(text):
-    out = {"session": "", "in": 0, "cached": 0, "out": 0, "cost": None, "text": ""}
+    out = {"session": "", "in": 0, "cached": 0, "out": 0, "cost": None, "text": "", "peak_context": None}
     for obj in json_objects(text):
         out["session"] = obj.get("session_id") or obj.get("thread_id") or obj.get("conversation_id") or out["session"]
         out["text"] = final_text(obj) or out["text"]
+        context = call_context_of(obj)
+        if context is not None:
+            out["peak_context"] = max(out["peak_context"] or 0, context)
         usage = usage_of(obj)
         if usage:
             running = obj.get("type") == "turn.completed"

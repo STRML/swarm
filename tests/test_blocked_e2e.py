@@ -38,6 +38,7 @@ class BlockedRoom(SwarmE2E):
         self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
         self.env["SWARM_BIN"] = str(self.root / "swarm")
         self.cfg = {
+            "coalesce_seconds": 0,
             "seats": {
                 "billing-a": {"kind": "codex", "pool": "cloud-credit", "launcher": [*launcher, "codex"]},
                 "billing-b": {"kind": "codex", "pool": "cloud-credit", "launcher": [*launcher, "codex"]},

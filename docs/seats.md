@@ -202,6 +202,14 @@ override the initial delay. If the worker cannot save a mark, it waits locally b
 When an account check or a successful turn clears a Codex billing mark, a depletion reading from before
 that recovery no longer throttles the seat.
 
+## Worker wake and session settings
+
+A few top-level settings in `config.yaml` trim redundant token spend across long-lived workers:
+
+- **`cold_minutes` (default `60`) and `cold_context_tokens` (default `150000`):** When a cloud worker has been idle longer than `cold_minutes` (past the 1-hour prompt cache lifetime) and the largest single model call of its last turn exceeded `cold_context_tokens`, its next wake starts a fresh session instead of paying a cold cache rewrite. The fresh prompt includes the catch-up note with the reason, the member's newest brief from the room, its last few posts, and the new mail; workspace files on disk are untouched, and running usage totals stay accurate. Peak single-call context is read from Claude `stream-json` assistant usage and `omp` `turn_end` usage; `codex` and `agy` report only cumulative totals, so their sessions are left alone. Setting either value to `0` turns cold rotation off. Blocked retries, cut-off turns being resumed, and local seats always keep their session.
+- **`coalesce_seconds` (default `3`, `0` turns it off):** After the first post arrives for an idle worker, it drains all entries already in the stream (so backlog, unread mail, and a spawn/respawn brief arrive together on wake 1) and waits until `coalesce_seconds` pass with no new mail for it, capped at 10 seconds in total, before starting one wake. A `stop`, a coordinator `done`, or a `local only` switch ends the wait immediately; `swarm wait` is not affected.
+- **`swarm send --doing TEXT`:** Updates the sender's `doing` status on the roster in the same call as posting, avoiding a separate `swarm state` turn. It does not change `state` and keeps all `send` refusals as they are.
+
 ## Effort
 
 `effort` on a model entry, or `spawn --effort`, reaches the seat as follows. Without it, the harness uses its own default.

@@ -411,6 +411,7 @@ class WorkerLoopE2E(unittest.TestCase):
     # ---- Item 3 E2E ----
 
     def test_idle_killed_seat_with_no_session_stderr_is_not_retried_e2e(self):
+        self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
         room_dir = os.path.join(self.state, self.room)
         os.makedirs(room_dir, exist_ok=True)
         with open(os.path.join(room_dir, "w1.cmd.session"), "w", encoding="utf-8") as f:
@@ -456,6 +457,7 @@ class WorkerLoopE2E(unittest.TestCase):
     def test_quota_refresh_never_delays_or_breaks_a_turn(self):
         _, c_calls = self.fake_claude("claude-slow", body="sleep 4\nexit 1\n")
         self.use_config(
+            "coalesce_seconds: 0\n"
             "headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0.05}\n"
             "seats:\n"
             "  c: {kind: claude, launcher: [claude-slow]}\n"
