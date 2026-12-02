@@ -401,7 +401,7 @@ class FailoverE2E(unittest.TestCase):
         self.assertEqual(self.member("w-model")["harness"], "seat-a")
         self.assertEqual(self.member("w-model")["state"], "blocked")
 
-    def test_local_only_room_picks_only_local_seat_or_stays_blocked(self):
+    def test_local_only_room_picks_only_local_seat_or_retires(self):
         server = ProbeServer()
         self.addCleanup(server.stop)
         gpu_seat = f"gpu-{self.room}"
@@ -448,7 +448,7 @@ class FailoverE2E(unittest.TestCase):
         self.assertEqual(self.member()["harness"], gpu_seat)
         self.assertEqual([c for c in self.calls() if c["seat"] == "seat-b"], [])
 
-        # When local probe is down in a local-only room, a second blocked worker stays blocked (never picks cloud seat-b).
+        # When local probe is down in a local-only room, a cloud worker that cannot move retires under PR 27's rule.
         self.swarm("local", "off")
         out2 = self.spawn_ok("--as", "w2", "--role", "worker", "--workspace", self.work)
         self.assertEqual(out2["harness"], "seat-b")
@@ -457,11 +457,11 @@ class FailoverE2E(unittest.TestCase):
         self.assertEqual(self.swarm("local", "only").returncode, 0)
         self.set_mode("seat-b", "billing")
         self.swarm("send", "--from", "coord", "--to", "w2", "no local up")
-        self.wait_for(lambda: self.member("w2").get("state") == "blocked")
-        time.sleep(0.8)
-        self.assertTrue(pid_alive(out2["pid"]))
+        self.wait_for(lambda: self.member("w2").get("state") == "retired", timeout=15)
+        self.wait_for(lambda: not pid_alive(out2["pid"]), timeout=10)
         self.assertEqual(self.member("w2")["harness"], "seat-b")
-        self.assertEqual(self.member("w2")["state"], "blocked")
+        self.assertIn("local-only", self.member("w2").get("doing", ""))
+        self.assertTrue(any("local-only" in p["body"] and p["from"] == "w2" for p in self.posts()))
 
     def test_failover_prefetches_scores_outside_locks(self):
         lock_log = os.path.join(self.tmp, "lock-states")
@@ -623,6 +623,116 @@ class FailoverE2E(unittest.TestCase):
             seat, _ = swarm_spawn.failover_pick_and_join(loaded, args, self.r, datetime.datetime.now(), "claude-a")
         self.assertIsNotNone(seat)
         self.assertEqual(seat["harness"], "codex-b")
+
+    def test_failover_keeps_replay_floor_and_stop_sentinel(self):
+        self.write_config(self.base_config(failover=True))
+        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        from swarm import spawn as swarm_spawn
+        import datetime
+        with mock.patch.dict(os.environ, self.env):
+            loaded = swarm_config.load(self.cfg_path)
+            args = type("Args", (), {
+                "agent": "w1", "room": self.room, "url": URL, "harness": None, "model": None,
+                "effort": None, "role": "worker", "track": "", "group": [], "workspace": self.work,
+                "brief": None, "frm": "coord", "base": "",
+            })()
+            self.r.xadd(store.k_stream(self.room), store.make_fields("coord", "@w1", "brief text", topic="brief"))
+            swarm_spawn.join_or_rejoin(self.r, args, {"harness": "seat-a", "model": "m-a", "effort": None})
+            original_floor = self.member("w1").get("replay_floor")
+            sentinel = os.path.join(self.state, self.room, "stop-w1")
+            os.makedirs(os.path.dirname(sentinel), exist_ok=True)
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write("stop now\n")
+            # A swarm done arrives during the failover pick window.
+            store.finish_room(self.r, self.room, store.finish_fields("coord", "wrap up"))
+            mark = blocks.Mark.new(blocks.Fatal("billing", "Credit balance is too low"), default=300, cap=3600)
+            blocks.record(blocks.Key("pool", "seat-a"), mark)
+            seat, _ = swarm_spawn.failover_pick_and_join(loaded, args, self.r, datetime.datetime.now(), "seat-a")
+        self.assertIsNotNone(seat)
+        self.assertEqual(seat["harness"], "seat-b")
+        self.assertEqual(self.member("w1").get("replay_floor"), original_floor)
+        self.assertTrue(os.path.exists(sentinel))
+        msgs, _ = store.read_from_cursor(self.r, self.room, "w1")
+        self.assertIn("done", [m["kind"] for m in msgs])
+
+    def test_failover_checks_stop_and_done_before_launch(self):
+        for trigger in ("done", "sentinel"):
+            with self.subTest(trigger=trigger):
+                agent = f"w-{trigger}"
+                self.write_config(self.base_config(failover=True))
+                self.swarm("join", "--as", "coord", "--role", "coordinator")
+                self.swarm("join", "--as", agent, "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
+                self.r.hset(store.k_member(self.room, agent), mapping={
+                    "auto_seat": "1", "state": "blocked", "failure_id": "1-0",
+                    "failure_kind": "blocked", "failure_reason": "Credit balance is too low",
+                })
+                from swarm import spawn as swarm_spawn
+                real_pick = swarm_spawn.failover_pick_and_join
+
+                def pick_then_stop(*a, **kw):
+                    res = real_pick(*a, **kw)
+                    if trigger == "done":
+                        store.finish_room(self.r, self.room, store.finish_fields("coord", "wrap up"))
+                    else:
+                        sentinel = os.path.join(self.state, self.room, f"stop-{agent}")
+                        os.makedirs(os.path.dirname(sentinel), exist_ok=True)
+                        with open(sentinel, "w", encoding="utf-8") as f:
+                            f.write("stop now\n")
+                    return res
+
+                with mock.patch.dict(os.environ, self.env):
+                    cfg = swarm_config.load(self.cfg_path)
+                    w = worker.Worker(
+                        type("Args", (), {
+                            "agent": agent, "harness": "seat-a", "model": "m-a", "effort": None,
+                            "workspace": self.work, "url": URL, "room": self.room,
+                        })(),
+                        cfg,
+                    )
+                    mark = blocks.Mark.new(blocks.Fatal("billing", "Credit balance is too low"), default=300, cap=3600)
+                    key = blocks.Key("pool", "seat-a")
+                    blocks.record(key, mark)
+                    with mock.patch("swarm.spawn.failover_pick_and_join", side_effect=pick_then_stop), \
+                         mock.patch("swarm.spawn.launch_worker") as launch_mock:
+                        moved = w.attempt_failover([(key, mark)])
+                self.assertFalse(moved)
+                launch_mock.assert_not_called()
+                m = self.member(agent)
+                self.assertEqual(m["harness"], "seat-a")
+                self.assertEqual(m["state"], "blocked")
+                self.assertNotIn("failover_at", m)
+                self.assertFalse(any("moved from" in p["body"] for p in self.posts()))
+                self.assertFalse(any("failover from" in p["body"] for p in self.posts()))
+                if trigger == "done":
+                    msgs, _ = store.read_from_cursor(self.r, self.room, agent)
+                    self.assertIn("done", [msg["kind"] for msg in msgs])
+
+    def test_failover_lock_busy_does_not_burn_attempt(self):
+        self.write_config(self.base_config(failover=True))
+        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.swarm("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
+        self.r.hset(store.k_member(self.room, "w1"), mapping={"auto_seat": "1", "state": "blocked"})
+        from swarm import spawn as swarm_spawn
+        with mock.patch.dict(os.environ, self.env):
+            cfg = swarm_config.load(self.cfg_path)
+            w = worker.Worker(
+                type("Args", (), {
+                    "agent": "w1", "harness": "seat-a", "model": "m-a", "effort": None,
+                    "workspace": self.work, "url": URL, "room": self.room,
+                })(),
+                cfg,
+            )
+            mark = blocks.Mark.new(blocks.Fatal("billing", "Credit balance is too low"), default=300, cap=3600)
+            key = blocks.Key("pool", "seat-a")
+            blocks.record(key, mark)
+            marks = [(key, mark)]
+            with mock.patch("swarm.spawn.failover_pick_and_join", side_effect=swarm_spawn.LockBusy(f"room {self.room}")):
+                self.assertFalse(w.attempt_failover(marks))
+            # LockBusy must NOT count as an attempt: next check is still eligible.
+            self.assertTrue(w.should_attempt_failover(marks))
+            # Once a move actually happens (failover_at recorded), cooldown still caps at 1/hr.
+            self.r.hset(store.k_member(self.room, "w1"), "failover_at", str(time.time()))
+            self.assertFalse(w.should_attempt_failover(marks))
 
 
 if __name__ == "__main__":

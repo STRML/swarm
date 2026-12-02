@@ -68,6 +68,10 @@ BRIEF_MAX_CHARS = 20_000
 FAILOVER_COOLDOWN_SECS = 3600
 HANDOFF_TIMEOUT = 10.0
 CODEX_WORKSPACE_DEPLETED = "workspace_owner_credits_depleted"
+
+
+class _FailoverStopped(Exception):
+    """A stop sentinel or stop/done post arrived while preparing failover."""
 CUT_OFF_NOTE = (
     "Your last turn on these posts was cut off when your worker was stopped. Check what you already did "
     "(commits, pushes, posts) before you repeat any of it.\n\n"
@@ -995,9 +999,12 @@ class Worker:
                     if marks and self.should_attempt_failover(marks):
                         if self.attempt_failover(marks):
                             return 0
-                    if not (self.cfg.get("failover") and marks and self.is_auto_seat()):
-                        if exit_code := self.refuse_if_not_local():
-                            return exit_code
+                        if self.should_stop():
+                            break
+                        if stopped := self.blocked_stop():
+                            return self.retire(stopped)
+                    if exit_code := self.refuse_if_not_local():
+                        return exit_code
                     stopped, pending = self.wait_blocked(marks)
                     if not stopped:
                         self.check_stall()
@@ -1085,6 +1092,11 @@ class Worker:
             time.sleep(0.05)
         raise TimeoutError(f"replacement worker did not start within {timeout:g}s")
 
+    def pending_stop(self):
+        """Return a pending stop/done post without advancing the saved cursor."""
+        msgs, _ = self.blocked_mail(lambda msg: store.is_stop(msg) and self.ends_swarm(msg))
+        return msgs[-1] if msgs else None
+
     def attempt_failover(self, marks):
         """Move a blocked role-spawned worker to another seat via the spawn path, with rollback on failure."""
         self.failover_tried = tuple(marks)
@@ -1116,7 +1128,11 @@ class Worker:
             seat, old_member = swarm_spawn.failover_pick_and_join(
                 self.cfg, spawn_args, self.r, datetime.datetime.now(), self.harness,
             )
-        except (swarm_spawn.LockBusy, swarm_spawn.NeedScores, SystemExit, local.Refused, redis.RedisError, OSError) as exc:
+        except swarm_spawn.LockBusy as exc:
+            self.failover_tried = None
+            self.report_failover_error(exc)
+            return False
+        except (swarm_spawn.NeedScores, SystemExit, local.Refused, redis.RedisError, OSError) as exc:
             self.report_failover_error(exc)
             return False
         if not seat:
@@ -1159,6 +1175,8 @@ class Worker:
                     store.k_stream(self.room),
                     store.make_fields(sender, "@" + self.agent, brief["body"], topic="brief"),
                 )
+            if self.should_stop() or self.pending_stop():
+                raise _FailoverStopped
             proc, _log = swarm_spawn.launch_worker(
                 spawn_args,
                 seat,
@@ -1177,11 +1195,11 @@ class Worker:
         except Exception as exc:
             if proc is not None:
                 stop(proc)
+                with contextlib.suppress(OSError):
+                    write_atomic(self.path("pid"), str(os.getpid()))
             for target in (ready_path, self.failover_note_path()):
                 with contextlib.suppress(FileNotFoundError, OSError):
                     os.remove(target)
-            with contextlib.suppress(OSError):
-                write_atomic(self.path("pid"), str(os.getpid()))
             if usage_backup is not None:
                 with contextlib.suppress(OSError):
                     with open(usage_path, "wb") as f:
@@ -1199,7 +1217,8 @@ class Worker:
                 if old_member:
                     pipe.hset(member_key, mapping=old_member)
                 pipe.execute()
-            self.report_failover_error(exc)
+            if not isinstance(exc, _FailoverStopped):
+                self.report_failover_error(exc)
             return False
 
     def check_stall(self):

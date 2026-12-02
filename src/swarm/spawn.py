@@ -240,25 +240,28 @@ def clear_stop_sentinel(room, agent):
         pass
 
 
-def join_or_rejoin(r, args, seat):
+def join_or_rejoin(r, args, seat, *, preserve_stop=False):
     """First spawn replays every post naming the member, and the newest SPAWN_BACKLOG group and `all` posts.
 
     A respawn keeps the existing cursor so work resumes where it stopped, clears any leftover stop sentinel, and
-    advances replay_floor past earlier stop signals."""
-    clear_stop_sentinel(args.room, args.agent)
+    advances replay_floor past earlier stop signals. With `preserve_stop=True` (used by failover), any stop
+    sentinel and existing replay_floor are kept so an in-flight `swarm stop` or `swarm done` is never lost."""
+    if not preserve_stop:
+        clear_stop_sentinel(args.room, args.agent)
     auto_seat = not getattr(args, "harness", None) and not getattr(args, "model", None)
     member = store.k_member(args.room, args.agent)
     if r.exists(member):
-        last = r.xrevrange(store.k_stream(args.room), count=1)
         fields = {
             "role": args.role,
             "track": args.track,
             "harness": seat["harness"],
             "model": seat["model"],
             "workspace": args.workspace,
-            "replay_floor": last[0][0] if last else "0-0",
             "state": "waiting",
         }
+        if not preserve_stop:
+            last = r.xrevrange(store.k_stream(args.room), count=1)
+            fields["replay_floor"] = last[0][0] if last else "0-0"
         if auto_seat:
             fields["auto_seat"] = "1"
         previous_seat, failure_id = r.hmget(member, "harness", "failure_id")
@@ -368,7 +371,7 @@ def failover_pick_and_join(cfg, args, r, now, current_seat):
                 swarm_config.seat(cfg, seat["harness"])
                 member_key = store.k_member(args.room, args.agent)
                 old_member = r.hgetall(member_key)
-                join_or_rejoin(r, args, seat)
+                join_or_rejoin(r, args, seat, preserve_stop=True)
                 r.hset(member_key, "failover_at", str(time.time()))
             return seat, old_member
         except NeedScores:

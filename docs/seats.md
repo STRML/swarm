@@ -219,7 +219,7 @@ blocked worker to another seat in the same role band automatically:
   show the new seat and no longer count the member as blocked.
 - **No ping-pong and pinned seats:** If the pick is the same seat or no seat qualifies, the worker stays blocked as usual. A
   member fails over at most once per hour; a second block within the hour stays blocked. Local-only rooms pick only local
-  seats (or stay blocked). Members spawned with `--harness` or `--model` never fail over.
+  seats; a cloud worker that cannot move retires under the local-only rule. Members spawned with `--harness` or `--model` never fail over.
 
 ## Worker wake and session settings
 
