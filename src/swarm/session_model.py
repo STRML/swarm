@@ -373,29 +373,31 @@ def is_valid_session_file(path, kind, session_id, session_dir):
     real_dir = _valid_session_dir(session_dir)
     if not real_dir or not isinstance(path, str) or not path:
         return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
     if not os.path.isabs(path) or ".." in Path(path).parts:
         return False
     if not session_id or not SESSION_ID_RE.fullmatch(session_id):
         return False
     base = os.path.basename(path)
-    if kind == "claude":
-        if base != f"{session_id}.jsonl":
-            return False
-        subroot = os.path.realpath(os.path.join(real_dir, "projects"))
-    elif kind == "codex":
-        if not (base.startswith("rollout-") and base.endswith(f"-{session_id}.jsonl")):
-            return False
-        subroot = os.path.realpath(os.path.join(real_dir, "sessions"))
-    else:
-        return False
-    if not os.path.isdir(subroot):
-        return False
     try:
+        if kind == "claude":
+            if base != f"{session_id}.jsonl":
+                return False
+            subroot = os.path.realpath(os.path.join(real_dir, "projects"))
+        elif kind == "codex":
+            if not (base.startswith("rollout-") and base.endswith(f"-{session_id}.jsonl")):
+                return False
+            subroot = os.path.realpath(os.path.join(real_dir, "sessions"))
+        else:
+            return False
+        if not os.path.isdir(subroot):
+            return False
         real_parent = os.path.realpath(os.path.dirname(path))
         if not _path_inside(real_parent, subroot):
             return False
         st = os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):
         return False
     return stat.S_ISREG(st.st_mode)
 
@@ -517,11 +519,7 @@ def _session_claimed_by_other(r, room, agent, caller):
 
 
 def _is_worker_member(info):
-    return (
-        info.get("role") in WORKER_ROLES
-        or info.get("auto_seat") == "1"
-        or bool(info.get("turns"))
-    )
+    return info.get("role") in WORKER_ROLES or info.get("auto_seat") == "1"
 
 
 def sync_caller_session(
@@ -581,6 +579,10 @@ def sync_caller_session(
                 old_pid = info.get("session_pid")
                 if not old_pid or _pid_alive(old_pid):
                     return None
+            elif info.get("role") != "coordinator":
+                # Non-join auto-binding of an unbound member is limited to coordinators (e.g. joined before
+                # session tracking existed) so an unjoined coordinator acting on a peer never hijacks it.
+                return None
 
     rebound = bool(info.get("conversation")) and not same_conv
     session_file = caller.session_file or find_session_file(caller.kind, caller.session_dir, caller.session_id)
@@ -658,7 +660,8 @@ def current_bound_model(r, room, agent):
 def _live_claude_session_id(session_dir, pid_text):
     """If Claude Code kept the same PID across `/clear`, return its current `sessionId` (or None)."""
     real_dir = _valid_session_dir(session_dir)
-    if not real_dir or not pid_text or not str(pid_text).isdigit():
+    pid_str = str(pid_text or "")
+    if not real_dir or not pid_str or not (pid_str.isascii() and pid_str.isdigit()):
         return None
     sessions_root = os.path.realpath(os.path.join(real_dir, "sessions"))
     if not os.path.isdir(sessions_root):

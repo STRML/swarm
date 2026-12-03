@@ -382,13 +382,14 @@ class CoordinatorModelSyncE2E(SwarmE2E):
         self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "claude", env=cenv)
         self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "model"), "claude-sonnet-5-5")
 
-        # Rejoin same member id on an incompatible harness (agy) -> stale Claude session_* fields are cleared.
+        # Rejoin same member id on an incompatible harness (agy) -> stale Claude session_* AND conversation are cleared.
         self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "agy", "--model", "gemini-4-neon-high")
         with open(transcript, "a", encoding="utf-8") as f:
             f.write(json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5"}}) + "\n")
         snap = board.fetch(self.r, self.room, "-", 0)
         self.assertEqual(snap.members["coordinator"]["model"], "gemini-4-neon-high")
         self.assertIsNone(self.r.hget(store.k_member(self.room, "coordinator"), "session_kind"))
+        self.assertIsNone(self.r.hget(store.k_member(self.room, "coordinator"), "conversation"))
 
         # Rebind on Claude, then retire -> subsequent /clear + /model on that PID never mutates retired member.
         self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "claude", env=cenv)
@@ -402,6 +403,31 @@ class CoordinatorModelSyncE2E(SwarmE2E):
         snap = board.fetch(self.r, self.room, "-", 0)
         self.assertEqual(snap.members["coordinator"]["model"], "claude-opus-5-5")
         self.assertEqual(snap.members["coordinator"]["conversation"], "sess-707")
+
+    def test_issue_61_coordinator_rebind_after_usage_turns_and_unjoined_peer_protection(self):
+        # Unjoined coordinator running `state --as peer working` on a non-worker peer must NOT hijack peer.
+        self._setup_claude_session(sid="sess-909", model="claude-opus-5-5")
+        cenv = self._claude_env()
+        self._run("join", "--as", "peer", "--harness", "claude", "--model", "custom-peer-model")
+        self._run("state", "--as", "peer", "working", env=cenv)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "peer"), "model"), "custom-peer-model")
+        self.assertIsNone(self.r.hget(store.k_member(self.room, "peer"), "conversation"))
+
+        # Coordinator with usage `turns > 0` still rebinds cleanly after a dead window PID restart.
+        self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "claude", env=cenv)
+        self._run("usage", "--as", "coordinator", "--tokens-in", "100", "--tokens-out", "20")
+        self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "turns"), "1")
+        # Simulate previous window dead (dead PID + old conversation) and current process as new window.
+        self.r.hset(store.k_member(self.room, "coordinator"), mapping={"conversation": "sess-dead", "session_pid": "999999"})
+        self._setup_claude_session(sid="sess-rebound", model="claude-fable-5-2")
+        self._run("send", "--from", "coordinator", "--to", "all", "back in new window", env=cenv)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "conversation"), "sess-rebound")
+        self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "model"), "claude-fable-5-2")
+
+        # Embedded NUL in Redis `session_file` is rejected safely without crashing board.fetch.
+        self.r.hset(store.k_member(self.room, "coordinator"), "session_file", "/tmp/\x00bad.jsonl")
+        snap = board.fetch(self.r, self.room, "-", 0)
+        self.assertEqual(snap.members["coordinator"]["model"], "claude-fable-5-2")
 
     def test_nested_codex_inside_claude_prefers_codex_unless_claude_harness_named(self):
         self._setup_claude_session(sid="sess-808", model="claude-opus-5-5")
