@@ -32,6 +32,11 @@ class FatalSeatErrors(unittest.TestCase):
                 "type": "result", "subtype": "success", "is_error": True,
             }),
             ("omp", "auth", "401 Unauthorized: invalid API key", {"type": "turn_end"}),
+            ("omp", "billing",
+             "402 Insufficient AI credit. You requested up to 64000 output tokens (max_completion_tokens=64000) "
+             "on vertex/gemini-4-hydrogen, but your balance cannot cover any. Please top up your balance. "
+             "(type=insufficient_quota param=insufficient_quota)",
+             {"type": "turn_end"}),
         ):
             with self.subTest(kind=kind, code=code):
                 if kind == "omp":

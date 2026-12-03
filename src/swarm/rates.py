@@ -31,6 +31,8 @@ RATES = {
     "gemini-4-carbon": Rate(4, 0.20, 20),
     "gemini-4-neon": Rate(3, 0.15, 15),
     "gemini-4-hydrogen": Rate(1.50, 0.075, 7.50),
+    "gemini-4-argon": Rate(4, 0.20, 20),
+    "global.amazon.ergo-1.0": Rate(1.0, 0.03, 3.0),
 }
 
 

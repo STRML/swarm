@@ -431,6 +431,18 @@ class SeatOutputTest(unittest.TestCase):
         self.assertEqual((out["in"], out["cached"], out["out"], out["text"]), (7249, 49533, 4, "ok"))
         self.assertAlmostEqual(out["cost"], 0.0389346)
 
+    def test_omp_zero_cost_with_tokens_falls_back_to_none(self):
+        zero_cost = {
+            "type": "turn_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input": 100, "cacheRead": 50, "cacheWrite": 0, "output": 10, "cost": {"total": 0}},
+            },
+        }
+        out = worker.parse_output(json.dumps(zero_cost))
+        self.assertEqual((out["in"], out["cached"], out["out"], out["cost"]), (100, 50, 10, None))
+
     def test_claude_result_parses(self):
         line = {
             "type": "result",

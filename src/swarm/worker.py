@@ -2139,8 +2139,12 @@ def usage_of(obj):
     if not isinstance(usage, dict):
         return None
     fresh = (usage.get("input") or 0) + (usage.get("cacheWrite") or 0)
+    cached = usage.get("cacheRead") or 0
+    out_tok = usage.get("output") or 0
     cost = (usage.get("cost") or {}).get("total")
-    return fresh, usage.get("cacheRead") or 0, usage.get("output") or 0, None if cost is None else float(cost)
+    if cost == 0 and (fresh or cached or out_tok):
+        cost = None
+    return fresh, cached, out_tok, None if cost is None else float(cost)
 
 
 def call_context_of(obj):

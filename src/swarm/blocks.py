@@ -24,8 +24,10 @@ LIMIT = re.compile(r"\blimits?\b", re.I)
 RESET = re.compile(r"\b(?:reset(?:s|ting)?|try again|retry|available again|window)\b", re.I)
 SIGNALS = {
     "billing": re.compile(
-        r"\b(?:out of credits|insufficient credits|credits? (?:balance is too low|exhausted)|"
-        r"add credits to continue|payment required|billing (?:is disabled|hard limit (?:reached|exceeded)))\b",
+        r"\b(?:out of credits|insufficient (?:ai |api )?credits?|credits? (?:balance is too low|exhausted)|"
+        r"add credits to continue|(?:top up|recharge) your balance|balance cannot cover|insufficient_quota|"
+        r"payment required|billing (?:is disabled|hard limit (?:reached|exceeded)))\b|"
+        r"(?:^|\b(?:http|status(?: code)?|api error|error)\s*[:=]?\s*)402\b",
         re.I,
     ),
     "plan": re.compile(
