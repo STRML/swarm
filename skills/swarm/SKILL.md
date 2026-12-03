@@ -17,7 +17,7 @@ plan ─▶ room + title ─▶ worktrees ─▶ spawn members ─▶ watch + an
 
 ## Setup
 
-Run `swarm doctor` before starting a new installation. If a Codex seat needs the optional
+Run `swarm doctor` before starting a new installation, and `swarm selfupdate` (`--check` first to preview) when updating a local git checkout or git install (running workers reload automatically after a rebuild). If a Codex seat needs the optional
 `swarm init --codex-rule`, ask the user before running it. The rule lets `send`, `poll`, `state`,
 `tail`, `roster`, `wait`, `search`, and `notes` run outside the Codex sandbox without review in every session using
 that `CODEX_HOME`. All live and archived rooms on the configured Redis can be read. Without
@@ -104,6 +104,8 @@ swarm --room "$R" title "Auth refactor: sessions + tests"
 swarm --room "$R" join --as coordinator --role coordinator --harness claude --model claude-sonnet-5-5
 swarm --room "$R" state --as coordinator waiting --doing "briefing the swarm"
 ```
+
+Interactive Claude Code and Codex coordinators bind to their local session transcript automatically, so mid-session `/model` switches show up on `swarm board` without rejoining. On other harnesses (such as `agy` or `omp`), update the model with `swarm --room "$R" state --as coordinator --model <model>`.
 
 ## 3. Cut worktrees
 

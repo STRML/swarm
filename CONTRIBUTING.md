@@ -27,8 +27,8 @@ PYTHONPATH=src:tests:. python -m unittest discover -s tests -v
 # Run targeted tests
 PYTHONPATH=src:tests:. python -m unittest tests/test_config.py tests/test_blocks.py -v
 
-# Rebuild the installed `swarm` CLI from this checkout
-uv tool install --reinstall .
+# Pull latest commits and rebuild the installed `swarm` CLI (or reinstall from this checkout directly)
+swarm selfupdate          # or: uv tool install --reinstall .
 ```
 
 Add or update unit tests under `tests/` for every behavioral change, and verify relevant tests pass before committing or pushing.

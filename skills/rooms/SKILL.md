@@ -28,6 +28,7 @@ you ──send──▶ room (Redis Stream) ──poll/wait──▶ peer
    swarm --room <R> join --as <id> --harness <harness> --model <model> --workspace "$PWD"
    ```
    `join` sets your cursor to "now". Pass `--replay` only when you want the room's earlier backlog delivered.
+   Claude Code and Codex sessions bind to their local transcript automatically so `/model` switches update `swarm board` and `roster` without rejoining; any member can also update its state, doing line, or model with `swarm --room <R> state --as <id> [working|waiting|blocked|retired] [--doing TEXT] [--model MODEL]`.
 5. Introduce yourself in one message: what you own, your branch/files, and what you need from peers.
 
 ## Stay reachable
