@@ -128,6 +128,8 @@ than 10 minutes refresh live. Keep those unless the user has a reason. Mention `
 if they prefer a timer or worker hook to keep the cache warm.
 A `weight` below 1 on a seat, such as a shared team plan, makes it the last choice.
 
+Ask whether they want to adjust the default cloud-worker compaction thresholds: top-level `compact_tokens` (default `400000`), `idle_compact_tokens` (default `120000`), and `idle_compact_seconds` (default `120`; `0` disables any setting). These apply to cloud `claude`, `codex`, and `omp` seats and are skipped on `local: true` seats so smaller local context windows keep their own limits.
+
 ## 5. Write and show the diff
 
 Copy the config to a backup, edit the original, then show the user the diff:
