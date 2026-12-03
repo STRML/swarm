@@ -250,6 +250,8 @@ def _run_cmd(argv, *, cwd=None, timeout=GIT_TIMEOUT, env=None):
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -287,16 +289,23 @@ def _ls_remote_sha(vcs_url, rev):
     if not shutil.which("git"):
         raise _GitError("`git` is not on PATH")
     ref = rev or "HEAD"
-    res = _run_cmd(["git", "ls-remote", "--", vcs_url, ref], timeout=GIT_TIMEOUT, env=_git_env())
+    if ref == "HEAD":
+        patterns = ("HEAD",)
+    elif ref.startswith("refs/"):
+        patterns = (ref, f"{ref}^{{}}")
+    else:
+        patterns = (f"refs/heads/{ref}", f"refs/tags/{ref}", f"refs/tags/{ref}^{{}}")
+    res = _run_cmd(["git", "ls-remote", "--", vcs_url, *patterns], timeout=GIT_TIMEOUT, env=_git_env())
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
         raise _GitError(f"git ls-remote failed: {detail}")
     lines = [line.split("\t", 1) for line in res.stdout.splitlines() if "\t" in line]
     if not lines:
         return ""
-    # Prefer exact ref match (e.g. peeled tag `^{}` if present, else exact ref, else first hit).
+    # Prefer peeled annotated tag (`^{}`), then exact branch/tag/ref match, else first hit.
+    peeled = (f"{ref}^{{}}", f"refs/tags/{ref}^{{}}")
     for sha, name in lines:
-        if name == f"refs/tags/{ref}^{{}}":
+        if name in peeled:
             return sha
     for sha, name in lines:
         if name in (ref, f"refs/heads/{ref}", f"refs/tags/{ref}"):
@@ -355,10 +364,9 @@ def _verify_swarm_repo(repo):
     return None
 
 
-def _fail(message, *, as_json=False, code=1, extra=None):
+def _fail(message, *, as_json=False, code=1):
     if as_json:
-        payload = {"ok": False, "error": message, **(extra or {})}
-        print(json.dumps(payload))
+        print(json.dumps({"ok": False, "error": message}))
     else:
         sys.stderr.write(f"swarm selfupdate: {message}\n")
     return code
@@ -374,11 +382,12 @@ def _emit_report(report, as_json):
             print(f"note:    {report['pinned_note']}")
         if report.get("check"):
             before, remote = report.get("before") or "", report.get("remote") or ""
-            if before and remote and before == remote:
+            if report.get("update_available"):
+                print(f"status:  update available: remote at {remote[:7]} (installed {before[:7]})")
+            elif before and remote:
                 print(f"status:  up to date at {before[:7]}")
             elif remote:
-                was = f" (installed {before[:7]})" if before else ""
-                print(f"status:  update available: remote at {remote[:7]}{was}")
+                print(f"status:  remote at {remote[:7]} (installed commit unknown)")
             else:
                 print(f"status:  pinned at {before[:7] or report['source']}")
             return
@@ -392,7 +401,8 @@ def _emit_report(report, as_json):
             note = f" ({ahead} ahead)" if ahead else ""
             print(f"status:  up to date at {report['before'][:7]}{note}")
         else:
-            print(f"status:  {behind} commit(s) behind {report['upstream']} (at {report['before'][:7]})")
+            ahead_note = f", {ahead} ahead (diverged; pull --ff-only will refuse)" if ahead else ""
+            print(f"status:  {behind} commit(s) behind {report['upstream']}{ahead_note} (at {report['before'][:7]})")
             for line in report["commits"]:
                 print(f"  {line}")
             if behind > len(report["commits"]):
@@ -432,13 +442,18 @@ def run(args):
             as_json=as_json, code=1,
         )
 
-    try:
-        cmd = rebuild_command(info)
-    except ValueError as exc:
-        return _fail(str(exc), as_json=as_json, code=1)
+    cmd = None
+    if not check_only:
+        try:
+            cmd = rebuild_command(info)
+        except ValueError as exc:
+            return _fail(str(exc), as_json=as_json, code=1)
 
     if info.mode == "vcs":
-        source = _vcs_target(info)
+        try:
+            source = _vcs_target(info)
+        except ValueError as exc:
+            return _fail(str(exc), as_json=as_json, code=1)
         pinned_note = (
             f"install is pinned to revision {info.requested_revision!r}; reinstall without @pin to track a branch"
             if _is_pinned_sha(info.requested_revision) else ""
@@ -455,22 +470,25 @@ def run(args):
                     f"remote {info.vcs_url} has no matching ref for {info.requested_revision or 'HEAD'}",
                     as_json=as_json, code=1,
                 )
+            update_available = bool(
+                remote_sha and info.commit_id
+                and not remote_sha.startswith(info.commit_id)
+                and not info.commit_id.startswith(remote_sha)
+            )
             report = {
                 "ok": True,
                 "mode": "vcs",
                 "source": source,
                 "before": info.commit_id,
                 "remote": remote_sha,
-                "update_available": bool(remote_sha and info.commit_id and not remote_sha.startswith(info.commit_id)
-                                         and not info.commit_id.startswith(remote_sha)),
+                "update_available": update_available,
                 "pinned_note": pinned_note,
                 "check": True,
-                "rebuild_command": shlex.join(cmd),
             }
             _emit_report(report, as_json)
             return 0
         try:
-            res = _run_cmd(cmd, timeout=INSTALL_TIMEOUT)
+            res = _run_cmd(cmd, timeout=INSTALL_TIMEOUT, env=_git_env())
         except (OSError, subprocess.TimeoutExpired) as exc:
             return _fail(f"rebuild failed: {exc}", as_json=as_json, code=1)
         if res.returncode != 0:
@@ -521,7 +539,6 @@ def run(args):
                 "commits": commits,
                 "check": True,
                 "editable": info.editable,
-                "rebuild_command": shlex.join(cmd),
             }
             _emit_report(report, as_json)
             return 0
@@ -546,7 +563,7 @@ def run(args):
         return _fail(str(exc), as_json=as_json, code=1)
 
     try:
-        build_res = _run_cmd(cmd, cwd=info.repo, timeout=INSTALL_TIMEOUT)
+        build_res = _run_cmd(cmd, cwd=info.repo, timeout=INSTALL_TIMEOUT, env=_git_env())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return _fail(f"rebuild failed: {exc}", as_json=as_json, code=1)
     if build_res.returncode != 0:

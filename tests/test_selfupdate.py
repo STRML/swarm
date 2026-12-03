@@ -399,6 +399,87 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         self.assertNotIn("up to date", out.getvalue())
         self.assertIn("bad revision", err.getvalue())
 
+    def test_issue_62_annotated_tag_check_missing_tooling_divergence_and_rebuild_env(self):
+        # 1. Annotated tag on real bare origin resolves peeled commit SHA (not tag-object SHA).
+        commit_sha = self._git(self.seed, "rev-parse", "HEAD")
+        self._git(self.seed, "tag", "-a", "v1.0.0", "-m", "release v1.0.0")
+        self._git(self.seed, "push", "origin", "v1.0.0")
+        self.assertEqual(selfupdate._ls_remote_sha(self.origin, "v1.0.0"), commit_sha)
+
+        # 2. `--check` succeeds even when neither `uv` nor `pip` is available (it never rebuilds).
+        out = io.StringIO()
+        real_which = shutil.which
+        env = {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(selfupdate, "_has_pip_module", return_value=False), \
+                mock.patch.object(selfupdate.shutil, "which", side_effect=lambda n: real_which(n) if n == "git" else None), \
+                contextlib.redirect_stdout(out):
+            rc = cli.main(["selfupdate", "--repo", self.clone, "--check"])
+        self.assertEqual(rc, 0)
+        self.assertIn("up to date", out.getvalue())
+
+        # 3. VCS `--check` text matches JSON for short-SHA pin and missing commit_id.
+        short_pin = selfupdate.InstallInfo(
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git",
+            requested_revision="1111111", commit_id="1111111111111111111111111111111111111111",
+            editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
+        )
+        out = io.StringIO()
+        with mock.patch.object(selfupdate, "detect_install", return_value=short_pin), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out):
+            rc = cli.main(["selfupdate", "--check"])
+        self.assertEqual(rc, 0)
+        self.assertIn("up to date at 1111111", out.getvalue())
+        self.assertNotIn("update available", out.getvalue())
+
+        no_cid = selfupdate.InstallInfo(
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git",
+            requested_revision="main", commit_id="",
+            editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
+        )
+        out = io.StringIO()
+        with mock.patch.object(selfupdate, "detect_install", return_value=no_cid), \
+                mock.patch.object(selfupdate, "_ls_remote_sha", return_value="2222222222222222222222222222222222222222"), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out):
+            rc = cli.main(["selfupdate", "--check"])
+        self.assertEqual(rc, 0)
+        self.assertIn("installed commit unknown", out.getvalue())
+        self.assertNotIn("update available", out.getvalue())
+
+        # 4. Local `--check` warns when branch is both behind AND ahead (diverged).
+        self._push_upstream_commit("upstream div", "up\n")
+        self._write(os.path.join(self.clone, "ahead.txt"), "local\n")
+        self._git(self.clone, "add", "ahead.txt")
+        self._git(self.clone, "commit", "-m", "local ahead")
+        rc, out_txt, _ = self._run_cli(["selfupdate", "--repo", self.clone, "--check"])
+        self.assertEqual(rc, 0)
+        self.assertIn("1 ahead (diverged", out_txt)
+
+        # 5. Rebuild subprocess receives scrubbed env without ambient GIT_DIR.
+        self._git(self.clone, "reset", "--hard", "HEAD~1")
+        captured_env = []
+        fake_cmd = [sys.executable, "-c", "pass"]
+        real_run_cmd = selfupdate._run_cmd
+
+        def capture(cmd, *, cwd=None, timeout=selfupdate.GIT_TIMEOUT, env=None):
+            if cmd == fake_cmd:
+                captured_env.append(env)
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+            return real_run_cmd(cmd, cwd=cwd, timeout=timeout, env=env)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {**env, "GIT_DIR": "/bad/gitdir"}, clear=True), \
+                mock.patch.object(selfupdate, "rebuild_command", return_value=fake_cmd), \
+                mock.patch.object(selfupdate, "_run_cmd", side_effect=capture), \
+                contextlib.redirect_stdout(out):
+            rc = cli.main(["selfupdate", "--repo", self.clone])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_env), 1)
+        self.assertIsNotNone(captured_env[0])
+        self.assertNotIn("GIT_DIR", captured_env[0])
+
 
 if __name__ == "__main__":
     unittest.main()

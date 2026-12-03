@@ -542,7 +542,10 @@ def cmd_join(r, args):
         r, room, agent, replay=args.replay, groups=args.group, **metadata,
     )
     if drop_session:
-        r.hdel(member_key, *store.SESSION_FIELDS)
+        fields_to_drop = list(store.SESSION_FIELDS)
+        if not metadata["conversation"]:
+            fields_to_drop.append("conversation")
+        r.hdel(member_key, *fields_to_drop)
     session_model.sync_caller_session(
         r,
         room,
