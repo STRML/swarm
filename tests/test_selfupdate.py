@@ -82,7 +82,10 @@ class SelfUpdateUnitTest(unittest.TestCase):
         self.assertEqual(info_vcs.requested_revision, "main")
 
     def test_rebuild_command_selects_uv_tool_uv_pip_and_pip_with_vcs_force_reinstall(self):
-        base = dict(mode="local", repo="/tmp/swarm", vcs_url="", requested_revision="", python_exe="/venv/bin/python")
+        base = dict(
+            mode="local", repo="/tmp/swarm", vcs_url="", requested_revision="", commit_id="",
+            python_exe="/venv/bin/python",
+        )
         uv_tool = selfupdate.InstallInfo(**base, editable=False, installer="uv", uv_tool=True)
         self.assertEqual(
             selfupdate.rebuild_command(uv_tool, which=lambda n: "/usr/bin/uv" if n == "uv" else None),
@@ -105,7 +108,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
         # Remote VCS install with pip MUST pass --force-reinstall because version stays 0.1.0.
         pip_vcs = selfupdate.InstallInfo(
             mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git", requested_revision="main",
-            editable=False, installer="pip", uv_tool=False, python_exe="/venv/bin/python",
+            commit_id="1111111", editable=False, installer="pip", uv_tool=False, python_exe="/venv/bin/python",
         )
         self.assertEqual(
             selfupdate.rebuild_command(pip_vcs, which=lambda _: None, has_pip=True),
@@ -132,21 +135,26 @@ class SelfUpdateUnitTest(unittest.TestCase):
             ("https://example.com/a.git", "main branch"),
         ):
             info = selfupdate.InstallInfo(
-                mode="vcs", repo="", vcs_url=url, requested_revision=rev,
+                mode="vcs", repo="", vcs_url=url, requested_revision=rev, commit_id="",
                 editable=False, installer="pip", uv_tool=False, python_exe="/bin/python",
             )
             with self.subTest(url=url, rev=rev), self.assertRaises(ValueError):
                 selfupdate.rebuild_command(info, which=lambda _: None, has_pip=True)
 
-    def test_vcs_mode_run_check_and_rebuild(self):
+    def test_vcs_mode_run_check_ls_remote_pinned_warning_and_rebuild(self):
         info = selfupdate.InstallInfo(
             mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git", requested_revision="main",
+            commit_id="1111111111111111111111111111111111111111",
             editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
         )
         calls = []
 
         def fake_run(cmd, *, cwd=None, timeout=selfupdate.GIT_TIMEOUT, env=None):
             calls.append(cmd)
+            if cmd[:2] == ["git", "ls-remote"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="2222222222222222222222222222222222222222\trefs/heads/main\n", stderr="",
+                )
             return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
         out = io.StringIO()
@@ -157,9 +165,31 @@ class SelfUpdateUnitTest(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             rc = cli.main(["--json", "selfupdate", "--check"])
         self.assertEqual(rc, 0)
-        self.assertEqual(calls, [])
-        self.assertEqual(json.loads(out.getvalue())["mode"], "vcs")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ["git", "ls-remote"])
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["mode"], "vcs")
+        self.assertTrue(payload["update_available"])
+        self.assertEqual(payload["remote"], "2222222222222222222222222222222222222222")
 
+        # Pinned SHA warns user in output.
+        pinned = selfupdate.InstallInfo(
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git",
+            requested_revision="1111111111111111111111111111111111111111",
+            commit_id="1111111111111111111111111111111111111111",
+            editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
+        )
+        out = io.StringIO()
+        with mock.patch.object(selfupdate, "detect_install", return_value=pinned), \
+                mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
+                mock.patch.object(selfupdate, "_run_cmd", side_effect=fake_run), \
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}, clear=True), \
+                contextlib.redirect_stdout(out):
+            rc = cli.main(["selfupdate"])
+        self.assertEqual(rc, 0)
+        self.assertIn("pinned to revision", out.getvalue())
+
+        calls.clear()
         out = io.StringIO()
         with mock.patch.object(selfupdate, "detect_install", return_value=info), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
@@ -350,6 +380,24 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         rc, _, err = self._run_cli(["selfupdate", "--repo", self.clone], rebuild_rc=1)
         self.assertEqual(rc, 1)
         self.assertIn("rebuild failed", err)
+
+    def test_check_fails_instead_of_reporting_up_to_date_when_rev_list_fails(self):
+        real_git = selfupdate._git
+
+        def failing_rev_list(repo, *args):
+            if args[:2] == ("rev-list", "--count"):
+                return subprocess.CompletedProcess(["git", *args], 128, stdout="", stderr="bad revision")
+            return real_git(repo, *args)
+
+        out, err = io.StringIO(), io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(selfupdate, "_git", side_effect=failing_rev_list), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["selfupdate", "--repo", self.clone, "--check"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("up to date", out.getvalue())
+        self.assertIn("bad revision", err.getvalue())
 
 
 if __name__ == "__main__":

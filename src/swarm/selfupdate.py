@@ -33,10 +33,15 @@ class InstallInfo:
     repo: str  # absolute local checkout path when mode == "local", else ""
     vcs_url: str  # remote git URL when mode == "vcs", else ""
     requested_revision: str  # optional branch/tag/rev from direct_url vcs_info
+    commit_id: str  # installed commit SHA from direct_url vcs_info, if present
     editable: bool
     installer: str  # "uv" | "pip" | ""
     uv_tool: bool
     python_exe: str
+
+
+class _GitError(Exception):
+    pass
 
 
 def _file_url_to_path(url):
@@ -109,6 +114,7 @@ def detect_install(repo_override=None):
     repo = ""
     vcs_url = ""
     requested_revision = ""
+    commit_id = ""
 
     if dist is not None:
         raw_installer = dist.read_text("INSTALLER") or ""
@@ -132,6 +138,9 @@ def detect_install(repo_override=None):
                     rev = vcs_info.get("requested_revision")
                     if isinstance(rev, str):
                         requested_revision = rev.strip()
+                    cid = vcs_info.get("commit_id")
+                    if isinstance(cid, str):
+                        commit_id = cid.strip()
 
     if repo_override is not None:
         cleaned = repo_override.strip()
@@ -145,6 +154,7 @@ def detect_install(repo_override=None):
             repo=repo,
             vcs_url="",
             requested_revision="",
+            commit_id="",
             editable=editable,
             installer=installer,
             uv_tool=_is_uv_tool_env(),
@@ -162,6 +172,7 @@ def detect_install(repo_override=None):
         repo=repo,
         vcs_url=vcs_url,
         requested_revision=requested_revision,
+        commit_id=commit_id,
         editable=editable,
         installer=installer,
         uv_tool=_is_uv_tool_env(),
@@ -254,6 +265,49 @@ def _git(repo, *args):
     return _run_cmd(["git", "-C", repo, *args], timeout=GIT_TIMEOUT, env=_git_env())
 
 
+def _git_checked(repo, *args, label=None):
+    res = _git(repo, *args)
+    if res.returncode != 0:
+        what = label or f"git {args[0]}"
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise _GitError(f"{what} failed: {detail}")
+    return res.stdout
+
+
+def _git_count(repo, rev_range):
+    raw = _git_checked(repo, "rev-list", "--count", rev_range, label=f"git rev-list --count {rev_range}").strip()
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise _GitError(f"git rev-list --count {rev_range} returned non-integer {raw!r}") from exc
+
+
+def _ls_remote_sha(vcs_url, rev):
+    """Query the remote git repository for the current commit SHA of `rev` (or `HEAD`)."""
+    if not shutil.which("git"):
+        raise _GitError("`git` is not on PATH")
+    ref = rev or "HEAD"
+    res = _run_cmd(["git", "ls-remote", "--", vcs_url, ref], timeout=GIT_TIMEOUT, env=_git_env())
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise _GitError(f"git ls-remote failed: {detail}")
+    lines = [line.split("\t", 1) for line in res.stdout.splitlines() if "\t" in line]
+    if not lines:
+        return ""
+    # Prefer exact ref match (e.g. peeled tag `^{}` if present, else exact ref, else first hit).
+    for sha, name in lines:
+        if name == f"refs/tags/{ref}^{{}}":
+            return sha
+    for sha, name in lines:
+        if name in (ref, f"refs/heads/{ref}", f"refs/tags/{ref}"):
+            return sha
+    return lines[0][0]
+
+
+def _is_pinned_sha(rev):
+    return bool(rev and re.fullmatch(r"[0-9a-fA-F]{7,40}", rev))
+
+
 def _project_name(pyproject_path):
     """Read `[project].name` from `pyproject.toml`, ignoring comments and other sections."""
     raw = Path(pyproject_path).read_bytes()
@@ -316,8 +370,17 @@ def _emit_report(report, as_json):
         return
     if report["mode"] == "vcs":
         print(f"source:  {report['source']}")
+        if report.get("pinned_note"):
+            print(f"note:    {report['pinned_note']}")
         if report.get("check"):
-            print("status:  remote git install (run without --check to reinstall latest)")
+            before, remote = report.get("before") or "", report.get("remote") or ""
+            if before and remote and before == remote:
+                print(f"status:  up to date at {before[:7]}")
+            elif remote:
+                was = f" (installed {before[:7]})" if before else ""
+                print(f"status:  update available: remote at {remote[:7]}{was}")
+            else:
+                print(f"status:  pinned at {before[:7] or report['source']}")
             return
         print(f"rebuilt: {report['rebuild_command']}")
         return
@@ -375,14 +438,35 @@ def run(args):
         return _fail(str(exc), as_json=as_json, code=1)
 
     if info.mode == "vcs":
-        report = {
-            "ok": True,
-            "mode": "vcs",
-            "source": _vcs_target(info),
-            "check": check_only,
-            "rebuild_command": shlex.join(cmd),
-        }
+        source = _vcs_target(info)
+        pinned_note = (
+            f"install is pinned to revision {info.requested_revision!r}; reinstall without @pin to track a branch"
+            if _is_pinned_sha(info.requested_revision) else ""
+        )
         if check_only:
+            try:
+                remote_sha = info.requested_revision if _is_pinned_sha(info.requested_revision) else _ls_remote_sha(
+                    info.vcs_url, info.requested_revision,
+                )
+            except (_GitError, OSError, subprocess.TimeoutExpired) as exc:
+                return _fail(str(exc), as_json=as_json, code=1)
+            if not remote_sha:
+                return _fail(
+                    f"remote {info.vcs_url} has no matching ref for {info.requested_revision or 'HEAD'}",
+                    as_json=as_json, code=1,
+                )
+            report = {
+                "ok": True,
+                "mode": "vcs",
+                "source": source,
+                "before": info.commit_id,
+                "remote": remote_sha,
+                "update_available": bool(remote_sha and info.commit_id and not remote_sha.startswith(info.commit_id)
+                                         and not info.commit_id.startswith(remote_sha)),
+                "pinned_note": pinned_note,
+                "check": True,
+                "rebuild_command": shlex.join(cmd),
+            }
             _emit_report(report, as_json)
             return 0
         try:
@@ -392,6 +476,14 @@ def run(args):
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or "").strip()
             return _fail(f"rebuild failed (exit {res.returncode}): {detail}", as_json=as_json, code=1)
+        report = {
+            "ok": True,
+            "mode": "vcs",
+            "source": source,
+            "pinned_note": pinned_note,
+            "check": False,
+            "rebuild_command": shlex.join(cmd),
+        }
         _emit_report(report, as_json)
         return 0
 
@@ -409,24 +501,14 @@ def run(args):
         if upstream_res.returncode != 0 or not upstream:
             return _fail(f"branch '{branch}' in {info.repo} has no upstream configured", as_json=as_json, code=1)
 
-        before_res = _git(info.repo, "rev-parse", "HEAD")
-        if before_res.returncode != 0:
-            return _fail(f"cannot read HEAD in {info.repo}: {before_res.stderr.strip()}", as_json=as_json, code=1)
-        before = before_res.stdout.strip()
+        before = _git_checked(info.repo, "rev-parse", "HEAD", label=f"git rev-parse HEAD in {info.repo}").strip()
 
         if check_only:
-            fetch_res = _git(info.repo, "fetch", "--quiet")
-            if fetch_res.returncode != 0:
-                return _fail(
-                    f"git fetch failed: {(fetch_res.stderr or fetch_res.stdout).strip()}",
-                    as_json=as_json, code=1,
-                )
-            behind_res = _git(info.repo, "rev-list", "--count", "HEAD..@{u}")
-            ahead_res = _git(info.repo, "rev-list", "--count", "@{u}..HEAD")
-            log_res = _git(info.repo, "log", "--oneline", "-n", str(LOG_LIMIT), "HEAD..@{u}")
-            behind = int(behind_res.stdout.strip() or 0) if behind_res.returncode == 0 else 0
-            ahead = int(ahead_res.stdout.strip() or 0) if ahead_res.returncode == 0 else 0
-            commits = [line for line in log_res.stdout.splitlines() if line.strip()] if log_res.returncode == 0 else []
+            _git_checked(info.repo, "fetch", "--quiet", label="git fetch")
+            behind = _git_count(info.repo, "HEAD..@{u}")
+            ahead = _git_count(info.repo, "@{u}..HEAD")
+            log_out = _git_checked(info.repo, "log", "--oneline", "-n", str(LOG_LIMIT), "HEAD..@{u}", label="git log")
+            commits = [line for line in log_out.splitlines() if line.strip()]
             report = {
                 "ok": True,
                 "mode": "local",
@@ -444,31 +526,24 @@ def run(args):
             _emit_report(report, as_json)
             return 0
 
-        status_res = _git(info.repo, "status", "--porcelain", "--untracked-files=no")
-        if status_res.returncode != 0:
-            return _fail(f"git status failed: {status_res.stderr.strip()}", as_json=as_json, code=1)
-        if status_res.stdout.strip():
+        status_out = _git_checked(info.repo, "status", "--porcelain", "--untracked-files=no", label="git status")
+        if status_out.strip():
             return _fail(
                 f"{info.repo} has uncommitted changes; commit or stash them before selfupdate",
                 as_json=as_json, code=1,
             )
 
-        pull_res = _git(info.repo, "pull", "--ff-only")
-        if pull_res.returncode != 0:
-            detail = (pull_res.stderr or pull_res.stdout or "").strip()
-            return _fail(f"git pull --ff-only failed: {detail}", as_json=as_json, code=1)
+        _git_checked(info.repo, "pull", "--ff-only", label="git pull --ff-only")
 
-        after_res = _git(info.repo, "rev-parse", "HEAD")
-        after = after_res.stdout.strip() if after_res.returncode == 0 else before
+        after = _git_checked(info.repo, "rev-parse", "HEAD", label="git rev-parse HEAD").strip()
         commits = []
         commit_count = 0
         if after != before:
-            count_res = _git(info.repo, "rev-list", "--count", f"{before}..{after}")
-            log_res = _git(info.repo, "log", "--oneline", "-n", str(LOG_LIMIT), f"{before}..{after}")
-            commits = [line for line in log_res.stdout.splitlines() if line.strip()] if log_res.returncode == 0 else []
-            commit_count = int(count_res.stdout.strip() or len(commits)) if count_res.returncode == 0 else len(commits)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return _fail(f"git command failed: {exc}", as_json=as_json, code=1)
+            commit_count = _git_count(info.repo, f"{before}..{after}")
+            log_out = _git_checked(info.repo, "log", "--oneline", "-n", str(LOG_LIMIT), f"{before}..{after}", label="git log")
+            commits = [line for line in log_out.splitlines() if line.strip()]
+    except (_GitError, OSError, subprocess.TimeoutExpired) as exc:
+        return _fail(str(exc), as_json=as_json, code=1)
 
     try:
         build_res = _run_cmd(cmd, cwd=info.repo, timeout=INSTALL_TIMEOUT)
