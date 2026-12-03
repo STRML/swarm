@@ -95,6 +95,10 @@ class WakeRolesE2E(CliE2E):
         self.send("fyi note", "--to", "owner", "--kind", "fyi")
         self.assertEqual(self.wait_bodies("owner", "--kind", "fyi")[0], ["fyi note"])
 
+    def test_wait_kind_with_a_custom_kind_wakes_on_it(self):
+        self.send("crash report", "--to", "owner", "--kind", "system")
+        self.assertEqual(self.wait_bodies("owner", "--kind", "system")[0], ["crash report"])
+
     def test_tail_marks_who_was_only_cc_d(self):
         self.send("report", "--to", "owner", "--cc", "watcher")
         self.assertIn("-> owner cc watcher", self.run_swarm("tail").stdout)

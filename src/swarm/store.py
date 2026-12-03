@@ -539,13 +539,14 @@ def wakes(msg, agent, groups=(), wake_kinds=()):
     """Whether a post that is deliverable to `agent` should also wake it, rather than wait for its next wake.
 
     A stop always wakes. A member reached only through `cc` is not woken, nor is anyone by a fyi or ack post.
-    `wake_kinds` narrows the kinds that wake (default msg, question, verdict, done); an unknown kind counts as msg.
+    `wake_kinds` narrows the kinds that wake (default msg, question, verdict, done); a kind it names wakes as itself,
+    and any other unknown kind counts as msg.
     """
     if is_stop(msg):
         return True
     if msg.get("cc") and not addressed_to(primary_targets(msg), agent, groups):
         return False
-    return wake_kind(msg["kind"]) in (wake_kinds or WAKE_KINDS)
+    return msg["kind"] in wake_kinds or wake_kind(msg["kind"]) in (wake_kinds or WAKE_KINDS)
 
 
 def looks_like_ack(body):
@@ -1287,6 +1288,8 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
         if archived["status"] != "ok":
             raise RuntimeError(f"archiving {old} returned {archived['status']}")
     except (redis.RedisError, RuntimeError) as exc:
+        if not r.exists(k_stream(old, p)):
+            return "ok", "?"
         r.delete(k_moved(old, p))
         clear_room(r, new, force=True, prefix=p)
         return "failed", str(exc)
