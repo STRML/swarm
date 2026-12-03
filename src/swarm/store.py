@@ -161,6 +161,10 @@ def k_notes(room, agent, prefix=None):
     return _key("notes", room, agent, prefix=prefix)
 
 
+def k_moved(room, prefix=None):
+    return _key("moved", room, prefix=prefix)
+
+
 def k_spawn_lock(room, prefix=None):
     return _key("lock", "spawn", room, prefix=prefix)
 
@@ -333,11 +337,17 @@ def archive_idle_hours():
 _FIELD_DEFAULTS = {"from": "?", "to": "all", "topic": "", "reply_to": "", "kind": "msg", "body": ""}
 
 
-def make_fields(frm, to, body, kind="msg", topic="", reply_to="", *, done_report=False):
+# Optional fields written only when set: `cc` (the part of `to` that is delivered without waking), and a verdict's
+# `sha` and `status`. Clients that predate them read `to` alone, so a cc'd member still gets the post there.
+_OPTIONAL_FIELDS = ("cc", "sha", "status")
+
+
+def make_fields(frm, to, body, kind="msg", topic="", reply_to="", *, done_report=False, cc="", sha="", status=""):
     """The field mapping to append to a room's stream."""
     fields = dict(zip(_FIELD_DEFAULTS, (frm, to, topic, reply_to, kind, body)))
     if done_report:
         fields["done_report"] = "1"
+    fields.update((name, value) for name, value in zip(_OPTIONAL_FIELDS, (cc, sha, status)) if value)
     return fields
 
 
@@ -377,6 +387,7 @@ def fields_to_msg(msg_id, fields):
     known = {name: fields.get(name, default) for name, default in _FIELD_DEFAULTS.items()}
     if fields.get("done_report") == "1":
         known["done_report"] = True
+    known.update((name, fields[name]) for name in _OPTIONAL_FIELDS if fields.get(name))
     return {"id": msg_id, **known}
 
 
@@ -491,6 +502,62 @@ def deliverable(
         return False
     filters = (("topic", topic), ("reply_to", reply_to))
     return all(msg[field] == wanted for field, wanted in filters if wanted)
+
+
+# ---- waking ----------------------------------------------------------------
+
+WAKE_KINDS = ("msg", "question", "verdict", "done")
+HELD_KINDS = ("fyi", "ack")
+VERDICT = "verdict"
+VERDICT_STATUSES = ("PASS", "CHANGES_NEEDED")
+ACK_MAX_CHARS = 200
+_ACK_RE = re.compile(
+    r"^(recorded|acknowledged|ack|noted|thanks|thank you|got it|ok|okay|confirmed|verified|scoped static pass)\b",
+    re.IGNORECASE,
+)
+_ACK_EVIDENCE_RE = re.compile(r"\b[0-9a-f]{7,40}\b|\S/\S|\b\w+\.[a-z]{1,5}\b|#\d+|\bjob[-_ ]?\w*\d", re.IGNORECASE)
+
+
+def wake_kind(kind):
+    """A kind as the wake rules see it: the known kinds as they are, anything else (old or custom kinds) as msg."""
+    return kind if kind in WAKE_KINDS + HELD_KINDS else "msg"
+
+
+def primary_targets(msg):
+    """`to` without the members listed in `cc`."""
+    cc = set(filter(None, msg.get("cc", "").split(",")))
+    return ",".join(t for t in msg["to"].split(",") if t not in cc)
+
+
+def wakes(msg, agent, groups=(), wake_kinds=()):
+    """Whether a post that is deliverable to `agent` should also wake it, rather than wait for its next wake.
+
+    A stop always wakes. A member reached only through `cc` is not woken, nor is anyone by a fyi or ack post.
+    `wake_kinds` narrows the kinds that wake (default msg, question, verdict, done); an unknown kind counts as msg.
+    """
+    if is_stop(msg):
+        return True
+    if msg.get("cc") and not addressed_to(primary_targets(msg), agent, groups):
+        return False
+    return wake_kind(msg["kind"]) in (wake_kinds or WAKE_KINDS)
+
+
+def looks_like_ack(body):
+    """A short post that only acknowledges: it opens like an ack and names no SHA, path or job to act on."""
+    text = body.strip()
+    return len(text) < ACK_MAX_CHARS and bool(_ACK_RE.match(text)) and not _ACK_EVIDENCE_RE.search(text)
+
+
+def supersede_verdicts(msgs):
+    """Drop every verdict that a later verdict from the same sender on the same SHA replaces."""
+    latest = {}
+    for msg in msgs:
+        if msg["kind"] == VERDICT and msg.get("sha"):
+            latest[(msg["from"], msg["sha"])] = msg["id"]
+    return [
+        m for m in msgs
+        if not (m["kind"] == VERDICT and m.get("sha") and latest[(m["from"], m["sha"])] != m["id"])
+    ]
 
 
 def read_cursor_batch(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=(), *, cursor=None):
@@ -629,6 +696,45 @@ def search_posts(r, stream_key, matches, *, agent=None, groups=(), limit=20):
                     break
         upper = f"({entries[-1][0]}"
     return list(reversed(found))
+
+
+THREAD_SCAN_CAP = 20_000
+
+
+def _entry(r, stream, msg_id):
+    try:
+        entries = r.xrange(stream, msg_id, msg_id, count=1)
+    except redis.ResponseError:
+        return None
+    return fields_to_msg(*entries[0]) if entries else None
+
+
+def read_thread(r, stream, msg_id):
+    """(the reply thread holding `msg_id` oldest first, whether the scan hit THREAD_SCAN_CAP); ([], False) if absent.
+
+    Walks parents one lookup at a time up to the root, then reads forward from the root only, since a reply is always
+    newer than the post it answers.
+    """
+    post = _entry(r, stream, msg_id)
+    if post is None:
+        return [], False
+    seen = {post["id"]}
+    while post["reply_to"] and post["reply_to"] not in seen and (parent := _entry(r, stream, post["reply_to"])):
+        seen.add(parent["id"])
+        post = parent
+    thread = {post["id"]: post}
+    lower, scanned = f"({post['id']}", 0
+    while scanned < THREAD_SCAN_CAP:
+        entries = r.xrange(stream, min=lower, count=min(BACKLOG_PAGE_SIZE, THREAD_SCAN_CAP - scanned))
+        if not entries:
+            return sorted(thread.values(), key=lambda m: id_key(m["id"])), False
+        scanned += len(entries)
+        for entry in entries:
+            message = fields_to_msg(*entry)
+            if message["reply_to"] in thread:
+                thread[message["id"]] = message
+        lower = f"({entries[-1][0]}"
+    return sorted(thread.values(), key=lambda m: id_key(m["id"])), True
 
 
 def save_notes(r, room, agent, text):
@@ -1121,3 +1227,94 @@ def sweep_idle(r, hours, retain_seconds, archived=None, prefix=None):
         if result["status"] == "ok":
             archived.append(result)
     return archived
+
+
+# ---- rollover --------------------------------------------------------------
+
+MOVE_HOPS = 5
+BUSY_DAY_POSTS = 1500
+CARRY_FIELDS_SKIPPED = ("finished_id",)
+
+
+def moved_to(r, room, prefix=None):
+    """The room `room` was rolled into, following up to MOVE_HOPS moves; `room` itself when it never moved."""
+    for _ in range(MOVE_HOPS):
+        target = r.get(k_moved(room, prefix))
+        if not target:
+            break
+        room = target
+    return room
+
+
+def _pinned_summary(old, aid, roster, notes):
+    lines = [f"Room {old} was rolled into this one; its history is archive {aid} (swarm tail --archive {aid})."]
+    for member in roster:
+        agent = member["agent"]
+        doing = member.get("doing") or "-"
+        lines.append(f"- {agent} ({member.get('role') or 'member'}, {member.get('state') or '?'}): {doing}")
+        if notes.get(agent):
+            lines.append("  notes: " + " ".join(notes[agent].split())[:400])
+    return "\n".join(lines)
+
+
+def roll_room(r, old, new, retain_seconds, prefix=None):
+    """Open `new` with `old`'s title, members, groups, notes and newest briefs; archive `old`; point `old` at `new`.
+
+    Returns (status, detail): ("ok", archive id), ("absent", None), ("taken", None). Carried posts are written before
+    the members' cursors, which start after them, so nothing carried wakes anyone.
+    """
+    p = prefix or key_prefix()
+    if not r.exists(k_stream(old, p)):
+        return "absent", None
+    if r.exists(k_stream(new, p), k_meta(new, p)) or any(r.scan_iter(match=k_member(new, "*", p), count=SCAN_COUNT)):
+        return "taken", None
+    roster = list_roster(r, old)
+    agents = [m["agent"] for m in roster]
+    notes = {a: load_notes(r, old, a)[0] for a in agents}
+    stream = k_stream(new, p)
+    pipe = r.pipeline(transaction=True)
+    title = r.hget(k_meta(old, p), "title")
+    if title:
+        pipe.hset(k_meta(new, p), "title", title)
+    for agent in agents:
+        member = {k: v for k, v in r.hgetall(k_member(old, agent, p)).items() if k not in CARRY_FIELDS_SKIPPED}
+        if member:
+            pipe.hset(k_member(new, agent, p), mapping=member)
+        groups = r.smembers(k_groups(old, agent, p))
+        if groups:
+            pipe.sadd(k_groups(new, agent, p), *groups)
+        if notes[agent]:
+            pipe.hset(k_notes(new, agent, p), mapping=r.hgetall(k_notes(old, agent, p)))
+        if r.exists(k_presence(old, agent, p)):
+            pipe.set(k_presence(new, agent, p), now_iso(), ex=PRESENCE_TTL)
+        brief, _ = member_context(r, old, agent, groups, max_posts=0)
+        if brief and names_agent(brief["to"], agent):
+            pipe.xadd(stream, make_fields(brief["from"], agent, brief["body"], topic="brief"))
+    pipe.execute()
+    pipe = r.pipeline(transaction=True)
+    pipe.set(k_moved(old, p), new)
+    pipe.execute()
+    aid = archive_room(r, old, retain_seconds, force=True, prefix=p).get("archive_id", "?")
+    if agents:
+        r.delete(*(k_cursor(old, agent, p) for agent in agents))
+    pinned_id = r.xadd(stream, make_fields("swarm", "all", _pinned_summary(old, aid, roster, notes), kind="fyi",
+                                           topic="pinned"))
+    pipe = r.pipeline(transaction=True)
+    for agent in agents:
+        pipe.set(k_cursor(new, agent, p), pinned_id)
+    pipe.expire(k_moved(old, p), max(retain_seconds, 1))
+    pipe.execute()
+    return "ok", aid
+
+
+def busy_rooms(r, rooms, now_ms, limit=BUSY_DAY_POSTS, prefix=None):
+    """{room: posts in the last 24 h} for rooms past `limit`; only streams longer than `limit` are counted."""
+    p = prefix or key_prefix()
+    pipe = r.pipeline(transaction=False)
+    for room in rooms:
+        pipe.xlen(k_stream(room, p))
+    long_rooms = [room for room, length in zip(rooms, pipe.execute()) if length > limit]
+    for room in long_rooms:
+        pipe.xrange(k_stream(room, p), min=str(now_ms - 86_400_000), count=limit * 20)
+    counts = dict(zip(long_rooms, (len(entries) for entries in pipe.execute())))
+    return {room: n for room, n in counts.items() if n > limit}

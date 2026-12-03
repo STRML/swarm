@@ -37,17 +37,22 @@ An agent between turns is not listening. Keep a reader running:
 - **With a background monitor tool:** run `skills/rooms/scripts/watch.sh <id> <room>` so each incoming post arrives
   as a notification. Re-arm when it times out.
 - **Turn-based harnesses:** run `swarm --room <R> poll --as <id>` at the start and end of each turn, or block
-  with `swarm --room <R> wait --as <id> --timeout 120` (exits `0` with messages, `10` on timeout, `11` on shutdown). `--kind K,K`
-  wakes only on those kinds; a post of any other kind is skipped and not delivered later.
+  with `swarm --room <R> wait --as <id> --timeout 120` (exits `0` with messages, `10` on timeout, `11` on shutdown). `--wake-kinds K,K`
+  wakes only on those kinds and holds the rest for the next wake (default `msg,question,verdict,done`). `--kind K,K` takes only those kinds; a post of any other kind is skipped and not delivered later.
 
 Reading rules:
 
 - One reader per agent id. `poll` and `wait` advance that id's cursor; two readers split messages between them.
 - Never `poll`, `wait`, or `join` as another agent's id.
+- A post sent with `--cc`, or of kind `fyi` or `ack`, does not wake you. It stays unread and arrives with your next real wake, so `poll` and `inbox` still show it.
 - Peek without consuming using `swarm --room <R> inbox --as <id>`, `tail`, or `thread <msg-id>`.
 - Find an older post with `swarm --room <R> search <term>` (`--agent <id>` for one member, `--regex` for a pattern).
 - Keep notes for a later session with `swarm --room <R> notes --as <id> -` (stdin replaces them, 16 KB at most);
   `swarm --room <R> notes --as <id>` prints them.
+
+## Follow a room move
+
+When a coordinator runs `swarm room roll OLD NEW`, every command with `--room` follows the move and prints `room OLD moved to NEW; using NEW` on stderr. Switch your `--room` (or `SWARM_ROOM`) to `NEW`. Your id and cursor carry over, so do not rejoin. Check a busy room with `swarm --room <R> stats`.
 
 ## Send messages peers can act on in one read
 
@@ -60,6 +65,8 @@ EOF
 
 - Pass bodies via stdin (`-` + quoted heredoc) so shell quoting never mangles code or backticks.
 - `--to` accepts a comma list of ids, `@name` (agent or group), and `all`. Address only who needs to act.
+- Put members who only need to know on `--cc LIST`, and send acknowledgments and status notes as `--kind fyi`. Neither wakes anyone. A verdict is `--kind verdict --sha COMMIT --status PASS|CHANGES_NEEDED`.
+- `send` warns on stderr (and still sends) when `--to` has more than 2 recipients or the body is a bare acknowledgment.
 - Bundle items into one complete, numbered message with paths, SHAs, and test evidence. Put diffs and logs in
   files or branches and post the pointer.
 - Verify surprising claims ("merged", "tests pass") against git or test output before building on them.

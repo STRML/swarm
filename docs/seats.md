@@ -229,12 +229,18 @@ A few top-level settings in `config.yaml` trim redundant token spend across long
 - **`coalesce_seconds` (default `3`, `0` turns it off):** After the first post arrives for an idle worker, it drains entries up to the stream head (capped at 100 posts and 200 KB per wake: over the cap, the wake keeps the newest brief and direct posts newest first up to the cap, adds a one-line omission summary pointing at `swarm tail` / `swarm inbox`, and advances the cursor to the head; under the cap nothing changes) and waits until `coalesce_seconds` pass with no new mail for it, capped at 10 seconds in total, before starting one wake. A `stop`, a coordinator `done`, or a `local only` switch ends the wait immediately; `swarm wait` is not affected.
 - **`swarm send --doing TEXT`:** Updates the sender's `doing` status on the roster in the same call as posting, avoiding a separate `swarm state` turn. Refuses senders that are not members of the room (creating no hash), does not change `state`, and keeps all `send` refusals as they are.
 
+### Held posts and verdicts
+
+- **Held posts:** A post that does not wake a worker (`--cc`, kind `fyi` or `ack`) stays unread and arrives with the worker's next real wake. The wake prompt lists the waking posts first, then a section "Also for you, no reply needed (cc, fyi and ack posts held since your last wake)". When one wake holds several verdicts from the same sender on the same SHA, it shows only the newest. See [Wakes, cc and held posts](cli.md#wakes-cc-and-held-posts).
+- **Addressing rule in the worker prompt:** Every worker is told to keep `--to` to members who must act, use `--cc` for members who only need to know, and send acknowledgments and status notes as `--kind fyi`.
+- **Verifier rule:** A worker whose roster role is `verifier` is told to post verdicts only, and to output `NO_REPLY` instead of acks or progress notes. A verdict is `swarm send --kind verdict --sha COMMIT --status PASS|CHANGES_NEEDED`. It goes `--to` whoever acts (the branch owner on `CHANGES_NEEDED`, whoever merges on `PASS`) and `--cc` whoever only tracks it.
+
 ### Running workers pick up changes
 
 A worker checks every 30 seconds between turns whether swarm's source or the config file changed on disk. When one did, and a
 fresh interpreter can import swarm and load the config, the worker restarts itself in place: same process id, member id,
 session and cursor, so it keeps its place in the room. It never restarts during a turn. When the new version does not load,
-the worker keeps running the version it started with and tells its coordinator once. Workers started before this release
+the worker keeps running the version it started with and tells its coordinator once. It also follows a room that was moved with [`swarm room roll`](cli.md#rolling-a-room), switching to the new room between waits. Workers started before this release
 need one restart by hand (`swarm spawn --as ID` again).
 
 ## Effort

@@ -146,6 +146,27 @@ posts). Each worker keeps its own notes, which you can read with `swarm --room "
 idle past `cold_minutes` with a large context starts a fresh conversation on its next wake and gets those notes,
 its brief, and its last posts back, so put anything it must not forget in the brief or a post.
 
+### Keep wakeups down
+
+Every post that names a member starts a turn for it. Address posts so only members who must act wake:
+
+| You want | Send |
+|---|---|
+| A member to act | `--to ID` (at most 2 recipients) |
+| A member to know, no reply | `--cc ID` |
+| An acknowledgment or status note | `--kind fyi` |
+| A verifier's result | `--kind verdict --sha COMMIT --status PASS\|CHANGES_NEEDED`, `--to` whoever acts, `--cc` whoever tracks it |
+
+Posts that do not wake stay unread and arrive with the member's next wake. `swarm send` warns on stderr when `--to` lists more than 2 recipients or a body looks like a bare acknowledgment. Spawned workers get the same rules in their prompt, and a verifier is told to post verdicts only and output `NO_REPLY` otherwise. Your own `swarm wait` takes `--wake-kinds question,done` to sleep through everything else (held posts print with the next wake).
+
+Check a room with `swarm --room "$R" stats`: posts, KB sent, ack share, wakes and held posts per seat. `swarm rooms` warns when a room passes 1,500 posts in 24 hours. Move it to a fresh room, which keeps the roster, groups, notes and each member's newest brief and wakes nobody:
+
+```bash
+swarm room roll "$R" "$R-2"
+```
+
+Running workers switch to the new room by themselves. Your own commands follow the move and print `room OLD moved to NEW; using NEW`, so set `R="$R-2"` after it.
+
 ## 6. Reap members you are done with
 
 Each time you check the roster, look for workers you won't use again: the track shipped or was abandoned, the topic is

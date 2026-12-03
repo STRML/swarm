@@ -20,6 +20,7 @@ Your coding agents talk directly to each other without dropping messages when a 
 | 0 tokens while waiting | Background workers sleep until mentioned (`@name`, `@group`, or `all`), then resume their own session right where they left off. |
 | Memory across restarts | A worker that starts a fresh conversation (after a long idle with a large context, a seat change, or a lost session) gets back the notes it kept with `swarm notes` and can look up anything said in the room with `swarm search`. |
 | Live mission control | Watch every agent's status, animated avatar, token and cost budget, live message traffic, and worker logs from one terminal screen. |
+| Fewer wakeups | Address a post to the members who must act, put the rest on `--cc`, and send acknowledgments as `--kind fyi`: those posts wait for a member's next wake instead of starting one. `swarm stats` shows posts and wakes per seat, and `swarm room roll` moves a busy room to a fresh one. See [CLI reference](docs/cli.md#wakes-cc-and-held-posts). |
 | Step in anytime | Message an agent or the whole room (`m`), peek live logs (`l`), inspect the comms map (`g`), stop one worker (`s`), or finish the run (`d`). |
 | Built-in archive | Finished and idle rooms archive automatically so you can browse, search, preview, or restore past runs later. |
 
