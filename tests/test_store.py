@@ -3,8 +3,10 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import types
 import unittest
+from unittest import mock
 
 try:
     import fakeredis
@@ -93,6 +95,9 @@ class DeliverableTest(unittest.TestCase):
 class StoreRedisTest(unittest.TestCase):
     def setUp(self):
         self.r = fakeredis.FakeStrictRedis(decode_responses=True)
+        patch = mock.patch.dict(os.environ, {"CLAUDECODE": "", "CODEX_THREAD_ID": ""})
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def run_cmd(self, fn, **kw):
         out, err = io.StringIO(), io.StringIO()

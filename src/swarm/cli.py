@@ -11,7 +11,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from swarm import __version__, blocks, codex_rule, local, rates, ratings, store
+from swarm import __version__, blocks, codex_rule, local, rates, ratings, session_model, store
 from swarm import config as swarm_config
 from swarm.settings import VIEWS
 
@@ -151,6 +151,7 @@ def cmd_send(r, args):
         member_key = store.k_member(args.room, args.frm)
     if doing is not None and r.exists(member_key):
         r.hset(member_key, "doing", doing)
+    session_model.sync_caller_session(r, args.room, args.frm)
     for warning in _send_lint(args.to, args.kind, body):
         print(f"swarm send: warning: {warning}", file=sys.stderr)
     for mention in store.unknown_mentions(r, args.room, to):
@@ -180,6 +181,7 @@ def cmd_done(r, args):
         )
     receipt = store.finish_room(r, args.room, store.finish_fields(args.frm, body or DONE_SUMMARY))
     store.touch_presence(r, args.room, args.frm)
+    session_model.sync_caller_session(r, args.room, args.frm)
     print(
         json.dumps({"id": receipt, "room": args.room, "kind": "done"})
         if args.json else f"sent {receipt} to room={args.room} to=all (done)"
@@ -234,6 +236,7 @@ def _report_delivery(messages, as_json, empty_text):
 
 def cmd_poll(r, args):
     store.touch_presence(r, args.room, args.as_agent)
+    session_model.sync_caller_session(r, args.room, args.as_agent)
     return _report_delivery(_read_and_advance(r, args), args.json, "(no new messages)")
 
 
@@ -296,6 +299,7 @@ def cmd_wait(r, args):
     WAIT_MAX_BYTES so a cc-only reader cannot dump an unbounded backlog on wake.
     """
     room, agent = args.room, args.as_agent
+    session_model.sync_caller_session(r, room, agent)
     cursor_key = store.k_cursor(room, agent)
     scan = r.get(cursor_key) or "0-0"
     groups = r.smembers(store.k_groups(room, agent))
@@ -309,6 +313,7 @@ def cmd_wait(r, args):
             print(f"swarm wait: room {room} moved to {target}; using {target}", file=sys.stderr)
             room = target
             args.room = target
+            session_model.sync_caller_session(r, room, agent)
             cursor_key = store.k_cursor(room, agent)
             scan = r.get(cursor_key) or "0-0"
             groups = r.smembers(store.k_groups(room, agent))
@@ -525,8 +530,27 @@ def cmd_prune(r, args):
 def cmd_join(r, args):
     room, agent = args.room, args.as_agent
     metadata = {field: getattr(args, field) for field in store.MEMBER_FIELDS}
+    member_key = store.k_member(room, agent)
+    prev_kind, prev_conv = r.hmget(member_key, "session_kind", "conversation")
+    drop_session = bool(
+        prev_kind and (
+            (metadata["harness"] and not session_model.harness_matches_kind(metadata["harness"], prev_kind))
+            or (metadata["conversation"] and metadata["conversation"] != prev_conv)
+        )
+    )
     cursor = store.join_member(
         r, room, agent, replay=args.replay, groups=args.group, **metadata,
+    )
+    if drop_session:
+        r.hdel(member_key, *store.SESSION_FIELDS)
+    session_model.sync_caller_session(
+        r,
+        room,
+        agent,
+        joining=True,
+        explicit_model=metadata["model"],
+        explicit_conversation=metadata["conversation"],
+        explicit_harness=metadata["harness"],
     )
     if args.json:
         print(json.dumps({"joined": agent, "room": room, "cursor": cursor}))
@@ -536,16 +560,31 @@ def cmd_join(r, args):
 
 
 def cmd_state(r, args):
-    fields = {"state": args.state, "state_at": store.now_iso()}
-    if args.doing is not None:
-        fields["doing"] = args.doing
-    member = store.k_member(args.room, args.as_agent)
-    pipe = r.pipeline()
-    pipe.hset(member, mapping=fields)
-    if args.state != "blocked":
-        pipe.hdel(member, *store.FAILURE_FIELDS)
-    pipe.execute()
-    store.touch_presence(r, args.room, args.as_agent)
+    state = getattr(args, "state", None)
+    doing = getattr(args, "doing", None)
+    model = getattr(args, "model", None)
+    if state is None and doing is None and model is None:
+        print("swarm state: give a state, --doing, or --model", file=sys.stderr)
+        return 2
+    if model is not None:
+        clean_model = session_model.sanitize_model(model)
+        if not clean_model:
+            print("swarm state: --model must be a non-empty single-line model id", file=sys.stderr)
+            return 2
+        model = clean_model
+    extra = {}
+    if model is not None:
+        extra["model"] = model
+        observed = session_model.current_bound_model(r, args.room, args.as_agent)
+        if observed:
+            extra["session_model"] = observed
+    clear = store.FAILURE_FIELDS if (state is not None and state != "blocked") else ()
+    actual_room = store.set_member_state(
+        r, args.room, args.as_agent, state=state, doing=doing, extra_fields=extra, clear_fields=clear,
+    )
+    args.room = actual_room
+    if state != "retired":
+        session_model.sync_caller_session(r, actual_room, args.as_agent, explicit_model=model)
     return 0
 
 
@@ -1341,9 +1380,10 @@ def build_parser():
         options.add_argument(f"--{field}", help=f"record this member's {field} for the roster")
     command("agents", "list agents currently present in a room")
 
-    options = command("state", "set your roster state: working, waiting, blocked, or retired", agent=True)
-    options.add_argument("state", choices=("working", "waiting", "blocked", "retired"))
+    options = command("state", "set your roster state, doing line, or model", agent=True)
+    options.add_argument("state", nargs="?", choices=("working", "waiting", "blocked", "retired"))
     options.add_argument("--doing", help="one line on what you are doing now, shown on the board")
+    options.add_argument("--model", help="update this member's model shown on the board and roster")
     options = command("verify", "mark a member's work as verified, so its track counts it as done")
     options.add_argument("agent", type=store.ident, help="member id")
     options.add_argument("--undo", action="store_true", help="clear the mark")

@@ -16,7 +16,7 @@ import time
 import redis
 
 from swarm import config as swarm_config
-from swarm import blocks, local, store
+from swarm import blocks, local, session_model, store
 from swarm import headroom as swarm_headroom
 
 PICKER_TIMEOUT = 20
@@ -267,7 +267,7 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
         previous_seat, failure_id = r.hmget(member, "harness", "failure_id")
         pipe = r.pipeline()
         pipe.hset(member, mapping={k: v for k, v in fields.items() if v})
-        drop = ["verified", *store.FAILURE_FIELDS]
+        drop = ["verified", *store.FAILURE_FIELDS, *store.SESSION_FIELDS]
         if not auto_seat:
             drop.append("auto_seat")
         pipe.hdel(member, *drop)
@@ -400,6 +400,7 @@ def run_spawn(args):
         sys.stderr.write(f"swarm spawn: the mode of room {args.room} kept changing; nothing was joined, run it again\n")
         return 1
     post_brief(r, args)
+    session_model.sync_caller_session(r, args.room, args.frm)
     pid, log = start_worker(args, seat)
     print(json.dumps({
         "agent": args.agent,
