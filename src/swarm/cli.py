@@ -18,12 +18,14 @@ from swarm.settings import VIEWS
 DONE_SUMMARY = "Swarm finished."
 FOLLOW_POLL_SECONDS = 0.1
 MAX_BODY_BYTES = 1024 * 1024
+WAIT_MAX_POSTS = 100
+WAIT_MAX_BYTES = 200 * 1024
 
 
 def _post(r, room, frm, to, body, **fields):
-    receipt = r.xadd(store.k_stream(room), store.make_fields(frm, to, body, **fields))
-    store.touch_presence(r, room, frm)
-    return receipt
+    actual_room, receipt = store.append_post(r, room, store.make_fields(frm, to, body, **fields))
+    store.touch_presence(r, actual_room, frm)
+    return actual_room, receipt
 
 
 def _read_body(body):
@@ -130,7 +132,7 @@ def cmd_send(r, args):
     if doing is not None and not r.exists(member_key):
         print(f"swarm send: no member '{args.frm}' in room={args.room}", file=sys.stderr)
         return 1
-    receipt = _post(
+    actual_room, receipt = _post(
         r,
         args.room,
         args.frm,
@@ -144,6 +146,9 @@ def cmd_send(r, args):
         sha=getattr(args, "sha", None) or "",
         status=getattr(args, "status", None) or "",
     )
+    if actual_room != args.room:
+        args.room = actual_room
+        member_key = store.k_member(args.room, args.frm)
     if doing is not None and r.exists(member_key):
         r.hset(member_key, "doing", doing)
     for warning in _send_lint(args.to, args.kind, body):
@@ -196,7 +201,8 @@ def cmd_stop(r, args):
         return 2
     if not r.exists(store.k_member(room, agent), store.k_presence(room, agent)):
         print(f"swarm stop: warning: no agent '{agent}' in room={room}", file=sys.stderr)
-    receipt = _post(r, room, args.frm, agent, store.SHUTDOWN)
+    room, receipt = _post(r, room, args.frm, agent, store.SHUTDOWN)
+    args.room = room
     try:
         _write_stop_file(room, agent, args.reason)
     except OSError as exc:
@@ -231,19 +237,83 @@ def cmd_poll(r, args):
     return _report_delivery(_read_and_advance(r, args), args.json, "(no new messages)")
 
 
+def _wait_post_bytes(msg):
+    topic = f" [{msg['topic']}]" if msg.get("topic") else ""
+    header = f"--- {msg['id']} from {msg['from']} to {msg['to']}{topic}\n"
+    return len(header.encode("utf-8")) + len(msg["body"].encode("utf-8")) + 2
+
+
+def _trim_held(held, max_posts, max_bytes):
+    """Keep the newest contiguous suffix of held posts fitting in (max_posts, max_bytes); return (kept, dropped)."""
+    held = store.supersede_verdicts(held)
+    kept, used_bytes = [], 0
+    for msg in reversed(held):
+        size = _wait_post_bytes(msg)
+        if len(kept) >= max_posts or used_bytes + size > max_bytes:
+            break
+        kept.append(msg)
+        used_bytes += size
+    kept.reverse()
+    return kept, len(held) - len(kept)
+
+
+def _cap_wait_batch(held, waking, omitted_before, *, max_posts=WAIT_MAX_POSTS, max_bytes=WAIT_MAX_BYTES):
+    """Keep every waking/stop post plus the newest held posts fitting within (max_posts, max_bytes), oldest first."""
+    waking_ids = {m["id"] for m in waking}
+    waking_verdict_keys = {(m["from"], m["sha"]) for m in waking if m["kind"] == store.VERDICT and m.get("sha")}
+    chronological = sorted(held + waking, key=lambda m: store.id_key(m["id"]))
+    combined = store.supersede_verdicts(chronological)
+
+    def must_keep(m):
+        return (
+            m["id"] in waking_ids
+            or store.is_stop(m)
+            or (m["kind"] == store.VERDICT and bool(m.get("sha")) and (m["from"], m["sha"]) in waking_verdict_keys)
+        )
+
+    kept_waking = [m for m in combined if must_keep(m)]
+    remaining_held = [m for m in combined if not must_keep(m)]
+    used_posts = len(kept_waking)
+    used_bytes = sum(_wait_post_bytes(m) for m in kept_waking)
+    kept_held = []
+    for msg in reversed(remaining_held):
+        size = _wait_post_bytes(msg)
+        if used_posts >= max_posts or used_bytes + size > max_bytes:
+            break
+        kept_held.append(msg)
+        used_posts += 1
+        used_bytes += size
+    omitted = omitted_before + (len(remaining_held) - len(kept_held))
+    deliver = sorted(kept_waking + kept_held, key=lambda m: store.id_key(m["id"]))
+    return deliver, omitted
+
+
 def cmd_wait(r, args):
     """Block until a post wakes this member; posts that only ride along (cc, fyi, other kinds) come with it.
 
     The cursor moves past everything examined once a post wakes the member. Until then it moves only while nothing is
-    held, so held posts stay unread and the next wait hands them over.
+    held, so held posts stay unread and the next wait hands them over. Held posts are capped at WAIT_MAX_POSTS /
+    WAIT_MAX_BYTES so a cc-only reader cannot dump an unbounded backlog on wake.
     """
     room, agent = args.room, args.as_agent
     cursor_key = store.k_cursor(room, agent)
     scan = r.get(cursor_key) or "0-0"
     groups = r.smembers(store.k_groups(room, agent))
+    wake_kinds = args.wake_kinds or args.kind
     deadline = time.monotonic() + args.timeout
     held = []
+    omitted = 0
     while (seconds_left := deadline - time.monotonic()) > 0:
+        target = store.moved_to(r, room)
+        if target != room:
+            print(f"swarm wait: room {room} moved to {target}; using {target}", file=sys.stderr)
+            room = target
+            args.room = target
+            cursor_key = store.k_cursor(room, agent)
+            scan = r.get(cursor_key) or "0-0"
+            groups = r.smembers(store.k_groups(room, agent))
+            held = []
+            omitted = 0
         store.touch_presence(r, room, agent)
         chunk_ms = min(store.BLOCK_CHUNK_MS, max(1, int(seconds_left * 1000)))
         batch, last_seen, _ = store.read_cursor_batch(
@@ -252,12 +322,24 @@ def cmd_wait(r, args):
         if not last_seen:
             continue
         scan = last_seen
-        held += batch
-        if any(store.wakes(m, agent, groups, args.wake_kinds or args.kind) for m in batch):
-            r.set(cursor_key, scan)
-            return _report_delivery(store.supersede_verdicts(held), args.json, "")
-        if not held:
-            r.set(cursor_key, scan)
+        waking = [m for m in batch if store.wakes(m, agent, groups, wake_kinds)]
+        non_waking = [m for m in batch if not store.wakes(m, agent, groups, wake_kinds)]
+        if waking:
+            deliver, omitted = _cap_wait_batch(held + non_waking, waking, omitted)
+            store.commit_cursor(r, room, agent, scan)
+            if omitted:
+                print(
+                    f"swarm wait: omitted {omitted:,} older held post(s) "
+                    f"(limit {WAIT_MAX_POSTS} posts / {WAIT_MAX_BYTES // 1024} KiB); "
+                    f"run `swarm tail --room {room} -n 50` to read them",
+                    file=sys.stderr,
+                )
+            return _report_delivery(deliver, args.json, "")
+        if non_waking:
+            held, dropped = _trim_held(held + non_waking, WAIT_MAX_POSTS, WAIT_MAX_BYTES)
+            omitted += dropped
+        if not held and not omitted:
+            store.commit_cursor(r, room, agent, scan)
     return _report_delivery([], args.json, "(timeout, no messages)")
 
 
@@ -593,7 +675,7 @@ def cmd_room(r, args):
 
 def cmd_stats(r, args):
     from swarm import wakeups
-    since_ms = int(time.time() * 1000 - args.hours * 3_600_000)
+    since_ms = max(0, int(time.time() * 1000 - args.hours * 3_600_000))
     posts = [store.fields_to_msg(*e) for e in r.xrange(store.k_stream(args.room), min=str(since_ms))]
     roster = store.list_roster(r, args.room)
     seats = wakeups.seats_from_roster(roster)
@@ -1238,7 +1320,7 @@ def build_parser():
     options.add_argument("old", type=store.ident, help="the room to roll")
     options.add_argument("new", type=store.ident, help="the fresh room's name")
     options = command("stats", "posts, wakes, bytes and acknowledgment share per seat over the last --hours")
-    options.add_argument("--hours", type=float, default=24.0, help="window in hours (default 24)")
+    options.add_argument("--hours", type=store.idle_hours, default=24.0, help="window in hours (default 24)")
     options = command("rooms", "list live rooms (and sweep idle ones); --archived lists archives")
     options.add_argument("--archived", action="store_true", help="list archived rooms instead")
     options = command("archive", "archive a room (--room R) or sweep idle rooms (--idle-hours N)")

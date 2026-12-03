@@ -31,7 +31,7 @@ class WakeRolesE2E(CliE2E):
 
     def wait_bodies(self, agent, *flags, timeout="0.3"):
         res = self.cli("--url", URL, "--room", self.room, "--json", "wait", "--as", agent, "--timeout", timeout, *flags)
-        return [json.loads(line)["body"] for line in res.stdout.splitlines() if line.startswith("{")], res
+        return [json.loads(line)["body"] for line in res.stdout.splitlines() if line.strip()], res
 
     # -- --cc ---------------------------------------------------------------
 
@@ -106,6 +106,63 @@ class WakeRolesE2E(CliE2E):
     def test_a_shutdown_wakes_even_a_cc_only_seat(self):
         self.run_swarm("stop", "watcher", "--from", "boss")
         self.assertEqual(self.wait_bodies("watcher")[0], [store.SHUTDOWN])
+
+    def test_wait_caps_held_posts_by_count_and_warns_on_stderr(self):
+        pipe = self.r.pipeline(transaction=False)
+        for n in range(105):
+            pipe.xadd(store.k_stream(self.room), store.make_fields("boss", "owner,watcher", f"cc-{n}", cc="watcher"))
+        pipe.xadd(store.k_stream(self.room), store.make_fields("boss", "watcher", "wake-now"))
+        pipe.execute()
+        bodies, res = self.wait_bodies("watcher", timeout="2")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(len(bodies), 100)
+        self.assertEqual(bodies[0], "cc-6")
+        self.assertEqual(bodies[-2], "cc-104")
+        self.assertEqual(bodies[-1], "wake-now")
+        self.assertIn("omitted 6 older held post(s)", res.stderr)
+
+    def test_wait_caps_held_posts_by_bytes_and_always_keeps_waking_post(self):
+        pipe = self.r.pipeline(transaction=False)
+        big = "x" * 35_000
+        for n in range(10):
+            pipe.xadd(store.k_stream(self.room), store.make_fields("boss", "owner,watcher", f"big-{n}:{big}", cc="watcher"))
+        pipe.xadd(store.k_stream(self.room), store.make_fields("boss", "watcher", "wake-now"))
+        pipe.execute()
+        bodies, res = self.wait_bodies("watcher", timeout="2")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(bodies[-1], "wake-now")
+        self.assertLess(len(bodies), 10)
+        self.assertTrue(bodies[-2].startswith("big-9:"))
+        self.assertIn("older held post(s)", res.stderr)
+
+    def test_wait_newer_cc_verdict_supersedes_older_waking_verdict_in_same_batch(self):
+        pipe = self.r.pipeline(transaction=False)
+        for n in range(105):
+            pipe.xadd(store.k_stream(self.room), store.make_fields("boss", "owner,watcher", f"cc-{n}", cc="watcher"))
+        pipe.xadd(store.k_stream(self.room), store.make_fields(
+            "verifier", "watcher", "stale PASS", kind="verdict", sha=SHA, status="PASS",
+        ))
+        pipe.xadd(store.k_stream(self.room), store.make_fields(
+            "verifier", "owner,watcher", "newer CHANGES_NEEDED", kind="verdict", cc="watcher",
+            sha=SHA, status="CHANGES_NEEDED",
+        ))
+        pipe.execute()
+        bodies, res = self.wait_bodies("watcher", timeout="2")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(len(bodies), 100)
+        self.assertNotIn("stale PASS", bodies)
+        self.assertEqual(bodies[-1], "newer CHANGES_NEEDED")
+
+    def test_wait_timeout_after_trimming_held_posts_keeps_cursor_before_held(self):
+        before = self.r.get(store.k_cursor(self.room, "watcher"))
+        pipe = self.r.pipeline(transaction=False)
+        for n in range(105):
+            pipe.xadd(store.k_stream(self.room), store.make_fields("boss", "owner,watcher", f"cc-{n}", cc="watcher"))
+        pipe.execute()
+        bodies, res = self.wait_bodies("watcher", timeout="0.3")
+        self.assertEqual(res.returncode, store.RC_NONE)
+        self.assertEqual(bodies, [])
+        self.assertEqual(self.r.get(store.k_cursor(self.room, "watcher")), before)
 
     # -- verdicts -----------------------------------------------------------
 
@@ -261,9 +318,10 @@ class VerifierPromptTest(unittest.TestCase):
         return w.system_prompt()
 
     def test_verifier_prompt_asks_for_verdicts_only(self):
-        text = self.prompt_for("verifier")
-        self.assertIn("--kind verdict --sha", text)
-        self.assertIn("post verdicts only", text)
+        for role in ("verifier", "verifier-lite"):
+            text = self.prompt_for(role)
+            self.assertIn("--kind verdict --sha", text, role)
+            self.assertIn("post verdicts only", text, role)
 
     def test_worker_prompt_has_no_verifier_rule_and_no_placeholder(self):
         text = self.prompt_for("worker")

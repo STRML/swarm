@@ -130,9 +130,9 @@ it exits `4` before joining anyone, because children inherit the sandbox).
 
 ## 5. Watch and answer
 
-Arm a watcher for `coordinator` before waiting on workers: `swarm --room "$R" wait --as coordinator --timeout 1800`
-as a background task, or `skills/rooms/scripts/watch.sh coordinator "$R"`. Exit `10` is a timeout, not a verdict: check
-`roster`, then re-arm. Workers post results as plain `msg` (or `auto`), so a bare `wait` receives those reports. A `--kind` filter consumes posts it skips. Tell the user they can monitor live with:
+Arm a watcher for `coordinator` before waiting on workers: `swarm --room "$R" wait --as coordinator --wake-kinds question,verdict,done --timeout 1800`
+as a background task (or drop `--wake-kinds` if you want to wake on every worker progress post too, or add `system,blocked` to wake immediately on worker crashes/blocks; `skills/rooms/scripts/watch.sh coordinator "$R"` streams all posts). Exit `10` is a timeout, not a verdict: check
+`roster`, then re-arm. Held posts ride along with the next real wake instead of being dropped (unlike `--kind`, which consumes posts it skips). Tell the user they can monitor live with:
 
 ```bash
 swarm board --room "$R"
@@ -155,9 +155,9 @@ Every post that names a member starts a turn for it. Address posts so only membe
 | A member to act | `--to ID` (at most 2 recipients) |
 | A member to know, no reply | `--cc ID` |
 | An acknowledgment or status note | `--kind fyi` |
-| A verifier's result | `--kind verdict --sha COMMIT --status PASS\|CHANGES_NEEDED`, `--to` whoever acts, `--cc` whoever tracks it |
+| A verifier's result | `--kind verdict --sha COMMIT --status PASS\|CHANGES_NEEDED` (`CHANGES_NEEDED`: `--to` branch owner `--cc` coordinator; `PASS`: `--to` coordinator `--cc` branch owner) |
 
-Posts that do not wake stay unread and arrive with the member's next wake. `swarm send` warns on stderr when `--to` lists more than 2 recipients or a body looks like a bare acknowledgment. Spawned workers get the same rules in their prompt, and a verifier is told to post verdicts only and output `NO_REPLY` otherwise. Your own `swarm wait` takes `--wake-kinds question,done` to sleep through everything else (held posts print with the next wake).
+Posts that do not wake stay unread and arrive with the member's next wake. `swarm send` warns on stderr when `--to` lists more than 2 recipients or a body looks like a bare acknowledgment. Spawned workers get the same rules in their prompt, and a verifier is told to post verdicts only and output `NO_REPLY` otherwise. Run your own coordinator `swarm wait` with `--wake-kinds question,verdict,done` so progress `msg` posts ride along without burning a coordinator turn (add `system,blocked` if you also want immediate crash/block wakes).
 
 Check a room with `swarm --room "$R" stats`: posts, KB sent, ack share, wakes and held posts per seat. `swarm rooms` warns when a room passes 1,500 posts in 24 hours. Move it to a fresh room, which keeps the roster, groups, notes and each member's newest brief and wakes nobody:
 
