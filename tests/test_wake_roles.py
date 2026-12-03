@@ -97,11 +97,13 @@ class WakeRolesE2E(CliE2E):
 
     # -- verdicts -----------------------------------------------------------
 
-    def test_verdict_requires_sha_and_status(self):
-        res = self.cli("--url", URL, "--room", self.room, "send", "--from", "verifier", "--to", "owner",
-                       "--kind", "verdict", "PASS")
-        self.assertEqual(res.returncode, 2, res.stderr)
-        self.assertIn("--sha", res.stderr)
+    def test_sha_and_status_go_together_and_only_on_a_verdict(self):
+        base = ("--url", URL, "--room", self.room, "send", "--from", "verifier", "--to", "owner")
+        for flags in (("--kind", "verdict", "--sha", SHA), ("--sha", SHA, "--status", "PASS")):
+            res = self.cli(*base, *flags, "x")
+            self.assertEqual(res.returncode, 2, flags)
+            self.assertIn("--sha", res.stderr)
+        self.assertEqual(self.cli(*base, "--kind", "verdict", "PASS, no sha").returncode, 0, "older verdict callers")
 
     def test_latest_verdict_per_verifier_and_sha_supersedes_earlier_ones_in_a_wake(self):
         self.run_swarm("join", "--as", "verifier2")

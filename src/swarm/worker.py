@@ -945,7 +945,7 @@ class Worker:
             if omitted else f"New posts for you on the swarm board (room {self.room}), oldest first:"
         )
         msgs = store.supersede_verdicts(msgs)
-        groups = self.groups()
+        groups = self.groups() if any(m.get("cc") for m in msgs) else ()
         waking = [m for m in msgs if store.wakes(m, self.agent, groups)]
         riding = [m for m in msgs if not store.wakes(m, self.agent, groups)]
         lines = [heading, ""]

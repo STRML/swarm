@@ -630,6 +630,7 @@ class SeatOutputTest(unittest.TestCase):
     def test_prompts_use_plain_swarm_matching_claude_allowlist(self):
         w = worker.Worker.__new__(worker.Worker)
         w.agent, w.room, w.coordinator, w.seat = "w1", "r", "coordinator", {"kind": "claude"}
+        w.r = mock.Mock(hget=mock.Mock(return_value="worker"))
         self.assertIn("Reply on the board: swarm send --room r --from w1 --to <who> -", w.render([]))
         self.assertIn("Pass the body on stdin", w.system_prompt())
         self.assertIn("Bash(swarm:*)", swarm_config.DEFAULT_CLAUDE_FLAGS)

@@ -81,8 +81,8 @@ def _split_cc(to, cc):
 def _verdict_problem(args):
     verdict = args.kind == store.VERDICT
     sha, status = getattr(args, "sha", None), getattr(args, "status", None)
-    if verdict and not (sha and status):
-        return "--kind verdict needs --sha <commit> and --status PASS|CHANGES_NEEDED"
+    if verdict and bool(sha) != bool(status):
+        return "--kind verdict takes --sha <commit> and --status PASS|CHANGES_NEEDED together"
     if not verdict and (sha or status):
         return "--sha and --status go with --kind verdict"
     return None
