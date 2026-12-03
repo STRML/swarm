@@ -102,6 +102,14 @@ def post_bytes(msg):
     return len(header.encode("utf-8")) + len(msg["body"].encode("utf-8")) + 2
 
 
+def post_header(m):
+    topic = f" [{m['topic']}]" if m["topic"] else ""
+    cc = f" cc {m['cc']}" if m.get("cc") else ""
+    kind = f" ({m['kind']})" if m["kind"] != "msg" else ""
+    verdict = f" verdict {m['status']} on {m['sha']}" if m.get("sha") else ""
+    return [f"--- {m['id']} from {m['from']} to {store.primary_targets(m)}{cc}{kind}{verdict}{topic}"]
+
+
 class WakeCollector:
     """Bounded collector for one wake: keeps everything under 100 posts / 200 KB, else brief + direct posts newest first."""
 
@@ -461,7 +469,8 @@ class Worker:
                 delivered, cursor = self.drain_to_head(more, cursor, collector=collector)
                 if self.coalesce_immediate(delivered):
                     return delivered, cursor
-                quiet_deadline = min(time.monotonic() + quiet, max_deadline)
+                if self.any_wakes(more):
+                    quiet_deadline = min(time.monotonic() + quiet, max_deadline)
             elif self.coalesce_immediate(delivered):
                 return delivered, cursor
 
@@ -469,20 +478,47 @@ class Worker:
         """Return (posts for this member, cursor to commit once handled).
 
         Unrelated posts advance the cursor immediately; posts for this member are committed only after the wake
-        completes, so a worker killed mid-wake receives them again on respawn. Once mail arrives, drain to the
-        stream head (capped at 100 posts / 200 KB) and coalesce rapid follow-up mail.
+        completes, so a worker killed mid-wake receives them again on respawn. Posts that do not wake it (cc, fyi,
+        ack) are held: the cursor stays before them and they ride along with the next post that does. Once a post
+        wakes it, drain to the stream head (capped at 100 posts / 200 KB) and coalesce rapid follow-up mail.
         """
         deadline = time.monotonic() + self.wait_secs
+        scan = self.r.get(store.k_cursor(self.room, self.agent)) or "0-0"
+        held = []
         while time.monotonic() < deadline:
+            if self.follow_move():
+                return [], None
             store.touch_presence(self.r, self.room, self.agent)
-            delivered, last_seen, _ = self.read_deliverable(block_ms=store.BLOCK_CHUNK_MS)
-            if delivered:
+            delivered, last_seen, _ = self.read_deliverable(cursor=scan, block_ms=store.BLOCK_CHUNK_MS)
+            if not last_seen:
+                continue
+            scan = last_seen
+            held += delivered
+            if self.any_wakes(delivered):
                 collector = WakeCollector(self)
-                delivered, last_seen = self.drain_to_head(delivered, last_seen, collector=collector)
+                delivered, last_seen = self.drain_to_head(held, last_seen, collector=collector)
                 return self.coalesce(delivered, last_seen, collector=collector)
-            if last_seen:
+            if not held:
                 self.commit(last_seen)
         return [], None
+
+    def follow_move(self):
+        """Switch to the room this one was rolled into, keeping id, session and the cursor the roll set."""
+        target = store.moved_to(self.r, self.room)
+        if target == self.room:
+            return False
+        print(f"swarm worker: {self.agent}: room {self.room} was rolled into {target}; following it", file=sys.stderr)
+        self.room = target
+        return True
+
+    def groups(self):
+        return self.r.smembers(store.k_groups(self.room, self.agent))
+
+    def any_wakes(self, msgs):
+        if not msgs:
+            return False
+        groups = self.groups()
+        return any(store.wakes(m, self.agent, groups) for m in msgs)
 
     def commit(self, cursor):
         self.r.set(store.k_cursor(self.room, self.agent), cursor)
@@ -908,10 +944,17 @@ class Worker:
             f"New posts for you on the swarm board (room {self.room}), brief then direct posts newest first:"
             if omitted else f"New posts for you on the swarm board (room {self.room}), oldest first:"
         )
+        msgs = store.supersede_verdicts(msgs)
+        groups = self.groups() if any(m.get("cc") for m in msgs) else ()
+        waking = [m for m in msgs if store.wakes(m, self.agent, groups)]
+        riding = [m for m in msgs if not store.wakes(m, self.agent, groups)]
         lines = [heading, ""]
-        for m in msgs:
-            topic = f" [{m['topic']}]" if m["topic"] else ""
-            lines += [f"--- {m['id']} from {m['from']} to {m['to']}{topic}", m["body"], ""]
+        for m in waking:
+            lines += [*post_header(m), m["body"], ""]
+        if riding:
+            lines += ["Also for you, no reply needed (cc, fyi and ack posts held since your last wake):", ""]
+            for m in riding:
+                lines += [*post_header(m), m["body"], ""]
         if omitted:
             count, since_id = omitted
             since = store.iso_from_ms(store.ms_of(since_id))
@@ -922,6 +965,18 @@ class Worker:
             ]
         lines.append(f"Reply on the board: {self.reply_command()}")
         return "\n".join(lines)
+
+    def role_guide(self):
+        if self.r.hget(store.k_member(self.room, self.agent), "role") != "verifier":
+            return ""
+        return (
+            "\n- You are a verifier: post verdicts only, one per commit you checked, with "
+            f"`swarm send --room {self.room} --from {self.agent} --kind verdict --sha <full sha> "
+            "--status PASS|CHANGES_NEEDED --to <who acts on it> --cc <who only tracks it>`. "
+            "On CHANGES_NEEDED that is --to the branch owner; on PASS, --to whoever merges. "
+            "A later verdict from you on the same SHA replaces the earlier one. "
+            "Do not post acknowledgments or progress notes; output NO_REPLY instead."
+        )
 
     def reply_command(self):
         body = '"text"' if self.seat["kind"] == "codex" else "-"
@@ -937,6 +992,7 @@ class Worker:
             .replace("{COORDINATOR}", self.coordinator)
             .replace("{REPLY}", self.reply_command())
             .replace("{NOTES}", self.notes_command())
+            .replace("{ROLE_GUIDE}", self.role_guide())
             .replace("{BODY_GUIDE}", (
                 "Write long posts in the workspace's .tmp/ folder. Use `--body-file .tmp/post.txt`. "
                 "Quote short bodies. Avoid heredocs, pipes, &&, and $(...)."

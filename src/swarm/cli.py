@@ -8,7 +8,7 @@ import shutil
 import stat
 import sys
 import time
-from collections import defaultdict, deque
+from collections import deque
 from pathlib import Path
 
 from swarm import __version__, blocks, codex_rule, local, rates, ratings, store
@@ -71,6 +71,35 @@ def _read_body_file(path):
         os.close(fd)
 
 
+def _split_cc(to, cc):
+    """(stored `to`, stored `cc`): `to` lists everyone so older clients deliver to all; `cc` keeps the non-waking part."""
+    targets = to.split(",")
+    held = [t for t in dict.fromkeys(filter(None, cc.split(","))) if t not in targets]
+    return ",".join(targets + held), ",".join(held)
+
+
+def _verdict_problem(args):
+    verdict = args.kind == store.VERDICT
+    sha, status = getattr(args, "sha", None), getattr(args, "status", None)
+    if verdict and bool(sha) != bool(status):
+        return "--kind verdict takes --sha <commit> and --status PASS|CHANGES_NEEDED together"
+    if not verdict and (sha or status):
+        return "--sha and --status go with --kind verdict"
+    return None
+
+
+def _send_lint(to, kind, body):
+    """Warnings for posts that wake more seats than they need to; the post is sent either way."""
+    warnings = []
+    if len(to.split(",")) > 2:
+        warnings.append(
+            f"{len(to.split(','))} --to recipients will each be woken; keep --to to who must act and use --cc for the rest"
+        )
+    if store.wake_kind(kind) not in store.HELD_KINDS and store.looks_like_ack(body):
+        warnings.append("this looks like a bare acknowledgment and will wake its readers; send it with --kind fyi")
+    return warnings
+
+
 def cmd_send(r, args):
     body_file = getattr(args, "body_file", None)
     try:
@@ -91,6 +120,11 @@ def cmd_send(r, args):
     if done_report and r.hget(store.k_member(args.room, args.frm), "role") == "coordinator":
         print("swarm send: use swarm done to finish the swarm", file=sys.stderr)
         return 2
+    verdict_problem = _verdict_problem(args)
+    if verdict_problem:
+        print(f"swarm send: {verdict_problem}", file=sys.stderr)
+        return 2
+    to, cc = _split_cc(args.to, getattr(args, "cc", None) or "")
     doing = getattr(args, "doing", None)
     member_key = store.k_member(args.room, args.frm)
     if doing is not None and not r.exists(member_key):
@@ -100,16 +134,21 @@ def cmd_send(r, args):
         r,
         args.room,
         args.frm,
-        args.to,
+        to,
         body,
         kind=args.kind,
         topic=args.topic or "",
         reply_to=args.reply_to or "",
         done_report=done_report,
+        cc=cc,
+        sha=getattr(args, "sha", None) or "",
+        status=getattr(args, "status", None) or "",
     )
     if doing is not None and r.exists(member_key):
         r.hset(member_key, "doing", doing)
-    for mention in store.unknown_mentions(r, args.room, args.to):
+    for warning in _send_lint(args.to, args.kind, body):
+        print(f"swarm send: warning: {warning}", file=sys.stderr)
+    for mention in store.unknown_mentions(r, args.room, to):
         print(
             f"swarm send: warning: no agent or group '@{mention}' in room={args.room} yet; "
             "it will be delivered if one joins with --replay",
@@ -117,7 +156,7 @@ def cmd_send(r, args):
         )
     confirmation = (
         json.dumps({"id": receipt, "room": args.room})
-        if args.json else f"sent {receipt} to room={args.room} to={args.to}"
+        if args.json else f"sent {receipt} to room={args.room} to={args.to}" + (f" cc={cc}" if cc else "")
     )
     print(confirmation)
     return 0
@@ -193,16 +232,33 @@ def cmd_poll(r, args):
 
 
 def cmd_wait(r, args):
+    """Block until a post wakes this member; posts that only ride along (cc, fyi, other kinds) come with it.
+
+    The cursor moves past everything examined once a post wakes the member. Until then it moves only while nothing is
+    held, so held posts stay unread and the next wait hands them over.
+    """
+    room, agent = args.room, args.as_agent
+    cursor_key = store.k_cursor(room, agent)
+    scan = r.get(cursor_key) or "0-0"
+    groups = r.smembers(store.k_groups(room, agent))
     deadline = time.monotonic() + args.timeout
-    messages = []
-    while not messages:
-        store.touch_presence(r, args.room, args.as_agent)
-        seconds_left = deadline - time.monotonic()
-        if seconds_left <= 0:
-            break
+    held = []
+    while (seconds_left := deadline - time.monotonic()) > 0:
+        store.touch_presence(r, room, agent)
         chunk_ms = min(store.BLOCK_CHUNK_MS, max(1, int(seconds_left * 1000)))
-        messages = _read_and_advance(r, args, block_ms=chunk_ms, reply_to=args.reply_to, kinds=args.kind)
-    return _report_delivery(messages, args.json, "(timeout, no messages)")
+        batch, last_seen, _ = store.read_cursor_batch(
+            r, room, agent, block_ms=chunk_ms, topic=args.topic, reply_to=args.reply_to, kinds=args.kind, cursor=scan,
+        )
+        if not last_seen:
+            continue
+        scan = last_seen
+        held += batch
+        if any(store.wakes(m, agent, groups, args.wake_kinds or args.kind) for m in batch):
+            r.set(cursor_key, scan)
+            return _report_delivery(store.supersede_verdicts(held), args.json, "")
+        if not held:
+            r.set(cursor_key, scan)
+    return _report_delivery([], args.json, "(timeout, no messages)")
 
 
 def _read_stream(r, args):
@@ -306,30 +362,14 @@ def cmd_watch(r, args):
 
 
 def cmd_thread(r, args):
-    messages = {
-        entry_id: store.fields_to_msg(entry_id, fields)
-        for entry_id, fields in r.xrange(store.k_stream(args.room))
-    }
-    if args.id not in messages:
+    thread, capped = store.read_thread(r, store.k_stream(args.room), args.id)
+    if not thread:
         print(f"swarm thread: message {args.id} not in room {args.room}", file=sys.stderr)
         return 1
-
-    links = defaultdict(list)
-    for entry_id, message in messages.items():
-        parent = message["reply_to"]
-        if parent in messages:
-            links[entry_id].append(parent)
-            links[parent].append(entry_id)
-
-    thread = {args.id}
-    pending = [args.id]
-    while pending:
-        current = pending.pop()
-        unseen = [neighbor for neighbor in links.get(current, ()) if neighbor not in thread]
-        thread.update(unseen)
-        pending.extend(unseen)
-    for entry_id in sorted(thread, key=store.id_key):
-        store.emit(messages[entry_id], args.json)
+    for message in thread:
+        store.emit(message, args.json)
+    if capped:
+        print(f"swarm thread: stopped after {store.THREAD_SCAN_CAP:,} posts past the thread's root", file=sys.stderr)
     return 0
 
 
@@ -515,6 +555,70 @@ def report_swept(swept):
         )
 
 
+def _warn_busy(rooms, r):
+    now_ms = int(time.time() * 1000)
+    for room in sorted(store.busy_rooms(r, rooms, now_ms)):
+        print(
+            f"swarm rooms: warning: room {store.terminal_line(room)} had more than {store.BUSY_DAY_POSTS:,} posts in "
+            "the last 24 h; every post "
+            f"wakes its readers. Consider `swarm room roll {room} {room}-2` and --cc / --kind fyi for news.",
+            file=sys.stderr,
+        )
+
+
+def cmd_room(r, args):
+    if args.old == args.new:
+        print("swarm room roll: the new room needs a different name", file=sys.stderr)
+        return 2
+    status, aid = store.roll_room(r, args.old, args.new, store.archive_retain_seconds())
+    if status == "absent":
+        print(f"swarm room roll: no room {store.terminal_line(args.old)}", file=sys.stderr)
+        return 1
+    if status == "taken":
+        print(f"swarm room roll: room {store.terminal_line(args.new)} already exists; pick another name", file=sys.stderr)
+        return 1
+    if status == "moved":
+        print(f"swarm room roll: {store.terminal_line(args.new)} was rolled into {store.terminal_line(aid)}; "
+              "pick another name", file=sys.stderr)
+        return 1
+    if status == "failed":
+        print(f"swarm room roll: {aid}; the new room was removed and {store.terminal_line(args.old)} is unchanged",
+              file=sys.stderr)
+        return 1
+    summary = {"rolled": args.old, "into": args.new, "archive_id": aid}
+    print(json.dumps(summary) if args.json else
+          f"rolled {args.old} into {args.new}; history archived as {aid}. Members keep their ids and cursors start fresh.")
+    return 0
+
+
+def cmd_stats(r, args):
+    from swarm import wakeups
+    since_ms = int(time.time() * 1000 - args.hours * 3_600_000)
+    posts = [store.fields_to_msg(*e) for e in r.xrange(store.k_stream(args.room), min=str(since_ms))]
+    roster = store.list_roster(r, args.room)
+    seats = wakeups.seats_from_roster(roster)
+    seats += [wakeups.Seat(a) for a in sorted({p["from"] for p in posts} - {s.agent for s in seats})]
+    counts = wakeups.count_room(posts, seats)
+    rows = {
+        agent: {"posts": c.posts, "bytes": c.bytes, "acks": c.acks, "deliveries": c.deliveries, "wakes": c.wakes,
+                "held": c.held}
+        for agent, c in counts.items()
+    }
+    result = {"room": args.room, "hours": args.hours, "posts": len(posts),
+              "wakes": sum(c.wakes for c in counts.values()), "seats": rows}
+    if args.json:
+        print(json.dumps(result))
+        return 0
+    print(f"room {args.room}: {len(posts):,} posts and {result['wakes']:,} wakes in the last {args.hours:g} h")
+    print(f"{'seat':<20}{'posts':>7}{'KB':>8}{'ack %':>7}{'deliv':>7}{'wakes':>7}{'held':>6}")
+    active = {agent: row for agent, row in rows.items() if row["posts"] or row["deliveries"]}
+    for agent, row in sorted(active.items(), key=lambda kv: -kv[1]["wakes"]):
+        ack = f"{100 * row['acks'] / row['posts']:.0f}" if row["posts"] else "-"
+        print(f"{store.terminal_line(agent):<20}{row['posts']:>7}{row['bytes'] / 1024:>8.1f}{ack:>7}"
+              f"{row['deliveries']:>7}{row['wakes']:>7}{row['held']:>6}")
+    return 0
+
+
 def cmd_rooms(r, args):
     if args.archived:
         rows = store.list_archived(r)
@@ -522,6 +626,7 @@ def cmd_rooms(r, args):
     else:
         report_swept(store.sweep_idle(r, store.archive_idle_hours(), store.archive_retain_seconds()))
         rows = store.list_rooms(r, stall_minutes=swarm_config.stall_minutes())
+        _warn_busy([row["room"] for row in rows], r)
         columns = ("room", "title", "messages", "last_activity", "present", "working", "blocked", "status")
     if args.json:
         print(json.dumps(rows))
@@ -1053,7 +1158,16 @@ def build_parser():
     )
     options.add_argument("--topic", type=store.ident, help="optional topic slug ([A-Za-z0-9._-]+)")
     options.add_argument("--reply-to", default="", help="message id you're replying to")
-    options.add_argument("--kind", default="msg", help="msg|question|answer|system|done (default msg)")
+    options.add_argument(
+        "--cc", type=store.recipients,
+        help="also deliver to these ids or @names without waking them; they get it with their next wake",
+    )
+    options.add_argument(
+        "--kind", default="msg",
+        help="msg|question|verdict|done wake recipients; fyi|ack never wake; other kinds count as msg (default msg)",
+    )
+    options.add_argument("--sha", type=store.ident, help="with --kind verdict: the commit the verdict is on")
+    options.add_argument("--status", choices=store.VERDICT_STATUSES, help="with --kind verdict: PASS or CHANGES_NEEDED")
     options.add_argument("--doing", help="also update your roster doing text in the same call")
     body = options.add_mutually_exclusive_group()
     body.add_argument("body", nargs="?", help="message text, or '-' / piped stdin")
@@ -1083,7 +1197,11 @@ def build_parser():
     options.add_argument("--reply-to", type=store.ident, help="only wake on replies to this id")
     options.add_argument(
         "--kind", type=store.kinds, default=(),
-        help="only wake on posts of these kinds, a comma list such as done,question,system",
+        help="only take posts of these kinds and skip the rest, a comma list such as done,question,system",
+    )
+    options.add_argument(
+        "--wake-kinds", type=store.kinds, default=(),
+        help="wake only on these kinds and hold the rest for the next wake (default msg,question,verdict,done)",
     )
 
     options = command("tail", "show recent messages without moving your cursor")
@@ -1115,6 +1233,12 @@ def build_parser():
     options.add_argument("--keep", type=store.positive_int, default=5000, help="messages to keep (default 5000)")
     options.add_argument("--force", action="store_true", help="trim even if it drops unread for lagging agents")
 
+    options = command("room", "room upkeep: `swarm room roll OLD NEW` moves a busy room's people into a fresh one")
+    options.add_argument("action", choices=("roll",))
+    options.add_argument("old", type=store.ident, help="the room to roll")
+    options.add_argument("new", type=store.ident, help="the fresh room's name")
+    options = command("stats", "posts, wakes, bytes and acknowledgment share per seat over the last --hours")
+    options.add_argument("--hours", type=float, default=24.0, help="window in hours (default 24)")
     options = command("rooms", "list live rooms (and sweep idle ones); --archived lists archives")
     options.add_argument("--archived", action="store_true", help="list archived rooms instead")
     options = command("archive", "archive a room (--room R) or sweep idle rooms (--idle-hours N)")
@@ -1208,6 +1332,8 @@ def build_parser():
 
 
 DISPATCH = {
+    "room": cmd_room,
+    "stats": cmd_stats,
     "send": cmd_send,
     "done": cmd_done,
     "stop": cmd_stop,
@@ -1256,7 +1382,7 @@ def split_tee_command(argv):
 
 
 def _uses_room(args):
-    if args.cmd in ("doctor", "init", "rates", "ratings", "rooms", "board", "view", "unarchive"):
+    if args.cmd in ("doctor", "init", "rates", "ratings", "rooms", "board", "view", "unarchive", "room"):
         return False
     if getattr(args, "archive", None) or getattr(args, "idle_hours", None) is not None:
         return False
@@ -1332,7 +1458,20 @@ def main(argv=None):
         sys.stderr.write(f"swarm: cannot reach Redis at {args.url}: {exc}\n")
         sys.stderr.write("  run `swarm doctor` or start Redis locally\n")
         return 3
+    if _uses_room(args) and args.cmd not in ROOM_SCOPED_ADMIN:
+        _follow_move(r, args)
     return DISPATCH[args.cmd](r, args)
+
+
+# Commands that act on the named room itself, so they never follow a roll to its successor.
+ROOM_SCOPED_ADMIN = ("archive", "clear", "prune")
+
+
+def _follow_move(r, args):
+    target = store.moved_to(r, args.room)
+    if target != args.room:
+        print(f"swarm {args.cmd}: room {args.room} moved to {target}; using {target}", file=sys.stderr)
+        args.room = target
 
 
 if __name__ == "__main__":

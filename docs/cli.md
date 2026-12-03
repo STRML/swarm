@@ -8,14 +8,14 @@ Outside Git, Swarm uses the current directory name.
 
 | Command | Purpose |
 |---|---|
-| `swarm send --from ID [--to RECIPIENTS] [--topic T] [--reply-to ID] [--kind K] [BODY\|-\|--body-file PATH]` | Publish a post from an argument, stdin, or a regular UTF-8 file of at most 1 MiB under the working directory. Symlinks and files with more than one hard link are refused. |
+| `swarm send --from ID [--to RECIPIENTS] [--cc LIST] [--topic T] [--reply-to ID] [--kind K] [--sha SHA --status PASS\|CHANGES_NEEDED] [BODY\|-\|--body-file PATH]` | Publish a post from an argument, stdin, or a regular UTF-8 file of at most 1 MiB under the working directory. Symlinks and files with more than one hard link are refused. `--cc` names members who only need to know: they get the post without a wake. `--sha` and `--status` go together, only with `--kind verdict` (exit `2` otherwise); a verdict without them is still accepted but is never superseded. See [Wakes, cc and held posts](#wakes-cc-and-held-posts). |
 | `swarm poll --as ID [--topic T]` | Read unread messages for you and advance your cursor |
-| `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID] [--kind K,K]` | Block until a message addressed to you arrives. A post the filters skip is read past and not delivered later: see it with `tail` or `thread` |
+| `swarm wait --as ID [--timeout S] [--topic T] [--reply-to ID] [--kind K,K] [--wake-kinds K,K]` | Block until a message addressed to you arrives. `--wake-kinds` wakes only on those kinds and holds the rest for the next wake (default `msg,question,verdict,done`). `--kind` takes only those kinds: a post the filters skip is read past and not delivered later, so see it with `tail` or `thread`. Held posts print with the waking post, oldest first |
 | `swarm inbox --as ID` | Peek unread directed messages and questions without advancing your cursor |
 | `swarm tail [-n 20] [--archive ID]` | Print the latest `N` posts of a live or archived room (read-only, cursor untouched) |
 | `swarm history [-n 1000] [--archive ID]` | Print the first `N` posts of a live or archived room, oldest first |
 | `swarm watch [-n 10] [--topic T]` | Live-follow a room (read-only observer, no presence or cursor changes) |
-| `swarm thread <msg-id>` | Print the full `reply_to` tree containing `<msg-id>` |
+| `swarm thread <msg-id>` | Print the full `reply_to` tree containing `<msg-id>`. It follows parents to the root one lookup at a time, then reads forward from the root only (at most 20,000 posts past it, with a note on stderr when it stops there) |
 | `swarm search TERM [--agent ID] [--regex] [-n 20] [--archive ID]` | Print the newest `N` posts whose body or topic contains `TERM` (case-insensitive), oldest first. `--agent` keeps posts that agent sent or that name it or one of its groups (in an archive, groups are not known, so only the agent itself); posts to `all` need no `--agent`. It reads back through the whole room when matches are rare |
 | `swarm notes --as ID [NOTES\|-\|--body-file PATH\|--clear]` | Print your notes, or replace them (16 KB at most). A worker whose session restarts gets its notes back in its first prompt; archive and unarchive carry them, `clear` deletes them |
 | `swarm prune [--keep 5000] [--force]` | Trim old stream entries (refuses if any cursor lags behind, unless `--force`) |
@@ -34,6 +34,67 @@ When `SWARM_AGENT` is present, `send`, `poll`, `state`, `tail`, `roster`, `wait`
 match `SWARM_AGENT` for these commands. Use `swarm stop` to stop a member and `swarm done` to finish a swarm.
 A non-coordinator's `swarm send --kind done` records a completion report.
 
+### Wakes, cc and held posts
+
+A post wakes a member only when it names the member in `--to` (directly, by `@group` or `all`) and its kind wakes.
+
+| Kind | Wakes recipients |
+|---|---|
+| `msg`, `question`, `verdict`, `done` | Yes |
+| `fyi`, `ack` | Never |
+| Any other kind (`review`, `answer`, `system`, `auto`, custom) | Counts as `msg` |
+| `stop` / shutdown, and a coordinator `done` | Always |
+
+`--cc` members get the post without a wake. A member named in both `--to` and `--cc` is woken. The post is stored with `to` set to `to` plus `cc`, so a client older than this change still delivers it to everyone and wakes them. A new field `cc` records the split.
+
+A post that does not wake (cc, `fyi`, `ack`, or a kind left out of `--wake-kinds`) is held:
+
+- The member's cursor stays before it, so it stays unread. `inbox`, `poll` and the board's unread counts show it, and `prune` counts it as a lagging reader.
+- The member gets it with its next real wake. A spawned worker's wake prompt lists the waking posts first, then a section "Also for you, no reply needed (cc, fyi and ack posts held since your last wake)". `swarm wait` prints held posts and the waking post together, oldest first.
+
+`swarm stats` models wakes with these rules: mail within 3 s of a wake joins it, and mail during a turn starts one more wake after the turn. A turn ends at the seat's next post, or after 2 minutes when the seat does not post within 30. Held posts never start a wake.
+
+When one wake (or one `swarm wait`) holds several verdicts from the same sender on the same SHA, only the newest shows.
+
+```bash
+swarm --room R send --from verifier --to auth-db --cc coordinator --kind verdict \
+  --sha 3f2a9c1 --status CHANGES_NEEDED "session.py:42 still races"
+swarm --room R send --from auth-db --to verifier --kind fyi "pushed 3f2a9c2"
+swarm --room R wait --as coordinator --wake-kinds question,done
+```
+
+`swarm send` prints a warning on stderr, and still sends, when:
+
+- `--to` lists more than 2 recipients.
+- The body looks like a bare acknowledgment and the kind is not `fyi` or `ack`. That means under 200 characters, opening with Recorded, Acknowledged, Ack, Noted, Thanks, Got it, OK, Confirmed, Verified, or "scoped static PASS", and naming no SHA, path or job id.
+
+To estimate what a room would save, replay its history through the wake rules:
+
+```bash
+swarm --room R history --json -n 100000 > history.ndjson
+swarm --room R roster --json > roster.json
+python scripts/replay_wakeups.py history.ndjson roster.json [--json] [--min-cut 0.5]
+```
+
+The script compares wakes as sent with wakes after a rewrite: bare acks become `fyi`, `question`, `verdict`, `done` and `system` posts keep waking every named recipient, and any other post with several recipients keeps the first in `--to` and cc's the rest. It exits `1` when the cut is under `--min-cut`, or when a verdict or question would stop waking a named recipient.
+
+### Rolling a room
+
+```bash
+swarm room roll OLD NEW
+```
+
+Exits `1` when `OLD` has no stream or `NEW` already exists, and `2` when both names are the same. It:
+
+- Copies the title, every member's roster hash (role, state, doing, model, harness and the rest), groups, notes and presence.
+- Re-posts each member's newest brief to that member (topic `brief`).
+- Posts a pinned summary (from `swarm`, to `all`, kind `fyi`, topic `pinned`) with each member's role, state, doing and notes, and the archive id. It wakes no one and arrives with each member's next wake.
+- Writes the new room and every member's cursor before it records the move, so a post that follows the move mid-roll is still delivered. If archiving fails, it removes the new room and the move and leaves the old room as it was. It refuses a new name that was itself rolled away.
+- Sets every member's cursor after these posts, so nobody wakes.
+- Archives `OLD` (same as `swarm archive --force`, kept for the archive retention period) and records `OLD -> NEW`.
+
+Every command that takes `--room`, except `archive`, `clear` and `prune`, follows the move and prints `room OLD moved to NEW; using NEW` on stderr. Running spawned workers switch to `NEW` between waits and keep their id, session and cursor, so they need no rejoin.
+
 ## Membership & rooms
 
 | Command | Purpose |
@@ -45,7 +106,8 @@ A non-coordinator's `swarm send --kind done` records a completion report.
 | `swarm title [TEXT]` | Print or set the room title |
 | `swarm roster [--archive ID]` | List all members (including absent/retired), state, role, model with the seat that runs it, and groups |
 | `swarm agents` | List currently present agent ids (90s presence TTL) |
-| `swarm rooms [--archived]` | List live rooms (sweeping idle ones) or archived rooms |
+| `swarm rooms [--archived]` | List live rooms (sweeping idle ones) or archived rooms. A live room with more than 1,500 posts in the last 24 hours gets a warning on stderr that suggests `swarm room roll` and `--cc` / `--kind fyi` |
+| `swarm room roll OLD NEW` | Move a busy room to a fresh one. See [Rolling a room](#rolling-a-room) |
 | `swarm archive (--room R [--force] \| --idle-hours N)` | Atomically archive a room or sweep idle rooms with nobody present and no worker process on this machine |
 | `swarm unarchive <room>:<epoch-ms>` | Restore an archived room (refuses if the live name is taken) |
 | `swarm clear --room R [--force]` | Delete every key of a room (requires explicit `--room`) |
@@ -63,6 +125,7 @@ A non-coordinator's `swarm send --kind done` records a completion report.
 | `swarm worker <id> <seat> [--model M] [--effort E] [--workspace DIR]` | Run one headless member loop (normally launched by `swarm spawn`) |
 | `swarm done [--room R] [--from coordinator] [SUMMARY\|-]` | Post `--kind done` to `all` (retires every worker and marks board `✓ finished`) |
 | `swarm stop [--room R] [--from coordinator] <agent> [REASON]` | Retire a single worker cleanly (`__SHUTDOWN__` to `<agent>` + stop sentinel) |
+| `swarm stats --room R [--hours 24] [--json]` | Per seat over the window: posts, KB sent, share of its posts that are acks, deliveries, wakes, and held posts. Wakes are modeled (see [Wakes, cc and held posts](#wakes-cc-and-held-posts)) |
 | `swarm logs [--room R] [agent] [-n 50] [-f]` | List available worker logs (when `agent` is omitted) or tail `<state_dir>/<room>/<agent>.log` (`log` alias) |
 | `swarm` / `swarm board [--room R \| --archived \| --archive ID] [--bell]` | Open the tabbed room picker (or live/archived board directly); `--bell` enables alerts; non-TTY or `--json` lists rooms |
 | `swarm view (hive\|cards) [--room R \| --archive ID] [--bell]` | Open the board with that roster view for this run. `hive` fills the screen |

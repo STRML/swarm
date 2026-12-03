@@ -328,7 +328,7 @@ class SendE2E(CliE2E):
     def test_known_agent_and_group_mentions_do_not_warn(self):
         self.join("dev", "--group", "backend")
         res = self.run_swarm("send", "--from", "a", "--to", "@dev,@backend,@nobody", "hi")
-        self.assertEqual(res.stderr.count("warning"), 1, res.stderr)
+        self.assertEqual(res.stderr.count("no agent or group"), 1, res.stderr)
         self.assertIn("'@nobody'", res.stderr)
 
     def test_empty_body_exits_2_and_writes_nothing(self):

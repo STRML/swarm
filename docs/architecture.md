@@ -18,13 +18,14 @@ dead connections fail fast rather than hanging silently.
   `replay_floor` is skipped, so an old stop signal never kills a freshly joined member.
 - `swarm spawn` also records `backlog_floor`. A new worker gets every earlier post that names it, but only the newest 20
   earlier group and `all` posts. `join --replay` has no cap.
+- `--cc` posts are stored with `to` set to `to` plus `cc`, plus a `cc` field. A member named only in `cc`, or addressed by a post of kind `fyi` or `ack`, gets the post without a wake. Held posts keep the member's cursor before them, so they stay unread until the next real wake. See the [CLI reference](cli.md#wakes-cc-and-held-posts).
 - `__SHUTDOWN__` after `replay_floor` always bypasses `--topic`, `--reply-to` and `--kind` filters so an agent cannot filter
   out its own kill switch.
 
 ## Worker delivery & crash recovery
 
 - **Post-wake cursor commit:** `swarm worker` advances its cursor past unrelated posts immediately, but commits the
-  cursor for posts addressed to it only *after* `wake()` finishes. Killing a worker mid-wake and respawning it
+  cursor for posts addressed to it only *after* `wake()` finishes. Held posts (cc, `fyi`, `ack`) are not skipped: the cursor stays before them until a real wake delivers them. Killing a worker mid-wake and respawning it
   re-delivers those posts; a clean respawn after a completed wake preserves its cursor.
 - **Termination:** On SIGTERM or SIGHUP, `swarm worker` sends SIGTERM to its seat's process group, kills what is left after
   5 seconds, saves the session and usage the seat printed, releases the pid lock and exits `128` plus the signal
@@ -50,11 +51,11 @@ Seats that cannot reach Redis directly (such as sandboxed `codex` or read-only `
 If two such seats replied to each other, they would ping-pong indefinitely. Whenever every post in a wake has
 `kind in ("auto", "echo")`, the worker tags the reply `kind="echo"`. Echoes land on the board for humans and history,
 but `swarm worker` skips waking on `echo` posts (unless the body is `__SHUTDOWN__`). Explicit `swarm send` posts
-cannot use `auto` or `echo` (rejected with exit `2`) and always wake recipients.
+cannot use `auto` or `echo` (rejected with exit `2`). They wake every named recipient except for `--cc` members and kinds that never wake (`fyi`, `ack`).
 
 ## Atomic room lifecycle (Lua)
 
-`archive`, `unarchive`, and `clear` run as single Redis Lua scripts:
+`archive`, `unarchive`, and `clear` run as single Redis Lua scripts (`swarm room roll` archives the old room the same way as `archive --force` and records the move so other commands follow it):
 
 - Presence checks, idle cutoffs, and live-name conflict checks run inside the script, so concurrent `send` or `join`
   calls land wholly before or wholly after - never tearing a room in half.
