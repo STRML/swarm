@@ -398,8 +398,39 @@ def commit_cursor(r, room, agent, cursor, prefix=None):
     return bool(r.eval(_LUA_COMMIT_CURSOR, 0, p, room, agent, cursor))
 
 
+_LUA_SET_MEMBER_STATE = """
+local p, room, agent, ttl, now, clear_n = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4]), ARGV[5], tonumber(ARGV[6])
+for _ = 1, 5 do
+    local target = redis.call('GET', p .. ':moved:' .. room)
+    if not target then break end
+    room = target
+end
+local member = p .. ':member:' .. room .. ':' .. agent
+if clear_n > 0 then
+    redis.call('HDEL', member, unpack(ARGV, 7, 6 + clear_n))
+end
+if #ARGV > 6 + clear_n then
+    redis.call('HSET', member, unpack(ARGV, 7 + clear_n))
+end
+redis.call('SET', p .. ':presence:' .. room .. ':' .. agent, now, 'EX', ttl)
+return room
+"""
+
+
+def set_member_state(r, room, agent, state, doing=None, *, clear_fields=(), prefix=None):
+    """Atomically follow any room roll, update member state/doing, clear optional fields, and refresh presence."""
+    p = prefix or key_prefix()
+    now = now_iso()
+    fields = {"state": state, "state_at": now}
+    if doing is not None:
+        fields["doing"] = doing
+    words = [word for pair in fields.items() for word in pair]
+    return r.eval(_LUA_SET_MEMBER_STATE, 0, p, room, agent, PRESENCE_TTL, now, len(clear_fields), *clear_fields, *words)
+
+
 RECORD_FAILURE = """
-local p, room, agent = ARGV[1], ARGV[2], ARGV[3]
+local p, room, agent, kind, reason = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
+local state, doing, now, ttl = ARGV[6], ARGV[7], ARGV[8], tonumber(ARGV[9])
 for _ = 1, 5 do
     local target = redis.call('GET', p .. ':moved:' .. room)
     if not target then break end
@@ -410,19 +441,24 @@ local stream = p .. ':stream:' .. room
 local previous_kind = redis.call('HGET', member, 'failure_kind')
 local previous_id = redis.call('HGET', member, 'failure_id')
 local previous_reason = redis.call('HGET', member, 'failure_reason')
-local same_block = ARGV[4] == 'blocked' and previous_kind == 'blocked' and previous_id and previous_reason == ARGV[5]
+local same_block = kind == 'blocked' and previous_kind == 'blocked' and previous_id and previous_reason == reason
 if not same_block then
-    local post_id = redis.call('XADD', stream, '*', unpack(ARGV, 6))
+    local post_id = redis.call('XADD', stream, '*', unpack(ARGV, 10))
     redis.call('HSET', member, 'failure_id', post_id, 'failure_at', string.match(post_id, '^%d+'),
-               'failure_kind', ARGV[4], 'failure_reason', ARGV[5])
+               'failure_kind', kind, 'failure_reason', reason)
 end
+if state ~= '' then
+    redis.call('HSET', member, 'state', state, 'state_at', now, 'doing', doing)
+    redis.call('SET', p .. ':presence:' .. room .. ':' .. agent, now, 'EX', ttl)
+end
+return room
 """
 
 
-def record_failure(pipe, room, agent, kind, reason, fields, prefix=None):
+def record_failure(pipe, room, agent, kind, reason, fields, *, state="", doing="", prefix=None):
     p = prefix or key_prefix()
     words = [word for pair in fields.items() for word in pair]
-    pipe.eval(RECORD_FAILURE, 0, p, room, agent, kind, reason, *words)
+    return pipe.eval(RECORD_FAILURE, 0, p, room, agent, kind, reason, state, doing, now_iso(), PRESENCE_TTL, *words)
 
 
 def fields_to_msg(msg_id, fields):
@@ -613,7 +649,9 @@ def supersede_verdicts(msgs):
     ]
 
 
-def read_cursor_batch(r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=(), *, cursor=None):
+def read_cursor_batch(
+    r, room, agent, block_ms=None, count=100, topic=None, reply_to=None, kinds=(), *, cursor=None, skip_carried=(),
+):
     """Return (deliverable posts, last ID examined or None, number of entries examined) without advancing."""
     if cursor is None:
         cursor = r.get(k_cursor(room, agent)) or "0-0"
@@ -623,15 +661,16 @@ def read_cursor_batch(r, room, agent, block_ms=None, count=100, topic=None, repl
     if not reply:
         return [], None, 0
     [(_, entries)] = reply
-    posts = (fields_to_msg(*entry) for entry in entries)
-    delivered = [
-        post
-        for post in posts
+    delivered = []
+    for msg_id, fields in entries:
+        if skip_carried and fields.get("carried_from") in skip_carried:
+            continue
+        post = fields_to_msg(msg_id, fields)
         if deliverable(
             post, agent, topic=topic, reply_to=reply_to, kinds=kinds, groups=groups,
             replay_floor=replay_floor, backlog_floor=backlog_floor,
-        )
-    ]
+        ):
+            delivered.append(post)
     last_seen = entries[-1][0] if entries else None
     return delivered, last_seen, len(entries)
 
@@ -1285,7 +1324,7 @@ def sweep_idle(r, hours, retain_seconds, archived=None, prefix=None):
 
 MOVE_HOPS = 5
 BUSY_DAY_POSTS = 1500
-CARRY_FIELDS_SKIPPED = ("finished_id",)
+CARRY_FIELDS_SKIPPED = ("finished_id", "replay_floor", "backlog_floor")
 ROLL_UNREAD_CAP = 100
 ROLL_UNREAD_SCAN_CAP = 1000
 
@@ -1395,20 +1434,26 @@ def _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p):
         return
     pipe = r.pipeline(transaction=False)
     queued = 0
-    for _, raw_fields, post, needed, is_window in pre_roll + roll_window:
+    for msg_id, raw_fields, post, needed, is_window in pre_roll + roll_window:
         eligible = [a for a in old_cursors if can_deliver(post, a)]
         if not needed:
             if is_window and not eligible:
-                pipe.xadd(stream_new, raw_fields)
+                pipe.xadd(stream_new, {**raw_fields, "carried_from": msg_id})
                 queued += 1
             continue
         if len(needed) == len(eligible):
-            pipe.xadd(stream_new, raw_fields)
+            pipe.xadd(stream_new, {**raw_fields, "carried_from": msg_id})
         else:
-            pipe.xadd(stream_new, _narrow_fields(raw_fields, post, needed, groups_by_agent))
+            pipe.xadd(stream_new, {**_narrow_fields(raw_fields, post, needed, groups_by_agent), "carried_from": msg_id})
         queued += 1
     if queued:
         pipe.execute()
+
+
+def _delete_room_cursors(r, room, p):
+    keys = list(r.scan_iter(match=k_cursor(room, "*", p), count=SCAN_COUNT))
+    if keys:
+        r.delete(*keys)
 
 
 def roll_room(r, old, new, retain_seconds, prefix=None):
@@ -1438,6 +1483,7 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
             raise RuntimeError(f"archiving {old} returned {archived['status']}")
     except (redis.RedisError, RuntimeError) as exc:
         if not r.exists(k_stream(old, p)):
+            _delete_room_cursors(r, old, p)
             return "ok", "?"
         r.delete(k_moved(old, p))
         clear_room(r, new, force=True, prefix=p)
@@ -1445,8 +1491,7 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
     aid = archived["archive_id"]
     r.xadd(k_stream(new, p), make_fields("swarm", "all", _pinned_summary(old, aid, roster), kind="fyi", topic="pinned"))
     _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p)
-    if roster:
-        r.delete(*(k_cursor(old, m["agent"], p) for m in roster))
+    _delete_room_cursors(r, old, p)
     return "ok", aid
 
 
@@ -1471,7 +1516,7 @@ def _open_successor(r, old, new, roster, p):
             pipe.set(k_presence(new, agent, p), now_iso(), ex=PRESENCE_TTL)
         brief, _ = member_context(r, old, agent, groups, max_posts=0)
         if brief and names_agent(brief["to"], agent):
-            pipe.xadd(stream, make_fields(brief["from"], agent, brief["body"], topic="brief"))
+            pipe.xadd(stream, {**make_fields(brief["from"], agent, brief["body"], topic="brief"), "carried_from": brief["id"]})
     pipe.execute()
     head = r.xrevrange(stream, count=1)
     start = head[0][0] if head else "0-0"

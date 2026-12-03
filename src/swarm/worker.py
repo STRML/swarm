@@ -256,6 +256,7 @@ class Worker:
         self.resumed_session = ""
         self.cold_rotating = False
         self.wake_omitted = None
+        self.handled_carried = set()
         self.failover_tried = None
         self.loaded = on_disk()
         self.refused_reload = None
@@ -405,11 +406,10 @@ class Worker:
 
     def set_state(self, state, doing=None):
         self.follow_move()
-        pipe = self.r.pipeline()
-        if state in ("waiting", "retired"):
-            pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
-        self.queue_state(pipe, state, doing)
-        pipe.execute()
+        clear = store.FAILURE_FIELDS if state in ("waiting", "retired") else ()
+        actual = store.set_member_state(self.r, self.room, self.agent, state, doing, clear_fields=clear)
+        if actual != self.room:
+            self.follow_move()
 
     def queue_state(self, pipe, state, doing):
         now = store.now_iso()
@@ -423,6 +423,7 @@ class Worker:
         """Read one stream page from `cursor`, dropping non-stop echo posts."""
         msgs, last_seen, examined = store.read_cursor_batch(
             self.r, self.room, self.agent, block_ms=block_ms, count=count, cursor=cursor,
+            skip_carried=getattr(self, "handled_carried", ()),
         )
         msgs = [m for m in msgs if m["kind"] != ECHO or store.is_stop(m)]
         return msgs, last_seen, examined
@@ -515,6 +516,13 @@ class Worker:
         self.room = target
         return True
 
+    def _own_state_names(self):
+        key = getattr(self, "key", "")
+        names = [f"{self.agent}.{suffix}" for suffix in ("log", "usage", "cut-off", "failover-note")]
+        if key:
+            names += [f"{self.agent}.{key}.{suffix}" for suffix in ("session", "context", "cold", "omp", "claude", "codex")]
+        return names
+
     def _migrate_state_dir(self, target):
         old_dir = self.state_dir
         new_dir = os.path.join(store.state_root(), target)
@@ -528,17 +536,14 @@ class Worker:
                 sys.exit(3)
         except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
             pass
-        prefix = f"{self.agent}."
         pid_name = f"{self.agent}.pid"
         if os.path.isdir(old_dir):
-            with contextlib.suppress(OSError):
-                for entry in os.scandir(old_dir):
-                    if entry.name == pid_name or not entry.name.startswith(prefix):
-                        continue
-                    dst = os.path.join(new_dir, entry.name)
-                    if not os.path.exists(dst):
-                        with contextlib.suppress(OSError):
-                            shutil.move(entry.path, dst)
+            for name in self._own_state_names():
+                src = os.path.join(old_dir, name)
+                dst = os.path.join(new_dir, name)
+                if os.path.exists(src) and not os.path.exists(dst):
+                    with contextlib.suppress(OSError):
+                        shutil.move(src, dst)
             old_stop = os.path.join(old_dir, f"stop-{self.agent}")
             new_stop = os.path.join(new_dir, f"stop-{self.agent}")
             if os.path.exists(old_stop) and not os.path.exists(new_stop):
@@ -584,6 +589,7 @@ class Worker:
             self.follow_move()
 
     def record_usage(self, usage, *, count_turn=True):
+        self.follow_move()
         key = store.k_member(self.room, self.agent)
         pipe = self.r.pipeline()
         pipe.hincrby(key, "tokens_in", usage["in"])
@@ -789,6 +795,8 @@ class Worker:
 
     def keep_cut_off_turn(self, stdout):
         """Save what a stopped turn printed, so the respawned worker resumes it and knows the turn may be half done."""
+        with contextlib.suppress(redis.RedisError):
+            self.follow_move()
         with open(self.path("cut-off"), "w"):
             pass
         if getattr(self, "cold_rotating", False):
@@ -874,10 +882,10 @@ class Worker:
 
     def wake(self, msgs, retry=None, blocked_reason=None):
         self.turn_started_at = None
-        origin_room = self.room
         stop = threading.Event()
         try:
             self.set_state("working", doing="")
+            origin_room = self.room
             if retry is None and not (blocked_reason and self.block_retry_at):
                 self.r.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
             head = self.stream_head()
@@ -912,8 +920,11 @@ class Worker:
             self.clear_blocks(self.turn_started_at, recovered=result.returncode == 0)
         save_turn = not (getattr(self, "cold_rotating", False) and result.returncode != 0)
         parsed = self.record_turn(result.stdout, resumed, save=save_turn)
-        posted_head = f"{int((self.turn_started_at or 0) * 1000)}-0" if self.room != origin_room else head
-        auto_reply = not result.returncode and (self.replies_on_stdout() or not self.posted_since(posted_head))
+        moved = self.room != origin_room
+        auto_reply = not result.returncode and (
+            self.replies_on_stdout()
+            or not self.posted_since("0-0" if moved else head, skip_carried=moved)
+        )
         if (retry or blocked_reason) and self.turn_started_at is not None and not self.current_blocks():
             self.unblocked()
         if result.returncode:
@@ -982,9 +993,12 @@ class Worker:
         last = self.r.xrevrange(store.k_stream(self.room), count=1)
         return last[0][0] if last else "0-0"
 
-    def posted_since(self, head):
+    def posted_since(self, head, *, skip_carried=False):
         entries = self.r.xrange(store.k_stream(self.room), f"({head}", "+")
-        return any(fields.get("from") == self.agent for _, fields in entries)
+        return any(
+            fields.get("from") == self.agent and not (skip_carried and fields.get("carried_from"))
+            for _, fields in entries
+        )
 
     def replies_on_stdout(self):
         return (self.seat["kind"] == "agy" and not swarm_config.writes(self.seat)) or os.environ.get("SWARM_SEAT_REPLY") == "stdout"
@@ -997,10 +1011,12 @@ class Worker:
         report = "\n".join(dict.fromkeys(filter(None, (details, tail))))
         body = f"{self.agent}: seat `{self.harness}` exited {result.returncode}.\n{report}"
         fields = store.make_fields(self.agent, self.coordinator, body, kind="system", topic=store.SEAT_CRASH_TOPIC)
-        pipe = self.r.pipeline()
-        store.record_failure(pipe, self.room, self.agent, "crash", body, fields)
-        self.queue_state(pipe, "waiting", doing=f"crashed (exit {result.returncode})")
-        pipe.execute()
+        actual = store.record_failure(
+            self.r, self.room, self.agent, "crash", body, fields,
+            state="waiting", doing=f"crashed (exit {result.returncode})",
+        )
+        if actual != self.room:
+            self.follow_move()
 
     def render(self, msgs):
         omitted = getattr(self, "wake_omitted", None)
@@ -1485,6 +1501,8 @@ class Worker:
             self.commit(cursor, room=origin_room)
             return stopped
         if msgs and not self.current_blocks() and self.wake_safely(msgs, blocked_reason=blocked_reason):
+            if self.room != origin_room:
+                self.handled_carried.update(m["id"] for m in msgs)
             self.commit(cursor, room=origin_room)
         if not msgs and blocked_reason and self.block_retry_at:
             self.set_state("waiting", doing="")
@@ -1500,10 +1518,7 @@ class Worker:
         actual, _ = store.append_post(self.r, self.room, fields)
         if actual != self.room:
             self.follow_move()
-        pipe = self.r.pipeline()
-        pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
-        self.queue_state(pipe, "waiting", doing="")
-        pipe.execute()
+        self.set_state("waiting", doing="")
         self.recovery_pending = False
         self.block_retry_at = 0
 
@@ -1572,10 +1587,12 @@ class Worker:
             body += " The block mark was not saved."
         body += f" Next retry at {retry}. To retry manually, run swarm unblock {self.harness}."
         fields = store.make_fields(self.agent, self.coordinator, body, kind="blocked")
-        pipe = self.r.pipeline()
-        store.record_failure(pipe, self.room, self.agent, "blocked", reason, fields)
-        self.queue_state(pipe, "blocked", doing=reason)
-        pipe.execute()
+        actual = store.record_failure(
+            self.r, self.room, self.agent, "blocked", reason, fields,
+            state="blocked", doing=reason,
+        )
+        if actual != self.room:
+            self.follow_move()
 
     def retry_blocked(self, marks, msgs, cursor):
         with contextlib.ExitStack() as stack:
@@ -1602,6 +1619,8 @@ class Worker:
             self.last_retry_at = time.monotonic()
             origin_room = self.room
             if self.wake_safely(msgs, retry=marks):
+                if self.room != origin_room:
+                    self.handled_carried.update(m["id"] for m in msgs)
                 self.commit(cursor, room=origin_room)
 
     def account_defers_retry(self, key, mark):
@@ -2177,20 +2196,37 @@ def senders(msgs):
     return ",".join(dict.fromkeys(m["from"] for m in msgs))
 
 
+def _reload_argv(orig_argv, room):
+    argv = list(orig_argv)
+    for i, arg in enumerate(argv):
+        if arg == "--room" and i + 1 < len(argv):
+            argv[i + 1] = room
+            return argv
+        if arg.startswith("--room="):
+            argv[i] = f"--room={room}"
+            return argv
+    return argv
+
+
 def run_worker(args):
     for sig in EXIT_SIGNALS:
         if signal.getsignal(sig) != signal.SIG_IGN:  # nohup
             signal.signal(sig, exit_on_signal)
     cfg = swarm_config.load()
     swarm_config.seat(cfg, args.harness)
-    code = Worker(args, cfg).run()
+    w = Worker(args, cfg)
+    code = w.run()
     if code is not RELOAD:
         return code
     print(f"swarm worker: {args.agent}: swarm changed on disk, reloading", flush=True)
+    if "SWARM_ROOM" in os.environ:
+        os.environ["SWARM_ROOM"] = w.room
+    argv = _reload_argv(sys.orig_argv, w.room)
     try:
-        os.execv(sys.executable, sys.orig_argv)
+        os.execv(sys.executable, argv)
     except OSError as exc:
         print(f"swarm worker: {args.agent}: could not restart ({exc}); carrying on in this process", flush=True)
+        args.room = w.room
         return run_worker(args)
 
 

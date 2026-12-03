@@ -238,6 +238,21 @@ class RoomRollE2E(CliE2E):
         self.assertEqual(stats["seats"]["w1"]["wakes"], 1)
         self.assertEqual(stats["seats"]["w2"]["wakes"], 1)
         self.assertEqual(stats["seats"]["w3"]["wakes"], 1)
+        for bad in ("nan", "inf", "-1"):
+            bad_res = self.cli("--url", self.url, "--room", self.room, "stats", "--hours", bad)
+            self.assertEqual(bad_res.returncode, 2, bad)
+        huge = self.run_swarm("--json", "stats", "--hours", "87600")
+        self.assertEqual(huge.returncode, 0, huge.stderr)
+
+    def test_roll_drops_stale_floors_and_non_roster_cursors(self):
+        self.populate()
+        self.r.hset(store.k_member(self.room, "w1"), mapping={"replay_floor": "9999999999999-0", "backlog_floor": "9999999999999-0"})
+        self.r.set(store.k_cursor(self.room, "lurker"), "1-0")
+        self.assertEqual(self.roll().returncode, 0)
+        new_w1 = self.r.hgetall(store.k_member(self.new, "w1"))
+        self.assertNotIn("replay_floor", new_w1)
+        self.assertNotIn("backlog_floor", new_w1)
+        self.assertFalse(self.r.exists(store.k_cursor(self.room, "lurker")))
 
 
 class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
@@ -272,10 +287,20 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
         new_sess = os.path.join(self.state, new, "w1.cmd.session")
         self.assertTrue(os.path.exists(old_pid))
         self.assertTrue(os.path.exists(old_sess))
+        # Seed a dot-prefixed sibling agent's files in old_dir to verify w1 never steals them.
+        sibling_pid = os.path.join(self.state, self.room, "w1.v2.pid")
+        sibling_sess = os.path.join(self.state, self.room, "w1.v2.cmd.session")
+        with open(sibling_pid, "w", encoding="utf-8") as f:
+            f.write("999999")
+        with open(sibling_sess, "w", encoding="utf-8") as f:
+            f.write("sib-sess")
         rolled = self.swarm("room", "roll", self.room, new)
         self.assertEqual(rolled.returncode, 0, rolled.stderr)
         self.wait_for(lambda: os.path.exists(new_pid) and not os.path.exists(old_pid), timeout=10)
         self.assertTrue(os.path.exists(new_sess), "session file should move with the worker")
+        self.assertTrue(os.path.exists(sibling_pid), "dot-prefixed sibling pid must stay untouched")
+        self.assertTrue(os.path.exists(sibling_sess), "dot-prefixed sibling session must stay untouched")
+        self.assertFalse(os.path.exists(os.path.join(self.state, new, "w1.v2.pid")))
         # Write ONLY the stop file in the new room's state dir (no __SHUTDOWN__ post) to prove follow_move updated state_dir.
         with open(os.path.join(self.state, new, "stop-w1"), "w", encoding="utf-8") as f:
             f.write("stop via new dir\n")
@@ -309,6 +334,10 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
         self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
         self.start_worker()
         self.wait_for(lambda: self.member().get("state") == "waiting")
+        # Seed a prior unread post from w1 to w2 so roll_room carries a from=w1 entry into `new`
+        # during w1's turn; carried posts must not suppress w1's auto-reply.
+        self.swarm("join", "--as", "w2")
+        self.swarm("send", "--from", "w1", "--to", "w2", "earlier from w1")
         self.swarm("send", "--from", "coord", "--to", "w1", "before roll")
         self.wait_for(lambda: os.path.exists(started), timeout=10)
         # Roll while the worker is mid-turn on the old room.
@@ -325,9 +354,12 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
         self.assertFalse(self.r.exists(store.k_stream(self.room)), "mid-roll auto-post must not recreate stream:old")
         self.assertFalse(self.r.exists(store.k_cursor(self.room, "w1")), "mid-roll commit must not recreate cursor:old")
         self.assertFalse(self.r.exists(store.k_member(self.room, "w1")), "mid-roll state/usage must not recreate member:old")
-        # Worker continues accepting new work in the new room normally.
+        # Worker must NOT re-execute "before roll" after following the move, and continues accepting new work in `new`.
+        time.sleep(1.0)
+        self.assertEqual(len(self.seat_calls()), 1, "completed in-flight post must not execute twice after roll")
         self.swarm("send", "--from", "coord", "--to", "w1", "--room", new, "follow-up in new")
-        self.wait_for(lambda: any("follow-up in new" in c["prompt"] for c in self.seat_calls()), timeout=15)
+        self.wait_for(lambda: len(self.seat_calls()) == 2, timeout=15)
+        self.assertIn("follow-up in new", self.seat_calls()[1]["prompt"])
 
 
 def load_tests(loader, tests, pattern):

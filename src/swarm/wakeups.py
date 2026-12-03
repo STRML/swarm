@@ -100,7 +100,7 @@ def count_seat(posts, seat, wake_kinds=()):
 def _iso_ms(value):
     if not value or not isinstance(value, str):
         return None
-    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    text = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
     try:
         return int(datetime.fromisoformat(text).timestamp() * 1000)
     except (ValueError, OverflowError, OSError):
