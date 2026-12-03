@@ -130,6 +130,7 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | `swarm` / `swarm board [--room R \| --archived \| --archive ID] [--bell]` | Open the tabbed room picker (or live/archived board directly); `--bell` enables alerts; non-TTY or `--json` lists rooms |
 | `swarm view (hive\|cards) [--room R \| --archive ID] [--bell]` | Open the board with that roster view for this run. `hive` fills the screen |
 | `swarm init [--force] [--link-skills] [--codex-rule]` | Scaffold `~/.config/swarm/config.yaml` from detected harnesses on `PATH`, optionally link the bundled skills (`swarm`, `swarm-rooms`, `swarm-headroom`), or install the optional [Codex rule](setup.md#codex) |
+| `swarm selfupdate [--repo DIR] [--check] [--json]` | Fast-forward pull the installed git checkout (or remote git install) and rebuild/reinstall `agent-swarm` (alias: `self-update`; no Redis needed) |
 | `swarm ratings fetch` | Fill your private [ratings file](seats.md#ratings) from the Artificial Analysis API with your own key |
 | `swarm rates [--role ROLE]` | List API list prices per 1M tokens, lowest price per token first. Without `--role`, it lists your configured models and every other known one. `?` means no known price. With a [ratings file](seats.md#ratings) it also compares models |
 | `swarm doctor` | Check Redis, config, seat binaries on `PATH`, the probe of each local seat, and the optional rule for Codex seats |

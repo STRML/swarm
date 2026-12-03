@@ -1410,6 +1410,11 @@ def build_parser():
         "--link-skills", action="store_true", help="symlink the bundled skills into your harness skills directories"
     )
     options.add_argument("--codex-rule", action="store_true", help="allow Swarm room commands outside the Codex sandbox")
+    options = command(
+        "selfupdate", "pull the latest commits from git and rebuild swarm (no Redis needed)", aliases=("self-update",),
+    )
+    options.add_argument("--repo", help="path to the local swarm git checkout (default: detected from install metadata)")
+    options.add_argument("--check", action="store_true", help="fetch and report available updates without pulling or rebuilding")
     return parser
 
 
@@ -1464,7 +1469,7 @@ def split_tee_command(argv):
 
 
 def _uses_room(args):
-    if args.cmd in ("doctor", "init", "rates", "ratings", "rooms", "board", "view", "unarchive", "room"):
+    if args.cmd in ("doctor", "init", "selfupdate", "self-update", "rates", "ratings", "rooms", "board", "view", "unarchive", "room"):
         return False
     if getattr(args, "archive", None) or getattr(args, "idle_hours", None) is not None:
         return False
@@ -1521,6 +1526,9 @@ def main(argv=None):
     if args.cmd == "init":
         from swarm import setup
         return setup.run_init(args)
+    if args.cmd in ("selfupdate", "self-update"):
+        from swarm import selfupdate
+        return selfupdate.run(args)
     if args.cmd == "headroom":
         from swarm import headroom
         return headroom.run(args)
