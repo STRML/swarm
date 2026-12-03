@@ -619,7 +619,7 @@ class Worker:
     def heartbeat(self, done):
         while not done.wait(self.heartbeat_secs):
             with contextlib.suppress(redis.RedisError):
-                target = store.moved_to(self.r, self.room)
+                target = store.moved_to(self.r, self.room) if self.r is not None else self.room
                 store.touch_presence(self.r, target, self.agent)
 
     def catch_up_note(self, reason):

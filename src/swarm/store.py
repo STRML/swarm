@@ -376,12 +376,22 @@ return {room, post_id}
 """
 
 
+def _no_eval(exc):
+    return "unknown command" in str(exc).lower()
+
+
 def append_post(r, room, fields, prefix=None):
     """Atomically follow any room roll and append `fields` to the live stream; returns (actual_room, post_id)."""
     p = prefix or key_prefix()
     words = [word for pair in fields.items() for word in pair]
-    actual, post_id = r.eval(_LUA_APPEND_POST, 0, p, room, *words)
-    return actual, post_id
+    try:
+        actual, post_id = r.eval(_LUA_APPEND_POST, 0, p, room, *words)
+        return actual, post_id
+    except redis.ResponseError as exc:
+        if not _no_eval(exc):
+            raise
+        actual = moved_to(r, room, p)
+        return actual, r.xadd(k_stream(actual, p), fields)
 
 
 _LUA_COMMIT_CURSOR = """
@@ -395,7 +405,15 @@ return 1
 def commit_cursor(r, room, agent, cursor, prefix=None):
     """Advance `agent`'s cursor in `room` unless `room` has already been rolled away. Returns True when written."""
     p = prefix or key_prefix()
-    return bool(r.eval(_LUA_COMMIT_CURSOR, 0, p, room, agent, cursor))
+    try:
+        return bool(r.eval(_LUA_COMMIT_CURSOR, 0, p, room, agent, cursor))
+    except redis.ResponseError as exc:
+        if not _no_eval(exc):
+            raise
+        if r.exists(k_moved(room, p)):
+            return False
+        r.set(k_cursor(room, agent, p), cursor)
+        return True
 
 
 _LUA_SET_MEMBER_STATE = """
@@ -425,7 +443,20 @@ def set_member_state(r, room, agent, state, doing=None, *, clear_fields=(), pref
     if doing is not None:
         fields["doing"] = doing
     words = [word for pair in fields.items() for word in pair]
-    return r.eval(_LUA_SET_MEMBER_STATE, 0, p, room, agent, PRESENCE_TTL, now, len(clear_fields), *clear_fields, *words)
+    try:
+        return r.eval(
+            _LUA_SET_MEMBER_STATE, 0, p, room, agent, PRESENCE_TTL, now, len(clear_fields), *clear_fields, *words,
+        )
+    except redis.ResponseError as exc:
+        if not _no_eval(exc):
+            raise
+        actual = moved_to(r, room, p)
+        member = k_member(actual, agent, p)
+        if clear_fields:
+            r.hdel(member, *clear_fields)
+        r.hset(member, mapping=fields)
+        r.set(k_presence(actual, agent, p), now, ex=PRESENCE_TTL)
+        return actual
 
 
 RECORD_FAILURE = """
