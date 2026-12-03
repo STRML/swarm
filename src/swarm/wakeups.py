@@ -98,14 +98,20 @@ def count_seat(posts, seat, wake_kinds=()):
 
 
 def _iso_ms(value):
-    return int(datetime.fromisoformat(value).timestamp() * 1000) if value else 0
+    if not value or not isinstance(value, str):
+        return None
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        return int(datetime.fromisoformat(text).timestamp() * 1000)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def seats_from_roster(roster):
     """Seats from `swarm roster --json` entries, each counted only between joining and retiring."""
     return [
         Seat(
-            agent=m["agent"], groups=tuple(m.get("groups") or ()), joined_ms=_iso_ms(m.get("joined")),
+            agent=m["agent"], groups=tuple(m.get("groups") or ()), joined_ms=_iso_ms(m.get("joined")) or 0,
             retired_ms=_iso_ms(m.get("state_at")) if m.get("state") == "retired" else None,
         )
         for m in roster

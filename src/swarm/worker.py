@@ -243,6 +243,7 @@ class Worker:
         self.url = getattr(args, "url", None) or store.default_url()
         self.room = getattr(args, "room", None) or store.default_room()
         self.r = store.connect(self.url)
+        self.room = store.moved_to(self.r, self.room)
         self.state_dir = os.path.join(store.state_root(), self.room)
         self.coordinator = os.environ.get("SWARM_COORDINATOR", "coordinator")
         self.wait_secs = max(0.05, float(os.environ.get("SWARM_WAIT_SECS", "60")))
@@ -403,6 +404,7 @@ class Worker:
     # ---- store ---------------------------------------------------------------
 
     def set_state(self, state, doing=None):
+        self.follow_move()
         pipe = self.r.pipeline()
         if state in ("waiting", "retired"):
             pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
@@ -503,13 +505,59 @@ class Worker:
         return [], None
 
     def follow_move(self):
-        """Switch to the room this one was rolled into, keeping id, session and the cursor the roll set."""
+        """Switch to the room this one was rolled into, migrating state_dir/lock while keeping id, session and cursor."""
         target = store.moved_to(self.r, self.room)
         if target == self.room:
             return False
         print(f"swarm worker: {self.agent}: room {self.room} was rolled into {target}; following it", file=sys.stderr)
+        if hasattr(self, "state_dir"):
+            self._migrate_state_dir(target)
         self.room = target
         return True
+
+    def _migrate_state_dir(self, target):
+        old_dir = self.state_dir
+        new_dir = os.path.join(store.state_root(), target)
+        os.makedirs(new_dir, exist_ok=True)
+        new_pid = os.path.join(new_dir, f"{self.agent}.pid")
+        try:
+            other = int(open(new_pid).read().strip())
+            if other != os.getpid():
+                os.kill(other, 0)
+                sys.stderr.write(f"swarm worker: {self.agent} already running in {target} as pid {other}\n")
+                sys.exit(3)
+        except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+            pass
+        prefix = f"{self.agent}."
+        pid_name = f"{self.agent}.pid"
+        if os.path.isdir(old_dir):
+            with contextlib.suppress(OSError):
+                for entry in os.scandir(old_dir):
+                    if entry.name == pid_name or not entry.name.startswith(prefix):
+                        continue
+                    dst = os.path.join(new_dir, entry.name)
+                    if not os.path.exists(dst):
+                        with contextlib.suppress(OSError):
+                            shutil.move(entry.path, dst)
+            old_stop = os.path.join(old_dir, f"stop-{self.agent}")
+            new_stop = os.path.join(new_dir, f"stop-{self.agent}")
+            if os.path.exists(old_stop) and not os.path.exists(new_stop):
+                with contextlib.suppress(OSError):
+                    shutil.move(old_stop, new_stop)
+            old_stop_all = os.path.join(old_dir, "stop-all")
+            new_stop_all = os.path.join(new_dir, "stop-all")
+            if os.path.exists(old_stop_all) and not os.path.exists(new_stop_all):
+                with contextlib.suppress(OSError):
+                    shutil.copy2(old_stop_all, new_stop_all)
+        write_atomic(new_pid, str(os.getpid()))
+        old_pid = os.path.join(old_dir, pid_name)
+        try:
+            if int(open(old_pid).read().strip()) == os.getpid():
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(old_pid)
+        except (FileNotFoundError, ValueError, OSError):
+            pass
+        self.state_dir = new_dir
 
     def groups(self):
         return self.r.smembers(store.k_groups(self.room, self.agent))
@@ -520,11 +568,20 @@ class Worker:
         groups = self.groups()
         return any(store.wakes(m, self.agent, groups) for m in msgs)
 
-    def commit(self, cursor):
-        self.r.set(store.k_cursor(self.room, self.agent), cursor)
+    def commit(self, cursor, *, room=None):
+        if room is not None and room != self.room:
+            return
+        target = room or self.room
+        if not store.commit_cursor(self.r, target, self.agent, cursor):
+            self.follow_move()
 
     def post(self, to, body, kind="msg", topic=""):
-        self.r.xadd(store.k_stream(self.room), store.make_fields(self.agent, to, body, kind=kind, topic=topic))
+        self.follow_move()
+        actual, _ = store.append_post(
+            self.r, self.room, store.make_fields(self.agent, to, body, kind=kind, topic=topic),
+        )
+        if actual != self.room:
+            self.follow_move()
 
     def record_usage(self, usage, *, count_turn=True):
         key = store.k_member(self.room, self.agent)
@@ -556,7 +613,8 @@ class Worker:
     def heartbeat(self, done):
         while not done.wait(self.heartbeat_secs):
             with contextlib.suppress(redis.RedisError):
-                store.touch_presence(self.r, self.room, self.agent)
+                target = store.moved_to(self.r, self.room)
+                store.touch_presence(self.r, target, self.agent)
 
     def catch_up_note(self, reason):
         return f"{reason} Run `swarm tail --room {self.room} -n 20` to catch up.\n\n"
@@ -808,13 +866,15 @@ class Worker:
         try:
             model = observed_model(out_path, self.codex_home())
             if model:
-                self.r.hset(store.k_member(self.room, self.agent), "model", model)
+                target = store.moved_to(self.r, self.room)
+                self.r.hset(store.k_member(target, self.agent), "model", model)
             return model
         except (redis.RedisError, OSError, AttributeError, TypeError):
             return ""
 
     def wake(self, msgs, retry=None, blocked_reason=None):
         self.turn_started_at = None
+        origin_room = self.room
         stop = threading.Event()
         try:
             self.set_state("working", doing="")
@@ -839,6 +899,8 @@ class Worker:
         finally:
             stop.set()
             self.pause_quota_refresh()
+        with contextlib.suppress(redis.RedisError):
+            self.follow_move()
         if fatal := self.fatal(result):
             self.remember_fatal(fatal, retry)
             try:
@@ -850,7 +912,8 @@ class Worker:
             self.clear_blocks(self.turn_started_at, recovered=result.returncode == 0)
         save_turn = not (getattr(self, "cold_rotating", False) and result.returncode != 0)
         parsed = self.record_turn(result.stdout, resumed, save=save_turn)
-        auto_reply = not result.returncode and (self.replies_on_stdout() or not self.posted_since(head))
+        posted_head = f"{int((self.turn_started_at or 0) * 1000)}-0" if self.room != origin_room else head
+        auto_reply = not result.returncode and (self.replies_on_stdout() or not self.posted_since(posted_head))
         if (retry or blocked_reason) and self.turn_started_at is not None and not self.current_blocks():
             self.unblocked()
         if result.returncode:
@@ -927,6 +990,7 @@ class Worker:
         return (self.seat["kind"] == "agy" and not swarm_config.writes(self.seat)) or os.environ.get("SWARM_SEAT_REPLY") == "stdout"
 
     def report_crash(self, result):
+        self.follow_move()
         structured = blocks.structured_errors(self.seat["kind"], result.stdout)
         details = structured[-1] if structured else ""
         tail = (result.stderr or (result.stdout if not structured else "") or "").strip()[-800:]
@@ -967,7 +1031,7 @@ class Worker:
         return "\n".join(lines)
 
     def role_guide(self):
-        if self.r.hget(store.k_member(self.room, self.agent), "role") != "verifier":
+        if self.r.hget(store.k_member(self.room, self.agent), "role") not in ("verifier", "verifier-lite"):
             return ""
         return (
             "\n- You are a verifier: post verdicts only, one per commit you checked, with "
@@ -1388,7 +1452,7 @@ class Worker:
         body = f"{self.agent}: stall alert command failed ({detail})."
         fields = store.make_fields(self.agent, self.coordinator, body, kind="system", topic=store.STALL_ALERT_TOPIC)
         with contextlib.suppress(redis.RedisError):
-            self.r.xadd(store.k_stream(self.room), fields)
+            store.append_post(self.r, self.room, fields)
 
     def wait_for_alert(self, proc, message):
         deadline = time.monotonic() + STALL_ALERT_TIMEOUT
@@ -1416,23 +1480,27 @@ class Worker:
 
     def wait_ready(self, blocked_reason):
         msgs, cursor = self.wait()
+        origin_room = self.room
         if stopped := next((m for m in reversed(msgs) if self.ends_swarm(m)), None):
-            self.commit(cursor)
+            self.commit(cursor, room=origin_room)
             return stopped
         if msgs and not self.current_blocks() and self.wake_safely(msgs, blocked_reason=blocked_reason):
-            self.commit(cursor)
+            self.commit(cursor, room=origin_room)
         if not msgs and blocked_reason and self.block_retry_at:
             self.set_state("waiting", doing="")
             self.block_retry_at = 0
         return None
 
     def unblocked(self):
-        pipe = self.r.pipeline()
+        self.follow_move()
         fields = store.make_fields(
             self.agent, self.coordinator, f"{self.agent}: {self.harness} unblocked.",
             kind="system", topic=store.SEAT_RECOVERY_TOPIC,
         )
-        pipe.xadd(store.k_stream(self.room), fields)
+        actual, _ = store.append_post(self.r, self.room, fields)
+        if actual != self.room:
+            self.follow_move()
+        pipe = self.r.pipeline()
         pipe.hdel(store.k_member(self.room, self.agent), *store.FAILURE_FIELDS)
         self.queue_state(pipe, "waiting", doing="")
         pipe.execute()
@@ -1457,9 +1525,10 @@ class Worker:
         return [], None
 
     def blocked_stop(self):
+        origin_room = self.room
         controls, cursor = self.blocked_mail(lambda msg: store.is_stop(msg) and self.ends_swarm(msg))
         if controls:
-            self.commit(cursor)
+            self.commit(cursor, room=origin_room)
             return controls[-1]
         return None
 
@@ -1472,21 +1541,25 @@ class Worker:
         return time.monotonic() >= due and all(now >= mark.next_probe_at for _, mark in marks)
 
     def wait_blocked(self, marks):
+        if self.follow_move():
+            return None, None
         if marks and time.monotonic() >= self.block_retry_at:
             self.announce_block(marks)
         store.touch_presence(self.r, self.room, self.agent)
         if stopped := self.blocked_stop():
             return stopped, None
         if self.retry_due(marks):
+            origin_room = self.room
             msgs, cursor = self.blocked_mail(lambda msg: msg["kind"] != ECHO or store.is_stop(msg))
             if stopped := next((m for m in reversed(msgs) if store.is_stop(m) and self.ends_swarm(m)), None):
-                self.commit(cursor)
+                self.commit(cursor, room=origin_room)
                 return stopped, None
             if msgs:
                 return None, (msgs, cursor)
         return None, None
 
     def announce_block(self, marks, *, saved=True):
+        self.follow_move()
         member = store.k_member(self.room, self.agent)
         reason = "\n".join(dict.fromkeys(mark.reason for _, mark in marks))
         state, doing, failure_id = self.r.hmget(member, "state", "doing", "failure_id")
@@ -1527,8 +1600,9 @@ class Worker:
             ):
                 return
             self.last_retry_at = time.monotonic()
+            origin_room = self.room
             if self.wake_safely(msgs, retry=marks):
-                self.commit(cursor)
+                self.commit(cursor, room=origin_room)
 
     def account_defers_retry(self, key, mark):
         try:

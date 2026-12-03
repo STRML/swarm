@@ -364,22 +364,65 @@ def finish_room(r, room, fields):
     return post_id
 
 
+_LUA_APPEND_POST = """
+local p, room = ARGV[1], ARGV[2]
+for _ = 1, 5 do
+    local target = redis.call('GET', p .. ':moved:' .. room)
+    if not target then break end
+    room = target
+end
+local post_id = redis.call('XADD', p .. ':stream:' .. room, '*', unpack(ARGV, 3))
+return {room, post_id}
+"""
+
+
+def append_post(r, room, fields, prefix=None):
+    """Atomically follow any room roll and append `fields` to the live stream; returns (actual_room, post_id)."""
+    p = prefix or key_prefix()
+    words = [word for pair in fields.items() for word in pair]
+    actual, post_id = r.eval(_LUA_APPEND_POST, 0, p, room, *words)
+    return actual, post_id
+
+
+_LUA_COMMIT_CURSOR = """
+local p, room, agent, cursor = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
+if redis.call('EXISTS', p .. ':moved:' .. room) == 1 then return 0 end
+redis.call('SET', p .. ':cursor:' .. room .. ':' .. agent, cursor)
+return 1
+"""
+
+
+def commit_cursor(r, room, agent, cursor, prefix=None):
+    """Advance `agent`'s cursor in `room` unless `room` has already been rolled away. Returns True when written."""
+    p = prefix or key_prefix()
+    return bool(r.eval(_LUA_COMMIT_CURSOR, 0, p, room, agent, cursor))
+
+
 RECORD_FAILURE = """
-local previous_kind = redis.call('HGET', KEYS[1], 'failure_kind')
-local previous_id = redis.call('HGET', KEYS[1], 'failure_id')
-local previous_reason = redis.call('HGET', KEYS[1], 'failure_reason')
-local same_block = ARGV[1] == 'blocked' and previous_kind == 'blocked' and previous_id and previous_reason == ARGV[2]
+local p, room, agent = ARGV[1], ARGV[2], ARGV[3]
+for _ = 1, 5 do
+    local target = redis.call('GET', p .. ':moved:' .. room)
+    if not target then break end
+    room = target
+end
+local member = p .. ':member:' .. room .. ':' .. agent
+local stream = p .. ':stream:' .. room
+local previous_kind = redis.call('HGET', member, 'failure_kind')
+local previous_id = redis.call('HGET', member, 'failure_id')
+local previous_reason = redis.call('HGET', member, 'failure_reason')
+local same_block = ARGV[4] == 'blocked' and previous_kind == 'blocked' and previous_id and previous_reason == ARGV[5]
 if not same_block then
-    local post_id = redis.call('XADD', KEYS[2], '*', unpack(ARGV, 3))
-    redis.call('HSET', KEYS[1], 'failure_id', post_id, 'failure_at', string.match(post_id, '^%d+'),
-               'failure_kind', ARGV[1], 'failure_reason', ARGV[2])
+    local post_id = redis.call('XADD', stream, '*', unpack(ARGV, 6))
+    redis.call('HSET', member, 'failure_id', post_id, 'failure_at', string.match(post_id, '^%d+'),
+               'failure_kind', ARGV[4], 'failure_reason', ARGV[5])
 end
 """
 
 
-def record_failure(pipe, room, agent, kind, reason, fields):
+def record_failure(pipe, room, agent, kind, reason, fields, prefix=None):
+    p = prefix or key_prefix()
     words = [word for pair in fields.items() for word in pair]
-    pipe.eval(RECORD_FAILURE, 2, k_member(room, agent), k_stream(room), kind, reason, *words)
+    pipe.eval(RECORD_FAILURE, 0, p, room, agent, kind, reason, *words)
 
 
 def fields_to_msg(msg_id, fields):
@@ -1243,6 +1286,8 @@ def sweep_idle(r, hours, retain_seconds, archived=None, prefix=None):
 MOVE_HOPS = 5
 BUSY_DAY_POSTS = 1500
 CARRY_FIELDS_SKIPPED = ("finished_id",)
+ROLL_UNREAD_CAP = 100
+ROLL_UNREAD_SCAN_CAP = 1000
 
 
 def moved_to(r, room, prefix=None):
@@ -1265,13 +1310,115 @@ def _pinned_summary(old, aid, roster):
     return "\n".join(lines)
 
 
+def _narrow_fields(raw_fields, post, needed, groups_by_agent):
+    """Copy `raw_fields` with `to` and `cc` narrowed to `needed`, preserving who wakes vs who stays held."""
+    wake_targets = [
+        a for a in needed
+        if not (post.get("cc") and not addressed_to(primary_targets(post), a, groups_by_agent[a]))
+    ]
+    cc_targets = [a for a in needed if a not in wake_targets]
+    fields = dict(raw_fields)
+    fields["to"] = ",".join(wake_targets + cc_targets)
+    if cc_targets:
+        fields["cc"] = ",".join(cc_targets)
+    else:
+        fields.pop("cc", None)
+    return fields
+
+
+def _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p):
+    """Replay unread posts (up to ROLL_UNREAD_CAP per active member) and roll-window posts into `new`."""
+    stream_arch = archive_stream(aid, p)
+    stream_new = k_stream(new, p)
+    active = [m for m in roster if m.get("state") != "retired"]
+    groups_by_agent = {m["agent"]: set(m.get("groups") or ()) for m in active}
+    old_cursors = {}
+    floors = {}
+    for m in active:
+        agent = m["agent"]
+        cur = r.get(k_cursor(old, agent, p))
+        old_cursors[agent] = cur if cur is not None else snapshot_head
+        floors[agent] = r.hmget(archive_member(aid, agent, p), "replay_floor", "backlog_floor")
+
+    def can_deliver(post, agent):
+        replay_floor, backlog_floor = floors[agent]
+        return deliverable(
+            post, agent, groups=groups_by_agent[agent],
+            replay_floor=replay_floor, backlog_floor=backlog_floor,
+        )
+
+    # Part 1: Pre-roll unread posts (<= snapshot_head) for lagging active members, bounded reverse scan.
+    still_lagging = {a for a in old_cursors if id_key(old_cursors[a]) < id_key(snapshot_head)}
+    unread_counts = dict.fromkeys(still_lagging, 0)
+    pre_roll = []
+    if still_lagging and snapshot_head != "0-0":
+        upper, scanned = snapshot_head, 0
+        while still_lagging and scanned < ROLL_UNREAD_SCAN_CAP:
+            batch = min(BACKLOG_PAGE_SIZE, ROLL_UNREAD_SCAN_CAP - scanned)
+            entries = r.xrevrange(stream_arch, max=upper, count=batch)
+            if not entries:
+                break
+            scanned += len(entries)
+            for msg_id, raw_fields in entries:
+                post = fields_to_msg(msg_id, raw_fields)
+                needed = []
+                for agent in list(still_lagging):
+                    if id_key(msg_id) <= id_key(old_cursors[agent]):
+                        still_lagging.discard(agent)
+                        continue
+                    if can_deliver(post, agent):
+                        needed.append(agent)
+                        unread_counts[agent] += 1
+                        if unread_counts[agent] >= ROLL_UNREAD_CAP:
+                            still_lagging.discard(agent)
+                if needed:
+                    pre_roll.append((msg_id, raw_fields, post, needed, False))
+                if not still_lagging:
+                    break
+            upper = f"({entries[-1][0]}"
+    pre_roll.reverse()
+
+    # Part 2: Roll-window posts (> snapshot_head) written to `old` between snapshot and archive.
+    roll_window = []
+    lower = f"({snapshot_head}" if snapshot_head != "0-0" else "-"
+    while True:
+        entries = r.xrange(stream_arch, min=lower, count=BACKLOG_PAGE_SIZE)
+        if not entries:
+            break
+        for msg_id, raw_fields in entries:
+            post = fields_to_msg(msg_id, raw_fields)
+            needed = [a for a in old_cursors if id_key(msg_id) > id_key(old_cursors[a]) and can_deliver(post, a)]
+            roll_window.append((msg_id, raw_fields, post, needed, True))
+        lower = f"({entries[-1][0]}"
+
+    if not pre_roll and not roll_window:
+        return
+    pipe = r.pipeline(transaction=False)
+    queued = 0
+    for _, raw_fields, post, needed, is_window in pre_roll + roll_window:
+        eligible = [a for a in old_cursors if can_deliver(post, a)]
+        if not needed:
+            if is_window and not eligible:
+                pipe.xadd(stream_new, raw_fields)
+                queued += 1
+            continue
+        if len(needed) == len(eligible):
+            pipe.xadd(stream_new, raw_fields)
+        else:
+            pipe.xadd(stream_new, _narrow_fields(raw_fields, post, needed, groups_by_agent))
+        queued += 1
+    if queued:
+        pipe.execute()
+
+
 def roll_room(r, old, new, retain_seconds, prefix=None):
     """Open `new` with `old`'s title, members, groups, notes and newest briefs; archive `old`; point `old` at `new`.
 
     Returns (status, detail): ("ok", archive id), ("absent", None), ("taken", None), ("moved", target) when `new` was
     itself rolled away, or ("failed", reason) after undoing the new room. The new room and every member's cursor exist
     before the redirect does, so a post that follows the redirect is never skipped, and the redirect lives as long as
-    the archive.
+    the archive. Unread posts for active members and posts written to `old` during the roll window are carried into
+    `new` after the pinned summary.
     """
     p = prefix or key_prefix()
     if not r.exists(k_stream(old, p)):
@@ -1280,6 +1427,8 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
         return "moved", r.get(k_moved(new, p))
     if r.exists(k_stream(new, p), k_meta(new, p)) or any(r.scan_iter(match=k_member(new, "*", p), count=SCAN_COUNT)):
         return "taken", None
+    head = r.xrevrange(k_stream(old, p), count=1)
+    snapshot_head = head[0][0] if head else "0-0"
     roster = [{**m, "notes": load_notes(r, old, m["agent"])[0]} for m in list_roster(r, old)]
     try:
         _open_successor(r, old, new, roster, p)
@@ -1294,9 +1443,10 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
         clear_room(r, new, force=True, prefix=p)
         return "failed", str(exc)
     aid = archived["archive_id"]
+    r.xadd(k_stream(new, p), make_fields("swarm", "all", _pinned_summary(old, aid, roster), kind="fyi", topic="pinned"))
+    _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p)
     if roster:
         r.delete(*(k_cursor(old, m["agent"], p) for m in roster))
-    r.xadd(k_stream(new, p), make_fields("swarm", "all", _pinned_summary(old, aid, roster), kind="fyi", topic="pinned"))
     return "ok", aid
 
 

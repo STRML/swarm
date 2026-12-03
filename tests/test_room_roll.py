@@ -37,6 +37,8 @@ class RoomRollE2E(CliE2E):
         self.send("old brief", "--to", "w1", "--topic", "brief")
         self.send("Your brief: own the lock code.", "--to", "w1", "--topic", "brief")
         self.send("chatter", "--to", "w1")
+        self.run_swarm("poll", "--as", "w1")
+        self.cli("--url", self.url, "--room", self.room, "poll", "--as", "boss")
 
     def roll(self, *extra, rc=0):
         return self.cli("--url", self.url, "room", "roll", self.room, self.new, *extra)
@@ -116,6 +118,59 @@ class RoomRollE2E(CliE2E):
         got = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w1", "--timeout", "2")
         self.assertIn("mid-roll", [json.loads(line)["body"] for line in got.stdout.splitlines()])
 
+    def test_roll_window_post_written_to_old_before_archive_is_carried_to_new(self):
+        self.populate()
+        real = store.archive_room
+
+        def post_to_old_then_archive(r, room, *args, **kwargs):
+            r.xadd(store.k_stream(self.room), store.make_fields("boss", "w1", "in-window"))
+            return real(r, room, *args, **kwargs)
+
+        with mock.patch.object(store, "archive_room", post_to_old_then_archive):
+            self.assertEqual(store.roll_room(self.r, self.room, self.new, 3600)[0], "ok")
+        self.assertFalse(self.r.exists(store.k_stream(self.room)))
+        got = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w1", "--timeout", "2")
+        bodies = [json.loads(line)["body"] for line in got.stdout.splitlines()]
+        self.assertEqual(bodies[-1], "in-window")
+
+    def test_unread_posts_at_roll_time_are_carried_only_to_lagging_active_members(self):
+        self.populate()
+        self.join("w2", "--role", "worker")
+        self.join("retiree", "--role", "worker")
+        self.run_swarm("state", "--as", "retiree", "retired", "--doing", "done")
+        self.send("for both", "--to", "w1,w2")
+        self.send("for retiree", "--to", "retiree")
+        self.run_swarm("poll", "--as", "w1")
+        self.assertEqual(self.roll().returncode, 0)
+        # w1 already read "for both" before the roll and must not be woken again.
+        w1_wait = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w1", "--timeout", "0.3")
+        self.assertEqual(w1_wait.stdout.strip(), "")
+        # w2 had not read "for both", so it wakes on it in the new room.
+        w2_wait = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w2", "--timeout", "2")
+        w2_bodies = [json.loads(line)["body"] for line in w2_wait.stdout.splitlines()]
+        self.assertEqual(w2_bodies[-1], "for both")
+        # Retired members' unread posts are not carried into the fresh room.
+        new_bodies = [f["body"] for _, f in self.r.xrange(store.k_stream(self.new))]
+        self.assertNotIn("for retiree", new_bodies)
+
+    def test_unread_cc_post_stays_held_after_roll_until_next_wake(self):
+        self.populate()
+        self.join("w2", "--role", "worker")
+        self.send("cc report", "--to", "w1", "--cc", "w2")
+        self.run_swarm("poll", "--as", "w1")
+        self.assertEqual(self.roll().returncode, 0)
+        # w2 was only cc'd, so the carried post must stay held and not wake w2.
+        held_wait = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w2", "--timeout", "0.3")
+        self.assertEqual(held_wait.stdout.strip(), "")
+        self.cli("--url", self.url, "--room", self.new, "send", "--from", "boss", "--to", "w2", "real wake")
+        got = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w2", "--timeout", "2")
+        bodies = [json.loads(line)["body"] for line in got.stdout.splitlines()]
+        self.assertIn("cc report", bodies)
+        self.assertEqual(bodies[-1], "real wake")
+        # w1 already read it and still has nothing pending.
+        w1_wait = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w1", "--timeout", "0.3")
+        self.assertEqual(w1_wait.stdout.strip(), "")
+
     def test_a_failed_archive_undoes_the_new_room_and_the_redirect(self):
         self.populate()
         with mock.patch.object(store, "archive_room", return_value={"status": "absent"}):
@@ -165,6 +220,25 @@ class RoomRollE2E(CliE2E):
         self.assertIn("w1", text)
         self.assertIn("ack", text)
 
+    def test_stats_handles_malformed_joined_and_state_at(self):
+        self.join("boss", "--role", "coordinator")
+        self.join("w1")
+        self.join("w2")
+        self.join("w3")
+        self.r.hset(store.k_member(self.room, "w1"), "joined", "not-a-date")
+        self.r.hset(store.k_member(self.room, "w2"), mapping={"state": "retired", "state_at": "2026-99-99"})
+        self.r.hset(store.k_member(self.room, "w3"), mapping={"joined": "2026-01-01T00:00:00Z", "state": "retired"})
+        self.r.hdel(store.k_member(self.room, "w3"), "state_at")
+        self.send("ping w1", "--to", "w1")
+        self.send("ping w2", "--to", "w2")
+        self.send("ping w3", "--to", "w3")
+        res = self.run_swarm("--json", "stats", "--hours", "24")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        stats = json.loads(res.stdout)
+        self.assertEqual(stats["seats"]["w1"]["wakes"], 1)
+        self.assertEqual(stats["seats"]["w2"]["wakes"], 1)
+        self.assertEqual(stats["seats"]["w3"]["wakes"], 1)
+
 
 class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
     def test_a_running_worker_moves_to_the_new_room_without_rejoining(self):
@@ -182,6 +256,78 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
         self.assertIn(f"room {new}", self.seat_calls()[1]["prompt"])
         self.assertIn("after-roll", self.seat_calls()[1]["prompt"])
         self.wait_for(lambda: self.r.hget(store.k_member(new, "w1"), "turns") == "2")
+
+    def test_worker_migrates_state_dir_lock_and_honors_stop_file_in_new_room(self):
+        import os
+        new = self.room + "-2"
+        self.addCleanup(lambda: [self.r.delete(k) for k in self.r.scan_iter(match=f"*{self.room}*")])
+        self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
+        proc = self.start_worker()
+        self.wait_for(lambda: self.member().get("state") == "waiting")
+        self.swarm("send", "--from", "coord", "--to", "w1", "turn one")
+        self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting")
+        old_pid = os.path.join(self.state, self.room, "w1.pid")
+        new_pid = os.path.join(self.state, new, "w1.pid")
+        old_sess = os.path.join(self.state, self.room, "w1.cmd.session")
+        new_sess = os.path.join(self.state, new, "w1.cmd.session")
+        self.assertTrue(os.path.exists(old_pid))
+        self.assertTrue(os.path.exists(old_sess))
+        rolled = self.swarm("room", "roll", self.room, new)
+        self.assertEqual(rolled.returncode, 0, rolled.stderr)
+        self.wait_for(lambda: os.path.exists(new_pid) and not os.path.exists(old_pid), timeout=10)
+        self.assertTrue(os.path.exists(new_sess), "session file should move with the worker")
+        # Write ONLY the stop file in the new room's state dir (no __SHUTDOWN__ post) to prove follow_move updated state_dir.
+        with open(os.path.join(self.state, new, "stop-w1"), "w", encoding="utf-8") as f:
+            f.write("stop via new dir\n")
+        self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertEqual(self.r.hget(store.k_member(new, "w1"), "state"), "retired")
+        self.assertIn("stop via new dir", self.r.hget(store.k_member(new, "w1"), "doing") or "")
+        self.assertFalse(os.path.exists(new_pid), "worker should unlock its new pid file on exit")
+
+    def test_worker_mid_roll_auto_post_and_commit_never_recreate_old_stream(self):
+        import os, textwrap
+        new = self.room + "-2"
+        self.addCleanup(lambda: [self.r.delete(k) for k in self.r.scan_iter(match=f"*{self.room}*")])
+        started = os.path.join(self.tmp, "turn.started")
+        release = os.path.join(self.tmp, "turn.release")
+        slow_seat = os.path.join(self.tmp, "slow_seat.py")
+        with open(slow_seat, "w", encoding="utf-8") as f:
+            f.write(textwrap.dedent(f"""\
+                import json, os, sys, time
+                prompt = sys.stdin.read()
+                with open(os.environ["FAKE_LOG"], "a") as lf:
+                    lf.write(json.dumps({{"prompt": prompt}}) + "\\n")
+                if not os.path.exists({started!r}):
+                    open({started!r}, "w").close()
+                    deadline = time.time() + 15
+                    while not os.path.exists({release!r}) and time.time() < deadline:
+                        time.sleep(0.05)
+                print(json.dumps({{"type": "result", "result": "auto reply body", "session_id": "s1",
+                                   "usage": {{"input_tokens": 5, "output_tokens": 5}}}}))
+            """))
+        self.env["SWARM_SEAT_CMD"] = f"{test_token_savings.sys.executable} {slow_seat}"
+        self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
+        self.start_worker()
+        self.wait_for(lambda: self.member().get("state") == "waiting")
+        self.swarm("send", "--from", "coord", "--to", "w1", "before roll")
+        self.wait_for(lambda: os.path.exists(started), timeout=10)
+        # Roll while the worker is mid-turn on the old room.
+        rolled = self.swarm("room", "roll", self.room, new)
+        self.assertEqual(rolled.returncode, 0, rolled.stderr)
+        open(release, "w").close()
+        self.wait_for(
+            lambda: any(
+                f.get("body") == "auto reply body" for _, f in self.r.xrange(store.k_stream(new))
+            ),
+            timeout=15,
+        )
+        self.wait_for(lambda: self.r.hget(store.k_member(new, "w1"), "state") == "waiting", timeout=10)
+        self.assertFalse(self.r.exists(store.k_stream(self.room)), "mid-roll auto-post must not recreate stream:old")
+        self.assertFalse(self.r.exists(store.k_cursor(self.room, "w1")), "mid-roll commit must not recreate cursor:old")
+        self.assertFalse(self.r.exists(store.k_member(self.room, "w1")), "mid-roll state/usage must not recreate member:old")
+        # Worker continues accepting new work in the new room normally.
+        self.swarm("send", "--from", "coord", "--to", "w1", "--room", new, "follow-up in new")
+        self.wait_for(lambda: any("follow-up in new" in c["prompt"] for c in self.seat_calls()), timeout=15)
 
 
 def load_tests(loader, tests, pattern):

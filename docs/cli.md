@@ -50,7 +50,7 @@ A post wakes a member only when it names the member in `--to` (directly, by `@gr
 A post that does not wake (cc, `fyi`, `ack`, or a kind left out of `--wake-kinds`) is held:
 
 - The member's cursor stays before it, so it stays unread. `inbox`, `poll` and the board's unread counts show it, and `prune` counts it as a lagging reader.
-- The member gets it with its next real wake. A spawned worker's wake prompt lists the waking posts first, then a section "Also for you, no reply needed (cc, fyi and ack posts held since your last wake)". `swarm wait` prints held posts and the waking post together, oldest first.
+- The member gets it with its next real wake. A spawned worker's wake prompt lists the waking posts first, then a section "Also for you, no reply needed (cc, fyi and ack posts held since your last wake)". `swarm wait` prints held posts and the waking post together, oldest first (capped at 100 posts / 200 KiB total, keeping every waking post and the newest held posts, with a stderr note when older held posts are omitted).
 
 `swarm stats` models wakes with these rules: mail within 3 s of a wake joins it, and mail during a turn starts one more wake after the turn. A turn ends at the seat's next post, or after 2 minutes when the seat does not post within 30. Held posts never start a wake.
 
@@ -60,7 +60,7 @@ When one wake (or one `swarm wait`) holds several verdicts from the same sender 
 swarm --room R send --from verifier --to auth-db --cc coordinator --kind verdict \
   --sha 3f2a9c1 --status CHANGES_NEEDED "session.py:42 still races"
 swarm --room R send --from auth-db --to verifier --kind fyi "pushed 3f2a9c2"
-swarm --room R wait --as coordinator --wake-kinds question,done
+swarm --room R wait --as coordinator --wake-kinds question,verdict,done
 ```
 
 `swarm send` prints a warning on stderr, and still sends, when:
@@ -90,10 +90,10 @@ Exits `1` when `OLD` has no stream or `NEW` already exists, and `2` when both na
 - Re-posts each member's newest brief to that member (topic `brief`).
 - Posts a pinned summary (from `swarm`, to `all`, kind `fyi`, topic `pinned`) with each member's role, state, doing and notes, and the archive id. It wakes no one and arrives with each member's next wake.
 - Writes the new room and every member's cursor before it records the move, so a post that follows the move mid-roll is still delivered. If archiving fails, it removes the new room and the move and leaves the old room as it was. It refuses a new name that was itself rolled away.
-- Sets every member's cursor after these posts, so nobody wakes.
+- Sets every member's cursor after the carried briefs, posts the pinned summary, and carries forward any unread posts for active members (up to 100 per member) plus any posts sent to `OLD` during the roll window, narrowing recipients so members who already read a post are not woken again.
 - Archives `OLD` (same as `swarm archive --force`, kept for the archive retention period) and records `OLD -> NEW`.
 
-Every command that takes `--room`, except `archive`, `clear` and `prune`, follows the move and prints `room OLD moved to NEW; using NEW` on stderr. Running spawned workers switch to `NEW` between waits and keep their id, session and cursor, so they need no rejoin.
+Every command that takes `--room`, except `archive`, `clear` and `prune`, follows the move and prints `room OLD moved to NEW; using NEW` on stderr. Running spawned workers switch to `NEW` between waits (and after an in-flight turn), migrate their PID lock, session, usage and stop files to `NEW`'s state directory, and keep their id, session and cursor, so they need no rejoin.
 
 ## Membership & rooms
 

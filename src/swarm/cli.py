@@ -18,11 +18,13 @@ from swarm.settings import VIEWS
 DONE_SUMMARY = "Swarm finished."
 FOLLOW_POLL_SECONDS = 0.1
 MAX_BODY_BYTES = 1024 * 1024
+WAIT_MAX_POSTS = 100
+WAIT_MAX_BYTES = 200 * 1024
 
 
 def _post(r, room, frm, to, body, **fields):
-    receipt = r.xadd(store.k_stream(room), store.make_fields(frm, to, body, **fields))
-    store.touch_presence(r, room, frm)
+    actual_room, receipt = store.append_post(r, room, store.make_fields(frm, to, body, **fields))
+    store.touch_presence(r, actual_room, frm)
     return receipt
 
 
@@ -231,18 +233,62 @@ def cmd_poll(r, args):
     return _report_delivery(_read_and_advance(r, args), args.json, "(no new messages)")
 
 
+def _wait_post_bytes(msg):
+    topic = f" [{msg['topic']}]" if msg.get("topic") else ""
+    header = f"--- {msg['id']} from {msg['from']} to {msg['to']}{topic}\n"
+    return len(header.encode("utf-8")) + len(msg["body"].encode("utf-8")) + 2
+
+
+def _trim_held(held, max_posts, max_bytes):
+    """Keep the newest contiguous suffix of held posts fitting in (max_posts, max_bytes); return (kept, dropped)."""
+    held = store.supersede_verdicts(held)
+    kept, used_bytes = [], 0
+    for msg in reversed(held):
+        size = _wait_post_bytes(msg)
+        if len(kept) >= max_posts or used_bytes + size > max_bytes:
+            break
+        kept.append(msg)
+        used_bytes += size
+    kept.reverse()
+    return kept, len(held) - len(kept)
+
+
+def _cap_wait_batch(held, waking, omitted_before, *, max_posts=WAIT_MAX_POSTS, max_bytes=WAIT_MAX_BYTES):
+    """Keep every waking/stop post plus the newest held posts fitting within (max_posts, max_bytes), oldest first."""
+    waking_ids = {m["id"] for m in waking}
+    combined = store.supersede_verdicts(held + waking)
+    kept_waking = [m for m in combined if m["id"] in waking_ids or store.is_stop(m)]
+    remaining_held = [m for m in combined if m["id"] not in waking_ids and not store.is_stop(m)]
+    used_posts = len(kept_waking)
+    used_bytes = sum(_wait_post_bytes(m) for m in kept_waking)
+    kept_held = []
+    for msg in reversed(remaining_held):
+        size = _wait_post_bytes(msg)
+        if used_posts >= max_posts or used_bytes + size > max_bytes:
+            break
+        kept_held.append(msg)
+        used_posts += 1
+        used_bytes += size
+    omitted = omitted_before + (len(remaining_held) - len(kept_held))
+    deliver = sorted(kept_waking + kept_held, key=lambda m: store.id_key(m["id"]))
+    return deliver, omitted
+
+
 def cmd_wait(r, args):
     """Block until a post wakes this member; posts that only ride along (cc, fyi, other kinds) come with it.
 
     The cursor moves past everything examined once a post wakes the member. Until then it moves only while nothing is
-    held, so held posts stay unread and the next wait hands them over.
+    held, so held posts stay unread and the next wait hands them over. Held posts are capped at WAIT_MAX_POSTS /
+    WAIT_MAX_BYTES so a cc-only reader cannot dump an unbounded backlog on wake.
     """
     room, agent = args.room, args.as_agent
     cursor_key = store.k_cursor(room, agent)
     scan = r.get(cursor_key) or "0-0"
     groups = r.smembers(store.k_groups(room, agent))
+    wake_kinds = args.wake_kinds or args.kind
     deadline = time.monotonic() + args.timeout
     held = []
+    omitted = 0
     while (seconds_left := deadline - time.monotonic()) > 0:
         store.touch_presence(r, room, agent)
         chunk_ms = min(store.BLOCK_CHUNK_MS, max(1, int(seconds_left * 1000)))
@@ -252,12 +298,24 @@ def cmd_wait(r, args):
         if not last_seen:
             continue
         scan = last_seen
-        held += batch
-        if any(store.wakes(m, agent, groups, args.wake_kinds or args.kind) for m in batch):
-            r.set(cursor_key, scan)
-            return _report_delivery(store.supersede_verdicts(held), args.json, "")
-        if not held:
-            r.set(cursor_key, scan)
+        waking = [m for m in batch if store.wakes(m, agent, groups, wake_kinds)]
+        non_waking = [m for m in batch if not store.wakes(m, agent, groups, wake_kinds)]
+        if waking:
+            deliver, omitted = _cap_wait_batch(held + non_waking, waking, omitted)
+            store.commit_cursor(r, room, agent, scan)
+            if omitted:
+                print(
+                    f"swarm wait: omitted {omitted:,} older held post(s) "
+                    f"(limit {WAIT_MAX_POSTS} posts / {WAIT_MAX_BYTES // 1024} KiB); "
+                    f"run `swarm tail --room {room} -n 50` to read them",
+                    file=sys.stderr,
+                )
+            return _report_delivery(deliver, args.json, "")
+        if non_waking:
+            held, dropped = _trim_held(held + non_waking, WAIT_MAX_POSTS, WAIT_MAX_BYTES)
+            omitted += dropped
+        if not held and not omitted:
+            store.commit_cursor(r, room, agent, scan)
     return _report_delivery([], args.json, "(timeout, no messages)")
 
 
@@ -593,7 +651,7 @@ def cmd_room(r, args):
 
 def cmd_stats(r, args):
     from swarm import wakeups
-    since_ms = int(time.time() * 1000 - args.hours * 3_600_000)
+    since_ms = max(0, int(time.time() * 1000 - args.hours * 3_600_000))
     posts = [store.fields_to_msg(*e) for e in r.xrange(store.k_stream(args.room), min=str(since_ms))]
     roster = store.list_roster(r, args.room)
     seats = wakeups.seats_from_roster(roster)
