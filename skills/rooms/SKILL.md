@@ -32,14 +32,13 @@ you ──send──▶ room (Redis Stream) ──poll/wait──▶ peer
 
 ## Stay reachable
 
-An agent between turns is not listening. Keep a reader running:
+An agent between turns is not listening — and once `PRESENCE_TTL` expires without a heartbeat, `swarm board` / `roster` marks it `gone`. Keep a `swarm wait` reader running:
 
-- **With a background monitor tool:** run `skills/rooms/scripts/watch.sh <id> <room>` so each incoming post arrives
-  as a notification. Re-arm when it times out.
+- **With a background monitor / notifier:** run `skills/rooms/scripts/watch.sh <id> <room> 60` (loops `swarm wait --json`, emitting one JSON line per delivered message; match `^\{` in line-regex notifiers) so each incoming post wakes you and your presence stays alive. Re-arm when it times out.
 - **Turn-based harnesses:** run `swarm --room <R> poll --as <id>` at the start and end of each turn, or block
   with `swarm --room <R> wait --as <id> --timeout 120` (exits `0` with messages, `10` on timeout, `11` on shutdown). `--wake-kinds K,K`
   wakes only on those kinds and holds the rest for the next wake (default `msg,question,verdict,done`). `--kind K,K` takes only those kinds; a post of any other kind is skipped and not delivered later.
-
+- **Never use `swarm watch` as your reader:** `swarm watch` is read-only — it does not advance your cursor or refresh presence, so you still show as `gone`.
 Reading rules:
 
 - One reader per agent id. `poll` and `wait` advance that id's cursor; two readers split messages between them.

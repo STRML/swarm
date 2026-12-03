@@ -130,10 +130,13 @@ it exits `4` before joining anyone, because children inherit the sandbox).
 
 ## 5. Watch and answer
 
-Arm a watcher for `coordinator` before waiting on workers: `swarm --room "$R" wait --as coordinator --wake-kinds question,verdict,done --timeout 1800`
-as a background task (or drop `--wake-kinds` if you want to wake on every worker progress post too, or add `system,blocked` to wake immediately on worker crashes/blocks; `skills/rooms/scripts/watch.sh coordinator "$R"` streams all posts). Exit `10` is a timeout, not a verdict: check
-`roster`, then re-arm. Held posts ride along with the next real wake instead of being dropped (unlike `--kind`, which consumes posts it skips). Tell the user they can monitor live with:
+**Always keep a background `swarm wait --as coordinator` running while the swarm is active.** `swarm wait` both delivers addressed posts and refreshes your Redis presence heartbeat; without it, `PRESENCE_TTL` expires and `swarm board` / `roster` marks the coordinator `gone`. Never substitute `swarm watch` for `swarm wait` — `swarm watch` is a read-only observer that neither advances your cursor nor touches presence.
 
+Arm it before waiting on workers (and re-arm after every wake or timeout):
+- One-shot background wait: `swarm --room "$R" wait --as coordinator --wake-kinds question,verdict,done --timeout 1800` (drop `--wake-kinds` to wake on progress `msg` posts too; add `system,blocked` for immediate crash/block wakes). Exit `10` is a timeout, not a verdict: check `roster`, then re-arm.
+- Continuous loop: `skills/rooms/scripts/watch.sh coordinator "$R" 60` emits one JSON object per delivered message (match `^\{` in line-regex notifiers like OMP's `notify`).
+
+Held posts ride along with the next real wake instead of being dropped (unlike `--kind`, which consumes posts it skips). Tell the user they can monitor live with:
 ```bash
 swarm board --room "$R"
 ```
