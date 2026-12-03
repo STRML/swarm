@@ -37,7 +37,10 @@ TOPIC_SCAN_CAP = 1000
 # Batch hint for Redis SCAN; default (10) causes hundreds of round trips on a populated db.
 SCAN_COUNT = 5000
 ECHO = "echo"
-PRIVATE_FIELDS = ("replay_floor", "backlog_floor", "auto_seat", "failover_at")
+PRIVATE_FIELDS = (
+    "replay_floor", "backlog_floor", "auto_seat", "failover_at",
+    "session_kind", "session_dir", "session_file", "session_pid", "session_model",
+)
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
 MEMBER_CONTEXT_SCAN_CAP = 2000
@@ -924,6 +927,9 @@ def shown_state(state, present):
 
 def roster_entry(r, room, agent):
     member = r.hgetall(k_member(room, agent))
+    if member:
+        from swarm import session_model
+        session_model.refresh_member_model(r, room, agent, member)
     for field in PRIVATE_FIELDS:
         member.pop(field, None)
     return {

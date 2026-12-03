@@ -126,6 +126,7 @@ class SwarmE2E(unittest.TestCase):
             SWARM_ROOM=self.room,
             SWARM_STATE_DIR=os.path.join(self.tmp, "state"),
             CODEX_HOME=os.path.join(self.tmp, "codex-home"),
+            CLAUDE_CONFIG_DIR=os.path.join(self.tmp, "claude-config"),
             SWARM_WAIT_SECS="1",
             SWARM_HEARTBEAT_SECS="1",
             FAKE_LOG=self.log,
@@ -133,6 +134,8 @@ class SwarmE2E(unittest.TestCase):
             SWARM_SEAT_CMD=f"{sys.executable} {seat}",
         )
         self.env.pop("SWARM_AGENT", None)
+        self.env.pop("CLAUDECODE", None)
+        self.env.pop("CODEX_THREAD_ID", None)
         self.procs = []
 
     def tearDown(self):

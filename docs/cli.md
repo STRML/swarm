@@ -100,7 +100,7 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | Command | Purpose |
 |---|---|
 | `swarm join --as ID [--replay] [--group G]... [--role R] [--track TITLE] [--harness H] [--model M] [--workspace DIR]` | Register presence and set read cursor (`now`, or start with `--replay`) |
-| `swarm state --as ID (working\|waiting\|retired) [--doing TEXT]` | Update roster status line |
+| `swarm state --as ID [working\|waiting\|blocked\|retired] [--doing TEXT] [--model M]` | Update roster state, doing line, or model |
 | `swarm verify <agent> [--undo]` | Mark a member's work as verified, so its track counts it as done on the hive |
 | `swarm usage --as ID [--tokens-in N] [--tokens-cached N] [--tokens-out N] [--cost USD]` | Add turn token and cost totals |
 | `swarm title [TEXT]` | Print or set the room title |

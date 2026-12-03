@@ -40,7 +40,7 @@ from textual.strip import Strip
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
 from swarm import config as swarm_config
-from swarm import hive, personality, store
+from swarm import hive, personality, session_model, store
 from swarm.pixels import quadrants
 from swarm.settings import OPTIONS, Settings, default_path
 
@@ -662,6 +662,8 @@ def fetch_members(r, room, archive_id=None):
         chunk = results[stride * i:stride * i + stride]
         info, groups = chunk[0], chunk[1]
         present = False if archive_id else bool(chunk[2])
+        if not archive_id and info:
+            session_model.refresh_member_model(r, room, name, info)
         for field in store.PRIVATE_FIELDS:
             info.pop(field, None)
         members[name] = {**info, "groups": sorted(groups), "present": present}
