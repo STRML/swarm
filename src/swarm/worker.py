@@ -251,6 +251,9 @@ class Worker:
         self.seat_timeout = float(os.environ.get("SWARM_SEAT_TIMEOUT", "7200"))
         self.cold_minutes = float(cfg.get("cold_minutes", 60))
         self.cold_context_tokens = float(cfg.get("cold_context_tokens", 150_000))
+        self.compact_tokens = int(cfg.get("compact_tokens", 0))
+        self.idle_compact_tokens = int(cfg.get("idle_compact_tokens", 0))
+        self.idle_compact_seconds = int(cfg.get("idle_compact_seconds", 0))
         self.coalesce_seconds = float(cfg.get("coalesce_seconds", 3))
         self.coalesce_max_secs = max(0.05, float(os.environ.get("SWARM_COALESCE_MAX_SECS", str(COALESCE_MAX_SECS))))
         self.resumed_session = ""
@@ -1813,6 +1816,10 @@ def claude_seat(w, prompt, sid):
         session = ["--session-id", str(uuid.uuid4()), "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
     effort = ["--effort", w.effort] if w.effort else []
+    launch = launcher(w, "claude")
+    compact_tokens = 0 if swarm_config.is_local(w.seat) else int(getattr(w, "compact_tokens", 0) or 0)
+    has_autocompact = any(a == "--autocompact" or a.startswith("--autocompact=") for a in (*launch, *flags))
+    compact = ["--autocompact", str(compact_tokens)] if compact_tokens >= 100_000 and not has_autocompact else []
     env = base_env(w, sid)
     tail = []
     if isolated(w.seat):
@@ -1821,7 +1828,7 @@ def claude_seat(w, prompt, sid):
         tail = ["--settings", json.dumps(isolate.merge_settings(user, isolate.claude_settings_env(endpoint)))]
         env.update(isolate.claude_process_env(endpoint), CLAUDE_CONFIG_DIR=isolate.claude_home(w))
         isolate.exempt_from_proxy(env, isolate.endpoint_host(endpoint))
-    argv = [*launcher(w, "claude"), "-p", "--output-format", "stream-json", "--verbose", *flags, *session, *model, *effort, *tail]
+    argv = [*launch, "-p", "--output-format", "stream-json", "--verbose", *flags, *compact, *session, *model, *effort, *tail]
     return argv, prompt, env
 
 
@@ -1839,27 +1846,60 @@ def codex_seat(w, prompt, sid):
     head, env = codex_launch(w, sid)
     model = ["-m", w.model] if w.model else []
     effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
+    compact_tokens = 0 if swarm_config.is_local(w.seat) else int(getattr(w, "compact_tokens", 0) or 0)
+    has_compact = any("model_auto_compact_token_limit=" in a for a in head)
+    compact = ["-c", f"model_auto_compact_token_limit={compact_tokens}"] if compact_tokens > 0 and not has_compact else []
     if sid:
-        return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, sid, "-"], prompt, env
-    argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, "-"]
+        return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, *compact, sid, "-"], prompt, env
+    argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, *compact, "-"]
     return argv, w.system_prompt() + "\n\n" + prompt, env
 
 
+def write_omp_compact_config(path, threshold_tokens=0, idle_tokens=0, idle_seconds=0):
+    lines = ["compaction:", "  enabled: true"]
+    if threshold_tokens > 0:
+        lines.append(f"  thresholdTokens: {int(threshold_tokens)}")
+        lines.append("  modelThresholdsEnabled: false")
+    if idle_tokens > 0 or idle_seconds > 0:
+        lines.append("  idleEnabled: true")
+        if idle_tokens > 0:
+            lines.append(f"  idleThresholdTokens: {int(idle_tokens)}")
+        if idle_seconds > 0:
+            lines.append(f"  idleTimeoutSeconds: {int(idle_seconds)}")
+    content = "\n".join(lines) + "\n"
+    try:
+        if read_text(path) == content:
+            return path
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomic(path, content)
+    return path
+
+
 def omp_seat(w, prompt, sid):
-    if swarm_config.is_local(w.seat):
+    is_local = swarm_config.is_local(w.seat)
+    if is_local:
         problem = isolate.omp_model_problem(w.model)
         if problem:
             raise SystemExit(f"a local omp seat's model {w.model!r} {problem}")
     session_dir = w.path(f"{w.key}.omp")
     effort = ["--thinking", w.effort] if w.effort else []
-    profile = ["--profile", w.seat["profile"]] if swarm_config.is_local(w.seat) else []
+    profile = ["--profile", w.seat["profile"]] if is_local else []
+    compact_tokens = 0 if is_local else int(getattr(w, "compact_tokens", 0) or 0)
+    idle_tokens = 0 if is_local else int(getattr(w, "idle_compact_tokens", 0) or 0)
+    idle_seconds = 0 if is_local else int(getattr(w, "idle_compact_seconds", 0) or 0)
+    compact = (
+        ["--config", write_omp_compact_config(w.path(f"{w.key}.omp.config.yml"), compact_tokens, idle_tokens, idle_seconds)]
+        if (compact_tokens > 0 or idle_tokens > 0 or idle_seconds > 0)
+        else []
+    )
     model = ["--model", w.model] if w.model else []
-    head = [*launcher(w, "omp"), *profile, "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort]
+    head = [*launcher(w, "omp"), *profile, *compact, "-p", "--mode", "json", "--session-dir", session_dir, *model, *effort]
     if sid:
         return [*head, "-c", prompt], None, base_env(w, sid)
     argv = [*head, w.system_prompt() + "\n\n" + prompt]
     return argv, None, base_env(w, sid)
-
 
 def agy_prompt(text):
     argument = f"--print={text}".replace(chr(0), "?")

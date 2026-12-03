@@ -443,6 +443,54 @@ class SeatOutputTest(unittest.TestCase):
         out = worker.parse_output(json.dumps(zero_cost))
         self.assertEqual((out["in"], out["cached"], out["out"], out["cost"]), (100, 50, 10, None))
 
+    def test_compact_tokens_and_idle_compact_apply_across_cloud_harnesses_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            omp_w = types.SimpleNamespace(
+                seat={"kind": "omp"}, model="eden-ai/vertex/gemini-4-hydrogen", effort="high",
+                agent="w1", room="r", url="redis://x", key="omp.h",
+                compact_tokens=400_000, idle_compact_tokens=120_000, idle_compact_seconds=120,
+                system_prompt=lambda: "SYS", path=lambda name: os.path.join(tmp, f"w1.{name}"),
+            )
+            argv, _, _ = worker.omp_seat(omp_w, "hi", "")
+            text = open(argv[argv.index("--config") + 1], encoding="utf-8").read()
+            for needle in ("enabled: true", "thresholdTokens: 400000", "modelThresholdsEnabled: false",
+                           "idleEnabled: true", "idleThresholdTokens: 120000", "idleTimeoutSeconds: 120"):
+                self.assertIn(needle, text)
+
+            # Disabled when 0 or on a local seat
+            omp_w.compact_tokens = omp_w.idle_compact_tokens = omp_w.idle_compact_seconds = 0
+            self.assertNotIn("--config", worker.omp_seat(omp_w, "hi", "")[0])
+            omp_w.compact_tokens = 400_000
+            omp_w.seat = {"kind": "omp", "local": True, "profile": "local"}
+            omp_w.model = "gpu-box/m"
+            self.assertNotIn("--config", worker.omp_seat(omp_w, "hi", "")[0])
+
+            # Claude: --autocompact <N> (>=100k), skipped if user already set it or local
+            claude_w = types.SimpleNamespace(
+                seat={"kind": "claude"}, model="claude-sonnet-5-5", effort="high", claude_flags=[],
+                agent="w2", room="r", url="redis://x", compact_tokens=400_000, system_prompt=lambda: "SYS",
+            )
+            c_argv, _, _ = worker.claude_seat(claude_w, "hi", "")
+            self.assertEqual(c_argv[c_argv.index("--autocompact") + 1], "400000")
+            claude_w.claude_flags = ["--autocompact", "250000"]
+            c_argv2, _, _ = worker.claude_seat(claude_w, "hi", "")
+            self.assertEqual(c_argv2.count("--autocompact"), 1)
+            claude_w.claude_flags = []
+            claude_w.seat = {"kind": "claude", "local": True, "endpoint": "http://127.0.0.1:8080"}
+            claude_w.path = lambda name: os.path.join(tmp, f"w2.{name}")
+            self.assertNotIn("--autocompact", worker.claude_seat(claude_w, "hi", "")[0])
+
+            # Codex: -c model_auto_compact_token_limit=<N> on fresh and resume, skipped on local
+            codex_w = types.SimpleNamespace(
+                seat={"kind": "codex"}, model="gpt-6.2-sol", effort="medium",
+                agent="w3", room="r", url="redis://x", compact_tokens=400_000, system_prompt=lambda: "SYS",
+            )
+            self.assertIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "")[0])
+            self.assertIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "tid-1")[0])
+            codex_w.seat = {"kind": "codex", "local": True, "endpoint": "http://127.0.0.1:8080"}
+            codex_w.path = lambda name: os.path.join(tmp, f"w3.{name}")
+            self.assertNotIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "")[0])
+
     def test_claude_result_parses(self):
         line = {
             "type": "result",

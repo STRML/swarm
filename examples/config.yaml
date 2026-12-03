@@ -118,6 +118,9 @@ verifier_vendor_penalty: 40
 vendor_penalty: 5
 
 # Token-saving worker defaults (0 disables any setting):
+# compact_tokens: 400000       # mid-session autocompact cap across cloud harnesses (omp --config, claude --autocompact, codex -c model_auto_compact_token_limit)
+# idle_compact_tokens: 120000  # omp idle compaction threshold during waits
+# idle_compact_seconds: 120    # omp idle seconds before compacting above idle_compact_tokens
 # cold_minutes: 60             # start a fresh session after this many idle minutes when context exceeded cold_context_tokens
 # cold_context_tokens: 150000  # largest single model call of the last turn (Claude / omp); local seats, retries and cut-off turns keep theirs
 # coalesce_seconds: 3          # quiet window (capped at 10s total) to batch rapid mail into one wake; never delays stop/done/local-only
