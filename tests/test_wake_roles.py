@@ -91,6 +91,14 @@ class WakeRolesE2E(CliE2E):
         self.send("help?", "--to", "owner", "--kind", "question")
         self.assertEqual(self.wait_bodies("owner", "--wake-kinds", "question,done")[0], ["chatter", "help?"])
 
+    def test_wait_kind_fyi_wakes_on_fyi(self):
+        self.send("fyi note", "--to", "owner", "--kind", "fyi")
+        self.assertEqual(self.wait_bodies("owner", "--kind", "fyi")[0], ["fyi note"])
+
+    def test_tail_marks_who_was_only_cc_d(self):
+        self.send("report", "--to", "owner", "--cc", "watcher")
+        self.assertIn("-> owner cc watcher", self.run_swarm("tail").stdout)
+
     def test_a_shutdown_wakes_even_a_cc_only_seat(self):
         self.run_swarm("stop", "watcher", "--from", "boss")
         self.assertEqual(self.wait_bodies("watcher")[0], [store.SHUTDOWN])
@@ -130,6 +138,14 @@ class WakeRolesE2E(CliE2E):
         for body in (f"Recorded {SHA[:9]} as merged.", "Recorded the log at docs/run.md."):
             res = self.run_swarm("send", "--from", "boss", "--to", "owner", body)
             self.assertEqual(res.stderr, "", body)
+
+    def test_acks_that_ask_for_something_are_not_bare(self):
+        for body in ("Verified, please merge now", "ok, go ahead and rebase onto main",
+                     "Confirmed: bob should rerun the suite", "Noted - but this blocks the release, fix first",
+                     "Thanks, can you take the next one?"):
+            self.assertFalse(store.looks_like_ack(body), body)
+        for body in ("Recorded, thanks.", "Noted.", "Acknowledged", "Thanks!"):
+            self.assertTrue(store.looks_like_ack(body), body)
 
     def test_fyi_acknowledgment_does_not_warn(self):
         res = self.run_swarm("send", "--from", "boss", "--to", "owner", "--kind", "fyi", "Recorded, thanks.")

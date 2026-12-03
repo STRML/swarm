@@ -430,9 +430,11 @@ def terminal_line(value):
 
 def _headline(msg):
     parts = [f"{terminal_line(msg['id'])}  {terminal_line(msg['from'])}"]
-    audience = terminal_line(msg.get("to", "all"))
+    audience = terminal_line(primary_targets(msg) if msg.get("cc") else msg.get("to", "all"))
     if audience != "all":
         parts.append(f" -> {audience}")
+    if msg.get("cc"):
+        parts.append(f" cc {terminal_line(msg['cc'])}")
     if msg.get("topic"):
         parts.append(f" [{terminal_line(msg['topic'])}]")
     if msg.get("reply_to"):
@@ -515,6 +517,10 @@ _ACK_RE = re.compile(
     r"^(recorded|acknowledged|ack|noted|thanks|thank you|got it|ok|okay|confirmed|verified|scoped static pass)\b",
     re.IGNORECASE,
 )
+_ACK_ASKS_RE = re.compile(
+    r"\b(but|please|should|must|need|needs|fix|blocks?|rerun|merge|rebase|go ahead|next|todo|can you|could you)\b|\?",
+    re.IGNORECASE,
+)
 _ACK_EVIDENCE_RE = re.compile(r"\b[0-9a-f]{7,40}\b|\S/\S|\b\w+\.[a-z]{1,5}\b|#\d+|\bjob[-_ ]?\w*\d", re.IGNORECASE)
 
 
@@ -543,9 +549,12 @@ def wakes(msg, agent, groups=(), wake_kinds=()):
 
 
 def looks_like_ack(body):
-    """A short post that only acknowledges: it opens like an ack and names no SHA, path or job to act on."""
+    """A short post that only acknowledges: it opens like an ack, names no SHA, path or job, and asks for nothing."""
     text = body.strip()
-    return len(text) < ACK_MAX_CHARS and bool(_ACK_RE.match(text)) and not _ACK_EVIDENCE_RE.search(text)
+    return (
+        len(text) < ACK_MAX_CHARS and bool(_ACK_RE.match(text))
+        and not _ACK_EVIDENCE_RE.search(text) and not _ACK_ASKS_RE.search(text)
+    )
 
 
 def supersede_verdicts(msgs):
@@ -718,11 +727,10 @@ def read_thread(r, stream, msg_id):
     post = _entry(r, stream, msg_id)
     if post is None:
         return [], False
-    seen = {post["id"]}
-    while post["reply_to"] and post["reply_to"] not in seen and (parent := _entry(r, stream, post["reply_to"])):
-        seen.add(parent["id"])
-        post = parent
     thread = {post["id"]: post}
+    while post["reply_to"] and post["reply_to"] not in thread and (parent := _entry(r, stream, post["reply_to"])):
+        thread[parent["id"]] = parent
+        post = parent
     lower, scanned = f"({post['id']}", 0
     while scanned < THREAD_SCAN_CAP:
         entries = r.xrange(stream, min=lower, count=min(BACKLOG_PAGE_SIZE, THREAD_SCAN_CAP - scanned))
@@ -1246,75 +1254,87 @@ def moved_to(r, room, prefix=None):
     return room
 
 
-def _pinned_summary(old, aid, roster, notes):
+def _pinned_summary(old, aid, roster):
     lines = [f"Room {old} was rolled into this one; its history is archive {aid} (swarm tail --archive {aid})."]
     for member in roster:
-        agent = member["agent"]
-        doing = member.get("doing") or "-"
-        lines.append(f"- {agent} ({member.get('role') or 'member'}, {member.get('state') or '?'}): {doing}")
-        if notes.get(agent):
-            lines.append("  notes: " + " ".join(notes[agent].split())[:400])
+        lines.append(f"- {member['agent']} ({member.get('role') or 'member'}, {member.get('state') or '?'}): "
+                     f"{member.get('doing') or '-'}")
+        if member.get("notes"):
+            lines.append("  notes: " + " ".join(member["notes"].split())[:400])
     return "\n".join(lines)
 
 
 def roll_room(r, old, new, retain_seconds, prefix=None):
     """Open `new` with `old`'s title, members, groups, notes and newest briefs; archive `old`; point `old` at `new`.
 
-    Returns (status, detail): ("ok", archive id), ("absent", None), ("taken", None). Carried posts are written before
-    the members' cursors, which start after them, so nothing carried wakes anyone.
+    Returns (status, detail): ("ok", archive id), ("absent", None), ("taken", None), ("moved", target) when `new` was
+    itself rolled away, or ("failed", reason) after undoing the new room. The new room and every member's cursor exist
+    before the redirect does, so a post that follows the redirect is never skipped, and the redirect lives as long as
+    the archive.
     """
     p = prefix or key_prefix()
     if not r.exists(k_stream(old, p)):
         return "absent", None
+    if r.exists(k_moved(new, p)):
+        return "moved", r.get(k_moved(new, p))
     if r.exists(k_stream(new, p), k_meta(new, p)) or any(r.scan_iter(match=k_member(new, "*", p), count=SCAN_COUNT)):
         return "taken", None
-    roster = list_roster(r, old)
-    agents = [m["agent"] for m in roster]
-    notes = {a: load_notes(r, old, a)[0] for a in agents}
+    roster = [{**m, "notes": load_notes(r, old, m["agent"])[0]} for m in list_roster(r, old)]
+    try:
+        _open_successor(r, old, new, roster, p)
+        r.set(k_moved(old, p), new, ex=max(retain_seconds, 1))
+        archived = archive_room(r, old, retain_seconds, force=True, prefix=p)
+        if archived["status"] != "ok":
+            raise RuntimeError(f"archiving {old} returned {archived['status']}")
+    except (redis.RedisError, RuntimeError) as exc:
+        r.delete(k_moved(old, p))
+        clear_room(r, new, force=True, prefix=p)
+        return "failed", str(exc)
+    aid = archived["archive_id"]
+    if roster:
+        r.delete(*(k_cursor(old, m["agent"], p) for m in roster))
+    r.xadd(k_stream(new, p), make_fields("swarm", "all", _pinned_summary(old, aid, roster), kind="fyi", topic="pinned"))
+    return "ok", aid
+
+
+def _open_successor(r, old, new, roster, p):
     stream = k_stream(new, p)
     pipe = r.pipeline(transaction=True)
     title = r.hget(k_meta(old, p), "title")
     if title:
         pipe.hset(k_meta(new, p), "title", title)
-    for agent in agents:
-        member = {k: v for k, v in r.hgetall(k_member(old, agent, p)).items() if k not in CARRY_FIELDS_SKIPPED}
-        if member:
-            pipe.hset(k_member(new, agent, p), mapping=member)
+    for member in roster:
+        agent = member["agent"]
+        fields = {k: v for k, v in r.hgetall(k_member(old, agent, p)).items() if k not in CARRY_FIELDS_SKIPPED}
+        if fields:
+            pipe.hset(k_member(new, agent, p), mapping=fields)
         groups = r.smembers(k_groups(old, agent, p))
         if groups:
             pipe.sadd(k_groups(new, agent, p), *groups)
-        if notes[agent]:
-            pipe.hset(k_notes(new, agent, p), mapping=r.hgetall(k_notes(old, agent, p)))
+        notes = r.hgetall(k_notes(old, agent, p))
+        if notes:
+            pipe.hset(k_notes(new, agent, p), mapping=notes)
         if r.exists(k_presence(old, agent, p)):
             pipe.set(k_presence(new, agent, p), now_iso(), ex=PRESENCE_TTL)
         brief, _ = member_context(r, old, agent, groups, max_posts=0)
         if brief and names_agent(brief["to"], agent):
             pipe.xadd(stream, make_fields(brief["from"], agent, brief["body"], topic="brief"))
     pipe.execute()
+    head = r.xrevrange(stream, count=1)
+    start = head[0][0] if head else "0-0"
     pipe = r.pipeline(transaction=True)
-    pipe.set(k_moved(old, p), new)
+    for member in roster:
+        pipe.set(k_cursor(new, member["agent"], p), start)
     pipe.execute()
-    aid = archive_room(r, old, retain_seconds, force=True, prefix=p).get("archive_id", "?")
-    if agents:
-        r.delete(*(k_cursor(old, agent, p) for agent in agents))
-    pinned_id = r.xadd(stream, make_fields("swarm", "all", _pinned_summary(old, aid, roster, notes), kind="fyi",
-                                           topic="pinned"))
-    pipe = r.pipeline(transaction=True)
-    for agent in agents:
-        pipe.set(k_cursor(new, agent, p), pinned_id)
-    pipe.expire(k_moved(old, p), max(retain_seconds, 1))
-    pipe.execute()
-    return "ok", aid
 
 
 def busy_rooms(r, rooms, now_ms, limit=BUSY_DAY_POSTS, prefix=None):
-    """{room: posts in the last 24 h} for rooms past `limit`; only streams longer than `limit` are counted."""
+    """The rooms with more than `limit` posts in the last 24 h; only streams longer than `limit` are read."""
     p = prefix or key_prefix()
     pipe = r.pipeline(transaction=False)
     for room in rooms:
         pipe.xlen(k_stream(room, p))
     long_rooms = [room for room, length in zip(rooms, pipe.execute()) if length > limit]
     for room in long_rooms:
-        pipe.xrange(k_stream(room, p), min=str(now_ms - 86_400_000), count=limit * 20)
-    counts = dict(zip(long_rooms, (len(entries) for entries in pipe.execute())))
-    return {room: n for room, n in counts.items() if n > limit}
+        pipe.xrange(k_stream(room, p), min=str(now_ms - 86_400_000), count=limit + 1)
+    return [room for room, entries in zip(long_rooms, pipe.execute()) if len(entries) > limit]

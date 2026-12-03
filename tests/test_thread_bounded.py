@@ -66,6 +66,15 @@ class BoundedThreadE2E(CliE2E):
         self.assertNotIn("-", calls)
         self.assertTrue(all(store.id_key(c.lstrip("(")) >= store.id_key(root) for c in calls), (calls, ids[-1]))
 
+    def test_the_requested_post_is_printed_even_when_the_scan_cap_is_hit(self):
+        root = self.send("root")
+        self.seed_forest(10, seed=2)
+        leaf = json.loads(self.run_swarm("--json", "send", "--from", "b", "--reply-to", root, "leaf").stdout)["id"]
+        with mock.patch.object(store, "THREAD_SCAN_CAP", 5):
+            thread, capped = store.read_thread(self.r, store.k_stream(self.room), leaf)
+        self.assertTrue(capped)
+        self.assertEqual([m["id"] for m in thread], [root, leaf])
+
     def test_missing_id_is_an_error(self):
         self.seed_forest(3, seed=1)
         res = self.cli("--url", URL, "--room", self.room, "thread", "9-0")

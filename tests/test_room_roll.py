@@ -2,6 +2,7 @@
 import json
 import time
 import unittest
+from unittest import mock
 
 from swarm import store
 try:
@@ -84,7 +85,9 @@ class RoomRollE2E(CliE2E):
         self.assertEqual(sent.returncode, 0, sent.stderr)
         self.assertIn(f"moved to {self.new}", sent.stderr)
         got = self.cli("--url", self.url, "--room", self.room, "--json", "wait", "--as", "w1", "--timeout", "2")
-        self.assertEqual([json.loads(line)["body"] for line in got.stdout.splitlines()], ["after roll"])
+        bodies = [json.loads(line)["body"] for line in got.stdout.splitlines()]
+        self.assertEqual(bodies[-1], "after roll")
+        self.assertTrue(bodies[0].startswith(f"Room {self.room} was rolled"), "the pinned summary rides along")
         self.assertFalse(self.r.exists(store.k_stream(self.room)), "following the move must not recreate the old room")
 
     def test_roll_refuses_a_taken_name_a_missing_room_and_itself(self):
@@ -99,13 +102,47 @@ class RoomRollE2E(CliE2E):
         same = self.cli("--url", self.url, "room", "roll", self.room, self.room)
         self.assertEqual(same.returncode, 2)
 
+    def test_a_post_that_follows_the_redirect_mid_roll_is_delivered(self):
+        self.populate()
+        real = store.archive_room
+
+        def archive_then_post(r, room, *args, **kwargs):
+            sent = self.cli("--url", self.url, "--room", self.room, "send", "--from", "boss", "--to", "w1", "mid-roll")
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            return real(r, room, *args, **kwargs)
+
+        with mock.patch.object(store, "archive_room", archive_then_post):
+            self.assertEqual(store.roll_room(self.r, self.room, self.new, 3600)[0], "ok")
+        got = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w1", "--timeout", "2")
+        self.assertIn("mid-roll", [json.loads(line)["body"] for line in got.stdout.splitlines()])
+
+    def test_a_failed_archive_undoes_the_new_room_and_the_redirect(self):
+        self.populate()
+        with mock.patch.object(store, "archive_room", return_value={"status": "absent"}):
+            status, reason = store.roll_room(self.r, self.room, self.new, 3600)
+        self.assertEqual(status, "failed")
+        self.assertIn("absent", reason)
+        self.assertFalse(self.r.exists(store.k_moved(self.room)))
+        self.assertEqual(list(self.r.scan_iter(match=f"*:{self.new}*")), [])
+        self.assertTrue(self.r.exists(store.k_stream(self.room)))
+        self.assertEqual(self.roll().returncode, 0, "a retry succeeds")
+
+    def test_roll_refuses_a_name_that_was_rolled_away(self):
+        self.populate()
+        self.assertEqual(self.roll().returncode, 0)
+        self.r.xadd(store.k_stream(self.room + "-c"), store.make_fields("x", "all", "c"))
+        self.addCleanup(self.r.delete, store.k_stream(self.room + "-c"))
+        back = self.cli("--url", self.url, "room", "roll", self.room + "-c", self.room)
+        self.assertEqual(back.returncode, 1)
+        self.assertIn("was rolled into", back.stderr)
+
     def test_rooms_warns_about_a_room_past_1500_posts_in_a_day(self):
         pipe = self.r.pipeline(transaction=False)
         for n in range(1501):
             pipe.xadd(store.k_stream(self.room), store.make_fields("boss", "all", f"post {n}"))
         pipe.execute()
         res = self.cli("--url", self.url, "rooms")
-        self.assertIn(f"room {self.room} had 1,501 posts in the last 24 h", res.stderr)
+        self.assertIn(f"room {self.room} had more than 1,500 posts in the last 24 h", res.stderr)
         self.assertIn("swarm room roll", res.stderr)
 
     def test_stats_counts_posts_wakes_bytes_and_acks_per_seat(self):

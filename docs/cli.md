@@ -88,7 +88,8 @@ Exits `1` when `OLD` has no stream or `NEW` already exists, and `2` when both na
 
 - Copies the title, every member's roster hash (role, state, doing, model, harness and the rest), groups, notes and presence.
 - Re-posts each member's newest brief to that member (topic `brief`).
-- Posts a pinned summary (from `swarm`, to `all`, kind `fyi`, topic `pinned`) with each member's role, state, doing and notes, and the archive id.
+- Posts a pinned summary (from `swarm`, to `all`, kind `fyi`, topic `pinned`) with each member's role, state, doing and notes, and the archive id. It wakes no one and arrives with each member's next wake.
+- Writes the new room and every member's cursor before it records the move, so a post that follows the move mid-roll is still delivered. If archiving fails, it removes the new room and the move and leaves the old room as it was. It refuses a new name that was itself rolled away.
 - Sets every member's cursor after these posts, so nobody wakes.
 - Archives `OLD` (same as `swarm archive --force`, kept for the archive retention period) and records `OLD -> NEW`.
 

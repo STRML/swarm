@@ -253,7 +253,7 @@ def cmd_wait(r, args):
             continue
         scan = last_seen
         held += batch
-        if any(store.wakes(m, agent, groups, args.wake_kinds) for m in batch):
+        if any(store.wakes(m, agent, groups, args.wake_kinds or args.kind) for m in batch):
             r.set(cursor_key, scan)
             return _report_delivery(store.supersede_verdicts(held), args.json, "")
         if not held:
@@ -557,9 +557,10 @@ def report_swept(swept):
 
 def _warn_busy(rooms, r):
     now_ms = int(time.time() * 1000)
-    for room, posts in sorted(store.busy_rooms(r, rooms, now_ms).items()):
+    for room in sorted(store.busy_rooms(r, rooms, now_ms)):
         print(
-            f"swarm rooms: warning: room {store.terminal_line(room)} had {posts:,} posts in the last 24 h; every post "
+            f"swarm rooms: warning: room {store.terminal_line(room)} had more than {store.BUSY_DAY_POSTS:,} posts in "
+            "the last 24 h; every post "
             f"wakes its readers. Consider `swarm room roll {room} {room}-2` and --cc / --kind fyi for news.",
             file=sys.stderr,
         )
@@ -575,6 +576,14 @@ def cmd_room(r, args):
         return 1
     if status == "taken":
         print(f"swarm room roll: room {store.terminal_line(args.new)} already exists; pick another name", file=sys.stderr)
+        return 1
+    if status == "moved":
+        print(f"swarm room roll: {store.terminal_line(args.new)} was rolled into {store.terminal_line(aid)}; "
+              "pick another name", file=sys.stderr)
+        return 1
+    if status == "failed":
+        print(f"swarm room roll: {aid}; the new room was removed and {store.terminal_line(args.old)} is unchanged",
+              file=sys.stderr)
         return 1
     summary = {"rolled": args.old, "into": args.new, "archive_id": aid}
     print(json.dumps(summary) if args.json else
