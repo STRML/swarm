@@ -3,6 +3,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -12,15 +13,23 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None
+
 PACKAGE_NAME = "agent-swarm"
 GIT_TIMEOUT = 120
 INSTALL_TIMEOUT = 300
+LOG_LIMIT = 20
 ALLOWED_VCS_SCHEMES = ("https", "http", "ssh", "git")
+GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+_NAME_LINE_RE = re.compile(r'^\s*name\s*=\s*(?:"([^"]+)"|\'([^\']+)\')\s*(?:#.*)?$')
 
 
 @dataclass(frozen=True)
 class InstallInfo:
-    mode: str  # "local" | "vcs"
+    mode: str  # "local" | "vcs" | ""
     repo: str  # absolute local checkout path when mode == "local", else ""
     vcs_url: str  # remote git URL when mode == "vcs", else ""
     requested_revision: str  # optional branch/tag/rev from direct_url vcs_info
@@ -48,11 +57,25 @@ def _checkout_from_source_tree():
     return ""
 
 
+def _norm_pkg(name):
+    return re.sub(r"[-_.]+", "-", (name or "").lower())
+
+
 def _distribution():
-    try:
-        return importlib.metadata.distribution(PACKAGE_NAME)
-    except importlib.metadata.PackageNotFoundError:
-        return None
+    """Find `agent-swarm` metadata, preferring installed `.dist-info` over a shadowed `src/*.egg-info`."""
+    matches = []
+    for dist in importlib.metadata.distributions():
+        if _norm_pkg(dist.metadata.get("Name")) == PACKAGE_NAME:
+            matches.append(dist)
+    if not matches:
+        try:
+            return importlib.metadata.distribution(PACKAGE_NAME)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+    for dist in matches:
+        if dist.read_text("direct_url.json") or dist.read_text("INSTALLER"):
+            return dist
+    return matches[0]
 
 
 def _is_uv_tool_env(prefix=None):
@@ -64,11 +87,25 @@ def _has_pip_module():
     return importlib.util.find_spec("pip") is not None
 
 
+def _has_control_or_space(text):
+    return any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in text)
+
+
+def _source_inside(repo):
+    try:
+        src = os.path.realpath(__file__)
+        root = os.path.realpath(repo)
+        return os.path.commonpath([root, src]) == root
+    except (OSError, ValueError):
+        return False
+
+
 def detect_install(repo_override=None):
     """Detect how `agent-swarm` is installed so we know where to pull and how to rebuild it."""
     dist = _distribution()
     installer = ""
     editable = False
+    had_direct_dir = False
     repo = ""
     vcs_url = ""
     requested_revision = ""
@@ -84,24 +121,37 @@ def detect_install(repo_override=None):
                 direct = {}
             if isinstance(direct, dict):
                 url = direct.get("url") or ""
-                dir_info = direct.get("dir_info") if isinstance(direct.get("dir_info"), dict) else {}
-                vcs_info = direct.get("vcs_info") if isinstance(direct.get("vcs_info"), dict) else {}
-                if isinstance(url, str) and url.startswith("file://"):
+                dir_info = direct.get("dir_info") if isinstance(direct.get("dir_info"), dict) else None
+                vcs_info = direct.get("vcs_info") if isinstance(direct.get("vcs_info"), dict) else None
+                if isinstance(url, str) and url.startswith("file://") and dir_info is not None:
                     repo = _file_url_to_path(url)
                     editable = bool(dir_info.get("editable"))
-                elif isinstance(url, str) and vcs_info.get("vcs") == "git":
+                    had_direct_dir = bool(repo)
+                elif isinstance(url, str) and vcs_info is not None and vcs_info.get("vcs") == "git":
                     vcs_url = url
                     rev = vcs_info.get("requested_revision")
                     if isinstance(rev, str):
                         requested_revision = rev.strip()
 
-    if repo_override:
-        repo = os.path.abspath(os.path.expanduser(repo_override))
+    if repo_override is not None:
+        cleaned = repo_override.strip()
+        repo = os.path.abspath(os.path.expanduser(cleaned)) if cleaned else ""
         vcs_url = ""
         requested_revision = ""
-        if dist is None:
-            editable = True
-    elif not repo and not vcs_url:
+        if not had_direct_dir and repo:
+            editable = _source_inside(repo)
+        return InstallInfo(
+            mode="local" if repo else "",
+            repo=repo,
+            vcs_url="",
+            requested_revision="",
+            editable=editable,
+            installer=installer,
+            uv_tool=_is_uv_tool_env(),
+            python_exe=sys.executable,
+        )
+
+    if not repo and not vcs_url:
         repo = _checkout_from_source_tree()
         if repo:
             editable = True
@@ -120,12 +170,18 @@ def detect_install(repo_override=None):
 
 
 def _vcs_target(info):
-    parsed = urllib.parse.urlparse(info.vcs_url)
-    if parsed.scheme not in ALLOWED_VCS_SCHEMES or info.vcs_url.startswith("-"):
+    url = info.vcs_url or ""
+    parsed = urllib.parse.urlparse(url)
+    if (
+        parsed.scheme not in ALLOWED_VCS_SCHEMES
+        or not parsed.netloc
+        or url.startswith("-")
+        or _has_control_or_space(url)
+    ):
         raise ValueError(f"unsupported git URL: {info.vcs_url!r}")
-    target = f"git+{info.vcs_url}"
+    target = f"git+{url}"
     if info.requested_revision:
-        if info.requested_revision.startswith("-") or any(c.isspace() for c in info.requested_revision):
+        if info.requested_revision.startswith("-") or _has_control_or_space(info.requested_revision):
             raise ValueError(f"unsafe git revision: {info.requested_revision!r}")
         target = f"{target}@{info.requested_revision}"
     return target
@@ -134,6 +190,8 @@ def _vcs_target(info):
 def rebuild_command(info, *, which=shutil.which, has_pip=None):
     """Build the argv to rebuild/reinstall `agent-swarm` for `info`."""
     if info.mode == "local":
+        if not info.repo:
+            raise ValueError("empty repository path")
         target = os.path.abspath(info.repo)
     elif info.mode == "vcs":
         target = _vcs_target(info)
@@ -158,8 +216,9 @@ def rebuild_command(info, *, which=shutil.which, has_pip=None):
 
     pip_available = _has_pip_module() if has_pip is None else has_pip
     if pip_available:
-        upgrade = ["--upgrade"] if info.mode == "vcs" else []
-        return [info.python_exe, "-m", "pip", "install", *upgrade, *editable_flag, target]
+        # Static pyproject.toml version (0.1.0) causes `pip install --upgrade git+...` to no-op without --force-reinstall.
+        extra = ["--upgrade", "--force-reinstall"] if info.mode == "vcs" else []
+        return [info.python_exe, "-m", "pip", "install", *extra, *editable_flag, target]
 
     if uv_bin:
         return [
@@ -172,17 +231,59 @@ def rebuild_command(info, *, which=shutil.which, has_pip=None):
     raise ValueError("neither `uv` nor `pip` is available to rebuild agent-swarm")
 
 
-def _run_cmd(argv, *, cwd=None, timeout=GIT_TIMEOUT):
-    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+def _run_cmd(argv, *, cwd=None, timeout=GIT_TIMEOUT, env=None):
+    return subprocess.run(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _git_env():
+    env = {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 def _git(repo, *args):
-    return _run_cmd(["git", "-C", repo, *args], timeout=GIT_TIMEOUT)
+    return _run_cmd(["git", "-C", repo, *args], timeout=GIT_TIMEOUT, env=_git_env())
+
+
+def _project_name(pyproject_path):
+    """Read `[project].name` from `pyproject.toml`, ignoring comments and other sections."""
+    raw = Path(pyproject_path).read_bytes()
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return ""
+        project = data.get("project") if isinstance(data, dict) else None
+        name = project.get("name") if isinstance(project, dict) else None
+        return name if isinstance(name, str) else ""
+
+    in_project = False
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            in_project = stripped.split("#", 1)[0].strip() == "[project]"
+            continue
+        if in_project:
+            m = _NAME_LINE_RE.match(line)
+            if m:
+                return m.group(1) or m.group(2) or ""
+    return ""
 
 
 def _verify_swarm_repo(repo):
-    if not os.path.isdir(repo):
-        return f"repository path does not exist: {repo}"
+    if not repo or not os.path.isdir(repo):
+        return f"repository path does not exist: {repo or '(empty)'}"
     if not shutil.which("git"):
         return "`git` is not on PATH"
     probe = _git(repo, "rev-parse", "--is-inside-work-tree")
@@ -192,10 +293,10 @@ def _verify_swarm_repo(repo):
     if not os.path.isfile(pyproject):
         return f"{repo} has no pyproject.toml"
     try:
-        text = Path(pyproject).read_text(encoding="utf-8", errors="replace")
+        name = _project_name(pyproject)
     except OSError as exc:
         return f"cannot read {pyproject}: {exc}"
-    if f'name = "{PACKAGE_NAME}"' not in text and f"name = '{PACKAGE_NAME}'" not in text:
+    if name != PACKAGE_NAME:
         return f"{repo}/pyproject.toml is not {PACKAGE_NAME}"
     return None
 
@@ -231,15 +332,20 @@ def _emit_report(report, as_json):
             print(f"status:  {behind} commit(s) behind {report['upstream']} (at {report['before'][:7]})")
             for line in report["commits"]:
                 print(f"  {line}")
+            if behind > len(report["commits"]):
+                print(f"  ... and {behind - len(report['commits'])} more")
         return
 
     before, after = report["before"], report["after"]
+    count = report["commit_count"]
     if before == after:
         print(f"git:     already up to date at {after[:7]}")
     else:
-        print(f"git:     {before[:7]} -> {after[:7]} ({len(report['commits'])} commit(s))")
+        print(f"git:     {before[:7]} -> {after[:7]} ({count} commit(s))")
         for line in report["commits"]:
             print(f"  {line}")
+        if count > len(report["commits"]):
+            print(f"  ... and {count - len(report['commits'])} more")
     print(f"rebuilt: {report['rebuild_command']}")
     if before != after:
         print("note:    running workers reload automatically on their next check")
@@ -252,6 +358,9 @@ def run(args):
 
     if os.environ.get("SWARM_AGENT"):
         return _fail("workers cannot self-update the host installation", as_json=as_json, code=2)
+
+    if repo_override is not None and not repo_override.strip():
+        return _fail("--repo cannot be empty", as_json=as_json, code=2)
 
     info = detect_install(repo_override=repo_override)
     if not info.mode:
@@ -286,77 +395,80 @@ def run(args):
         _emit_report(report, as_json)
         return 0
 
-    if err := _verify_swarm_repo(info.repo):
-        return _fail(err, as_json=as_json, code=1)
-
-    branch_res = _git(info.repo, "symbolic-ref", "--short", "-q", "HEAD")
-    branch = branch_res.stdout.strip()
-    if branch_res.returncode != 0 or not branch:
-        return _fail(f"{info.repo} is in detached HEAD state; check out a branch first", as_json=as_json, code=1)
-
-    upstream_res = _git(info.repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-    upstream = upstream_res.stdout.strip()
-    if upstream_res.returncode != 0 or not upstream:
-        return _fail(f"branch '{branch}' in {info.repo} has no upstream configured", as_json=as_json, code=1)
-
-    before_res = _git(info.repo, "rev-parse", "HEAD")
-    if before_res.returncode != 0:
-        return _fail(f"cannot read HEAD in {info.repo}: {before_res.stderr.strip()}", as_json=as_json, code=1)
-    before = before_res.stdout.strip()
-
-    if check_only:
-        try:
-            fetch_res = _git(info.repo, "fetch", "--quiet")
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return _fail(f"git fetch failed: {exc}", as_json=as_json, code=1)
-        if fetch_res.returncode != 0:
-            return _fail(f"git fetch failed: {(fetch_res.stderr or fetch_res.stdout).strip()}", as_json=as_json, code=1)
-        behind_res = _git(info.repo, "rev-list", "--count", "HEAD..@{u}")
-        ahead_res = _git(info.repo, "rev-list", "--count", "@{u}..HEAD")
-        log_res = _git(info.repo, "log", "--oneline", "-n", "20", "HEAD..@{u}")
-        behind = int(behind_res.stdout.strip() or 0) if behind_res.returncode == 0 else 0
-        ahead = int(ahead_res.stdout.strip() or 0) if ahead_res.returncode == 0 else 0
-        commits = [line for line in log_res.stdout.splitlines() if line.strip()] if log_res.returncode == 0 else []
-        report = {
-            "ok": True,
-            "mode": "local",
-            "repo": info.repo,
-            "branch": branch,
-            "upstream": upstream,
-            "before": before,
-            "behind": behind,
-            "ahead": ahead,
-            "commits": commits,
-            "check": True,
-            "editable": info.editable,
-            "rebuild_command": shlex.join(cmd),
-        }
-        _emit_report(report, as_json)
-        return 0
-
-    status_res = _git(info.repo, "status", "--porcelain", "--untracked-files=no")
-    if status_res.returncode != 0:
-        return _fail(f"git status failed: {status_res.stderr.strip()}", as_json=as_json, code=1)
-    if status_res.stdout.strip():
-        return _fail(
-            f"{info.repo} has uncommitted changes; commit or stash them before selfupdate",
-            as_json=as_json, code=1,
-        )
-
     try:
-        pull_res = _git(info.repo, "pull", "--ff-only")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return _fail(f"git pull failed: {exc}", as_json=as_json, code=1)
-    if pull_res.returncode != 0:
-        detail = (pull_res.stderr or pull_res.stdout or "").strip()
-        return _fail(f"git pull --ff-only failed: {detail}", as_json=as_json, code=1)
+        if err := _verify_swarm_repo(info.repo):
+            return _fail(err, as_json=as_json, code=1)
 
-    after_res = _git(info.repo, "rev-parse", "HEAD")
-    after = after_res.stdout.strip() if after_res.returncode == 0 else before
-    commits = []
-    if after != before:
-        log_res = _git(info.repo, "log", "--oneline", "-n", "20", f"{before}..{after}")
-        commits = [line for line in log_res.stdout.splitlines() if line.strip()] if log_res.returncode == 0 else []
+        branch_res = _git(info.repo, "symbolic-ref", "--short", "-q", "HEAD")
+        branch = branch_res.stdout.strip()
+        if branch_res.returncode != 0 or not branch:
+            return _fail(f"{info.repo} is in detached HEAD state; check out a branch first", as_json=as_json, code=1)
+
+        upstream_res = _git(info.repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+        upstream = upstream_res.stdout.strip()
+        if upstream_res.returncode != 0 or not upstream:
+            return _fail(f"branch '{branch}' in {info.repo} has no upstream configured", as_json=as_json, code=1)
+
+        before_res = _git(info.repo, "rev-parse", "HEAD")
+        if before_res.returncode != 0:
+            return _fail(f"cannot read HEAD in {info.repo}: {before_res.stderr.strip()}", as_json=as_json, code=1)
+        before = before_res.stdout.strip()
+
+        if check_only:
+            fetch_res = _git(info.repo, "fetch", "--quiet")
+            if fetch_res.returncode != 0:
+                return _fail(
+                    f"git fetch failed: {(fetch_res.stderr or fetch_res.stdout).strip()}",
+                    as_json=as_json, code=1,
+                )
+            behind_res = _git(info.repo, "rev-list", "--count", "HEAD..@{u}")
+            ahead_res = _git(info.repo, "rev-list", "--count", "@{u}..HEAD")
+            log_res = _git(info.repo, "log", "--oneline", "-n", str(LOG_LIMIT), "HEAD..@{u}")
+            behind = int(behind_res.stdout.strip() or 0) if behind_res.returncode == 0 else 0
+            ahead = int(ahead_res.stdout.strip() or 0) if ahead_res.returncode == 0 else 0
+            commits = [line for line in log_res.stdout.splitlines() if line.strip()] if log_res.returncode == 0 else []
+            report = {
+                "ok": True,
+                "mode": "local",
+                "repo": info.repo,
+                "branch": branch,
+                "upstream": upstream,
+                "before": before,
+                "behind": behind,
+                "ahead": ahead,
+                "commits": commits,
+                "check": True,
+                "editable": info.editable,
+                "rebuild_command": shlex.join(cmd),
+            }
+            _emit_report(report, as_json)
+            return 0
+
+        status_res = _git(info.repo, "status", "--porcelain", "--untracked-files=no")
+        if status_res.returncode != 0:
+            return _fail(f"git status failed: {status_res.stderr.strip()}", as_json=as_json, code=1)
+        if status_res.stdout.strip():
+            return _fail(
+                f"{info.repo} has uncommitted changes; commit or stash them before selfupdate",
+                as_json=as_json, code=1,
+            )
+
+        pull_res = _git(info.repo, "pull", "--ff-only")
+        if pull_res.returncode != 0:
+            detail = (pull_res.stderr or pull_res.stdout or "").strip()
+            return _fail(f"git pull --ff-only failed: {detail}", as_json=as_json, code=1)
+
+        after_res = _git(info.repo, "rev-parse", "HEAD")
+        after = after_res.stdout.strip() if after_res.returncode == 0 else before
+        commits = []
+        commit_count = 0
+        if after != before:
+            count_res = _git(info.repo, "rev-list", "--count", f"{before}..{after}")
+            log_res = _git(info.repo, "log", "--oneline", "-n", str(LOG_LIMIT), f"{before}..{after}")
+            commits = [line for line in log_res.stdout.splitlines() if line.strip()] if log_res.returncode == 0 else []
+            commit_count = int(count_res.stdout.strip() or len(commits)) if count_res.returncode == 0 else len(commits)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return _fail(f"git command failed: {exc}", as_json=as_json, code=1)
 
     try:
         build_res = _run_cmd(cmd, cwd=info.repo, timeout=INSTALL_TIMEOUT)
@@ -375,6 +487,7 @@ def run(args):
         "before": before,
         "after": after,
         "updated": before != after,
+        "commit_count": commit_count,
         "commits": commits,
         "editable": info.editable,
         "rebuild_command": shlex.join(cmd),
