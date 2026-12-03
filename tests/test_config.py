@@ -468,7 +468,7 @@ class SeatOutputTest(unittest.TestCase):
             # Claude: --autocompact <N> (>=100k), skipped if user already set it or local
             claude_w = types.SimpleNamespace(
                 seat={"kind": "claude"}, model="claude-sonnet-5-5", effort="high", claude_flags=[],
-                agent="w2", room="r", url="redis://x", compact_tokens=400_000, system_prompt=lambda: "SYS",
+                agent="w2", room="r", url="redis://x", key="claude.s", compact_tokens=400_000, system_prompt=lambda: "SYS",
             )
             c_argv, _, _ = worker.claude_seat(claude_w, "hi", "")
             self.assertEqual(c_argv[c_argv.index("--autocompact") + 1], "400000")
@@ -483,7 +483,7 @@ class SeatOutputTest(unittest.TestCase):
             # Codex: -c model_auto_compact_token_limit=<N> on fresh and resume, skipped on local
             codex_w = types.SimpleNamespace(
                 seat={"kind": "codex"}, model="gpt-6.2-sol", effort="medium",
-                agent="w3", room="r", url="redis://x", compact_tokens=400_000, system_prompt=lambda: "SYS",
+                agent="w3", room="r", url="redis://x", key="codex.s", compact_tokens=400_000, system_prompt=lambda: "SYS",
             )
             self.assertIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "")[0])
             self.assertIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "tid-1")[0])
