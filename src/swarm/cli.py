@@ -530,9 +530,19 @@ def cmd_prune(r, args):
 def cmd_join(r, args):
     room, agent = args.room, args.as_agent
     metadata = {field: getattr(args, field) for field in store.MEMBER_FIELDS}
+    member_key = store.k_member(room, agent)
+    prev_kind, prev_conv = r.hmget(member_key, "session_kind", "conversation")
+    drop_session = bool(
+        prev_kind and (
+            (metadata["harness"] and not session_model.harness_matches_kind(metadata["harness"], prev_kind))
+            or (metadata["conversation"] and metadata["conversation"] != prev_conv)
+        )
+    )
     cursor = store.join_member(
         r, room, agent, replay=args.replay, groups=args.group, **metadata,
     )
+    if drop_session:
+        r.hdel(member_key, *store.SESSION_FIELDS)
     session_model.sync_caller_session(
         r,
         room,
@@ -562,24 +572,19 @@ def cmd_state(r, args):
             print("swarm state: --model must be a non-empty single-line model id", file=sys.stderr)
             return 2
         model = clean_model
-    fields = {}
-    if state is not None:
-        fields["state"] = state
-        fields["state_at"] = store.now_iso()
-    if doing is not None:
-        fields["doing"] = doing
+    extra = {}
     if model is not None:
-        fields["model"] = model
-    member = store.k_member(args.room, args.as_agent)
-    pipe = r.pipeline()
-    pipe.hset(member, mapping=fields)
-    if state is not None and state != "blocked":
-        pipe.hdel(member, *store.FAILURE_FIELDS)
-    pipe.execute()
-    store.touch_presence(r, args.room, args.as_agent)
-    session_model.sync_caller_session(r, args.room, args.as_agent, explicit_model=model)
-    if model is not None:
-        session_model.ack_manual_model(r, args.room, args.as_agent)
+        extra["model"] = model
+        observed = session_model.current_bound_model(r, args.room, args.as_agent)
+        if observed:
+            extra["session_model"] = observed
+    clear = store.FAILURE_FIELDS if (state is not None and state != "blocked") else ()
+    actual_room = store.set_member_state(
+        r, args.room, args.as_agent, state=state, doing=doing, extra_fields=extra, clear_fields=clear,
+    )
+    args.room = actual_room
+    if state != "retired":
+        session_model.sync_caller_session(r, actual_room, args.as_agent, explicit_model=model)
     return 0
 
 

@@ -1,11 +1,13 @@
 """Tests for interactive coordinator/session model tracking and `swarm state --model`."""
 import json
 import os
+import shutil
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
-from swarm import board, session_model, store
+from swarm import board, session_model, spawn, store
 try:
     from tests.test_worker_e2e import SwarmE2E, redis_up
 except ModuleNotFoundError:
@@ -15,12 +17,11 @@ except ModuleNotFoundError:
 class SessionModelUnitTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        session_model._TAIL_CACHE.clear()
+        session_model.clear_cache()
 
     def tearDown(self):
-        import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
-        session_model._TAIL_CACHE.clear()
+        session_model.clear_cache()
 
     def write_jsonl(self, name, records):
         path = os.path.join(self.tmp, name)
@@ -39,6 +40,8 @@ class SessionModelUnitTest(unittest.TestCase):
             ("default (Opus 5.5)", "claude-opus-5-5"),
             ("claude-opus-5-5", "claude-opus-5-5"),
             ("claude-sonnet-4-6[1m]", "claude-sonnet-4-6"),
+            ("claude-opus-4-6 (1M context)[1m]", "claude-opus-4-6"),
+            ("claude-opus-4-6[1m] (1M context)", "claude-opus-4-6"),
             ("opus", "opus"),
             ("default", None),
             ("<synthetic>", None),
@@ -104,10 +107,84 @@ class SessionModelUnitTest(unittest.TestCase):
         ])
         self.assertEqual(session_model.transcript_model(path, "codex"), "gpt-6.2-astra")
 
-    def test_is_valid_session_file_rejects_mismatched_basename(self):
-        evil = self.write_jsonl("other.jsonl", [{"type": "assistant", "message": {"model": "claude-opus-5-5"}}])
-        self.assertFalse(session_model.is_valid_session_file(evil, "claude", "sess-1"))
-        self.assertFalse(session_model.is_valid_session_file(evil, "claude", "../other"))
+    def test_quoted_local_command_stdout_in_user_chat_is_ignored(self):
+        path = self.write_jsonl("sess-quote.jsonl", [
+            {"type": "assistant", "message": {"model": "claude-sonnet-5-5"}},
+            {
+                "type": "user",
+                "message": {
+                    "content": "Here is what I saw: <local-command-stdout>Set model to `Opus 5.5` for this session only</local-command-stdout>",
+                },
+            },
+        ])
+        self.assertEqual(session_model.transcript_model(path, "claude"), "claude-sonnet-5-5")
+
+    def test_is_valid_session_file_confines_to_session_dir_and_rejects_symlinks_and_fifos(self):
+        claude_dir = os.path.join(self.tmp, "claude")
+        proj_dir = os.path.join(claude_dir, "projects", "-tmp-demo")
+        outside_dir = os.path.join(self.tmp, "outside")
+        os.makedirs(proj_dir, exist_ok=True)
+        os.makedirs(outside_dir, exist_ok=True)
+
+        good = os.path.join(proj_dir, "sess-1.jsonl")
+        with open(good, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5"}}) + "\n")
+        self.assertTrue(session_model.is_valid_session_file(good, "claude", "sess-1", claude_dir))
+
+        # Matching basename outside session_dir is rejected.
+        outside = os.path.join(outside_dir, "sess-1.jsonl")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5"}}) + "\n")
+        self.assertFalse(session_model.is_valid_session_file(outside, "claude", "sess-1", claude_dir))
+
+        # Relative / tilde / traversal session_dir is rejected.
+        self.assertFalse(session_model.is_valid_session_file(good, "claude", "sess-1", "~/claude"))
+        self.assertFalse(session_model.is_valid_session_file(good, "claude", "sess-1", os.path.join(claude_dir, "..", "claude")))
+
+        # Symlink inside projects/ is rejected.
+        link = os.path.join(proj_dir, "sess-link.jsonl")
+        os.symlink(outside, link)
+        self.assertFalse(session_model.is_valid_session_file(link, "claude", "sess-link", claude_dir))
+        self.assertIsNone(session_model.transcript_model(link, "claude"))
+
+        # FIFO inside projects/ is rejected without blocking.
+        fifo = os.path.join(proj_dir, "sess-fifo.jsonl")
+        os.mkfifo(fifo)
+        self.assertFalse(session_model.is_valid_session_file(fifo, "claude", "sess-fifo", claude_dir))
+        self.assertIsNone(session_model.transcript_model(fifo, "claude"))
+
+        # Oversized <pid>.json is ignored safely.
+        sessions_dir = os.path.join(claude_dir, "sessions")
+        os.makedirs(sessions_dir, exist_ok=True)
+        big_meta = os.path.join(sessions_dir, "99999.json")
+        with open(big_meta, "w", encoding="utf-8") as f:
+            f.write(" " * (session_model.SESSION_META_MAX_BYTES + 128))
+        self.assertIsNone(session_model._live_claude_session_id(claude_dir, "99999"))
+
+    def test_tail_cache_is_thread_safe_under_concurrent_eviction(self):
+        files = [
+            self.write_jsonl(f"t-{i}.jsonl", [{"type": "assistant", "message": {"model": f"claude-opus-{i}"}}])
+            for i in range(40)
+        ]
+        errors = []
+
+        def worker(offset):
+            try:
+                for step in range(80):
+                    idx = (offset + step) % len(files)
+                    got = session_model.cached_transcript_model(files[idx], "claude")
+                    if got != f"claude-opus-{idx}":
+                        errors.append(f"unexpected {got} for {idx}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        with mock.patch.object(session_model, "CACHE_MAX_ENTRIES", 8):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+        self.assertEqual(errors, [])
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
@@ -282,6 +359,67 @@ class CoordinatorModelSyncE2E(SwarmE2E):
         self._run("join", "--as", "w1", "--role", "worker", "--harness", "claude", "--model", "claude-sonnet-5-5", env=worker_env)
         self.assertEqual(self.r.hget(store.k_member(self.room, "w1"), "model"), "claude-sonnet-5-5")
         self.assertIsNone(self.r.hget(store.k_member(self.room, "w1"), "conversation"))
+
+    def test_unjoined_coordinator_retiring_exited_worker_never_hijacks_worker_model(self):
+        self._setup_claude_session(sid="sess-606", model="claude-opus-5-5")
+        cenv = self._claude_env()
+        # Coordinator has NOT joined the room yet; w1 joined as a worker (and has no live .pid file).
+        self._run("join", "--as", "w1", "--role", "worker", "--harness", "claude-sigint", "--model", "claude-sonnet-5-5")
+
+        self._run("state", "--as", "w1", "working", "--doing", "manual check", env=cenv)
+        self._run("state", "--as", "w1", "retired", env=cenv)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "w1"), "model"), "claude-sonnet-5-5")
+        self.assertIsNone(self.r.hget(store.k_member(self.room, "w1"), "conversation"))
+
+        # Coordinator can still bind its own session cleanly when it joins afterward.
+        self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "claude", env=cenv)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "model"), "claude-opus-5-5")
+        self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "conversation"), "sess-606")
+
+    def test_rejoin_other_harness_and_retired_member_do_not_keep_stale_session_binding(self):
+        session_json, transcript = self._setup_claude_session(sid="sess-707", model="claude-sonnet-5-5")
+        cenv = self._claude_env()
+        self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "claude", env=cenv)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "model"), "claude-sonnet-5-5")
+
+        # Rejoin same member id on an incompatible harness (agy) -> stale Claude session_* fields are cleared.
+        self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "agy", "--model", "gemini-4-neon-high")
+        with open(transcript, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5"}}) + "\n")
+        snap = board.fetch(self.r, self.room, "-", 0)
+        self.assertEqual(snap.members["coordinator"]["model"], "gemini-4-neon-high")
+        self.assertIsNone(self.r.hget(store.k_member(self.room, "coordinator"), "session_kind"))
+
+        # Rebind on Claude, then retire -> subsequent /clear + /model on that PID never mutates retired member.
+        self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "claude", env=cenv)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "model"), "claude-opus-5-5")
+        self._run("state", "--as", "coordinator", "retired", env=cenv)
+        new_transcript = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-tmp-demo", "sess-708.jsonl")
+        with open(new_transcript, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"model": "claude-fable-5-2"}}) + "\n")
+        with open(session_json, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "sessionId": "sess-708", "cwd": "/tmp/demo"}, f)
+        snap = board.fetch(self.r, self.room, "-", 0)
+        self.assertEqual(snap.members["coordinator"]["model"], "claude-opus-5-5")
+        self.assertEqual(snap.members["coordinator"]["conversation"], "sess-707")
+
+    def test_nested_codex_inside_claude_prefers_codex_unless_claude_harness_named(self):
+        self._setup_claude_session(sid="sess-808", model="claude-opus-5-5")
+        rollout_dir = os.path.join(self.env["CODEX_HOME"], "sessions", "2026", "12", "03")
+        os.makedirs(rollout_dir, exist_ok=True)
+        tid = "codex-nested-88"
+        rollout = os.path.join(rollout_dir, f"rollout-2026-{tid}.jsonl")
+        with open(rollout, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-astra"}}) + "\n")
+        nested_env = {**self._claude_env(), "CODEX_THREAD_ID": tid}
+
+        self._run("join", "--as", "codex-lead", "--role", "coordinator", env=nested_env)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "codex-lead"), "model"), "gpt-6.2-astra")
+        self.assertEqual(self.r.hget(store.k_member(self.room, "codex-lead"), "conversation"), tid)
+
+        self._run("join", "--as", "claude-lead", "--role", "coordinator", "--harness", "claude", env=nested_env)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "claude-lead"), "model"), "claude-opus-5-5")
+        self.assertEqual(self.r.hget(store.k_member(self.room, "claude-lead"), "conversation"), "sess-808")
 
 
 if __name__ == "__main__":

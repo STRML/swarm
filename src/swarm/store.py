@@ -37,10 +37,8 @@ TOPIC_SCAN_CAP = 1000
 # Batch hint for Redis SCAN; default (10) causes hundreds of round trips on a populated db.
 SCAN_COUNT = 5000
 ECHO = "echo"
-PRIVATE_FIELDS = (
-    "replay_floor", "backlog_floor", "auto_seat", "failover_at",
-    "session_kind", "session_dir", "session_file", "session_pid", "session_model",
-)
+SESSION_FIELDS = ("session_kind", "session_dir", "session_file", "session_pid", "session_model")
+PRIVATE_FIELDS = ("replay_floor", "backlog_floor", "auto_seat", "failover_at", *SESSION_FIELDS)
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
 MEMBER_CONTEXT_SCAN_CAP = 2000
@@ -438,13 +436,18 @@ return room
 """
 
 
-def set_member_state(r, room, agent, state, doing=None, *, clear_fields=(), prefix=None):
-    """Atomically follow any room roll, update member state/doing, clear optional fields, and refresh presence."""
+def set_member_state(r, room, agent, state=None, doing=None, *, extra_fields=None, clear_fields=(), prefix=None):
+    """Atomically follow any room roll, update member state/doing/extra fields, clear optional fields, and refresh presence."""
     p = prefix or key_prefix()
     now = now_iso()
-    fields = {"state": state, "state_at": now}
+    fields = {}
+    if state is not None:
+        fields["state"] = state
+        fields["state_at"] = now
     if doing is not None:
         fields["doing"] = doing
+    if extra_fields:
+        fields.update(extra_fields)
     words = [word for pair in fields.items() for word in pair]
     try:
         return r.eval(
@@ -457,9 +460,33 @@ def set_member_state(r, room, agent, state, doing=None, *, clear_fields=(), pref
         member = k_member(actual, agent, p)
         if clear_fields:
             r.hdel(member, *clear_fields)
-        r.hset(member, mapping=fields)
+        if fields:
+            r.hset(member, mapping=fields)
         r.set(k_presence(actual, agent, p), now, ex=PRESENCE_TTL)
         return actual
+
+
+_LUA_HSET_IF_EXISTS = """
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('HSET', KEYS[1], unpack(ARGV))
+return 1
+"""
+
+
+def hset_if_exists(r, key, mapping):
+    """Atomically HSET `mapping` on `key` only if `key` already exists. Returns True when updated."""
+    if not mapping:
+        return False
+    words = [word for pair in mapping.items() for word in pair]
+    try:
+        return bool(r.eval(_LUA_HSET_IF_EXISTS, 1, key, *words))
+    except redis.ResponseError as exc:
+        if not _no_eval(exc):
+            raise
+        if not r.exists(key):
+            return False
+        r.hset(key, mapping=mapping)
+        return True
 
 
 RECORD_FAILURE = """

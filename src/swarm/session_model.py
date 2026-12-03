@@ -11,8 +11,10 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 
 import redis
 
@@ -23,16 +25,24 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MODEL_MAX_LEN = 128
 TAIL_CHUNK_BYTES = 64 * 1024
 TAIL_MAX_BYTES = 4 * 1024 * 1024
+SESSION_META_MAX_BYTES = 64 * 1024
 CACHE_MAX_ENTRIES = 256
 MAX_PID_HOPS = 32
+WORKER_ROLES = ("worker", "verifier", "verifier-lite")
 
 CLAUDE_SET_MODEL_RE = re.compile(r"<local-command-stdout>\s*Set model to\s+`([^`]+)`", re.IGNORECASE)
 CLAUDE_DEFAULT_WRAP_RE = re.compile(r"^default\s*\((.+)\)$", re.IGNORECASE)
 CLAUDE_FAMILY_RE = re.compile(r"^(opus|sonnet|haiku|fable)\s+(\d+(?:[.-]\d+)*)$", re.IGNORECASE)
 CLAUDE_FAMILIES = ("opus", "sonnet", "haiku", "fable")
 
-# Maps transcript path -> (st_mtime_ns, st_size, observed_model_or_None).
+# Thread-safe LRU cache: (path, tag) -> ((st_mtime_ns, st_size), parsed_value).
+_CACHE_LOCK = threading.Lock()
 _TAIL_CACHE = OrderedDict()
+
+
+def clear_cache():
+    with _CACHE_LOCK:
+        _TAIL_CACHE.clear()
 
 
 @dataclass(frozen=True)
@@ -68,12 +78,15 @@ def normalize_claude_model(raw):
         text = m.group(1).strip()
     if text.lower() == "default":
         return None
-    # Drop trailing parenthetical annotations like "(1M context)" or "(with 1M context)".
-    stripped = re.sub(r"\s*\([^)]*\)\s*$", "", text).strip()
-    if stripped:
-        text = stripped
-    # Drop trailing context bracket suffix such as "[1m]" when normalizing to API model id.
-    text = re.sub(r"\[[^\]]+\]$", "", text).strip()
+    # Strip trailing context bracket suffixes like "[1m]" and parenthetical annotations like "(1M context)" in any order.
+    while True:
+        prev = text
+        text = re.sub(r"\[[^\]]+\]\s*$", "", text).strip()
+        stripped = re.sub(r"\s*\([^)]*\)\s*$", "", text).strip()
+        if stripped:
+            text = stripped
+        if text == prev:
+            break
     if not text or text.lower() == "default":
         return None
     if m := CLAUDE_FAMILY_RE.fullmatch(text):
@@ -85,19 +98,61 @@ def normalize_claude_model(raw):
     return sanitize_model(text)
 
 
+def _open_regular_nofollow(path):
+    """Open `path` without following symlinks or blocking on FIFOs; return `(fd, fstat)` or None."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+        return fd, st
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _read_json_nofollow(path, max_bytes=SESSION_META_MAX_BYTES):
+    """Read and parse a small regular JSON file without following symlinks or blocking on FIFOs."""
+    opened = _open_regular_nofollow(path)
+    if opened is None:
+        return None
+    fd, st = opened
+    if st.st_size > max_bytes:
+        os.close(fd)
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _iter_lines_reverse(path, max_bytes=TAIL_MAX_BYTES):
     """Yield lines from the end of regular file `path` backwards, reading at most `max_bytes`."""
-    try:
-        st = os.stat(path)
-    except OSError:
+    opened = _open_regular_nofollow(path)
+    if opened is None:
         return
-    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+    fd, st = opened
+    if st.st_size == 0:
+        os.close(fd)
         return
     pos = st.st_size
     read_total = 0
     carry = b""
     try:
-        with open(path, "rb") as f:
+        with os.fdopen(fd, "rb") as f:
             while pos > 0 and read_total < max_bytes:
                 step = min(TAIL_CHUNK_BYTES, pos, max_bytes - read_total)
                 pos -= step
@@ -138,9 +193,11 @@ def _claude_line_model(line):
     if kind == "user" and has_set:
         content = msg.get("content")
         if isinstance(content, str):
-            m = CLAUDE_SET_MODEL_RE.search(content)
-            if m:
-                return normalize_claude_model(m.group(1))
+            stripped = content.lstrip()
+            if stripped.startswith("<local-command-stdout>"):
+                m = CLAUDE_SET_MODEL_RE.match(stripped)
+                if m:
+                    return normalize_claude_model(m.group(1))
     return None
 
 
@@ -171,27 +228,40 @@ def transcript_model(path, kind):
     return None
 
 
+def _cache_get(key, sig):
+    with _CACHE_LOCK:
+        cached = _TAIL_CACHE.get(key)
+        if cached and cached[0] == sig:
+            _TAIL_CACHE.move_to_end(key)
+            return True, cached[1]
+    return False, None
+
+
+def _cache_put(key, sig, value):
+    with _CACHE_LOCK:
+        _TAIL_CACHE[key] = (sig, value)
+        _TAIL_CACHE.move_to_end(key)
+        while len(_TAIL_CACHE) > CACHE_MAX_ENTRIES:
+            _TAIL_CACHE.popitem(last=False)
+
+
 def cached_transcript_model(path, kind):
-    """Like `transcript_model`, cached by `(path, kind, st_mtime_ns, st_size)` so unchanged files cost one stat."""
+    """Like `transcript_model`, cached by `(path, kind, st_mtime_ns, st_size)` so unchanged files cost one lstat."""
     if not path:
         return None
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except OSError:
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
     key = (path, kind)
     sig = (st.st_mtime_ns, st.st_size)
-    cached = _TAIL_CACHE.get(key)
-    if cached and cached[0] == sig:
-        _TAIL_CACHE.move_to_end(key)
-        return cached[1]
+    hit, value = _cache_get(key, sig)
+    if hit:
+        return value
     model = transcript_model(path, kind)
-    _TAIL_CACHE[key] = (sig, model)
-    _TAIL_CACHE.move_to_end(key)
-    while len(_TAIL_CACHE) > CACHE_MAX_ENTRIES:
-        _TAIL_CACHE.popitem(last=False)
+    _cache_put(key, sig, model)
     return model
 
 
@@ -254,56 +324,89 @@ def ancestor_pids(start_pid=None):
 
 def _safe_mtime(path):
     try:
-        return os.path.getmtime(path)
+        return os.lstat(path).st_mtime
     except OSError:
         return 0.0
 
 
+def _valid_session_dir(session_dir):
+    """Validate a Redis-stored or resolved `session_dir` is a clean absolute existing directory."""
+    if not isinstance(session_dir, str) or not session_dir:
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in session_dir):
+        return ""
+    if not os.path.isabs(session_dir) or ".." in Path(session_dir).parts:
+        return ""
+    try:
+        real = os.path.realpath(session_dir)
+    except OSError:
+        return ""
+    return real if os.path.isdir(real) else ""
+
+
+def _path_inside(child, root):
+    try:
+        return os.path.commonpath([root, child]) == root and child != root
+    except ValueError:
+        return False
+
+
 def find_session_file(kind, session_dir, session_id):
     """Locate the JSONL transcript for `(kind, session_dir, session_id)`, or '' when absent."""
-    if not session_dir or not session_id or not SESSION_ID_RE.fullmatch(session_id):
+    real_dir = _valid_session_dir(session_dir)
+    if not real_dir or not session_id or not SESSION_ID_RE.fullmatch(session_id):
         return ""
-    base = os.path.expanduser(session_dir)
     if kind == "claude":
-        pattern = os.path.join(glob.escape(base), "projects", "*", f"{glob.escape(session_id)}.jsonl")
-        hits = glob.glob(pattern)
-        return max(hits, key=_safe_mtime) if hits else ""
-    if kind == "codex":
+        pattern = os.path.join(glob.escape(real_dir), "projects", "*", f"{glob.escape(session_id)}.jsonl")
+    elif kind == "codex":
         pattern = os.path.join(
-            glob.escape(base), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(session_id)}.jsonl",
+            glob.escape(real_dir), "sessions", "*", "*", "*", f"rollout-*-{glob.escape(session_id)}.jsonl",
         )
-        hits = glob.glob(pattern)
-        return max(hits, key=_safe_mtime) if hits else ""
-    return ""
+    else:
+        return ""
+    hits = [p for p in glob.glob(pattern) if is_valid_session_file(p, kind, session_id, real_dir)]
+    return max(hits, key=_safe_mtime) if hits else ""
 
 
-def is_valid_session_file(path, kind, session_id):
-    """Verify `path` is a regular JSONL transcript matching `(kind, session_id)` before reading it."""
-    if not path or not session_id or not SESSION_ID_RE.fullmatch(session_id):
+def is_valid_session_file(path, kind, session_id, session_dir):
+    """Verify `path` is a non-symlink regular JSONL transcript confined under `session_dir`'s transcript subtree."""
+    real_dir = _valid_session_dir(session_dir)
+    if not real_dir or not isinstance(path, str) or not path:
+        return False
+    if not os.path.isabs(path) or ".." in Path(path).parts:
+        return False
+    if not session_id or not SESSION_ID_RE.fullmatch(session_id):
         return False
     base = os.path.basename(path)
     if kind == "claude":
         if base != f"{session_id}.jsonl":
             return False
+        subroot = os.path.realpath(os.path.join(real_dir, "projects"))
     elif kind == "codex":
         if not (base.startswith("rollout-") and base.endswith(f"-{session_id}.jsonl")):
             return False
+        subroot = os.path.realpath(os.path.join(real_dir, "sessions"))
     else:
         return False
+    if not os.path.isdir(subroot):
+        return False
     try:
-        return stat.S_ISREG(os.stat(path).st_mode)
+        real_parent = os.path.realpath(os.path.dirname(path))
+        if not _path_inside(real_parent, subroot):
+            return False
+        st = os.lstat(path)
     except OSError:
         return False
+    return stat.S_ISREG(st.st_mode)
 
 
 def _claude_session_from_pid(claude_dir, pid):
-    path = os.path.join(claude_dir, "sessions", f"{pid}.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+    sessions_root = os.path.realpath(os.path.join(claude_dir, "sessions"))
+    if not os.path.isdir(sessions_root):
         return None
-    if not isinstance(data, dict):
+    path = os.path.join(sessions_root, f"{pid}.json")
+    data = _read_json_nofollow(path)
+    if data is None:
         return None
     sid = data.get("sessionId")
     if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
@@ -312,24 +415,47 @@ def _claude_session_from_pid(claude_dir, pid):
     return CallerSession(kind="claude", session_id=sid, session_dir=claude_dir, session_file=transcript, pid=pid)
 
 
-def detect_caller_session():
-    """Detect an interactive Claude Code or Codex parent session for the current CLI process, or None."""
+def _detect_claude_session():
+    if not os.environ.get("CLAUDECODE"):
+        return None
+    raw_dir = os.path.abspath(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
+    claude_dir = _valid_session_dir(raw_dir)
+    if not claude_dir or not os.path.isdir(os.path.join(claude_dir, "sessions")):
+        return None
+    for pid in ancestor_pids():
+        session = _claude_session_from_pid(claude_dir, pid)
+        if session is not None:
+            return session
+    return None
+
+
+def _detect_codex_session():
+    thread_id = os.environ.get("CODEX_THREAD_ID")
+    if not thread_id or not SESSION_ID_RE.fullmatch(thread_id):
+        return None
+    raw_dir = os.path.abspath(os.path.expanduser(swarm_config.codex_home()))
+    codex_dir = _valid_session_dir(raw_dir)
+    if not codex_dir:
+        return None
+    transcript = find_session_file("codex", codex_dir, thread_id)
+    return CallerSession(
+        kind="codex", session_id=thread_id, session_dir=codex_dir, session_file=transcript, pid=os.getppid(),
+    )
+
+
+def detect_caller_session(preferred_harness=None):
+    """Detect an interactive Claude Code or Codex parent session for the current CLI process, or None.
+
+    When both `CODEX_THREAD_ID` and `CLAUDECODE` are present (e.g., Codex invoked inside Claude Code),
+    Codex wins unless `preferred_harness` explicitly names Claude."""
     if os.environ.get("SWARM_AGENT"):
         return None
-    if os.environ.get("CLAUDECODE"):
-        claude_dir = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
-        if os.path.isdir(os.path.join(claude_dir, "sessions")):
-            for pid in ancestor_pids():
-                session = _claude_session_from_pid(claude_dir, pid)
-                if session is not None:
-                    return session
-    thread_id = os.environ.get("CODEX_THREAD_ID")
-    if thread_id and SESSION_ID_RE.fullmatch(thread_id):
-        codex_dir = swarm_config.codex_home()
-        transcript = find_session_file("codex", codex_dir, thread_id)
-        return CallerSession(
-            kind="codex", session_id=thread_id, session_dir=codex_dir, session_file=transcript, pid=os.getppid(),
-        )
+    low = (preferred_harness or "").lower()
+    order = (_detect_claude_session, _detect_codex_session) if "claude" in low else (_detect_codex_session, _detect_claude_session)
+    for detector in order:
+        session = detector()
+        if session is not None:
+            return session
     return None
 
 
@@ -363,9 +489,13 @@ def _pid_alive(pid_text):
 
 def _has_live_worker_pid(room, agent):
     path = store.room_file(room, f"{agent}.pid")
+    opened = _open_regular_nofollow(path)
+    if opened is None:
+        return False
+    fd, _ = opened
     try:
-        with open(path, encoding="utf-8") as f:
-            first = f.readline().strip()
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline(64).strip()
     except OSError:
         return False
     return _pid_alive(first)
@@ -386,6 +516,14 @@ def _session_claimed_by_other(r, room, agent, caller):
     return False
 
 
+def _is_worker_member(info):
+    return (
+        info.get("role") in WORKER_ROLES
+        or info.get("auto_seat") == "1"
+        or bool(info.get("turns"))
+    )
+
+
 def sync_caller_session(
     r,
     room,
@@ -401,12 +539,6 @@ def sync_caller_session(
     Never fails a CLI command on local filesystem/process errors and never overwrites a different member's
     model when a coordinator acts on a worker (e.g. `swarm state --as w1 retired`)."""
     try:
-        caller = detect_caller_session()
-    except Exception:  # noqa: BLE001
-        return None
-    if caller is None:
-        return None
-    try:
         room = store.moved_to(r, room)
         member_key = store.k_member(room, agent)
         info = r.hgetall(member_key)
@@ -416,6 +548,12 @@ def sync_caller_session(
         return None
 
     harness = explicit_harness if joining else info.get("harness")
+    try:
+        caller = detect_caller_session(preferred_harness=harness)
+    except Exception:  # noqa: BLE001
+        return None
+    if caller is None:
+        return None
     if not harness_matches_kind(harness, caller.kind):
         return None
 
@@ -434,7 +572,7 @@ def sync_caller_session(
             return None
     else:
         if not same_conv and not same_pid:
-            if _has_live_worker_pid(room, agent) or _session_claimed_by_other(r, room, agent, caller):
+            if _is_worker_member(info) or _has_live_worker_pid(room, agent) or _session_claimed_by_other(r, room, agent, caller):
                 return None
             existing_conv = info.get("conversation")
             if existing_conv:
@@ -444,22 +582,24 @@ def sync_caller_session(
                 if not old_pid or _pid_alive(old_pid):
                     return None
 
+    rebound = bool(info.get("conversation")) and not same_conv
     session_file = caller.session_file or find_session_file(caller.kind, caller.session_dir, caller.session_id)
-    observed = (
-        cached_transcript_model(session_file, caller.kind)
-        if is_valid_session_file(session_file, caller.kind, caller.session_id)
-        else None
-    )
+    valid_file = is_valid_session_file(session_file, caller.kind, caller.session_id, caller.session_dir)
+    observed = cached_transcript_model(session_file, caller.kind) if valid_file else None
 
     updates = {}
+    deletes = []
     if info.get("conversation") != caller.session_id:
         updates["conversation"] = caller.session_id
     if info.get("session_kind") != caller.kind:
         updates["session_kind"] = caller.kind
     if info.get("session_dir") != caller.session_dir:
         updates["session_dir"] = caller.session_dir
-    if session_file and info.get("session_file") != session_file:
-        updates["session_file"] = session_file
+    if valid_file:
+        if info.get("session_file") != session_file:
+            updates["session_file"] = session_file
+    elif rebound and info.get("session_file"):
+        deletes.append("session_file")
     if caller.pid and info.get("session_pid") != str(caller.pid):
         updates["session_pid"] = str(caller.pid)
 
@@ -477,75 +617,68 @@ def sync_caller_session(
         elif observed != info.get("session_model"):
             updates["model"] = observed
             updates["session_model"] = observed
+    elif rebound and info.get("session_model"):
+        deletes.append("session_model")
 
-    if updates:
+    if deletes or updates:
         try:
-            r.hset(member_key, mapping=updates)
+            if deletes:
+                r.hdel(member_key, *deletes)
+            if updates:
+                store.hset_if_exists(r, member_key, updates)
         except redis.RedisError:
             return None
     return observed
 
 
-def ack_manual_model(r, room, agent):
-    """Record the member's current transcript model as `session_model` after an explicit `swarm state --model`.
-
-    Prevents an older transcript entry from overwriting an explicit manual override while still letting a
-    subsequent `/model` switch update the member automatically."""
+def current_bound_model(r, room, agent):
+    """Return the current model observed in `agent`'s bound local transcript (if any), without writing Redis."""
     try:
         room = store.moved_to(r, room)
-        member_key = store.k_member(room, agent)
-        info = r.hgetall(member_key)
+        info = r.hgetall(store.k_member(room, agent))
     except redis.RedisError:
-        return
+        return None
     if not info:
-        return
+        return None
     kind = info.get("session_kind")
     sid = info.get("conversation")
+    session_dir = info.get("session_dir")
     if kind not in ("claude", "codex") or not sid or not SESSION_ID_RE.fullmatch(sid):
-        return
+        return None
+    if not harness_matches_kind(info.get("harness"), kind):
+        return None
     path = info.get("session_file") or ""
-    if not is_valid_session_file(path, kind, sid):
-        path = find_session_file(kind, info.get("session_dir"), sid)
-        if not is_valid_session_file(path, kind, sid):
-            return
-    observed = cached_transcript_model(path, kind)
-    if observed and observed != info.get("session_model"):
-        try:
-            r.hset(member_key, "session_model", observed)
-        except redis.RedisError:
-            pass
+    if not is_valid_session_file(path, kind, sid, session_dir):
+        path = find_session_file(kind, session_dir, sid)
+        if not is_valid_session_file(path, kind, sid, session_dir):
+            return None
+    return cached_transcript_model(path, kind)
 
 
 def _live_claude_session_id(session_dir, pid_text):
     """If Claude Code kept the same PID across `/clear`, return its current `sessionId` (or None)."""
-    if not session_dir or not pid_text or not str(pid_text).isdigit():
+    real_dir = _valid_session_dir(session_dir)
+    if not real_dir or not pid_text or not str(pid_text).isdigit():
         return None
-    path = os.path.join(os.path.expanduser(session_dir), "sessions", f"{pid_text}.json")
+    sessions_root = os.path.realpath(os.path.join(real_dir, "sessions"))
+    if not os.path.isdir(sessions_root):
+        return None
+    path = os.path.join(sessions_root, f"{pid_text}.json")
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except OSError:
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
     key = (path, "claude-pid")
     sig = (st.st_mtime_ns, st.st_size)
-    cached = _TAIL_CACHE.get(key)
-    if cached and cached[0] == sig:
-        _TAIL_CACHE.move_to_end(key)
-        return cached[1]
-    sid = None
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        raw = data.get("sessionId") if isinstance(data, dict) else None
-        if isinstance(raw, str) and SESSION_ID_RE.fullmatch(raw):
-            sid = raw
-    except (OSError, ValueError):
-        sid = None
-    _TAIL_CACHE[key] = (sig, sid)
-    _TAIL_CACHE.move_to_end(key)
-    while len(_TAIL_CACHE) > CACHE_MAX_ENTRIES:
-        _TAIL_CACHE.popitem(last=False)
+    hit, value = _cache_get(key, sig)
+    if hit:
+        return value
+    data = _read_json_nofollow(path)
+    raw = data.get("sessionId") if isinstance(data, dict) else None
+    sid = raw if isinstance(raw, str) and SESSION_ID_RE.fullmatch(raw) else None
+    _cache_put(key, sig, sid)
     return sid
 
 
@@ -553,23 +686,28 @@ def refresh_member_model(r, room, agent, info):
     """Refresh `info['model']` in place (and in Redis) when a bound local transcript changed model.
 
     Called from live `board.fetch_members` and `store.roster_entry` BEFORE `PRIVATE_FIELDS` are stripped.
-    Costs one `stat()` per bound member when unchanged and never resurrects deleted or moved rooms."""
+    Costs one `lstat()` per bound member when unchanged and never resurrects deleted or moved rooms."""
+    if info.get("state") == "retired":
+        return None
     kind = info.get("session_kind")
     sid = info.get("conversation")
+    session_dir = info.get("session_dir")
     if kind not in ("claude", "codex") or not sid or not SESSION_ID_RE.fullmatch(sid):
         return None
+    if not harness_matches_kind(info.get("harness"), kind):
+        return None
     sid_changed = False
-    if kind == "claude" and info.get("session_pid") and info.get("session_dir"):
-        live_sid = _live_claude_session_id(info.get("session_dir"), info.get("session_pid"))
+    if kind == "claude" and info.get("session_pid") and session_dir:
+        live_sid = _live_claude_session_id(session_dir, info.get("session_pid"))
         if live_sid and live_sid != sid:
             sid = live_sid
             sid_changed = True
     path = "" if sid_changed else (info.get("session_file") or "")
     discovered = False
-    if not is_valid_session_file(path, kind, sid):
-        path = find_session_file(kind, info.get("session_dir"), sid)
+    if not is_valid_session_file(path, kind, sid, session_dir):
+        path = find_session_file(kind, session_dir, sid)
         discovered = bool(path)
-        if not is_valid_session_file(path, kind, sid):
+        if not is_valid_session_file(path, kind, sid, session_dir):
             return None
     observed = cached_transcript_model(path, kind)
     if not observed or (observed == info.get("session_model") and not sid_changed):
@@ -588,9 +726,7 @@ def refresh_member_model(r, room, agent, info):
         updates["session_model"] = observed
     if updates:
         try:
-            member_key = store.k_member(room, agent)
-            if r.exists(member_key):
-                r.hset(member_key, mapping=updates)
+            store.hset_if_exists(r, store.k_member(room, agent), updates)
         except redis.RedisError:
             pass
     return observed

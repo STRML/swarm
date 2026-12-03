@@ -267,7 +267,7 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
         previous_seat, failure_id = r.hmget(member, "harness", "failure_id")
         pipe = r.pipeline()
         pipe.hset(member, mapping={k: v for k, v in fields.items() if v})
-        drop = ["verified", *store.FAILURE_FIELDS]
+        drop = ["verified", *store.FAILURE_FIELDS, *store.SESSION_FIELDS]
         if not auto_seat:
             drop.append("auto_seat")
         pipe.hdel(member, *drop)
