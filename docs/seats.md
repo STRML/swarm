@@ -8,10 +8,10 @@ one directly.
 
 | Seat `kind` | First wake | Subsequent wakes | Notes |
 |---|---|---|---|
-| `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`) |
+| `claude` | `<launcher> -p --output-format stream-json --verbose --session-id <uuid>` | `--resume <uuid>` | `launcher` can point at multiple accounts (`[env, CLAUDE_CONFIG_DIR=..., claude]`). For read-only roles (`verifier`, `verifier-lite`, or `writes: false` — even without `config.yaml`), strips `Edit`, `Write`, and `Bash(gh:*)` from `--allowedTools` and appends `--disallowedTools Edit Write Bash(gh:*)` |
 | `codex` | `<launcher> exec --json -s workspace-write` | `exec resume <thread>` | The launcher defaults to `codex`. The worker auto-posts the final answer when the sandbox blocks Redis. With user approval, `swarm init --codex-rule` allows `send`, `poll`, `state`, `tail`, `roster`, `wait`, `search`, and `notes` outside the sandbox without review. [Codex setup](setup.md#codex) |
-| `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost. Takes a `launcher`, such as `[omp, --profile, local]` |
-| `agy` | `agy --sandbox --mode plan --disable-slash-commands --output-format json --model MODEL --print=<prompt + snapshot>` (60 KB snapshot cap; 120 KB argv cap) | Fresh snapshot each wake (no `--resume`) | Read-only (`writes: false` by default): `--mode plan` denies file/command tools and `--sandbox` blocks workspace writes at the OS sandbox layer; worker posts `response`. With `writes: true`, runs `--dangerously-skip-permissions` and resumes with `--resume` |
+| `omp` | `omp -p --mode json --session-dir <dir>` | `-c` in the same dir | Parses `turn_end` usage and USD cost. Takes a `launcher`, such as `[omp, --profile, local]`. **Caution:** `omp` seats are unsandboxed and should not be used for untrusted external PRs |
+| `agy` | `agy --sandbox --mode plan --disable-slash-commands --output-format json --model MODEL --print=<prompt + snapshot>` (60 KB snapshot cap; 120 KB argv cap) | Fresh snapshot each wake (no `--resume`) | Read-only (`writes: false` by default, `tools: false` unless `tools: true` or `writes: true`): `--mode plan` denies file/command tools and `--sandbox` blocks workspace writes at the OS sandbox layer; worker posts `response` (or promotes trailing `VERDICT:` lines to `kind="verdict"`). Pass `--no-snapshot` to `swarm spawn` to skip the snapshot on plan reviews. With `writes: true`, runs `--dangerously-skip-permissions` and resumes with `--resume` |
 | `cmd` | Any executable (`command:` or `SWARM_SEAT_CMD`), prompt on stdin | Same | Optional JSON usage lines on stdout |
 
 Claude reports cost, and Codex and agy report tokens, as a running total for the session. `swarm worker` saves the last total
@@ -46,8 +46,9 @@ under `roles:`. A role with no band cannot pick a seat.
 
 When `swarm spawn` runs without `--harness`:
 
-1. **Role band filter:** `roles.<role>: {min, max, writes}` selects models whose numeric `index` lies inside `[min, max]`.
-   Roles with `writes: true` (the default) skip read-only seats (`writes: false`). A model entry may also list `roles: [verifier, ...]` to restrict automatic picks to those roles; unknown role names are a config error, and explicit `--harness` or `--model` ignores it.
+1. **Role band filter & capability check:** `roles.<role>: {min, max, writes}` selects models whose numeric `index` lies inside `[min, max]`.
+   Roles with `writes: true` (the default) skip read-only seats (`writes: false`). Even without `config.yaml`, `verifier` and `verifier-lite` are always treated as read-only (`is_readonly_role`). A model entry may also list `roles: [verifier, ...]` to restrict automatic picks to those roles; unknown role names are a config error, and explicit `--harness` or `--model` ignores it.
+   Seats also carry a `tools: true|false` capability (optional boolean override on the seat config; defaults to `False` for read-only `agy` with `writes: false`, `True` otherwise). When `--lens` requires `needs_tools`, tool-less seats are excluded across cloud, local, and `headroom` selection (and explicit `--harness` on a tool-less seat exits `2`).
 2. **Quota headroom:** If `picker` is configured, `swarm spawn` runs it (20s timeout) and reads the last JSON line. With no
    `picker` and a `headroom:` section, swarm computes the scores itself (see [Built-in headroom](#built-in-headroom)). The
    picker prints, for example:
@@ -71,12 +72,16 @@ When `swarm spawn` runs without `--harness`:
      spawned with `--track T`, each candidate whose vendor wrote on track `T` in this room (any worker member on that track,
      live or retired) loses `verifier_vendor_penalty` points. It is a dock, not an exclusion: when only that vendor has room,
      it still wins.
+   - **Cross-verifier panel spread (`panel_vendor_penalty`, default `40`):** when a read-only role is spawned, each candidate
+     whose vendor already has live non-retired read-only verifiers on the same track (`(member.track or "") == (track or "")`)
+     loses `panel_vendor_penalty` points per peer verifier using the same anti-double-dock pool math as `spread_penalty`
+     (`penalty * other_pool + max(0.0, penalty - spread) * same_pool`, with `same_pool = 0` for local seats).
    - **Mixed workers (`vendor_penalty`, default `5`):** when a writing role is spawned, each candidate loses `vendor_penalty`
      points per live working member of its vendor in the room. Applied after `spread_penalty`, same-vendor seats sharing one
      pool are not docked twice for the same member.
    - **Tier order & turning it off:** vendor docks never move a candidate across tiers (local, metered, failed, overdue) and
      never push cloud headroom below `local.below`. Member vendors are read in the existing room load scan, never as an extra
-     read under a lock. Set both `verifier_vendor_penalty: 0` and `vendor_penalty: 0` to turn vendor diversity off.
+     read under a lock. Set `verifier_vendor_penalty: 0`, `panel_vendor_penalty: 0`, and `vendor_penalty: 0` to turn vendor diversity off.
 
 ## Built-in headroom
 
@@ -146,7 +151,7 @@ reads them first. Load and free slots are still read under the locks. `weight` m
 |---|---|
 | `swarm headroom` | A table of every seat: kind, meter, score, age, source (`session` or `live`), windows (including Fable's weekly limit) and notes. `--json` prints the same data |
 | `swarm headroom --scores` | One JSON object of seat scores (plus `seat:limit` for named model limits), in the format a `picker` prints |
-| `swarm headroom --pick ROLE [--room R] [--track T]` | The seat a spawn would take for the role now, from the same scores (a configured `picker` included). With `--room` or `--track`, uses that room's load, local mode and vendor diversity just as `spawn` does; without them, picks with no room load and no room mode |
+| `swarm headroom --pick ROLE [--room R] [--track T] [--lens L]` | The seat a spawn would take for the role now, from the same scores (a configured `picker` included). With `--room` or `--track`, uses that room's load, local mode and vendor diversity (`verifier_vendor_penalty`, `panel_vendor_penalty`, `vendor_penalty`) just as `spawn` does; with `--lens`, applies lens role validation/promotion and `needs_tools` filtering; without them, picks with no room load and no room mode |
 | `swarm headroom refresh [--if-older MINUTES]` | Refreshes every cloud seat's live cache (for a timer or worker to call; `--if-older` skips fresher readings). Exits `0` with one line per seat (`--json` for JSON) |
 | `swarm headroom detect [--json]` | Harnesses on PATH, Claude config directory names, whether Codex has a model catalog, and which usual local servers answer |
 | `swarm headroom tee [--account NAME] -- CMD...` | Saves a status line's JSON, then runs `CMD` |

@@ -18,7 +18,7 @@ dead connections fail fast rather than hanging silently.
   `replay_floor` is skipped, so an old stop signal never kills a freshly joined member.
 - `swarm spawn` also records `backlog_floor`. A new worker gets every earlier post that names it, but only the newest 20
   earlier group and `all` posts. `join --replay` has no cap.
-- `--cc` posts are stored with `to` set to `to` plus `cc`, plus a `cc` field. A member named only in `cc`, or addressed by a post of kind `fyi` or `ack`, gets the post without a wake. Held posts keep the member's cursor before them, so they stay unread until the next real wake. See the [CLI reference](cli.md#wakes-cc-and-held-posts).
+- `--cc` posts are split via `store.split_cc(to, cc)` and stored with `to` set to `to` plus `cc`, plus a `cc` field. A member named only in `cc`, or addressed by a post of kind `fyi` or `ack`, gets the post without a wake. Held posts keep the member's cursor before them, so they stay unread until the next real wake. See the [CLI reference](cli.md#wakes-cc-and-held-posts).
 - `__SHUTDOWN__` after `replay_floor` always bypasses `--topic`, `--reply-to` and `--kind` filters so an agent cannot filter
   out its own kill switch.
 
@@ -43,15 +43,19 @@ dead connections fail fast rather than hanging silently.
   action publish swarm completions. A worker's `send --kind done` is a report and stays a report if its sender
   later becomes coordinator.
 
-## Auto-post loop guard (`auto` / `echo`)
+## Auto-post loop guard (`auto` / `echo` / `auto="1"`)
 
-Seats that cannot reach Redis directly (such as sandboxed `codex` or read-only `agy`) end their wake without calling
-`swarm send`. The worker posts the seat's final text on its behalf with `kind="auto"`.
+Seats that cannot reach Redis directly (such as sandboxed `codex` without `--codex-rule` or read-only `agy`) end their wake without calling
+`swarm send`. The worker posts the seat's final text on its behalf with `kind="auto"`, or—for a read-only verifier whose final non-fenced line matches `VERDICT: (PASS|CHANGES_NEEDED) <sha-or-plan-id>`—promotes it to `kind="verdict"` with `sha`, `status`, `cc` (via `store.split_cc`), and an `auto="1"` field.
 
-If two such seats replied to each other, they would ping-pong indefinitely. Whenever every post in a wake has
-`kind in ("auto", "echo")`, the worker tags the reply `kind="echo"`. Echoes land on the board for humans and history,
+If two such seats replied to each other, they would ping-pong indefinitely. `Worker.wake()` evaluates `auto_kind()` over the **waking** posts only (never held `fyi`/`cc` bystanders), treating any post with `kind in ("auto", "echo")` or `auto == "1"` as auto-generated. Whenever every waking post in a wake is auto-generated, the worker tags the reply `kind="echo"`. Echoes land on the board for humans and history,
 but `swarm worker` skips waking on `echo` posts (unless the body is `__SHUTDOWN__`). Explicit `swarm send` posts
 cannot use `auto` or `echo` (rejected with exit `2`). They wake every named recipient except for `--cc` members and kinds that never wake (`fyi`, `ack`).
+
+## Lens state & room roll verdict carrying
+
+- **Lens persistence (`<agent>.lens`):** `swarm spawn --lens` writes `<state_dir>/<room>/<agent>.lens` atomically only after seat selection succeeds, and stores the display label (`lens`) plus `lens_needs_tools` / `no_snapshot` in Redis member metadata (rather than `MEMBER_FIELDS`). `Worker.system_prompt()` reads only `<state_dir>/<room>/<agent>.lens` (appending it after template substitutions), and `Worker._own_state_names()` includes `<agent>.lens` so `swarm room roll` migrates it to the new room's state directory.
+- **`room roll` verdict carrying:** `roll_room()` carries the latest superseded `kind="verdict"` post per `(from, sha)` (plus any roll-window verdicts) into the new room with `carried_from` and `cc = to`, so `collect_verdicts()` keeps the verdict history while post-roll `swarm spawn` / `--replay` joiners do not wake on carried verdicts.
 
 ## Atomic room lifecycle (Lua)
 

@@ -24,6 +24,7 @@ seats:
   agy:
     kind: agy
     command: [agy]
+    # tools: false    # optional capability override (true|false); read-only agy defaults to tools: false unless writes: true
   # An agy seat that serves Claude or GPT models reads its own quota pool instead of "Gemini Models":
   # agy-claude:
   #   kind: agy
@@ -111,10 +112,12 @@ unknown_score: 0
 # parallel spawns spread across seats instead of piling onto one cached winner.
 spread_penalty: 10
 
-# Vendor diversity docks (set both to 0 to turn off; never moves candidates across tiers):
+# Vendor diversity docks (set to 0 to turn off; never moves candidates across tiers):
 # - verifier_vendor_penalty: read-only roles (--track T) dock any vendor that wrote on track T (live or retired)
+# - panel_vendor_penalty: read-only roles dock each peer read-only verifier of the same vendor on the same track (anti-double-dock pool math)
 # - vendor_penalty: writing roles dock each vendor per live working member (same-pool seats are not docked twice)
 verifier_vendor_penalty: 40
+panel_vendor_penalty: 40
 vendor_penalty: 5
 
 # Token-saving worker defaults (0 disables any setting):

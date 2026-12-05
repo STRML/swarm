@@ -151,5 +151,7 @@ swarm local
 
 `doctor` must show the config loaded and each local seat's probe. `headroom` lists every seat with a score, or a dash
 and a note saying why there is none. `local` lists free slots. Fix what a note names, then show the user the final
-table and how to use it: `swarm headroom --pick worker` shows the seat a spawn would take now, and `/swarm local` or
+table and how to use it: `swarm headroom --pick ROLE [--room R] [--track T] [--lens L]` shows the seat a spawn would
+take now (applying `panel_vendor_penalty` across peer verifiers on the same track and filtering out tool-less seats like
+read-only `agy`—skipping their probes too—when `--lens` requires `needs_tools`), and `/swarm local` or
 `/swarm local-only` sets a room's mode.

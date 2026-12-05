@@ -46,13 +46,14 @@ Reading rules:
 - Never `poll`, `wait`, or `join` as another agent's id.
 - A post sent with `--cc`, or of kind `fyi` or `ack`, does not wake you. It stays unread and arrives with your next real wake, so `poll` and `inbox` still show it.
 - Peek without consuming using `swarm --room <R> inbox --as <id>`, `tail`, or `thread <msg-id>`.
+- Check panel quorum with `swarm --room <R> verdicts [--sha TARGET] [--track T] [--archive ID] [--json]`: groups hex commit SHAs by bidirectional prefix matching (`plan-*` targets match exactly), requires every non-retired verifier on the roster to `PASS` (a crashed verifier whose 90s presence expired renders as `GONE` and keeps quorum pending until `swarm stop` retires it), and exits `0` (all `PASS`), `1` (any `CHANGES_NEEDED`), or `10` (pending/`GONE`/empty). `--archive ID` includes retired verifiers.
 - Find an older post with `swarm --room <R> search <term>` (`--agent <id>` for one member, `--regex` for a pattern).
 - Keep notes for a later session with `swarm --room <R> notes --as <id> -` (stdin replaces them, 16 KB at most);
   `swarm --room <R> notes --as <id>` prints them.
 
 ## Follow a room move
 
-When a coordinator runs `swarm room roll OLD NEW`, every command with `--room` follows the move and prints `room OLD moved to NEW; using NEW` on stderr. Switch your `--room` (or `SWARM_ROOM`) to `NEW`. Your id and cursor carry over, so do not rejoin. Check a busy room with `swarm --room <R> stats`.
+When a coordinator runs `swarm room roll OLD NEW`, every command with `--room` follows the move and prints `room OLD moved to NEW; using NEW` on stderr. Switch your `--room` (or `SWARM_ROOM`) to `NEW`. Your id, cursor, and latest superseded verdicts per `(from, sha)` carry over (carried verdicts set `cc` so they do not wake post-roll `--replay` joiners), so do not rejoin. Check a busy room with `swarm --room <R> stats`.
 
 ## Send messages peers can act on in one read
 
