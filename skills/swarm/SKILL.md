@@ -2,8 +2,11 @@
 name: swarm
 description: >-
   Run a multi-harness agent swarm on a shared Redis Streams room: one coordinator (you), headless workers
-  across Claude Code, Codex, OMP, Gemini, or custom commands, and a verifier, watched live on `swarm board`.
-  Use when fanning work out to parallel agents.
+  across Claude Code, Codex, OMP, Gemini, or custom commands, and cross-vendor verifier panels, watched live
+  on `swarm board`. Replaces `/debate` (`cc-debate`) for multi-model plan debates and diff/PR reviews
+  (`swarm panel-check`, `--lens`, `swarm verdicts`). Use when fanning work out to parallel agents, debating
+  a plan or design, auditing a diff/PR, or tackling a hard architectural or debugging problem — and
+  proactively suggest a swarm debate whenever a non-trivial plan is finished or a hard problem comes up.
 ---
 
 # Running a swarm
@@ -33,19 +36,47 @@ standalone brief file (goal, owned files, acceptance criteria, commit/PR expecta
 one verifier for every 2-4 workers (or a multi-lens panel for high-risk tracks; see `swarm lenses`). Use `--role verifier-lite` for routine PR checks and `--role verifier` for money, security,
 concurrency or a disputed finding.
 
-### Phase 0: Plan Debate (optional — no worktrees)
+### Phase 0: Plan Debate (optional — no worktrees; replaces `/debate`)
 
-Before cutting worktrees on non-trivial or irreversible designs, run a plan panel against a written plan file:
+**Proactively suggest a swarm debate** (a) whenever a non-trivial or irreversible plan/spec is finished before coding starts, or (b) whenever a hard architectural, concurrency, security, or debugging problem has competing hypotheses and benefits from cross-vendor critique.
 
-1. Run `swarm panel-check --plan <path> --workspace <repo> --json` to get the deterministic `target` (`plan-<sha256[:12]>`), floor lenses (`grounder` when repo paths/symbols are cited, `architect`, `skeptic`, plus `pentester` if `security_grep` hits), and clean Tier-0b repo context paths.
-2. Open the room and spawn 2–4 lenses across distinct vendors with `--lens <name> --no-snapshot` (vendor spread is automatic via `panel_vendor_penalty`). Inline the full plan text in `--brief` whenever a `needs_tools: false` lens may land on read-only `agy` (since `--no-snapshot` skips workspace snapshots).
-3. Let lenses debate contradictions directly via `@<lens>` (coordinator-mediated when a seat is read-only `agy`, since `agy` cannot call `swarm send` mid-turn), then revise the plan.
-4. Gate on `swarm --room "$R" verdicts --sha plan-<hash>` exiting `0` (all expected verifiers `PASS`).
-5. Distill `plan-invariants.md` (15–30 lines: locked decisions + falsifiable must-hold checks) for Phase 1 workers and Phase 2 verifiers, then retire the plan panel with `swarm stop` (never reuse plan-phase sessions for diff verification).
+Run a plan panel against a written plan file with zero worktrees:
 
-### Review-only mode
+```bash
+# 1. Deterministic preflight: gets target (plan-<sha256[:12]>), floor lenses, and clean Tier-0b paths
+swarm panel-check --plan <path> --workspace <repo> --json
 
-To replace `/debate:run` on an existing plan or PR/diff without building anything: run Phase 0 alone (on a plan) or Phase 2 alone (on a branch/diff with `swarm panel-check --base <ref> --workspace <repo>`), zero worktrees required, then call `swarm done`.
+# 2. Open room and join as coordinator
+R=swarm-plan-<slug>
+swarm --room "$R" title "Plan debate: <short title>"
+swarm --room "$R" join --as coordinator --role coordinator --harness <harness> --model <model> --workspace "$PWD"
+
+# 3. Spawn 2-4 orthogonal lenses across distinct vendors (outside macOS Seatbelt sandbox)
+#    Inline the full plan in the brief whenever a needs_tools:false lens may land on read-only agy.
+swarm spawn --room "$R" --as v-grounder  --lens grounder  --no-snapshot --workspace <repo> --brief briefs/plan-grounder.md
+swarm spawn --room "$R" --as v-architect --lens architect --no-snapshot --workspace <repo> --brief briefs/plan-architect.md
+swarm spawn --room "$R" --as v-skeptic   --lens skeptic   --no-snapshot --workspace <repo> --brief briefs/plan-skeptic.md
+# Add `--as v-pentester --lens pentester` whenever panel-check flags security_grep=true.
+
+# 4. Arm background wait, let lenses @-debate contradictions (coordinator-mediated for read-only agy),
+#    revise plan, and re-verify on the updated plan-<hash> until quorum passes:
+swarm --room "$R" wait --as coordinator --wake-kinds question,verdict,done,system,blocked --timeout 1800
+swarm --room "$R" verdicts --sha plan-<hash>   # exit 0 = unanimous PASS, 1 = CHANGES_NEEDED, 10 = PENDING/GONE
+```
+
+Once `swarm verdicts --sha plan-<hash>` exits `0`:
+- Distill `plan-invariants.md` (15–30 lines: locked decisions + falsifiable must-hold checks) for Phase 1 workers and Phase 2 verifiers.
+- Retire the plan panel with `swarm --room "$R" stop <lens> "plan locked"` before cutting worktrees (never reuse plan-phase sessions for diff verification).
+
+### Review-only mode (direct `/debate:run` replacement)
+
+To debate an existing plan or audit a branch/PR diff without building anything, run Phase 0 alone (on a plan) or Phase 2 alone (on a diff — zero worktrees required), then call `swarm done`:
+
+```bash
+swarm panel-check --base main --workspace <repo> --json
+# Spawn required floor lenses (e.g. executor, state, cartographer, pentester) with --base main
+# Wait for verdicts, collapse/refute overlapping findings, check `swarm verdicts --sha <head>`, then `swarm done`.
+```
 
 ### Local inference
 
