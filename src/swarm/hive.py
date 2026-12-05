@@ -86,6 +86,7 @@ MARKINGS = {
 }
 MINI_MARKINGS = {"saddle": ((5, 3), (5, 4)), "freckles": ((1, 4), (5, 2)), "belly": ((5, 5), (1, 5))}
 STILL = personality.pose("")
+READONLY_ROLES = ("verifier", "verifier-lite")
 STATUS_ORDER = {"working": 0, "blocked": 1, "waiting": 2, "gone": 3, "retired": 4}
 
 
@@ -280,7 +281,11 @@ def fit_tracks(tracks, width, height):
 
 
 def group_tracks(state):
-    """(queen, tracks): members by track, then those without one by role. A retired member stays once verified."""
+    """(queen, tracks): members by track, then those without one by role. A retired member stays once verified.
+
+    A read-only verifier is grouped by role whatever its track, so a panel never inflates a track's done count and a
+    review-only track with no writer never becomes an empty counted cell.
+    """
     names = [*state.active(), *(n for n in state.retired() if state.verified(n))]
     queen = next((n for n in names if state.is_coordinator(n)), None)
     tracked, roles = {}, {}
@@ -288,7 +293,7 @@ def group_tracks(state):
         if name == queen:
             continue
         info = state.info(name)
-        if info.get("track"):
+        if info.get("track") and info.get("role") not in READONLY_ROLES:
             tracked.setdefault(info["track"], []).append(name)
         else:
             roles.setdefault(info.get("role") or "guests", []).append(name)
