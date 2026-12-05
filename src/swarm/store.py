@@ -1040,15 +1040,29 @@ def _prefix_compatible(a, b):
     return a.startswith(b) or b.startswith(a)
 
 
-def _verdict_order(msg_id, carried_from=""):
-    """Precedence key for verdicts: native room posts beat carried ones; carried posts order by their origin ID."""
-    carried = (carried_from or "").strip()
-    if carried and "-" in carried:
+def _verdict_order(msg_id, fields=None):
+    """Precedence key across any number of room rolls: (-hops, id_key(origin_id), id_key(msg_id)).
+
+    Native posts have hops=0; each room roll increments `origin_hops` while keeping `origin_id` from the room
+    where the verdict was originally written. Posts from later rooms always have fewer hops, and posts from the
+    same room compare by their original stream IDs.
+    """
+    fields = fields or {}
+    origin_id = (fields.get("origin_id") or "").strip()
+    hops_raw = (fields.get("origin_hops") or "").strip()
+    if origin_id and "-" in origin_id:
         try:
-            return (0, id_key(carried), id_key(msg_id))
+            hops = int(hops_raw) if hops_raw else 1
+            return (-hops, id_key(origin_id), id_key(msg_id))
         except ValueError:
             pass
-    return (1, id_key(msg_id), id_key(msg_id))
+    carried = (fields.get("carried_from") or "").strip()
+    if carried and "-" in carried:
+        try:
+            return (-1, id_key(carried), id_key(msg_id))
+        except ValueError:
+            pass
+    return (0, id_key(msg_id), id_key(msg_id))
 
 
 def _scan_verdicts(r, stream):
@@ -1063,7 +1077,7 @@ def _scan_verdicts(r, stream):
             unkeyed.append({"id": msg_id, "from": msg["from"], "sha": sha, "status": status})
             continue
         target = _normal_target(sha)
-        order = _verdict_order(msg_id, fields.get("carried_from"))
+        order = _verdict_order(msg_id, fields)
         key = (msg["from"], target)
         if key not in newest or order > newest[key]["order"]:
             newest[key] = {
@@ -1640,9 +1654,30 @@ def _narrow_fields(raw_fields, post, needed, groups_by_agent):
     return fields
 
 
+def _carried_fields(raw_fields, msg_id):
+    """Copy `raw_fields` into a successor room, preserving verdict origin ID and incrementing roll hops."""
+    out = {**raw_fields, "carried_from": msg_id}
+    if raw_fields.get("kind") == VERDICT:
+        origin_id = (raw_fields.get("origin_id") or "").strip()
+        if origin_id:
+            try:
+                hops = int(raw_fields.get("origin_hops") or 1) + 1
+            except ValueError:
+                hops = 2
+        elif (raw_fields.get("carried_from") or "").strip():
+            origin_id = raw_fields["carried_from"].strip()
+            hops = 2
+        else:
+            origin_id = msg_id
+            hops = 1
+        out["origin_id"] = origin_id
+        out["origin_hops"] = str(hops)
+    return out
+
+
 def _held_verdict(raw_fields, msg_id):
     """A verdict copied into the successor room. `cc` names everyone in `to`, so no one is woken by a recorded verdict."""
-    return {**raw_fields, "cc": raw_fields.get("to", "all"), "carried_from": msg_id}
+    return {**_carried_fields(raw_fields, msg_id), "cc": raw_fields.get("to", "all")}
 
 
 def _carry_latest_verdicts(r, old, snapshot_head, p):
@@ -1655,7 +1690,7 @@ def _carry_latest_verdicts(r, old, snapshot_head, p):
             break
         if fields.get("kind") == VERDICT and fields.get("sha"):
             key = (fields.get("from", "?"), fields["sha"])
-            order = _verdict_order(msg_id, fields.get("carried_from"))
+            order = _verdict_order(msg_id, fields)
             if key not in latest or order > latest[key][0]:
                 latest[key] = (order, msg_id, fields)
     return [(msg_id, fields) for _, msg_id, fields in sorted(latest.values(), key=lambda entry: entry[0])]
@@ -1737,13 +1772,13 @@ def _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p):
                 pipe.xadd(stream_new, _held_verdict(raw_fields, msg_id))
                 queued += 1
             elif is_window and not eligible:
-                pipe.xadd(stream_new, {**raw_fields, "carried_from": msg_id})
+                pipe.xadd(stream_new, _carried_fields(raw_fields, msg_id))
                 queued += 1
             continue
         if len(needed) == len(eligible):
-            pipe.xadd(stream_new, {**raw_fields, "carried_from": msg_id})
+            pipe.xadd(stream_new, _carried_fields(raw_fields, msg_id))
         else:
-            pipe.xadd(stream_new, {**_narrow_fields(raw_fields, post, needed, groups_by_agent), "carried_from": msg_id})
+            pipe.xadd(stream_new, _carried_fields(_narrow_fields(raw_fields, post, needed, groups_by_agent), msg_id))
         queued += 1
     if queued:
         pipe.execute()

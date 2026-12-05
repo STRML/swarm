@@ -447,6 +447,19 @@ class RollRoomVerdictTests(StoreCase):
         self.r.xadd(store.k_stream(new2), store.make_fields("v1", "worker1", "regressed", kind="verdict", sha=SHA_A, status="CHANGES_NEEDED"))
         self.assertEqual(store.collect_verdicts(self.r, new2, sha=SHA_A)["exit_code"], 1)
 
+        # Two consecutive rolls (R1 -> R2 -> R3) with boss still unread on older PASS must stay exit 1 -> 1 -> 1
+        third = "roll-third"
+        self.assertEqual(store.roll_room(self.r, self.new, third, 3600)[0], "ok")
+        after_two_rolls = store.collect_verdicts(self.r, third, sha=SHA_A)
+        self.assertEqual(after_two_rolls["exit_code"], 1)
+        self.assertEqual(next(r["status"] for r in after_two_rolls["rows"] if r["verifier"] == "v1"), "CHANGES_NEEDED")
+
+        # And a native verdict posted in new2 (PASS) survives into a third room above older carried verdicts
+        room3 = "roll-rev-third"
+        self.r.xadd(store.k_stream(new2), store.make_fields("v1", "boss", "fixed again", kind="verdict", sha=SHA_A, status="PASS"))
+        self.assertEqual(store.roll_room(self.r, new2, room3, 3600)[0], "ok")
+        self.assertEqual(store.collect_verdicts(self.r, room3, sha=SHA_A)["exit_code"], 0)
+
     def test_a_member_who_had_not_read_a_verdict_is_still_woken_by_its_carried_copy(self):
         self.post("v1", SHA_A, "PASS", to="boss")
         store.roll_room(self.r, self.room, self.new, 3600)
