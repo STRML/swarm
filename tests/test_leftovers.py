@@ -231,17 +231,13 @@ class AgyReadOnlySeatTest(unittest.TestCase):
         self.assertIn("review this", body)
         self.assertIn("snapshot truncated", body)
 
-    def test_agy_seat_refuses_text_too_large_for_one_argv_with_clear_message(self):
+    def test_agy_prompt_refuses_text_too_large_for_one_argv_with_clear_message(self):
         huge = "x" * 200_000
-        for writes in (False, True):
-            with self.subTest(writes=writes):
-                w = self.fake_worker(model="gemini-4-hydrogen-low")
-                w.seat["writes"] = writes
-                with self.assertRaises(ValueError) as caught:
-                    worker.agy_seat(w, huge, "")
-                msg = str(caught.exception).lower()
-                self.assertIn("agy", msg)
-                self.assertIn("too large", msg)
+        with self.assertRaises(ValueError) as caught:
+            worker.agy_prompt(huge)
+        msg = str(caught.exception).lower()
+        self.assertIn("agy", msg)
+        self.assertIn("too large", msg)
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")

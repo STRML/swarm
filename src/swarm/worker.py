@@ -43,6 +43,21 @@ AGY_NOTE = (
     "You cannot run tools or read files in this seat: do not call any tool. Everything you can see is in "
     "this prompt, including the workspace snapshot at the end. Your whole reply is posted to the board for you."
 )
+AGY_PLAN_NOTE = (
+    "You cannot run tools or read files in this seat: do not call any tool. Everything you can see is in "
+    "this prompt. Your whole reply is posted to the board for you."
+)
+AGY_TRUNCATED_SUFFIX = "\n[truncated to fit agy argv limit]"
+STDOUT_WORKER_PROMPT = (
+    "You are `{AGENT}` in room `{ROOM}`. `{COORDINATOR}` runs the swarm and wrote your brief.\n"
+    "\n"
+    "- Posts to you, your groups, or `all` wake you, except cc and fyi posts, which arrive with your next wake. "
+    "The first wake includes the newest 20 group or `all` posts.\n"
+    "- Reply directly in your output: your whole reply is posted to the board for you.{ROLE_GUIDE}\n"
+    "- Number the items in one complete post and say what you need back.\n"
+    "- If no reply is needed, output only `NO_REPLY`.\n"
+    "- Stay inside your brief."
+)
 SNAPSHOT_LIMIT = 60_000
 RELOAD = object()
 RELOAD_PROBE = "import sys; from swarm import cli, worker, config; config.seat(config.load(), sys.argv[1])"
@@ -521,7 +536,7 @@ class Worker:
 
     def _own_state_names(self):
         key = getattr(self, "key", "")
-        names = [f"{self.agent}.{suffix}" for suffix in ("log", "usage", "cut-off", "failover-note")]
+        names = [f"{self.agent}.{suffix}" for suffix in ("log", "usage", "cut-off", "failover-note", "lens")]
         if key:
             names += [f"{self.agent}.{key}.{suffix}" for suffix in ("session", "context", "cold", "omp", "claude", "codex")]
         return names
@@ -583,10 +598,16 @@ class Worker:
         if not store.commit_cursor(self.r, target, self.agent, cursor):
             self.follow_move()
 
-    def post(self, to, body, kind="msg", topic=""):
+    def post(self, to, body, kind="msg", topic="", *, cc="", sha="", status="", auto_generated=False):
         self.follow_move()
+        merged_to, held_cc = store.split_cc(to, cc)
         actual, _ = store.append_post(
-            self.r, self.room, store.make_fields(self.agent, to, body, kind=kind, topic=topic),
+            self.r,
+            self.room,
+            store.make_fields(
+                self.agent, merged_to, body, kind=kind, topic=topic, cc=held_cc, sha=sha, status=status,
+                auto=auto_generated,
+            ),
         )
         if actual != self.room:
             self.follow_move()
@@ -940,7 +961,40 @@ class Worker:
             if body == store.SHUTDOWN:
                 body = f"`{body}`"
             if not is_silent_reply(body):
-                self.post(senders(msgs), body or "(no output)", kind=auto_kind(msgs))
+                groups = self.groups() if any(m.get("cc") for m in msgs) else ()
+                waking = [m for m in msgs if store.wakes(m, self.agent, groups)]
+                waking_msgs = waking or msgs
+                reply_kind = auto_kind(waking_msgs)
+                role = self._member_role()
+                verdict = (
+                    parse_verdict_line(body)
+                    if reply_kind == AUTO and swarm_config.is_readonly_role(getattr(self, "cfg", None), role)
+                    else None
+                )
+                if verdict is not None:
+                    status, target = verdict
+                    waking_senders = list(dict.fromkeys(m["from"] for m in waking_msgs if m.get("from")))
+                    if status == "PASS":
+                        to = self.coordinator
+                        cc = ",".join(s for s in waking_senders if s != self.coordinator)
+                    else:
+                        non_verifiers = []
+                        peer_verifiers = []
+                        for sender in waking_senders:
+                            sender_role = self.r.hget(store.k_member(self.room, sender), "role")
+                            if swarm_config.is_readonly_role(getattr(self, "cfg", None), sender_role):
+                                peer_verifiers.append(sender)
+                            else:
+                                non_verifiers.append(sender)
+                        if non_verifiers:
+                            to = ",".join(non_verifiers)
+                            cc = ",".join([self.coordinator, *peer_verifiers])
+                        else:
+                            to = self.coordinator
+                            cc = ",".join(peer_verifiers)
+                    self.post(to, body, kind=store.VERDICT, cc=cc, sha=target, status=status, auto_generated=True)
+                else:
+                    self.post(senders(waking_msgs), body or "(no output)", kind=reply_kind, auto_generated=True)
         self.set_state("waiting")
         return True
 
@@ -1035,9 +1089,30 @@ class Worker:
         for m in waking:
             lines += [*post_header(m), m["body"], ""]
         if riding:
-            lines += ["Also for you, no reply needed (cc, fyi and ack posts held since your last wake):", ""]
-            for m in riding:
-                lines += [*post_header(m), m["body"], ""]
+            if getattr(self, "seat", {}).get("kind") == "agy":
+                waking_bytes = sum(len(line.encode("utf-8")) + 1 for line in lines)
+                riding_budget = max(0, (AGY_ARGV_LIMIT // 2) - waking_bytes)
+                kept_riding = []
+                used = 0
+                for m in reversed(riding):
+                    entry = [*post_header(m), m["body"], ""]
+                    entry_bytes = sum(len(line.encode("utf-8")) + 1 for line in entry)
+                    if used + entry_bytes > riding_budget:
+                        break
+                    kept_riding.append(entry)
+                    used += entry_bytes
+                kept_riding.reverse()
+                omitted_riding = len(riding) - len(kept_riding)
+                if kept_riding or omitted_riding:
+                    lines += ["Also for you, no reply needed (cc, fyi and ack posts held since your last wake):", ""]
+                    if omitted_riding:
+                        lines += [f"({omitted_riding} older held post(s) omitted to fit agy prompt budget)", ""]
+                    for entry in kept_riding:
+                        lines += entry
+            else:
+                lines += ["Also for you, no reply needed (cc, fyi and ack posts held since your last wake):", ""]
+                for m in riding:
+                    lines += [*post_header(m), m["body"], ""]
         if omitted:
             count, since_id = omitted
             since = store.iso_from_ms(store.ms_of(since_id))
@@ -1046,19 +1121,46 @@ class Worker:
                 f"run `swarm tail --room {self.room} -n 50` or `swarm inbox --room {self.room} --as {self.agent}` to read them.)",
                 "",
             ]
-        lines.append(f"Reply on the board: {self.reply_command()}")
+        if not self.replies_on_stdout():
+            lines.append(f"Reply on the board: {self.reply_command()}")
         return "\n".join(lines)
 
-    def role_guide(self):
-        if self.r.hget(store.k_member(self.room, self.agent), "role") not in ("verifier", "verifier-lite"):
+    def _member_role(self):
+        r = getattr(self, "r", None)
+        if r is not None:
+            return r.hget(store.k_member(self.room, self.agent), "role")
+        return getattr(self, "role", None)
+
+    def _lens_prompt(self):
+        state_dir = getattr(self, "state_dir", None)
+        if not state_dir:
             return ""
+        lens_path = os.path.join(state_dir, f"{self.agent}.lens")
+        try:
+            return read_text(lens_path).strip()
+        except OSError:
+            return ""
+
+    def role_guide(self):
+        role = self._member_role()
+        if not swarm_config.is_readonly_role(getattr(self, "cfg", None), role):
+            return ""
+        if self.replies_on_stdout():
+            return (
+                "\n- You are a verifier: put your full critique in your final reply and end with exact final line "
+                "`VERDICT: PASS <sha-or-plan-id>` or `VERDICT: CHANGES_NEEDED <sha-or-plan-id>`. "
+                "If no action is needed, output only `NO_REPLY`."
+            )
         return (
-            "\n- You are a verifier: post verdicts only, one per commit you checked, with "
-            f"`swarm send --room {self.room} --from {self.agent} --kind verdict --sha <full sha> "
+            "\n- You are a verifier: post verdicts only (plus targeted `--kind question` or `@<peer-lens>` "
+            "cross-examination when needed), one per commit or plan you checked, with "
+            f"`swarm send --room {self.room} --from {self.agent} --kind verdict --sha <full-commit-sha-or-plan-id> "
             "--status PASS|CHANGES_NEEDED --to <who acts on it> --cc <who only tracks it>`. "
             "On CHANGES_NEEDED that is --to the branch owner; on PASS, --to whoever merges. "
             "A later verdict from you on the same SHA replaces the earlier one. "
-            "Do not post acknowledgments or progress notes; output NO_REPLY instead."
+            "Do not post bare acknowledgments or progress notes; output NO_REPLY instead. "
+            "If `swarm send` fails due to sandbox restrictions, put your full critique in your final reply and end "
+            "with exact final line `VERDICT: PASS <sha-or-plan-id>` or `VERDICT: CHANGES_NEEDED <sha-or-plan-id>`."
         )
 
     def reply_command(self):
@@ -1066,22 +1168,34 @@ class Worker:
         return f"swarm send --room {self.room} --from {self.agent} --to <who> {body}"
 
     def system_prompt(self):
-        text = default_worker_prompt()
-        if not text:
-            return ""
-        return (
-            text.replace("{AGENT}", self.agent)
-            .replace("{ROOM}", self.room)
-            .replace("{COORDINATOR}", self.coordinator)
-            .replace("{REPLY}", self.reply_command())
-            .replace("{NOTES}", self.notes_command())
-            .replace("{ROLE_GUIDE}", self.role_guide())
-            .replace("{BODY_GUIDE}", (
-                "Write long posts in the workspace's .tmp/ folder. Use `--body-file .tmp/post.txt`. "
-                "Quote short bodies. Avoid heredocs, pipes, &&, and $(...)."
-                if self.seat["kind"] == "codex" else "Pass the body on stdin."
-            ))
-        )
+        if self.replies_on_stdout():
+            rendered = (
+                STDOUT_WORKER_PROMPT.replace("{AGENT}", self.agent)
+                .replace("{ROOM}", self.room)
+                .replace("{COORDINATOR}", self.coordinator)
+                .replace("{ROLE_GUIDE}", self.role_guide())
+            )
+        else:
+            text = default_worker_prompt()
+            if not text:
+                return ""
+            rendered = (
+                text.replace("{AGENT}", self.agent)
+                .replace("{ROOM}", self.room)
+                .replace("{COORDINATOR}", self.coordinator)
+                .replace("{REPLY}", self.reply_command())
+                .replace("{NOTES}", self.notes_command())
+                .replace("{ROLE_GUIDE}", self.role_guide())
+                .replace("{BODY_GUIDE}", (
+                    "Write long posts in the workspace's .tmp/ folder. Use `--body-file .tmp/post.txt`. "
+                    "Quote short bodies. Avoid heredocs, pipes, &&, and $(...)."
+                    if self.seat["kind"] == "codex" else "Pass the body on stdin."
+                ))
+            )
+        lens = self._lens_prompt()
+        if lens:
+            rendered = f"{rendered}\n\n{lens}"
+        return rendered
 
     def can_refresh_quota(self):
         if swarm_config.is_local(self.seat):
@@ -1333,6 +1447,10 @@ class Worker:
             frm=self.coordinator,
             base=os.environ.get("SWARM_BASE") or "",
             room_given=True,
+            lens=None,
+            lens_label=member.get("lens") or "",
+            lens_needs_tools=member.get("lens_needs_tools") == "1",
+            no_snapshot=member.get("no_snapshot") == "1",
         )
         try:
             seat, old_member = swarm_spawn.failover_pick_and_join(
@@ -1726,10 +1844,52 @@ def read_codex_usage(proc):
     return None
 
 
+_VERDICT_RE = re.compile(r"^VERDICT:\s+(PASS|CHANGES_NEEDED)\s+([A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$")
+
+
+def _non_fenced_lines(text):
+    out = []
+    fence_char = None
+    fence_len = 0
+    for line in (text or "").splitlines():
+        stripped = line.lstrip()
+        if fence_char is None:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            out.append(line)
+        else:
+            m = re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped)
+            if m:
+                fence_char = None
+                fence_len = 0
+    return out
+
+
+def parse_verdict_line(body):
+    """Return (status, target) if the final non-empty non-fenced line is a strict VERDICT line, else None."""
+    lines = [ln.strip() for ln in _non_fenced_lines(body) if ln.strip()]
+    if not lines:
+        return None
+    last = lines[-1]
+    while len(last) >= 2 and (
+        (last.startswith("**") and last.endswith("**"))
+        or (last.startswith("`") and last.endswith("`"))
+    ):
+        if last.startswith("**") and last.endswith("**"):
+            last = last[2:-2].strip()
+        elif last.startswith("`") and last.endswith("`"):
+            last = last[1:-1].strip()
+    m = _VERDICT_RE.match(last)
+    return (m.group(1), m.group(2)) if m else None
+
+
 def auto_kind(msgs):
     """When a seat posts nothing itself, the worker posts its final text with kind 'auto'.
     If every message in the wake was already auto/echo, the reply is 'echo' so two non-posting seats stop."""
-    return ECHO if all(m["kind"] in (AUTO, ECHO) for m in msgs) else AUTO
+    return ECHO if all(m["kind"] in (AUTO, ECHO) or m.get("auto") == "1" for m in msgs) else AUTO
 
 
 def is_silent_reply(text):
@@ -1807,9 +1967,65 @@ def launcher(w, default):
     return words
 
 
+_CLAUDE_LOCKDOWN_TOOLS = ("Edit", "Write", "Bash(gh:*)")
+
+
+def _lockdown_claude_flags(flags):
+    """Strip write/gh tools from --allowedTools and ensure --disallowedTools blocks them."""
+    blocked = set(_CLAUDE_LOCKDOWN_TOOLS)
+    out = []
+    existing_disallowed = set()
+    i = 0
+    while i < len(flags):
+        arg = flags[i]
+        if arg.startswith("--allowedTools="):
+            kept = [t for t in arg.split("=", 1)[1].split(",") if t and t not in blocked]
+            if kept:
+                out.append(f"--allowedTools={','.join(kept)}")
+            i += 1
+            continue
+        if arg == "--allowedTools":
+            j = i + 1
+            kept_args = []
+            while j < len(flags) and not flags[j].startswith("-"):
+                kept_parts = [t for t in flags[j].split(",") if t and t not in blocked]
+                if kept_parts:
+                    kept_args.append(",".join(kept_parts))
+                j += 1
+            if kept_args:
+                out.append(arg)
+                out.extend(kept_args)
+            i = j
+            continue
+        if arg.startswith("--disallowedTools="):
+            existing_disallowed.update(t for t in arg.split("=", 1)[1].split(",") if t)
+            out.append(arg)
+            i += 1
+            continue
+        if arg == "--disallowedTools":
+            out.append(arg)
+            j = i + 1
+            while j < len(flags) and not flags[j].startswith("-"):
+                existing_disallowed.update(t for t in flags[j].split(",") if t)
+                out.append(flags[j])
+                j += 1
+            i = j
+            continue
+        out.append(arg)
+        i += 1
+    missing = [t for t in _CLAUDE_LOCKDOWN_TOOLS if t not in existing_disallowed]
+    if missing:
+        out.extend(["--disallowedTools", *missing])
+    return out
+
+
 def claude_seat(w, prompt, sid):
-    flags = shlex.split(os.environ["SWARM_CLAUDE_FLAGS"]) if "SWARM_CLAUDE_FLAGS" in os.environ else w.claude_flags
+    flags = list(shlex.split(os.environ["SWARM_CLAUDE_FLAGS"]) if "SWARM_CLAUDE_FLAGS" in os.environ else w.claude_flags)
     isolate.refuse_terminator(flags, "SWARM_CLAUDE_FLAGS" if "SWARM_CLAUDE_FLAGS" in os.environ else "claude_flags")
+    r = getattr(w, "r", None)
+    role = r.hget(store.k_member(w.room, w.agent), "role") if r is not None else getattr(w, "role", None)
+    if swarm_config.is_readonly_role(getattr(w, "cfg", None), role):
+        flags = _lockdown_claude_flags(flags)
     if sid:
         session = ["--resume", sid]
     else:
@@ -1901,6 +2117,19 @@ def omp_seat(w, prompt, sid):
     argv = [*head, w.system_prompt() + "\n\n" + prompt]
     return argv, None, base_env(w, sid)
 
+def _utf8_truncate_bytes(text, max_bytes, suffix=""):
+    """Truncate `text` (after NUL replacement) so `text + suffix` is at most `max_bytes` UTF-8 bytes."""
+    clean = (text or "").replace("\x00", "?")
+    if len(clean.encode("utf-8")) <= max_bytes:
+        return clean
+    suffix_bytes = suffix.encode("utf-8")
+    budget = max(0, max_bytes - len(suffix_bytes))
+    if budget == 0:
+        return suffix_bytes[:max_bytes].decode("utf-8", "ignore")
+    cut = clean.encode("utf-8")[:budget].decode("utf-8", "ignore")
+    return cut + suffix
+
+
 def agy_prompt(text):
     argument = f"--print={text}".replace(chr(0), "?")
     size = len(argument.encode("utf-8"))
@@ -1913,9 +2142,18 @@ def agy_seat(w, prompt, sid):
     cmd = list(w.seat.get("command") or ["agy"])
     isolate.refuse_terminator(cmd, "the seat's command")
     model = ["--model", w.model] if w.model else []
+    max_text_bytes = AGY_ARGV_LIMIT - len("--print=")
     if swarm_config.writes(w.seat):
         resume = ["--resume", sid] if sid else []
-        text = prompt if sid else w.system_prompt() + "\n\n" + prompt
+        prefix = "" if sid else w.system_prompt() + "\n\n"
+        text = prefix + prompt
+        if len(text.replace("\x00", "?").encode("utf-8")) > max_text_bytes:
+            prefix_bytes = len(prefix.replace("\x00", "?").encode("utf-8"))
+            prompt_budget = max_text_bytes - prefix_bytes
+            if prompt_budget > len(AGY_TRUNCATED_SUFFIX.encode("utf-8")):
+                text = prefix + _utf8_truncate_bytes(prompt, prompt_budget, AGY_TRUNCATED_SUFFIX)
+            else:
+                text = _utf8_truncate_bytes(text, max_text_bytes, AGY_TRUNCATED_SUFFIX)
         argv = [
             *cmd,
             "--dangerously-skip-permissions",
@@ -1927,7 +2165,31 @@ def agy_seat(w, prompt, sid):
             agy_prompt(text),
         ]
         return argv, None, base_env(w, sid)
-    text = "\n\n".join([w.system_prompt(), AGY_NOTE, prompt, workspace_snapshot(w.workspace)])
+    r = getattr(w, "r", None)
+    no_snapshot = bool(r and r.hget(store.k_member(w.room, w.agent), "no_snapshot") == "1")
+    note = AGY_PLAN_NOTE if no_snapshot else AGY_NOTE
+    sys_prompt = w.system_prompt()
+    base_parts = [sys_prompt, note, prompt]
+    base_text = "\n\n".join(base_parts)
+    snapshot = "" if no_snapshot else workspace_snapshot(w.workspace)
+    if snapshot:
+        base_bytes = len(base_text.replace("\x00", "?").encode("utf-8"))
+        snap_budget = max_text_bytes - base_bytes - 2
+        if snap_budget <= 0:
+            snapshot = ""
+        elif len(snapshot.replace("\x00", "?").encode("utf-8")) > snap_budget:
+            snapshot = _utf8_truncate_bytes(
+                snapshot, snap_budget, "\n===== snapshot truncated to fit agy argv limit =====\n",
+            )
+    text = "\n\n".join([*base_parts, snapshot]) if snapshot else base_text
+    if len(text.replace("\x00", "?").encode("utf-8")) > max_text_bytes:
+        head = "\n\n".join([sys_prompt, note]) + "\n\n"
+        head_bytes = len(head.replace("\x00", "?").encode("utf-8"))
+        prompt_budget = max_text_bytes - head_bytes
+        if prompt_budget > len(AGY_TRUNCATED_SUFFIX.encode("utf-8")):
+            text = head + _utf8_truncate_bytes(prompt, prompt_budget, AGY_TRUNCATED_SUFFIX)
+        else:
+            text = _utf8_truncate_bytes(text, max_text_bytes, AGY_TRUNCATED_SUFFIX)
     argv = [
         *cmd,
         "--sandbox",
