@@ -894,7 +894,7 @@ def readings(cfg, r=None):
     return out
 
 
-def seats_in_band(cfg, role, *, model_override=None):
+def seats_in_band(cfg, role, *, model_override=None, needs_tools=False):
     """The seats a pick for the role can choose from: cloud seats that serve a model in its band and may take its work, or
     None when the role has no usable band (read every seat)."""
     band = cfg["roles"].get(role)
@@ -903,7 +903,7 @@ def seats_in_band(cfg, role, *, model_override=None):
     return {seat for model in cfg["models"]
             if band["min"] <= model["index"] <= band["max"]
             and (model_override or swarm_config.role_allowed(model, role))
-            for seat in model["seats"] if swarm_config.eligible(cfg, band, seat)}
+            for seat in model["seats"] if swarm_config.eligible(cfg, band, seat, needs_tools=needs_tools)}
 
 
 def flatten_scores(seats):
@@ -1111,19 +1111,28 @@ def run_refresh(args):
     return 0
 
 
-def pick(cfg, role, r, *, room=None, track=None):
+def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False):
     """The seat a spawn would choose for `role` now, from the same scores, and from `room`'s load, mode and track when given."""
     from swarm import spawn
     now = datetime.datetime.now()
     if room is not None and r is not None:
         mode = local.get_mode(r, room)
-        pick_args = types.SimpleNamespace(harness=None, model=None, effort=None, role=role, room=room, agent=None, track=track)
+        pick_args = types.SimpleNamespace(
+            harness=None, model=None, effort=None, role=role, room=room,
+            agent=None, track=track, lens_needs_tools=needs_tools,
+        )
         if mode == "only":
-            return local.pick_only(cfg, pick_args, local.status(r, cfg))
-        return spawn.pick_auto(cfg, pick_args, r, now, mode, spawn.headroom(cfg, role))
+            return local.pick_only(cfg, pick_args, local.status(r, cfg), needs_tools=needs_tools)
+        return spawn.pick_auto(
+            cfg, pick_args, r, now, mode,
+            spawn.headroom(cfg, role, needs_tools=needs_tools),
+        )
     allowed, below = local.default_offer(cfg, role, now)
     offered = local.scores_of(local.status(r, cfg)) if allowed and r is not None else None
-    return swarm_config.choose(cfg, role, spawn.headroom(cfg, role), None, offered, below)
+    return swarm_config.choose(
+        cfg, role, spawn.headroom(cfg, role, needs_tools=needs_tools),
+        None, offered, below, needs_tools=needs_tools,
+    )
 
 
 def connect_if_local(args, cfg):
@@ -1146,17 +1155,59 @@ def run(args):
         return run_refresh(args)
     cfg = swarm_config.load()
     if args.pick:
-        use_room = bool(getattr(args, "room_given", False) or getattr(args, "track", None))
-        if use_room:
+        role = args.pick
+        needs_tools = False
+        lens_spec = getattr(args, "lens", None)
+        if lens_spec:
+            from swarm import lenses
+            try:
+                resolved_lens = lenses.resolve_lens(lens_spec)
+            except lenses.LensError as exc:
+                sys.stderr.write(f"swarm headroom: {exc}\n")
+                return 2
+            if not swarm_config.is_readonly_role(cfg, role):
+                sys.stderr.write(
+                    f"swarm headroom: --lens cannot be used with writing role {role!r}; "
+                    "use a read-only role such as 'verifier' or 'verifier-lite'\n"
+                )
+                return 2
+            if resolved_lens.min_role == "verifier" and role == "verifier-lite":
+                role = "verifier"
+                sys.stderr.write(
+                    f"swarm headroom: lens {resolved_lens.label!r} requires role 'verifier'; "
+                    "promoted from 'verifier-lite'\n"
+                )
+            needs_tools = resolved_lens.needs_tools
+
+        explicit_room = bool(getattr(args, "room_given", False) or getattr(args, "track", None))
+        env_room = os.environ.get("SWARM_ROOM") or None
+        room = (getattr(args, "room", None) or env_room or store.env_room()) if explicit_room else env_room
+        if explicit_room:
             try:
                 r = store.connect(args.url)
             except Exception as exc:  # noqa: BLE001
                 sys.stderr.write(f"swarm headroom: cannot reach Redis at {args.url}: {exc}\n")
                 return 3
+        elif room:
+            try:
+                r = store.connect(args.url)
+            except Exception:  # noqa: BLE001
+                r = None
         else:
             r = connect_if_local(args, cfg)
+
+        if r is not None and room:
+            room = store.moved_to(r, room)
+        elif r is None:
+            room = None
+
         try:
-            chosen = pick(cfg, args.pick, r, room=args.room if use_room else None, track=getattr(args, "track", None))
+            chosen = pick(
+                cfg, role, r,
+                room=room,
+                track=getattr(args, "track", None),
+                needs_tools=needs_tools,
+            )
         except local.Refused as exc:
             sys.stderr.write(f"swarm headroom: {exc}\n")
             return local.EXIT_REFUSED

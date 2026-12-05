@@ -73,11 +73,7 @@ def _read_body_file(path):
         os.close(fd)
 
 
-def _split_cc(to, cc):
-    """(stored `to`, stored `cc`): `to` lists everyone so older clients deliver to all; `cc` keeps the non-waking part."""
-    targets = to.split(",")
-    held = [t for t in dict.fromkeys(filter(None, cc.split(","))) if t not in targets]
-    return ",".join(targets + held), ",".join(held)
+_split_cc = store.split_cc
 
 
 def _verdict_problem(args):
@@ -126,7 +122,7 @@ def cmd_send(r, args):
     if verdict_problem:
         print(f"swarm send: {verdict_problem}", file=sys.stderr)
         return 2
-    to, cc = _split_cc(args.to, getattr(args, "cc", None) or "")
+    to, cc = store.split_cc(args.to, getattr(args, "cc", None) or "")
     doing = getattr(args, "doing", None)
     member_key = store.k_member(args.room, args.frm)
     if doing is not None and not r.exists(member_key):
@@ -600,11 +596,82 @@ def cmd_verify(r, args):
         r.hdel(key, "verified")
     else:
         r.hset(key, "verified", store.now_iso())
+        member_track = r.hget(key, "track") or None
+        cfg = swarm_config.load()
+        latest = store.latest_verdict_by_verifier(
+            r,
+            args.room,
+            track=member_track,
+            is_readonly=lambda role: swarm_config.is_readonly_role(cfg, role),
+        )
+        changes = [
+            f"{verifier} ({v['sha']})"
+            for verifier, v in sorted(latest.items())
+            if v.get("status") == "CHANGES_NEEDED"
+        ]
+        if changes:
+            sys.stderr.write(
+                f"swarm verify: warning: active verifier(s) still have CHANGES_NEEDED as newest verdict: "
+                f"{', '.join(changes)}\n"
+            )
     if args.json:
         print(json.dumps({"agent": args.agent, "room": args.room, "verified": not args.undo}))
         return 0
     print(f"{args.agent} {'is no longer verified' if args.undo else 'verified'} in room={args.room}")
     return 0
+
+
+def cmd_verdicts(r, args):
+    archive = getattr(args, "archive", None)
+    if archive and not r.exists(store.archive_stream(archive)):
+        sys.stderr.write(f"swarm verdicts: no archive {store.terminal_line(archive)}\n")
+        return 1
+    room = getattr(args, "room", None) or (archive.split(":", 1)[0] if archive else store.env_room())
+    cfg = swarm_config.load()
+    result = store.collect_verdicts(
+        r,
+        room,
+        sha=getattr(args, "sha", None),
+        track=getattr(args, "track", None),
+        archive=archive,
+        is_readonly=lambda role: swarm_config.is_readonly_role(cfg, role),
+    )
+    if args.json:
+        print(json.dumps(result))
+        return result["exit_code"]
+
+    line = store.terminal_line
+    print("\t".join(("TARGET", "VERIFIER", "LENS", "MODEL (HARNESS)", "STATUS", "MSG_ID")))
+    for row in result["rows"]:
+        model_harness = (
+            f"{row['model']} ({row['harness']})"
+            if row["model"] and row["harness"]
+            else (row["model"] or row["harness"] or "-")
+        )
+        print("\t".join(line(v or "-") for v in (
+            row["target"],
+            row["verifier"],
+            row["lens"],
+            model_harness,
+            row["status"],
+            row["msg_id"],
+        )))
+    if result.get("ambiguous_query"):
+        sys.stderr.write(
+            f"swarm verdicts: ambiguous --sha {args.sha!r}; matches multiple commits "
+            f"({', '.join(result.get('ambiguous') or [])})\n"
+        )
+    if result.get("unkeyed"):
+        sys.stderr.write(
+            f"WARNINGS: {len(result['unkeyed'])} unkeyed verdict post(s) missing --sha or --status "
+            "(ignored for quorum):\n"
+        )
+        for item in result["unkeyed"]:
+            sys.stderr.write(
+                f"  {line(item['id'])} from {line(item['from'])} "
+                f"(sha={line(item['sha'] or '-')}, status={line(item['status'] or '-')})\n"
+            )
+    return result["exit_code"]
 
 
 def cmd_usage(r, args):
@@ -1411,6 +1478,7 @@ def build_parser():
     options.add_argument("--scores", action="store_true", help="print one JSON object of seat scores, as a picker does")
     options.add_argument("--pick", metavar="ROLE", help="print the seat a spawn would choose for this role")
     options.add_argument("--track", help="pick: track title, for cross-vendor verifier picking")
+    options.add_argument("--lens", help="pick: verifier lens name or path to .md file")
     options.add_argument("--account", help="tee: the Claude account the status line belongs to (default: from CLAUDE_CONFIG_DIR)")
     options.add_argument("--if-older", type=float, metavar="MINUTES", help="refresh: skip seats with a reading newer than MINUTES old")
 
@@ -1419,13 +1487,32 @@ def build_parser():
     options.add_argument("--harness", help="seat name from config; omit to pick by role band and quota")
     options.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
     options.add_argument("--model")
-    options.add_argument("--role", default="worker")
+    options.add_argument("--role", default=None)
+    options.add_argument("--lens", help="verifier lens name or path to .md file")
+    options.add_argument(
+        "--no-snapshot", action="store_true",
+        help="skip git workspace snapshot on read-only prompt seats (e.g. plan review)",
+    )
     options.add_argument("--track", help="title of the track this member works on; the hive draws one cell per track")
     options.add_argument("--group", action="append", type=store.ident)
     options.add_argument("--workspace")
     options.add_argument("--brief", help="file with the member's brief, or - for stdin")
     options.add_argument("--from", dest="frm", type=store.ident, default="coordinator", help="who posts the brief")
     options.add_argument("--base", help="ref the member's work starts from; read-only seats see commits since it")
+
+    options = command("verdicts", "show verifier verdicts and quorum status for a commit or plan")
+    options.add_argument("--sha", help="commit SHA (7-40 hex chars) or plan target id")
+    options.add_argument("--track", help="only include verifiers on this track")
+    options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
+
+    options = command("lenses", "list built-in and user verifier lenses (no Redis needed)")
+    options.add_argument("--lenses-dir", help="user lenses directory (default: $SWARM_LENSES_DIR or ~/.config/swarm/lenses)")
+
+    options = command("panel-check", "deterministic preflight check for diff or plan review (no Redis needed)")
+    options.add_argument("--base", help="base git ref for merge-base diff (default: main or master)")
+    options.add_argument("--workspace", default=".", help="git workspace directory (default: .)")
+    options.add_argument("--diff-file", help="unified diff file to analyze instead of git diff")
+    options.add_argument("--plan", help="plan markdown file to analyze instead of diff")
 
     options = command("worker", "run one headless swarm member loop (usually launched by `swarm spawn`)")
     options.add_argument("agent", type=store.ident)
@@ -1486,13 +1573,14 @@ DISPATCH = {
     "state": cmd_state,
     "usage": cmd_usage,
     "verify": cmd_verify,
+    "verdicts": cmd_verdicts,
     "title": cmd_title,
     "roster": cmd_roster,
     "local": local.cmd_local,
 }
 
 
-OPTIONS_WITH_VALUE = ("--url", "--room", "--account", "--pick", "--track", "--if-older")
+OPTIONS_WITH_VALUE = ("--url", "--room", "--account", "--pick", "--track", "--if-older", "--lens")
 
 
 def split_tee_command(argv):
@@ -1512,7 +1600,10 @@ def split_tee_command(argv):
 
 
 def _uses_room(args):
-    if args.cmd in ("doctor", "init", "selfupdate", "self-update", "rates", "ratings", "rooms", "board", "view", "unarchive", "room"):
+    if args.cmd in (
+        "doctor", "init", "selfupdate", "self-update", "rates", "ratings",
+        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses",
+    ):
         return False
     if getattr(args, "archive", None) or getattr(args, "idle_hours", None) is not None:
         return False
@@ -1558,6 +1649,12 @@ def main(argv=None):
     if args.cmd == "ratings":
         from swarm import ratings_fetch
         return ratings_fetch.run(swarm_config.load())
+    if args.cmd == "lenses":
+        from swarm import lenses
+        return lenses.cmd_lenses(args)
+    if args.cmd == "panel-check":
+        from swarm import panel
+        return panel.cmd_panel_check(args)
     if args.cmd == "rates":
         return cmd_rates(args)
     if args.cmd == "doctor":

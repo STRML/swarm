@@ -11,12 +11,13 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 import redis
 
 from swarm import config as swarm_config
-from swarm import blocks, local, session_model, store
+from swarm import blocks, lenses, local, session_model, store
 from swarm import headroom as swarm_headroom
 
 PICKER_TIMEOUT = 20
@@ -32,6 +33,10 @@ class NeedScores(Exception):
 
 class LockBusy(Exception):
     """Another spawn held a lock for longer than this one would wait. Nothing was joined."""
+
+
+class SpawnValidationError(Exception):
+    """Invalid spawn flag or capability combination (CLI exits 2)."""
 
 
 def picker_scores(cfg):
@@ -53,28 +58,32 @@ def picker_scores(cfg):
     return scores
 
 
-def headroom(cfg, role=None, *, model_override=None):
+def headroom(cfg, role=None, *, model_override=None, needs_tools=False):
     """Every score that reaches a pick, from the picker or the built-in meters, checked by one validator."""
     if cfg["picker"]:
         scores = picker_scores(cfg)
     elif cfg.get("headroom") is None:
         return {}
     else:
-        scores = swarm_headroom.scores(cfg, swarm_headroom.seats_in_band(cfg, role, model_override=model_override))
+        scores = swarm_headroom.scores(
+            cfg,
+            swarm_headroom.seats_in_band(cfg, role, model_override=model_override, needs_tools=needs_tools),
+        )
     return swarm_config.clean_scores(scores, sys.stderr.write)
 
 
 class RoomLoad(dict):
-    """Live members per quota pool, plus live working vendor counts by pool and track writer vendors."""
+    """Live members per quota pool, live working/panel vendor counts by pool, and track writer vendors."""
 
-    def __init__(self, *args, vendors=None, track_vendors=None, **kwargs):
+    def __init__(self, *args, vendors=None, track_vendors=None, panel_vendors=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.vendors = vendors if vendors is not None else {}
         self.track_vendors = track_vendors if track_vendors is not None else set()
+        self.panel_vendors = panel_vendors if panel_vendors is not None else {}
 
 
 def room_load(r, cfg, room, agent, track=None):
-    """Live members per quota pool, live working members per vendor/pool, and vendors that wrote on `track`.
+    """Live members per quota pool, live working/panel members per vendor/pool, and vendors that wrote on `track`.
 
     Everything comes from the single member scan (no extra Redis reads under the spawn lock)."""
     load = RoomLoad()
@@ -99,6 +108,15 @@ def room_load(r, cfg, room, agent, track=None):
             if member_vendor:
                 by_pool = load.vendors.setdefault(member_vendor, {})
                 by_pool[seat_pool] = by_pool.get(seat_pool, 0) + 1
+        if (
+            member.get("role") != "coordinator"
+            and swarm_config.is_readonly_role(cfg, member.get("role"))
+            and (member.get("track") or "") == (track or "")
+        ):
+            member_vendor = swarm_config.vendor(cfg, member["harness"], member.get("model"))
+            if member_vendor:
+                by_pool = load.panel_vendors.setdefault(member_vendor, {})
+                by_pool[seat_pool] = by_pool.get(seat_pool, 0) + 1
     return load
 
 
@@ -109,7 +127,8 @@ def prefetch_scores(cfg, args, r):
     before the lock is taken is handled by the caller: it leaves the locks and reads the scores again."""
     if args.harness or local.get_mode(r, args.room) == "only":
         return None
-    return headroom(cfg, args.role, model_override=args.model)
+    needs_tools = bool(getattr(args, "lens_needs_tools", False))
+    return headroom(cfg, args.role, model_override=args.model, needs_tools=needs_tools)
 
 
 def pick_auto(cfg, args, r, now, mode, scores):
@@ -118,14 +137,17 @@ def pick_auto(cfg, args, r, now, mode, scores):
     load = room_load(r, cfg, args.room, args.agent, track=getattr(args, "track", None))
     vendor_load = getattr(load, "vendors", None)
     track_vendors = getattr(load, "track_vendors", None)
+    panel_vendors = getattr(load, "panel_vendors", None)
+    needs_tools = bool(getattr(args, "lens_needs_tools", False))
     if mode == "prefer":
         rows = local.status(r, cfg, skip)
-        chosen = swarm_config.choose_local(cfg, args.role, local.scores_of(rows), args.model)
+        chosen = swarm_config.choose_local(cfg, args.role, local.scores_of(rows), args.model, needs_tools=needs_tools)
         if chosen:
             return chosen
         chosen = swarm_config.choose(
             cfg, args.role, scores, load, model_override=args.model,
             vendor_load=vendor_load, track_vendors=track_vendors,
+            panel_vendors=panel_vendors, needs_tools=needs_tools,
         )
         sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
         return chosen
@@ -134,14 +156,23 @@ def pick_auto(cfg, args, r, now, mode, scores):
     return swarm_config.choose(
         cfg, args.role, scores, load, offered, below, args.model, model_override=args.model,
         vendor_load=vendor_load, track_vendors=track_vendors,
+        panel_vendors=panel_vendors, needs_tools=needs_tools,
     )
 
 
 def pick_seat(cfg, args, r, now=None, mode=READ, scores=None):
     now = now or datetime.datetime.now()
     mode = local.get_mode(r, args.room) if mode is READ else mode
+    needs_tools = bool(getattr(args, "lens_needs_tools", False))
+    if args.harness and needs_tools:
+        seat_cfg = swarm_config.seat(cfg, args.harness)
+        if not swarm_config.has_tools(seat_cfg):
+            label = getattr(args, "lens_label", None) or "active"
+            raise SpawnValidationError(
+                f"swarm spawn: seat {args.harness!r} has no filesystem/shell tools, which lens {label!r} requires"
+            )
     if mode == "only":
-        seat = local.pick_only(cfg, args, local.status(r, cfg, skip=(args.room, args.agent)))
+        seat = local.pick_only(cfg, args, local.status(r, cfg, skip=(args.room, args.agent)), needs_tools=needs_tools)
     elif args.harness:
         local.check_named(r, cfg, args)
         entry = {} if args.model else swarm_config.band_model(cfg, args.role, args.harness)
@@ -249,6 +280,9 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
     if not preserve_stop:
         clear_stop_sentinel(args.room, args.agent)
     auto_seat = not getattr(args, "harness", None) and not getattr(args, "model", None)
+    lens_label = getattr(args, "lens_label", None) or ""
+    lens_needs_tools = bool(getattr(args, "lens_needs_tools", False))
+    no_snapshot = bool(getattr(args, "no_snapshot", False))
     member = store.k_member(args.room, args.agent)
     if r.exists(member):
         fields = {
@@ -264,12 +298,22 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
             fields["replay_floor"] = last[0][0] if last else "0-0"
         if auto_seat:
             fields["auto_seat"] = "1"
+        if lens_label:
+            fields["lens"] = lens_label
+        if lens_needs_tools:
+            fields["lens_needs_tools"] = "1"
+        if no_snapshot:
+            fields["no_snapshot"] = "1"
         previous_seat, failure_id = r.hmget(member, "harness", "failure_id")
         pipe = r.pipeline()
         pipe.hset(member, mapping={k: v for k, v in fields.items() if v})
         drop = ["verified", *store.FAILURE_FIELDS, *store.SESSION_FIELDS]
         if not auto_seat:
             drop.append("auto_seat")
+        if not lens_needs_tools:
+            drop.append("lens_needs_tools")
+        if not no_snapshot:
+            drop.append("no_snapshot")
         pipe.hdel(member, *drop)
         if failure_id or previous_seat != seat["harness"]:
             pipe.hdel(member, "doing")
@@ -293,8 +337,17 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
         model=seat["model"],
         workspace=args.workspace,
     )
+    extra = {}
     if auto_seat:
-        r.hset(member, "auto_seat", "1")
+        extra["auto_seat"] = "1"
+    if lens_label:
+        extra["lens"] = lens_label
+    if lens_needs_tools:
+        extra["lens_needs_tools"] = "1"
+    if no_snapshot:
+        extra["no_snapshot"] = "1"
+    if extra:
+        r.hset(member, mapping=extra)
 
 
 def post_brief(r, args):
@@ -337,6 +390,83 @@ def start_worker(args, seat):
     return proc.pid, log
 
 
+def _write_lens_file(room, agent, body):
+    """Atomically write `<state_dir>/<room>/<agent>.lens` after seat selection succeeds."""
+    directory = state_dir(room)
+    dest = os.path.join(directory, f"{agent}.lens")
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{agent}.lens.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        os.replace(tmp_path, dest)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def _resolve_spawn_options(cfg, args, r):
+    """Resolve --lens, --role inheritance/promotion, and --no-snapshot before score prefetch.
+
+    Returns None on success or an error message (caller prints to stderr and exits 2).
+    """
+    lens_spec = getattr(args, "lens", None)
+    resolved_lens = None
+    if lens_spec:
+        try:
+            resolved_lens = lenses.resolve_lens(lens_spec)
+        except lenses.LensError as exc:
+            return str(exc)
+
+    existing = r.hgetall(store.k_member(args.room, args.agent))
+    if not existing:
+        lens_label = resolved_lens.label if resolved_lens else ""
+        lens_needs_tools = resolved_lens.needs_tools if resolved_lens else False
+        lens_body = resolved_lens.body if resolved_lens else None
+        if args.role is None:
+            args.role = resolved_lens.min_role if resolved_lens else "worker"
+        no_snapshot = bool(getattr(args, "no_snapshot", False))
+    else:
+        if resolved_lens:
+            lens_label = resolved_lens.label
+            lens_needs_tools = resolved_lens.needs_tools
+            lens_body = resolved_lens.body
+            if args.role is None:
+                args.role = resolved_lens.min_role
+        else:
+            lens_label = existing.get("lens") or ""
+            lens_needs_tools = existing.get("lens_needs_tools") == "1"
+            lens_body = None
+            if args.role is None:
+                args.role = existing.get("role") or "worker"
+        no_snapshot = bool(getattr(args, "no_snapshot", False)) or (existing.get("no_snapshot") == "1")
+
+    if (resolved_lens or lens_label) and not swarm_config.is_readonly_role(cfg, args.role):
+        return (
+            f"--lens cannot be used with writing role {args.role!r}; "
+            "use a read-only role such as 'verifier' or 'verifier-lite'"
+        )
+
+    if resolved_lens and resolved_lens.min_role == "verifier" and args.role == "verifier-lite":
+        args.role = "verifier"
+        if getattr(args, "harness", None) or getattr(args, "model", None):
+            sys.stderr.write(
+                f"swarm spawn: lens {resolved_lens.label!r} requires role 'verifier'; "
+                "promoted from 'verifier-lite' (explicit --harness/--model override respected)\n"
+            )
+        else:
+            sys.stderr.write(
+                f"swarm spawn: lens {resolved_lens.label!r} requires role 'verifier'; "
+                "promoted from 'verifier-lite'\n"
+            )
+
+    args.lens_label = lens_label
+    args.lens_needs_tools = lens_needs_tools
+    args.no_snapshot = no_snapshot
+    args.lens_body = lens_body
+    return None
+
+
 def pick_and_join(cfg, args, r, now):
     """Pick and join under the locks, so parallel spawns see each other and spread across seats. The scores come first, outside
     every lock; if the mode read under the lock turns out to need scores that were skipped, leave the locks and read them."""
@@ -346,6 +476,9 @@ def pick_and_join(cfg, args, r, now):
             with spawn_locks(r, cfg, args, now) as mode:
                 seat = pick_seat(cfg, args, r, now, mode, scores)
                 swarm_config.seat(cfg, seat["harness"])
+                lens_body = getattr(args, "lens_body", None)
+                if lens_body is not None:
+                    _write_lens_file(args.room, args.agent, lens_body)
                 join_or_rejoin(r, args, seat)
             return seat
         except NeedScores:
@@ -364,7 +497,7 @@ def failover_pick_and_join(cfg, args, r, now, current_seat):
             with spawn_locks(r, cfg, args, now) as mode:
                 try:
                     seat = pick_seat(cfg, args, r, now, mode, scores)
-                except (SystemExit, local.Refused):
+                except (SystemExit, local.Refused, SpawnValidationError):
                     return None, None
                 if seat["harness"] == current_seat:
                     return None, None
@@ -387,9 +520,15 @@ def run_spawn(args):
     refuse_if_running(args.room, args.agent)
     cfg = swarm_config.load()
     r = store.connect(args.url)
+    if err := _resolve_spawn_options(cfg, args, r):
+        sys.stderr.write(f"swarm spawn: {err}\n")
+        return 2
     now = datetime.datetime.now()
     try:
         seat = pick_and_join(cfg, args, r, now)
+    except SpawnValidationError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 2
     except local.Refused as exc:
         sys.stderr.write(f"swarm spawn: {exc}\n")
         return local.EXIT_REFUSED
@@ -402,11 +541,14 @@ def run_spawn(args):
     post_brief(r, args)
     session_model.sync_caller_session(r, args.room, args.frm)
     pid, log = start_worker(args, seat)
-    print(json.dumps({
+    out = {
         "agent": args.agent,
         "harness": seat["harness"],
         "model": seat["model"],
         "pid": pid,
         "log": log,
-    }))
+    }
+    if getattr(args, "lens_label", None):
+        out["lens"] = args.lens_label
+    print(json.dumps(out))
     return 0
