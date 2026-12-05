@@ -448,6 +448,11 @@ def _resolve_spawn_options(cfg, args, r):
         )
 
     if resolved_lens and resolved_lens.min_role == "verifier" and args.role == "verifier-lite":
+        if not swarm_config.is_readonly_role(cfg, "verifier"):
+            return (
+                f"lens {resolved_lens.label!r} promotes 'verifier-lite' to 'verifier', "
+                "but role 'verifier' is configured as a writing role (set writes: false)"
+            )
         args.role = "verifier"
         if getattr(args, "harness", None) or getattr(args, "model", None):
             sys.stderr.write(

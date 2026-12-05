@@ -485,6 +485,25 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["harness"], "agy")
 
+    def test_lens_promotion_rejects_verifier_configured_as_writing_role(self):
+        cfg = _base_cfg(with_agy=True)
+        cfg["roles"]["verifier"] = {"min": 56, "max": 62, "writes": True}
+        # spawn --role verifier-lite --lens pentester must NOT promote to writing 'verifier'
+        code, _out, err = self._run_cli(
+            ["--room", self.room, "spawn", "--as", "v-bad", "--role", "verifier-lite", "--lens", "pentester"],
+            cfg=cfg,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("writing role", err)
+
+        # headroom --pick verifier-lite --lens pentester must also reject writing 'verifier'
+        stderr = io.StringIO()
+        with mock.patch.object(swarm_config, "load", return_value=cfg), \
+             contextlib.redirect_stderr(stderr):
+            hcode = cli.main(["headroom", "--pick", "verifier-lite", "--lens", "pentester"])
+        self.assertEqual(hcode, 2)
+        self.assertIn("writing role", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

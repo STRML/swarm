@@ -414,6 +414,39 @@ class RollRoomVerdictTests(StoreCase):
             self.assertFalse(store.wakes(store.fields_to_msg("1-0", fields), "boss"))
         self.assertEqual(store.collect_verdicts(self.r, self.new, sha=SHA_A)["exit_code"], 0)
 
+    def test_roll_preserves_verdict_precedence_when_older_unread_verdict_replays(self):
+        """Regression: stale unread verdict replayed after _open_successor must never flip quorum in either direction."""
+        store.join_member(self.r, self.room, "worker1", role="worker")
+        # Direction 1: older unread PASS (to boss) -> newer read CHANGES_NEEDED (to worker1)
+        self.r.set(store.k_cursor(self.room, "boss"), "0-0")
+        self.post("v1", SHA_A, "PASS", to="boss")
+        self.post("v2", SHA_A, "PASS", to="boss")
+        newer_cn = self.post("v1", SHA_A, "CHANGES_NEEDED", to="worker1")
+        self.r.set(store.k_cursor(self.room, "worker1"), newer_cn)
+        self.assertEqual(store.collect_verdicts(self.r, self.room, sha=SHA_A)["exit_code"], 1)
+        self.assertEqual(store.roll_room(self.r, self.room, self.new, 3600)[0], "ok")
+        after = store.collect_verdicts(self.r, self.new, sha=SHA_A)
+        self.assertEqual(after["exit_code"], 1)
+        self.assertEqual(next(r["status"] for r in after["rows"] if r["verifier"] == "v1"), "CHANGES_NEEDED")
+
+        # Direction 2: older unread CHANGES_NEEDED (to worker1) -> newer read PASS (to boss)
+        room2, new2 = "roll-rev-old", "roll-rev-new"
+        store.join_member(self.r, room2, "boss", role="coordinator")
+        store.join_member(self.r, room2, "worker1", role="worker")
+        store.join_member(self.r, room2, "v1", role="verifier")
+        self.r.set(store.k_cursor(room2, "worker1"), "0-0")
+        self.r.xadd(store.k_stream(room2), store.make_fields("v1", "worker1", "fix", kind="verdict", sha=SHA_A, status="CHANGES_NEEDED"))
+        newer_pass = self.r.xadd(store.k_stream(room2), store.make_fields("v1", "boss", "ok", kind="verdict", sha=SHA_A, status="PASS"))
+        self.r.set(store.k_cursor(room2, "boss"), newer_pass)
+        self.assertEqual(store.collect_verdicts(self.r, room2, sha=SHA_A)["exit_code"], 0)
+        self.assertEqual(store.roll_room(self.r, room2, new2, 3600)[0], "ok")
+        after2 = store.collect_verdicts(self.r, new2, sha=SHA_A)
+        self.assertEqual(after2["exit_code"], 0)
+        self.assertEqual(next(r["status"] for r in after2["rows"] if r["verifier"] == "v1"), "PASS")
+        # A native verdict posted in new2 beats any carried verdict from room2.
+        self.r.xadd(store.k_stream(new2), store.make_fields("v1", "worker1", "regressed", kind="verdict", sha=SHA_A, status="CHANGES_NEEDED"))
+        self.assertEqual(store.collect_verdicts(self.r, new2, sha=SHA_A)["exit_code"], 1)
+
     def test_a_member_who_had_not_read_a_verdict_is_still_woken_by_its_carried_copy(self):
         self.post("v1", SHA_A, "PASS", to="boss")
         store.roll_room(self.r, self.room, self.new, 3600)

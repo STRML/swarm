@@ -1040,6 +1040,17 @@ def _prefix_compatible(a, b):
     return a.startswith(b) or b.startswith(a)
 
 
+def _verdict_order(msg_id, carried_from=""):
+    """Precedence key for verdicts: native room posts beat carried ones; carried posts order by their origin ID."""
+    carried = (carried_from or "").strip()
+    if carried and "-" in carried:
+        try:
+            return (0, id_key(carried), id_key(msg_id))
+        except ValueError:
+            pass
+    return (1, id_key(msg_id), id_key(msg_id))
+
+
 def _scan_verdicts(r, stream):
     """(newest keyed verdict per (sender, target), un-keyed verdict posts) from one pass over `stream`."""
     newest, unkeyed = {}, []
@@ -1052,9 +1063,12 @@ def _scan_verdicts(r, stream):
             unkeyed.append({"id": msg_id, "from": msg["from"], "sha": sha, "status": status})
             continue
         target = _normal_target(sha)
+        order = _verdict_order(msg_id, fields.get("carried_from"))
         key = (msg["from"], target)
-        if key not in newest or id_key(msg_id) > id_key(newest[key]["id"]):
-            newest[key] = {"id": msg_id, "from": msg["from"], "sha": sha, "target": target, "status": status}
+        if key not in newest or order > newest[key]["order"]:
+            newest[key] = {
+                "id": msg_id, "from": msg["from"], "sha": sha, "target": target, "status": status, "order": order,
+            }
     return newest, unkeyed
 
 
@@ -1148,7 +1162,7 @@ def collect_verdicts(r, room, *, sha=None, track=None, archive=None, is_readonly
 
     def latest(sender, target=None):
         picks = [v for t, v in by_verifier.get(sender, ()) if target is None or t == target]
-        return max(picks, key=lambda v: id_key(v["id"]), default=None)
+        return max(picks, key=lambda v: v["order"], default=None)
 
     result = {
         "room": room, "archive": archive, "sha": sha, "track": track,
@@ -1166,7 +1180,7 @@ def collect_verdicts(r, room, *, sha=None, track=None, archive=None, is_readonly
     for m in members:
         agent = m["agent"]
         finals.append(_verdict_row(m, "", latest(agent)))
-        targets = sorted({t for t, _ in by_verifier.get(agent, ())}, key=lambda t: id_key(latest(agent, t)["id"]))
+        targets = sorted({t for t, _ in by_verifier.get(agent, ())}, key=lambda t: latest(agent, t)["order"])
         rows.extend(_verdict_row(m, t, latest(agent, t)) for t in targets)
         if not targets:
             rows.append(finals[-1])
@@ -1182,7 +1196,7 @@ def latest_verdict_by_verifier(r, room, *, track=None, is_readonly=None):
     newest, _ = _scan_verdicts(r, k_stream(room))
     latest = {}
     for (sender, _), verdict in newest.items():
-        if sender in members and (sender not in latest or id_key(verdict["id"]) > id_key(latest[sender]["id"])):
+        if sender in members and (sender not in latest or verdict["order"] > latest[sender]["order"]):
             latest[sender] = verdict
     return latest
 
@@ -1640,8 +1654,11 @@ def _carry_latest_verdicts(r, old, snapshot_head, p):
         if snapshot_head and id_key(msg_id) > id_key(snapshot_head):
             break
         if fields.get("kind") == VERDICT and fields.get("sha"):
-            latest[(fields.get("from", "?"), fields["sha"])] = (msg_id, fields)
-    return sorted(latest.values(), key=lambda entry: id_key(entry[0]))
+            key = (fields.get("from", "?"), fields["sha"])
+            order = _verdict_order(msg_id, fields.get("carried_from"))
+            if key not in latest or order > latest[key][0]:
+                latest[key] = (order, msg_id, fields)
+    return [(msg_id, fields) for _, msg_id, fields in sorted(latest.values(), key=lambda entry: entry[0])]
 
 
 def _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p):

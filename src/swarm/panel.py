@@ -75,28 +75,107 @@ def _is_prose_file(rel_path: str) -> bool:
     return p.suffix.lower() in PROSE_EXTENSIONS
 
 
-def _discover_repo_context(workspace: str, dirty_paths: set[str]) -> list[dict]:
-    """Discover repo context files by path only (never reading contents)."""
+_SKIP_CONTEXT_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".tmp",
+})
+
+
+def _unquote_git_path(raw: str) -> str:
+    """Decode Git C-quoted patch paths (e.g. '"docs/adr/caf\\303\\251.md"') into UTF-8 str."""
+    if not (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'):
+        return raw
+    inner = raw[1:-1]
+    out = bytearray()
+    i = 0
+    n = len(inner)
+    esc_map = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in esc_map:
+                out.append(esc_map[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1:i + 4]):
+                out.append(int(inner[i + 1:i + 4], 8))
+                i += 4
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _strip_ab_prefix(path: str, prefix: str) -> str:
+    return path[len(prefix):] if path.startswith(prefix) else path
+
+
+def _parse_diff_git_line(line: str) -> tuple[str, str] | None:
+    if not line.startswith("diff --git "):
+        return None
+    rest = line[len("diff --git "):]
+    if rest.startswith('"'):
+        i = 1
+        while i < len(rest):
+            if rest[i] == "\\" and i + 1 < len(rest):
+                i += 2
+                continue
+            if rest[i] == '"':
+                break
+            i += 1
+        if i >= len(rest):
+            return None
+        first = _unquote_git_path(rest[:i + 1])
+        tail = rest[i + 1:].lstrip(" ")
+        second = _unquote_git_path(tail)
+        return _strip_ab_prefix(first, "a/"), _strip_ab_prefix(second, "b/")
+    if ' "b/' in rest:
+        a_part, b_part = rest.split(' "b/', 1)
+        return _strip_ab_prefix(a_part, "a/"), _strip_ab_prefix(_unquote_git_path('"b/' + b_part), "b/")
+    m_git = DIFF_GIT_RE.match(line)
+    if m_git:
+        return m_git.group(1), m_git.group(2)
+    return None
+
+
+def _parse_header_path(line: str, marker: str, ab_prefix: str) -> str | None:
+    if not line.startswith(marker):
+        return None
+    raw = line[len(marker):].split("\t", 1)[0]
+    if raw == "/dev/null":
+        return None
+    return _strip_ab_prefix(_unquote_git_path(raw), ab_prefix)
+
+
+def _discover_repo_context(
+    workspace: str,
+    dirty_paths: set[str],
+    *,
+    fail_closed_untrusted: bool = False,
+) -> list[dict]:
+    """Discover executable/agent repo context files by path only (never reading contents)."""
     found: set[str] = set()
-    patterns = [
-        "CLAUDE.md",
-        "AGENTS.md",
-        "CONTEXT.md",
-        "GEMINI.md",
-        "CONTRIBUTING.md",
-        "docs/adr/*.md",
-        ".claude/skills/*/SKILL.md",
-        ".swarm/lenses/*.md",
-    ]
-    for pattern in patterns:
-        full_pattern = os.path.join(workspace, pattern)
-        for match in glob.glob(full_pattern):
-            if os.path.isfile(match) or os.path.islink(match):
-                rel = os.path.relpath(match, workspace).replace(os.sep, "/")
-                found.add(rel)
+    if os.path.isdir(workspace):
+        for root, dirs, files in os.walk(workspace, followlinks=False):
+            rel_root = os.path.relpath(root, workspace).replace(os.sep, "/")
+            if rel_root == ".":
+                rel_root = ""
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in _SKIP_CONTEXT_DIRS
+                and not (rel_root == ".claude" and d == "worktrees")
+            )
+            for fname in files:
+                rel = f"{rel_root}/{fname}" if rel_root else fname
+                if _is_executable_agent_file(rel):
+                    found.add(rel)
+
+    for path in dirty_paths:
+        if _is_executable_agent_file(path):
+            found.add(path)
 
     return [
-        {"path": path, "untrusted_in_diff": path in dirty_paths}
+        {"path": path, "untrusted_in_diff": True if fail_closed_untrusted else (path in dirty_paths)}
         for path in sorted(found)
     ]
 
@@ -248,11 +327,12 @@ def _scan_unified_diff(
             new_rem = max(0, new_rem - 1)
             continue
 
-        m_git = DIFF_GIT_RE.match(line)
-        if m_git:
-            current_file = m_git.group(2)
-            paths.add(m_git.group(1))
-            paths.add(m_git.group(2))
+        parsed_git = _parse_diff_git_line(line)
+        if parsed_git:
+            old_path, new_path = parsed_git
+            current_file = new_path
+            paths.add(old_path)
+            paths.add(new_path)
             continue
 
         if MODE_755_RE.match(line):
@@ -260,19 +340,15 @@ def _scan_unified_diff(
             sec_reasons.append(f"executable mode change in {current_file}")
             continue
 
-        if line.startswith("+++ ") and line != "+++ /dev/null":
-            p = line[4:]
-            if p.startswith("b/"):
-                p = p[2:]
-            current_file = p
-            paths.add(p)
+        plus_path = _parse_header_path(line, "+++ ", "b/")
+        if plus_path is not None:
+            current_file = plus_path
+            paths.add(plus_path)
             continue
 
-        if line.startswith("--- ") and line != "--- /dev/null":
-            p = line[4:]
-            if p.startswith("a/"):
-                p = p[2:]
-            paths.add(p)
+        minus_path = _parse_header_path(line, "--- ", "a/")
+        if minus_path is not None:
+            paths.add(minus_path)
             continue
 
         m_hunk = HUNK_HEADER_RE.match(line)
@@ -331,6 +407,7 @@ def check_diff(
     lines_added = 0
     lines_removed = 0
     changed_paths: list[str] = []
+    cleanliness_unknown = False
 
     if diff_file is not None:
         try:
@@ -338,6 +415,7 @@ def check_diff(
                 diff_text = handle.read()
         except OSError as exc:
             sec_hit = True
+            cleanliness_unknown = True
             sec_reasons.append(f"cannot read diff file: {exc}")
             diff_text = ""
         (
@@ -354,6 +432,7 @@ def check_diff(
         merge_base, mb_err = _resolve_merge_base(ws, base)
         if mb_err or not merge_base:
             sec_hit = True
+            cleanliness_unknown = True
             sec_reasons.append(mb_err or "failed to resolve merge-base")
         else:
             name_res = _run_git(
@@ -361,6 +440,7 @@ def check_diff(
             )
             if name_res.returncode != 0:
                 sec_hit = True
+                cleanliness_unknown = True
                 sec_reasons.append(
                     name_res.stderr.decode("utf-8", errors="replace").strip()
                     or "git diff --name-only failed"
@@ -378,6 +458,7 @@ def check_diff(
             )
             if diff_res.returncode != 0:
                 sec_hit = True
+                cleanliness_unknown = True
                 sec_reasons.append(
                     diff_res.stderr.decode("utf-8", errors="replace").strip()
                     or "git diff failed"
@@ -402,6 +483,7 @@ def check_diff(
             )
             if untracked_res.returncode != 0:
                 sec_hit = True
+                cleanliness_unknown = True
                 sec_reasons.append(
                     untracked_res.stderr.decode("utf-8", errors="replace").strip()
                     or "git ls-files failed"
@@ -441,7 +523,9 @@ def check_diff(
         touches_filesystem=touches_fs,
     )
 
-    repo_context = _discover_repo_context(ws, set(changed_paths))
+    repo_context = _discover_repo_context(
+        ws, set(changed_paths), fail_closed_untrusted=cleanliness_unknown
+    )
 
     return {
         "mode": "diff",
@@ -492,8 +576,13 @@ def check_plan(plan_path: str, *, workspace: str = ".") -> dict:
         required_lenses.append("pentester")
 
     dirty_paths: set[str] = set()
-    res = _run_git(ws, ["status", "--porcelain=v1", "-z"])
-    if res.returncode == 0:
+    workspace_clean_known = False
+    try:
+        res = _run_git(ws, ["status", "--porcelain=v1", "-uall", "-z"])
+    except (OSError, subprocess.TimeoutExpired):
+        res = None
+    if res is not None and res.returncode == 0:
+        workspace_clean_known = True
         entries = res.stdout.decode("utf-8", errors="replace").split("\x00")
         i = 0
         while i < len(entries):
@@ -508,7 +597,9 @@ def check_plan(plan_path: str, *, workspace: str = ".") -> dict:
                         dirty_paths.add(entries[i])
             i += 1
 
-    repo_context = _discover_repo_context(ws, dirty_paths)
+    repo_context = _discover_repo_context(
+        ws, dirty_paths, fail_closed_untrusted=not workspace_clean_known
+    )
 
     return {
         "mode": "plan",
@@ -520,6 +611,7 @@ def check_plan(plan_path: str, *, workspace: str = ".") -> dict:
         "security_reasons": list(dict.fromkeys(sec_reasons)),
         "required_lenses": required_lenses,
         "suggested_lenses": [],
+        "workspace_clean_known": workspace_clean_known,
         "repo_context": repo_context,
     }
 

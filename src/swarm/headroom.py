@@ -1172,6 +1172,12 @@ def run(args):
                 )
                 return 2
             if resolved_lens.min_role == "verifier" and role == "verifier-lite":
+                if not swarm_config.is_readonly_role(cfg, "verifier"):
+                    sys.stderr.write(
+                        f"swarm headroom: lens {resolved_lens.label!r} promotes 'verifier-lite' to 'verifier', "
+                        "but role 'verifier' is configured as a writing role (set writes: false)\n"
+                    )
+                    return 2
                 role = "verifier"
                 sys.stderr.write(
                     f"swarm headroom: lens {resolved_lens.label!r} requires role 'verifier'; "

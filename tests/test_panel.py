@@ -92,7 +92,10 @@ class TestPanelCheck(unittest.TestCase):
             self.assertTrue(res2["security_grep"])
             self.assertEqual(
                 res2["repo_context"],
-                [{"path": "CLAUDE.md", "untrusted_in_diff": True}],
+                [
+                    {"path": "CLAUDE.md", "untrusted_in_diff": True},
+                    {"path": "sub/CLAUDE.md", "untrusted_in_diff": True},
+                ],
             )
 
     def test_untracked_symlink_and_binary_fail_closed_and_hunk_counts(self):
@@ -197,6 +200,66 @@ class TestPanelCheck(unittest.TestCase):
                     SimpleNamespace(plan=plan, workspace=tmp, diff_file=None, base="main", json=False)
                 )
             self.assertEqual(rc_bad, 2)
+
+    def test_plan_untracked_nested_adr_non_git_fail_closed_quoted_patch_and_nested_agents(self):
+        # 1. Plan mode expands collapsed untracked dirs (?? docs/) so docs/adr/design.md is untrusted_in_diff
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            os.makedirs(os.path.join(tmp, "docs", "adr"), exist_ok=True)
+            with open(os.path.join(tmp, "docs", "adr", "design.md"), "w", encoding="utf-8") as f:
+                f.write("# ADR\n")
+            plan = os.path.join(tmp, "plan.md")
+            with open(plan, "w", encoding="utf-8") as f:
+                f.write("# Plan\nSimple refactor.\n")
+            res = check_plan(plan, workspace=tmp)
+            self.assertTrue(res["workspace_clean_known"])
+            ctx = {c["path"]: c["untrusted_in_diff"] for c in res["repo_context"]}
+            self.assertTrue(ctx.get("docs/adr/design.md"))
+
+        # 2. Non-Git workspace fails closed: present AGENTS.md is marked untrusted_in_diff=True
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "AGENTS.md"), "w", encoding="utf-8") as f:
+                f.write("# Agent rules\n")
+            plan = os.path.join(tmp, "plan.md")
+            with open(plan, "w", encoding="utf-8") as f:
+                f.write("# Plan\nSimple refactor.\n")
+            res = check_plan(plan, workspace=tmp)
+            self.assertFalse(res["workspace_clean_known"])
+            ctx = {c["path"]: c["untrusted_in_diff"] for c in res["repo_context"]}
+            self.assertTrue(ctx.get("AGENTS.md"))
+
+        # 3. Diff-file mode unquotes Git C-quoted non-ASCII paths (docs/adr/café.md)
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "docs", "adr"), exist_ok=True)
+            with open(os.path.join(tmp, "docs", "adr", "café.md"), "w", encoding="utf-8") as f:
+                f.write("# ADR\n")
+            patch_path = os.path.join(tmp, "p.diff")
+            with open(patch_path, "w", encoding="utf-8") as f:
+                f.write(
+                    'diff --git "a/docs/adr/caf\\303\\251.md" "b/docs/adr/caf\\303\\251.md"\n'
+                    "new file mode 100644\n"
+                    "--- /dev/null\n"
+                    '+++ "b/docs/adr/caf\\303\\251.md"\n'
+                    "@@ -0,0 +1 @@\n"
+                    "+# ADR\n"
+                )
+            res = check_diff(diff_file=patch_path, workspace=tmp)
+            self.assertIn("docs/adr/café.md", res["changed_paths"])
+            self.assertTrue(res["security_grep"])
+            self.assertIn("pentester", res["required_lenses"])
+            ctx = {c["path"]: c["untrusted_in_diff"] for c in res["repo_context"]}
+            self.assertTrue(ctx.get("docs/adr/café.md"))
+
+        # 4. Normal diff mode includes nested/AGENTS.md in repo_context with untrusted_in_diff=True
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            os.makedirs(os.path.join(tmp, "nested"), exist_ok=True)
+            with open(os.path.join(tmp, "nested", "AGENTS.md"), "w", encoding="utf-8") as f:
+                f.write("# Nested rules\n")
+            res = check_diff(base="main", workspace=tmp)
+            self.assertTrue(res["security_grep"])
+            ctx = {c["path"]: c["untrusted_in_diff"] for c in res["repo_context"]}
+            self.assertTrue(ctx.get("nested/AGENTS.md"))
 
 
 if __name__ == "__main__":
