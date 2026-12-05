@@ -38,7 +38,9 @@ TOPIC_SCAN_CAP = 1000
 SCAN_COUNT = 5000
 ECHO = "echo"
 SESSION_FIELDS = ("session_kind", "session_dir", "session_file", "session_pid", "session_model")
-PRIVATE_FIELDS = ("replay_floor", "backlog_floor", "auto_seat", "failover_at", *SESSION_FIELDS)
+PRIVATE_FIELDS = (
+    "replay_floor", "backlog_floor", "auto_seat", "failover_at", "lens_needs_tools", "no_snapshot", *SESSION_FIELDS,
+)
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
 MEMBER_CONTEXT_SCAN_CAP = 2000
@@ -338,17 +340,29 @@ def archive_idle_hours():
 _FIELD_DEFAULTS = {"from": "?", "to": "all", "topic": "", "reply_to": "", "kind": "msg", "body": ""}
 
 
-# Optional fields written only when set: `cc` (the part of `to` that is delivered without waking), and a verdict's
-# `sha` and `status`. Clients that predate them read `to` alone, so a cc'd member still gets the post there.
-_OPTIONAL_FIELDS = ("cc", "sha", "status")
+# Optional fields written only when set: `cc` (the part of `to` that is delivered without waking), a verdict's
+# `sha` and `status`, and `auto` (a post a worker generated for its seat, which never counts as a human turn).
+# Clients that predate them read `to` alone, so a cc'd member still gets the post there.
+_OPTIONAL_FIELDS = ("cc", "sha", "status", "auto")
 
 
-def make_fields(frm, to, body, kind="msg", topic="", reply_to="", *, done_report=False, cc="", sha="", status=""):
+def split_cc(to, cc):
+    """(stored `to`, stored `cc`): `to` lists everyone so older clients deliver to all; `cc` keeps the non-waking part."""
+    targets = to.split(",")
+    held = [t for t in dict.fromkeys(filter(None, cc.split(","))) if t not in targets]
+    return ",".join(targets + held), ",".join(held)
+
+
+def make_fields(
+    frm, to, body, kind="msg", topic="", reply_to="", *, done_report=False, cc="", sha="", status="", auto=False,
+):
     """The field mapping to append to a room's stream."""
     fields = dict(zip(_FIELD_DEFAULTS, (frm, to, topic, reply_to, kind, body)))
     if done_report:
         fields["done_report"] = "1"
-    fields.update((name, value) for name, value in zip(_OPTIONAL_FIELDS, (cc, sha, status)) if value)
+    fields.update(
+        (name, value) for name, value in zip(_OPTIONAL_FIELDS, (cc, sha, status, "1" if auto else "")) if value
+    )
     return fields
 
 
@@ -990,6 +1004,189 @@ def list_archived_roster(r, aid, prefix=None):
     return entries
 
 
+# ---- verdicts --------------------------------------------------------------
+
+VERDICT_PAGE = 500
+VERDICT_EXIT_PASS, VERDICT_EXIT_CHANGES, VERDICT_EXIT_PENDING = 0, 1, 10
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _default_readonly(role):
+    return role in ("verifier", "verifier-lite")
+
+
+def _stream_pages(r, stream, page=VERDICT_PAGE):
+    """Every entry of `stream` in order, read `page` at a time so no read is unbounded."""
+    lower = "-"
+    while True:
+        entries = r.xrange(stream, min=lower, count=page)
+        yield from entries
+        if len(entries) < page:
+            return
+        lower = f"({entries[-1][0]}"
+
+
+def _normal_target(target):
+    """A commit SHA lowercased so `ABC1234` and `abc1234` agree; plan ids and any other target as they are."""
+    target = target.strip()
+    return target.lower() if _HEX_SHA_RE.match(target) else target
+
+
+def _is_hex_target(target):
+    return bool(_HEX_SHA_RE.match(target))
+
+
+def _prefix_compatible(a, b):
+    return a.startswith(b) or b.startswith(a)
+
+
+def _scan_verdicts(r, stream):
+    """(newest keyed verdict per (sender, target), un-keyed verdict posts) from one pass over `stream`."""
+    newest, unkeyed = {}, []
+    for msg_id, fields in _stream_pages(r, stream):
+        if fields.get("kind") != VERDICT:
+            continue
+        msg = fields_to_msg(msg_id, fields)
+        sha, status = (msg.get("sha") or "").strip(), msg.get("status") or ""
+        if not sha or status not in VERDICT_STATUSES:
+            unkeyed.append({"id": msg_id, "from": msg["from"], "sha": sha, "status": status})
+            continue
+        target = _normal_target(sha)
+        key = (msg["from"], target)
+        if key not in newest or id_key(msg_id) > id_key(newest[key]["id"]):
+            newest[key] = {"id": msg_id, "from": msg["from"], "sha": sha, "target": target, "status": status}
+    return newest, unkeyed
+
+
+def _merge_targets(targets):
+    """(canonical target per target, targets whose commit cannot be told apart).
+
+    Hex commit SHAs of 7 to 40 characters merge when one is a prefix of the other, so a short and a full SHA of one
+    commit are one target. Two hex SHAs that share a prefix but diverge are different commits, and a shorter SHA that
+    is a prefix of both is ambiguous. Plan ids and any other target stay exact.
+    """
+    hexes = {t for t in targets if _is_hex_target(t)}
+    longest = [t for t in hexes if not any(u != t and u.startswith(t) for u in hexes)]
+    canon, ambiguous = {t: t for t in targets}, set()
+    for t in hexes:
+        owners = [m for m in longest if m.startswith(t)]
+        if len(owners) == 1:
+            canon[t] = owners[0]
+        else:
+            ambiguous.add(t)
+    return canon, ambiguous
+
+
+def _resolve_query(sha, canon, ambiguous):
+    """(target, is_ambiguous) for the target a caller asked about."""
+    query = _normal_target(sha)
+    if not _is_hex_target(query):
+        return query, False
+    heads = sorted({c for t, c in canon.items() if _is_hex_target(t) and t not in ambiguous})
+    matches = [c for c in heads if _prefix_compatible(c, query)]
+    clash = any(_prefix_compatible(t, query) for t in ambiguous)
+    if len(matches) > 1 or clash:
+        return query, True
+    return (matches[0] if matches else query), False
+
+
+def _verdict_members(r, room, archive, track, is_readonly):
+    roster = list_archived_roster(r, archive) if archive else list_roster(r, room)
+    return [
+        m for m in roster
+        if is_readonly(m.get("role"))
+        and (archive or m.get("state") != "retired")
+        and (track is None or m.get("track") == track)
+    ]
+
+
+def _verdict_row(member, target, verdict):
+    status = verdict["status"] if verdict else ("PENDING" if member.get("present") else "GONE")
+    return {
+        "target": target,
+        "verifier": member["agent"],
+        "lens": member.get("lens") or "",
+        "model": member.get("model") or "",
+        "harness": member.get("harness") or "",
+        "role": member.get("role") or "",
+        "track": member.get("track") or "",
+        "state": member.get("state") or "",
+        "present": bool(member.get("present")),
+        "status": status,
+        "msg_id": verdict["id"] if verdict else "",
+    }
+
+
+def _quorum_exit(statuses):
+    if "CHANGES_NEEDED" in statuses:
+        return VERDICT_EXIT_CHANGES
+    if statuses and all(status == "PASS" for status in statuses):
+        return VERDICT_EXIT_PASS
+    return VERDICT_EXIT_PENDING
+
+
+def collect_verdicts(r, room, *, sha=None, track=None, archive=None, is_readonly=None):
+    """The verifiers' verdicts in `room` (or archive `archive`) and whether they add up to a pass.
+
+    Returns a dict: `rows` (target, verifier, lens, model, harness, status, msg_id, ...), `expected` (the verifiers
+    that must pass), `unkeyed` (verdict posts missing --sha or --status, which never count), `ambiguous` (hex SHAs
+    that cannot be matched to one commit), `target` (what `sha` resolved to), and `exit_code`: 0 when every expected
+    verifier passed `sha` (or, with no `sha`, when each one's newest verdict anywhere is a PASS), 1 when any asked for
+    changes or `sha` is ambiguous, 10 while any verifier is PENDING or GONE.
+
+    A live room expects every verifier on the roster that has not been retired, present or not, so a crashed verifier
+    shows as GONE and blocks a pass until `swarm stop` retires it. An archive lists all of them, retired ones too.
+    """
+    is_readonly = is_readonly or _default_readonly
+    stream = archive_stream(archive) if archive else k_stream(room)
+    members = _verdict_members(r, room, archive, track, is_readonly)
+    newest, unkeyed = _scan_verdicts(r, stream)
+    canon, ambiguous = _merge_targets({target for _, target in newest})
+    by_verifier = {}
+    for (sender, target), verdict in newest.items():
+        by_verifier.setdefault(sender, []).append((canon[target], verdict))
+
+    def latest(sender, target=None):
+        picks = [v for t, v in by_verifier.get(sender, ()) if target is None or t == target]
+        return max(picks, key=lambda v: id_key(v["id"]), default=None)
+
+    result = {
+        "room": room, "archive": archive, "sha": sha, "track": track,
+        "expected": [m["agent"] for m in members], "unkeyed": unkeyed, "ambiguous": sorted(ambiguous),
+        "target": None,
+    }
+    if sha:
+        target, clash = _resolve_query(sha, canon, ambiguous)
+        verdicts = [latest(m["agent"], target) for m in members]
+        rows = [_verdict_row(m, target, v) for m, v in zip(members, verdicts)]
+        code = VERDICT_EXIT_CHANGES if clash else _quorum_exit([row["status"] for row in rows])
+        result.update(target=target, rows=rows, exit_code=code, ambiguous_query=clash)
+        return result
+    rows, finals = [], []
+    for m in members:
+        agent = m["agent"]
+        finals.append(_verdict_row(m, "", latest(agent)))
+        targets = sorted({t for t, _ in by_verifier.get(agent, ())}, key=lambda t: id_key(latest(agent, t)["id"]))
+        rows.extend(_verdict_row(m, t, latest(agent, t)) for t in targets)
+        if not targets:
+            rows.append(finals[-1])
+    rows.sort(key=lambda row: (row["target"] == "", row["verifier"]))
+    result.update(rows=rows, exit_code=_quorum_exit([row["status"] for row in finals]), ambiguous_query=False)
+    return result
+
+
+def latest_verdict_by_verifier(r, room, *, track=None, is_readonly=None):
+    """{verifier: newest keyed verdict (id, sha, status)} across every SHA, for the live verifiers not retired."""
+    is_readonly = is_readonly or _default_readonly
+    members = {m["agent"] for m in _verdict_members(r, room, None, track, is_readonly)}
+    newest, _ = _scan_verdicts(r, k_stream(room))
+    latest = {}
+    for (sender, _), verdict in newest.items():
+        if sender in members and (sender not in latest or id_key(verdict["id"]) > id_key(latest[sender]["id"])):
+            latest[sender] = verdict
+    return latest
+
+
 # ---- trimming --------------------------------------------------------------
 
 def xtrim_minid(r, stream, minid):
@@ -1429,6 +1626,24 @@ def _narrow_fields(raw_fields, post, needed, groups_by_agent):
     return fields
 
 
+def _held_verdict(raw_fields, msg_id):
+    """A verdict copied into the successor room. `cc` names everyone in `to`, so no one is woken by a recorded verdict."""
+    return {**raw_fields, "cc": raw_fields.get("to", "all"), "carried_from": msg_id}
+
+
+def _carry_latest_verdicts(r, old, snapshot_head, p):
+    """(id, fields) of the newest verdict per (sender, sha) in `old` up to `snapshot_head` (all when None), in order."""
+    if snapshot_head == "0-0":
+        return []
+    latest = {}
+    for msg_id, fields in _stream_pages(r, k_stream(old, p)):
+        if snapshot_head and id_key(msg_id) > id_key(snapshot_head):
+            break
+        if fields.get("kind") == VERDICT and fields.get("sha"):
+            latest[(fields.get("from", "?"), fields["sha"])] = (msg_id, fields)
+    return sorted(latest.values(), key=lambda entry: id_key(entry[0]))
+
+
 def _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p):
     """Replay unread posts (up to ROLL_UNREAD_CAP per active member) and roll-window posts into `new`."""
     stream_arch = archive_stream(aid, p)
@@ -1501,7 +1716,10 @@ def _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p):
     for msg_id, raw_fields, post, needed, is_window in pre_roll + roll_window:
         eligible = [a for a in old_cursors if can_deliver(post, a)]
         if not needed:
-            if is_window and not eligible:
+            if is_window and post["kind"] == VERDICT:
+                pipe.xadd(stream_new, _held_verdict(raw_fields, msg_id))
+                queued += 1
+            elif is_window and not eligible:
                 pipe.xadd(stream_new, {**raw_fields, "carried_from": msg_id})
                 queued += 1
             continue
@@ -1540,7 +1758,7 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
     snapshot_head = head[0][0] if head else "0-0"
     roster = [{**m, "notes": load_notes(r, old, m["agent"])[0]} for m in list_roster(r, old)]
     try:
-        _open_successor(r, old, new, roster, p)
+        _open_successor(r, old, new, roster, p, snapshot_head)
         r.set(k_moved(old, p), new, ex=max(retain_seconds, 1))
         archived = archive_room(r, old, retain_seconds, force=True, prefix=p)
         if archived["status"] != "ok":
@@ -1559,7 +1777,7 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
     return "ok", aid
 
 
-def _open_successor(r, old, new, roster, p):
+def _open_successor(r, old, new, roster, p, snapshot_head=None):
     stream = k_stream(new, p)
     pipe = r.pipeline(transaction=True)
     title = r.hget(k_meta(old, p), "title")
@@ -1581,6 +1799,8 @@ def _open_successor(r, old, new, roster, p):
         brief, _ = member_context(r, old, agent, groups, max_posts=0)
         if brief and names_agent(brief["to"], agent):
             pipe.xadd(stream, {**make_fields(brief["from"], agent, brief["body"], topic="brief"), "carried_from": brief["id"]})
+    for msg_id, fields in _carry_latest_verdicts(r, old, snapshot_head, p):
+        pipe.xadd(stream, _held_verdict(fields, msg_id))
     pipe.execute()
     head = r.xrevrange(stream, count=1)
     start = head[0][0] if head else "0-0"

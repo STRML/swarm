@@ -357,6 +357,7 @@ ARCHIVE_BOARD_HELP = (
 KIND_TAGS = {
     "done": ("✓ done", f"bold {GREEN}"), "system": ("⚙", DIM), "question": ("?", "bold #e3b341"),
     "blocked": (hive.BLOCKED_GLYPH, f"bold {hive.BLOCKED_HEX}"),
+    "verdict": ("§ verdict", "bold #a371f7"),
 }
 PANES = ("roster", "posts", "message")
 CONSOLE = Console(file=io.StringIO(), width=200)
@@ -613,6 +614,8 @@ class Post:
     kind: str = "msg"
     reply_to: str = ""
     done_report: bool = False
+    sha: str = ""
+    status: str = ""
 
     def ends_swarm(self, sender_role):
         return store.ends_swarm({"body": self.body, "kind": self.kind, "done_report": self.done_report}, sender_role)
@@ -1079,6 +1082,8 @@ class BoardState:
             clean(msg["kind"]),
             clean(msg.get("reply_to", "")),
             msg.get("done_report", False),
+            clean(msg.get("sha", "")),
+            clean(msg.get("status", "")),
         )
 
     @staticmethod
@@ -1783,13 +1788,17 @@ def name_line(state, name, colw, show_glyph=True, slot=None):
 
 
 def runtime_text(info, width):
-    """The short model name, plus the seat it runs on, such as `opus-5-5 (claude-sigint)`, when both fit."""
-    model, harness = info.get("model"), info.get("harness")
+    """The short model name, the lens it reviews through and the seat it runs on, such as
+    `opus-5-5 · pentester (claude-sigint)`, dropping the seat and then the lens as the card narrows."""
+    model, harness, lens = info.get("model"), info.get("harness"), info.get("lens")
     if not model:
-        return ellipsize(harness or "-", width)
+        return ellipsize(" · ".join(filter(None, (lens, harness))) if lens else harness or "-", width)
     short = model.rsplit("/", 1)[-1].removeprefix("claude-")
-    full = f"{short} ({harness})" if harness else short
-    return full if cell_len(full) <= width else ellipsize(short, width)
+    named = f"{short} · {lens}" if lens else short
+    for text in (f"{named} ({harness})" if harness else named, named, f"{short} ({harness})" if harness else short):
+        if cell_len(text) <= width:
+            return text
+    return ellipsize(short, width)
 
 
 def card_lines(state, name, colw, selected, now, slot=None):
@@ -1920,7 +1929,7 @@ def detail_view(state, width, now):
     head.append(name, style=Style(color=state.color(name), bold=True))
     lines = [
         head,
-        detail_field("role", info.get("role")),
+        detail_field("role", " · ".join(filter(None, (info.get("role"), info.get("lens")))) or None),
         detail_field("model", info.get("model")),
         detail_field("harness", info.get("harness")),
         detail_field("conversation", info.get("conversation")),
