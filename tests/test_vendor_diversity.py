@@ -576,14 +576,17 @@ class VendorDiversityE2E(ScratchEnvMixin, SwarmE2E):
         self.assertEqual((w2["harness"], w2["model"]), (preview["harness"], preview["model"]))
 
     def test_verifier_on_track_does_not_count_as_writer_for_next_verifier(self):
-        # A previous verifier and coordinator on codex for track 'auth' must not trigger verifier_vendor_penalty (40).
-        # With spread_penalty=10, 2 live members on codex dock codex by 20 (35 - 20 = 15 > 10),
-        # whereas a 40-point verifier_vendor_penalty would drop codex to -25.
+        # A retired previous verifier and live coordinator on codex for track 'auth' must not trigger
+        # verifier_vendor_penalty (40) or panel_vendor_penalty (40): only coord is live on codex
+        # (spread_penalty=10 -> 35 - 10 = 25 > 10), so codex still wins.
+        # By contrast, a live peer verifier on the same track triggers panel_vendor_penalty (40),
+        # spreading the next verifier onto claude-a.
         self.use_config({"claude-a": 10, "claude-b": 10, "codex": 35, "agy": 5})
         store.join_member(
             self.r, self.room, "v-old", role="verifier", track="auth",
             harness="codex", model="gpt-6-astra",
         )
+        self.r.hset(store.k_member(self.room, "v-old"), "state", "retired")
         store.join_member(
             self.r, self.room, "coord", role="coordinator", track="auth",
             harness="codex", model="gpt-6-astra",
@@ -591,6 +594,15 @@ class VendorDiversityE2E(ScratchEnvMixin, SwarmE2E):
         pick_res = self.run_cli("headroom", "--pick", "verifier", "--room", self.room, "--track", "auth")
         self.assertEqual(pick_res.returncode, 0, pick_res.stderr)
         self.assertEqual(json.loads(pick_res.stdout)["harness"], "codex")
+
+        # Once a live peer verifier is active on track 'auth', panel_vendor_penalty spreads to claude-a.
+        store.join_member(
+            self.r, self.room, "v-live", role="verifier", track="auth",
+            harness="codex", model="gpt-6-astra",
+        )
+        pick_live = self.run_cli("headroom", "--pick", "verifier", "--room", self.room, "--track", "auth")
+        self.assertEqual(pick_live.returncode, 0, pick_live.stderr)
+        self.assertEqual(json.loads(pick_live.stdout)["harness"], "claude-a")
 
     def test_headroom_pick_respects_room_local_mode_like_spawn(self):
         server = ProbeServer()
