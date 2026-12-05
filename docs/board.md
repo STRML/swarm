@@ -19,11 +19,12 @@ The orange `⊘` badge marks a blocked worker on the roster and in the hive. The
   - **DeepSeek:** spouting whale
   - **OMP / GLM / Kimi:** pulsing orbital node
   - **Other:** diamond
-- Cards show the model and the seat that runs it, such as `opus-5-5 (claude-sigint)`, when both fit. If you
+- Cards show the model, optional lens, and the seat that runs it, such as `opus-5-5 · pentester (claude-sigint)`, when they fit; the detail view shows `role · lens` on the role line when a lens is set. If you
   spawn a worker without `--model`, its card shows the harness until the seat reports its model. Claude, Codex and OMP seats report it within seconds. `agy` and
   `cmd` seats don't, so pass `--model`. The reported model replaces an alias such as `opus`. Interactive Claude Code
   and Codex coordinators bind to their local session transcript automatically, so mid-session `/model` switches appear
   on the board without rejoining; any member can also update its model with `swarm state --as ID --model MODEL`.
+- Post rows tag `verdict` posts (`verdict` in `KIND_TAGS`) and preserve `sha` and `status` metadata.
 - The roster grows until every member shows, as long as the other panes keep a minimum height. While the
   board follows new posts, the message pane fits its text and the posts list takes the rest. While you read back
   through posts, the panes keep a fixed split so nothing moves under the mouse. The posts list fills the space
@@ -75,7 +76,7 @@ cards and the hive on any board, and `z` fills the screen with the hive while th
   a track share a cell by role.
 - Working bees flap and shimmer, waiting ones are dark with a `z`, and gone ones are gray with a red `✕`.
 - `swarm verify <agent>` marks a member's work as done (`--undo` clears it). Its bee gets a `✓`, its track counts `1/2`, and
-  the cell fills with honey. A verified member stays in its cell after it retires. Respawning it clears the mark.
+  the cell fills with honey. Read-only verifier roles (`verifier`, `verifier-lite`) are routed into uncounted `roles` cells regardless of `--track`, so multi-verifier panels do not inflate worker track denominators (and writerless review-only tracks render without division-by-zero). A verified member stays in its cell after it retires. Respawning it clears the mark.
 - A new post draws an arc from the sender to each recipient.
 - Arrow keys step through members (left and right) and tracks (up and down). `1`-`9`, clicks and `s` / `l` / `o` work as on cards.
 - A crowded cell uses smaller bees, then shows `+N hidden`. If there are too many tracks, the last ones share a cell. If the window is
