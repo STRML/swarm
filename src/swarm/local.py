@@ -207,7 +207,7 @@ def only_violation(cfg, room, seat_name, model):
     return f"room {room} is local-only, so seat {seat_name} needs one of its listed models ({allowed}); got {model or 'none'}"
 
 
-def pick_only(cfg, args, rows):
+def pick_only(cfg, args, rows, *, needs_tools=False):
     """The seat a local-only room gives this spawn, or Refused."""
     if args.harness:
         return pick_named(cfg, args, rows)
@@ -216,8 +216,10 @@ def pick_only(cfg, args, rows):
     allowed = sorted({model for row in rows for model in row["models"]})
     if args.model and not any(swarm_config.model_matches(m, args.model) for m in allowed):
         raise Refused(f"room {args.room} is local-only and no local seat lists model {args.model}; allowed: {', '.join(allowed)}")
-    seat = swarm_config.choose_local(cfg, args.role, scores_of(rows), args.model)
+    seat = swarm_config.choose_local(cfg, args.role, scores_of(rows), args.model, needs_tools=needs_tools)
     if not seat:
+        if needs_tools and swarm_config.choose_local(cfg, args.role, scores_of(rows), args.model):
+            raise Refused(f"room {args.room} is local-only and no available local seat has tools")
         raise Refused(f"room {args.room} is local-only and no local seat is available ({unavailable(rows)})")
     return {**seat, "model": args.model or seat["model"], "effort": args.effort or seat["effort"]}
 

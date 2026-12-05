@@ -52,6 +52,9 @@ def read_file(path):
 def check_seat(name, entry):
     if entry.get("kind") not in KINDS:
         raise SystemExit(f"swarm config: seat '{name}' has kind {entry.get('kind')!r}; use one of {KINDS}")
+    for flag in ("tools", "writes"):
+        if flag in entry and not isinstance(entry[flag], bool):
+            raise SystemExit(f"swarm config: seats.{name}.{flag} must be true or false, got {entry[flag]!r}")
     check_meter(name, entry)
     launcher = entry.get("launcher")
     if launcher is not None and not (isinstance(launcher, list) and launcher and all(isinstance(a, str) for a in launcher)):
@@ -134,6 +137,7 @@ def parse_headroom(raw):
 
 DEFAULT_VENDOR_PENALTY = 5.0
 DEFAULT_VERIFIER_VENDOR_PENALTY = 40.0
+DEFAULT_PANEL_VENDOR_PENALTY = 40.0
 KIND_VENDORS = {"claude": "anthropic", "codex": "openai", "agy": "google"}
 MODEL_VENDORS = (
     ("claude-", "anthropic"),
@@ -322,6 +326,7 @@ def load(path=None):
         "spread_penalty": setting(raw, "spread_penalty", 10, minimum=0),
         "vendor_penalty": setting(raw, "vendor_penalty", DEFAULT_VENDOR_PENALTY, minimum=0),
         "verifier_vendor_penalty": setting(raw, "verifier_vendor_penalty", DEFAULT_VERIFIER_VENDOR_PENALTY, minimum=0),
+        "panel_vendor_penalty": setting(raw, "panel_vendor_penalty", DEFAULT_PANEL_VENDOR_PENALTY, minimum=0),
         "pareto_weight": setting(raw, "pareto_weight", 30, minimum=0),
         "pareto_margin": setting(raw, "pareto_margin", 5, minimum=0),
         "cold_minutes": setting(raw, "cold_minutes", 60, minimum=0),
@@ -393,6 +398,23 @@ def writes(seat_cfg):
     return seat_cfg.get("writes", seat_cfg["kind"] != "agy")
 
 
+def has_tools(seat_cfg):
+    """Whether a seat has filesystem/shell tools (explicit `tools`, else all seats except read-only `agy`)."""
+    if "tools" in seat_cfg:
+        return seat_cfg["tools"]
+    return not (seat_cfg.get("kind") == "agy" and not writes(seat_cfg))
+
+
+def is_readonly_role(cfg, role):
+    """Whether `role` is read-only (band sets `writes: false`, or unconfigured `verifier`/`verifier-lite`)."""
+    if not role:
+        return False
+    band = ((cfg or {}).get("roles") or {}).get(role)
+    if isinstance(band, dict):
+        return band.get("writes", True) is False
+    return band is None and role in ("verifier", "verifier-lite")
+
+
 METERED, FAILED, OVERDUE, OVERDUE_THROTTLED = range(4)
 
 
@@ -453,11 +475,13 @@ def applicable_marks(cfg, seat_name, model, marks):
     return [(key, mark) for key, mark in marks if key.scope != "plan" or key.partition == actual]
 
 
-def eligible(cfg, band, name, *, marks=()):
-    """The config of cloud seat `name` when it may take a role with this band, else None: it exists, is not local, and is
-    not read only for a role that writes. A pick also checks its applicable block marks."""
+def eligible(cfg, band, name, *, marks=(), needs_tools=False):
+    """The config of cloud seat `name` when it may take a role with this band, else None: it exists, is not local, is
+    not read only for a role that writes, and has tools when `needs_tools` is set. A pick also checks its applicable block marks."""
     seat_cfg = cfg["seats"].get(name)
     if not seat_cfg or is_local(seat_cfg) or (band.get("writes", True) and not writes(seat_cfg)):
+        return None
+    if needs_tools and not has_tools(seat_cfg):
         return None
     return None if any(not mark.overdue() for _, mark in marks) else seat_cfg
 
@@ -511,34 +535,16 @@ def role_allowed(entry, role):
 def is_writer_member(cfg, member):
     """Whether a room member is a writing worker (excludes coordinator and read-only roles or seats)."""
     role = member.get("role")
-    if role == "coordinator":
+    if role == "coordinator" or is_readonly_role(cfg, role):
         return False
-    band = (cfg.get("roles") or {}).get(role) if role else None
-    if isinstance(band, dict) and not band.get("writes", True):
-        return False
-    seat_cfg = (cfg.get("seats") or {}).get(member.get("harness"))
+    seat_cfg = ((cfg or {}).get("seats") or {}).get(member.get("harness"))
     if seat_cfg and not writes(seat_cfg):
         return False
     return True
 
 
-def vendor_dock(cfg, seat_name, model, band, *, load=None, vendor_load=None, track_vendors=None, is_local_seat=False):
-    """Headroom points docked for vendor diversity (never moves a candidate across tiers).
-
-    Read-only roles dock candidates whose vendor wrote on the track by `verifier_vendor_penalty`.
-    Writing roles dock candidates by `vendor_penalty` per live working member of the same vendor,
-    without double-docking members already docked by `spread_penalty` in the same pool."""
-    cand_vendor = vendor(cfg, seat_name, model)
-    if not cand_vendor:
-        return 0.0
-    if not band.get("writes", True):
-        penalty = cfg.get("verifier_vendor_penalty", DEFAULT_VERIFIER_VENDOR_PENALTY)
-        return float(penalty) if penalty and track_vendors and cand_vendor in track_vendors else 0.0
-    penalty = cfg.get("vendor_penalty", DEFAULT_VENDOR_PENALTY)
-    if not penalty or not vendor_load:
-        return 0.0
-    entry = vendor_load.get(cand_vendor)
-    if not entry:
+def _pool_dock(cfg, seat_name, entry, penalty, load, is_local_seat):
+    if not penalty or not entry:
         return 0.0
     if isinstance(entry, dict):
         total = sum(entry.values())
@@ -550,7 +556,32 @@ def vendor_dock(cfg, seat_name, model, band, *, load=None, vendor_load=None, tra
     return float(penalty) * entry
 
 
-def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None, role=None):
+def vendor_dock(cfg, seat_name, model, band, *, load=None, vendor_load=None, track_vendors=None, panel_vendors=None, is_local_seat=False):
+    """Headroom points docked for vendor diversity (never moves a candidate across tiers).
+
+    Read-only roles dock candidates whose vendor wrote on the track by `verifier_vendor_penalty`, plus peer
+    verifiers in `panel_vendors` by `panel_vendor_penalty` without double-docking `spread_penalty` in the same pool.
+    Writing roles dock candidates by `vendor_penalty` per live working member of the same vendor,
+    without double-docking members already docked by `spread_penalty` in the same pool."""
+    cand_vendor = vendor(cfg, seat_name, model)
+    if not cand_vendor:
+        return 0.0
+    if not band.get("writes", True):
+        dock = 0.0
+        writer_penalty = cfg.get("verifier_vendor_penalty", DEFAULT_VERIFIER_VENDOR_PENALTY)
+        if writer_penalty and track_vendors and cand_vendor in track_vendors:
+            dock += float(writer_penalty)
+        if panel_vendors:
+            panel_penalty = cfg.get("panel_vendor_penalty", DEFAULT_PANEL_VENDOR_PENALTY)
+            dock += _pool_dock(cfg, seat_name, panel_vendors.get(cand_vendor), panel_penalty, load, is_local_seat)
+        return dock
+    penalty = cfg.get("vendor_penalty", DEFAULT_VENDOR_PENALTY)
+    if not penalty or not vendor_load:
+        return 0.0
+    return _pool_dock(cfg, seat_name, vendor_load.get(cand_vendor), penalty, load, is_local_seat)
+
+
+def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None, role=None, needs_tools=False):
     """(headroom score, model index, seat name, model entry, tier) for every cloud seat serving a model in the band.
 
     `load` counts live members per pool; each one docks its pool by spread_penalty so parallel spawns spread
@@ -567,7 +598,7 @@ def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None
         for name in model["seats"]:
             rank = model_rank(cfg, scores, name, limit_for_model(cfg, name, model, model_override))
             marks = applicable_marks(cfg, name, model_override or model["model"], marked.get(name, ()))
-            if not eligible(cfg, band, name, marks=marks):
+            if not eligible(cfg, band, name, marks=marks, needs_tools=needs_tools):
                 continue
             if marks:
                 tier, score = (OVERDUE_THROTTLED if rank is None else OVERDUE), 0
@@ -580,7 +611,7 @@ def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None
     return out
 
 
-def local_candidates(cfg, band, local_scores, model=None, *, role=None):
+def local_candidates(cfg, band, local_scores, model=None, *, role=None, needs_tools=False):
     """Like `candidates` for local seats: the band minimum is waived and a seat's own free-slot score is used.
 
     `local_scores` holds a score per local seat that is up and has a free slot; others are not candidates."""
@@ -596,6 +627,8 @@ def local_candidates(cfg, band, local_scores, model=None, *, role=None):
             if not seat_cfg or not is_local(seat_cfg) or score is None:
                 continue
             if band.get("writes", True) and not writes(seat_cfg):
+                continue
+            if needs_tools and not has_tools(seat_cfg):
                 continue
             out.append((score, entry["index"], name, entry, METERED))
     return out
@@ -673,7 +706,7 @@ def best(found):
 
 
 def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None, *,
-           model_override=None, vendor_load=None, track_vendors=None):
+           model_override=None, vendor_load=None, track_vendors=None, panel_vendors=None, needs_tools=False):
     """Pick by tier and headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
 
     Cloud candidates are docked for cost. Local seats join undocked when `local_scores` is given, and with `local_below`
@@ -681,19 +714,20 @@ def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, lo
     never move a candidate across tiers."""
     band = role_band(cfg, role)
     marked = blocks_for(cfg)
-    found = candidates(cfg, band, scores, load, marked=marked, model_override=model_override, role=role)
+    found = candidates(cfg, band, scores, load, marked=marked, model_override=model_override, role=role, needs_tools=needs_tools)
     viable = [candidate for candidate in found if candidate[4] != OVERDUE_THROTTLED]
     if not viable and len({candidate[2] for candidate in found}) == 1:
         viable = found
     docked = prefer_pareto(cfg, viable)
     if local_scores and (local_below is None or max((c[0] for c in viable if c[4] == METERED), default=local_below) <= local_below):
-        docked += [(*c, 0.0) for c in local_candidates(cfg, band, local_scores, local_model, role=role)]
-    if vendor_load or track_vendors:
+        docked += [(*c, 0.0) for c in local_candidates(cfg, band, local_scores, local_model, role=role, needs_tools=needs_tools)]
+    if vendor_load or track_vendors or panel_vendors:
         docked = [
             (
                 score - vendor_dock(
                     cfg, name, model_override or model["model"], band,
                     load=load, vendor_load=vendor_load, track_vendors=track_vendors,
+                    panel_vendors=panel_vendors,
                     is_local_seat=is_local(cfg["seats"].get(name) or {}),
                 ),
                 index, name, model, tier, tie,
@@ -710,9 +744,9 @@ def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, lo
     return best(docked)
 
 
-def choose_local(cfg, role, local_scores, model=None):
+def choose_local(cfg, role, local_scores, model=None, *, needs_tools=False):
     """The best local seat for the role, or None when none is up with a free slot."""
-    found = [(*c, 0.0) for c in local_candidates(cfg, role_band(cfg, role), local_scores, model, role=role)]
+    found = [(*c, 0.0) for c in local_candidates(cfg, role_band(cfg, role), local_scores, model, role=role, needs_tools=needs_tools)]
     return best(found) if found else None
 
 
