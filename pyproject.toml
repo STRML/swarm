@@ -27,4 +27,4 @@ swarm = "swarm.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-swarm = ["prompts/*.md"]
+swarm = ["prompts/*.md", "prompts/lenses/*.md"]
