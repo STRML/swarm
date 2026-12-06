@@ -1,7 +1,7 @@
 """Terminal board and room picker for swarm rooms.
 
 Run `swarm board` (no --room) for the live room picker, or `swarm board --room R` for one room's live board.
-In the picker, `a` archives, `x` clears (after `y`), and idle rooms are swept on open. A board writes only on
+In the picker, `a` archives (`a` twice to force), `x` clears (after `y`), and idle rooms are swept on open. A board writes only on
 request: `m` posts a message as `operator`, `d` (after `y`) ends the swarm. `l` peeks at a worker log, and `b`
 returns to the picker.
 """
@@ -266,7 +266,7 @@ PICKER_HELP = (
         (",", "Settings: roster view, alert bell, message pane"),
     )),
     ("Live tab", (
-        ("a", "Archive selected room (refuses if members are present)"),
+        ("a", "Archive selected room (press again to force)"),
         ("x then y", "Permanently clear selected room"),
     )),
     ("Archived tab", (
@@ -3477,6 +3477,8 @@ class PickerScreen(Screen):
         self.working = {}
         self.seen_counts = {}
         self.pending = None
+        self.pending_archive = None
+        self._pending_archive_present = 0
         self.notes = ""
         self.message = ""
         self.error = ""
@@ -3642,6 +3644,11 @@ class PickerScreen(Screen):
             self.working = working
         for row in rows:
             self.seen_counts.setdefault(row["room"], row["messages"])
+        if self.pending_archive is not None and not any(
+            self.row_id(r, archived=False) == self.pending_archive for r in self.filtered_rows("live")
+        ):
+            self.pending_archive = None
+            self._pending_archive_present = 0
         self.render_rooms(keep_live, keep_arch)
         if first and not self._tab_touched and self._initial_tab == "live" and not self.rooms and self.archived:
             try:
@@ -3759,6 +3766,13 @@ class PickerScreen(Screen):
                     "press y to confirm, esc cancels",
                     style=f"bold {GOLD}",
                 )
+        elif self.pending_archive:
+            line = Text(
+                f'Force archive "{clean(self.pending_archive)}" '
+                f'({plural(self._pending_archive_present, "member")} present)? '
+                "press a again to confirm, esc cancels",
+                style=f"bold {GOLD}",
+            )
         elif self.error:
             line = Text(self.error, style="bold #ff7b72")
         elif not self.loaded:
@@ -3821,7 +3835,8 @@ class PickerScreen(Screen):
         return self.selected_in(self.active_tab)
 
     def say(self, message):
-        self.pending, self.message, self.notes = None, message, ""
+        self.pending, self.pending_archive, self._pending_archive_present = None, None, 0
+        self.message, self.notes = message, ""
         self.render_header()
         self.render_status()
 
@@ -3830,8 +3845,10 @@ class PickerScreen(Screen):
 
     def on_tabbed_content_tab_activated(self, event):
         with self.app.batch_update():
-            if self.pending is not None:
+            if self.pending is not None or self.pending_archive is not None:
                 self.pending = None
+                self.pending_archive = None
+                self._pending_archive_present = 0
                 self.message = "cancelled"
             else:
                 self.message = ""
@@ -3846,6 +3863,8 @@ class PickerScreen(Screen):
 
     def on_data_table_row_highlighted(self, event):
         if event.data_table is self.active_table():
+            if self.pending_archive is not None and self.selected_name() != self.pending_archive:
+                self.say("cancelled")
             self.request_preview()
 
     def on_data_table_row_selected(self, event):
@@ -3861,7 +3880,7 @@ class PickerScreen(Screen):
             self.app.exit(("archive", value) if self.show_archived else value)
 
     def on_key(self, event):
-        if self.pending and event.key not in PICKER_KEYS:
+        if (self.pending or self.pending_archive) and event.key not in PICKER_KEYS:
             self.say("cancelled")
 
     def action_search(self):
@@ -3935,7 +3954,7 @@ class PickerScreen(Screen):
         if self.searching:
             self.close_search(clear=True)
             return
-        if self.pending:
+        if self.pending or self.pending_archive:
             self.say("cancelled")
             return
         if self.filter_query:
@@ -3947,23 +3966,31 @@ class PickerScreen(Screen):
         self.say("")
 
     def drop_prompt(self):
-        was_pending = self.pending is not None
+        was_pending = self.pending is not None or self.pending_archive is not None
         if was_pending:
             self.say("cancelled")
         return was_pending
 
     def action_archive(self):
-        if self.drop_prompt():
+        if self.pending is not None:
+            self.say("cancelled")
             return
         if self.show_archived:
+            if self.drop_prompt():
+                return
             self.say("already archived; press u to restore or 1 for Live")
             return
         name = self.selected_name()
         if name is None:
+            if self.drop_prompt():
+                return
             if self.archived:
                 self.say(f"no live rooms; press 2 to view {plural(len(self.archived), 'archived room')}")
             return
-        self.attempt(name, "archive", lambda: store.archive_room(self.r, name, self.retain_seconds))
+        force = self.pending_archive == name
+        self.pending_archive = None
+        self._pending_archive_present = 0
+        self.attempt(name, "archive", lambda: store.archive_room(self.r, name, self.retain_seconds, force=force))
 
     def action_unarchive(self):
         if self.drop_prompt():
@@ -3985,6 +4012,9 @@ class PickerScreen(Screen):
         self.render_status()
 
     def action_confirm(self):
+        if self.pending_archive is not None:
+            self.say("cancelled")
+            return
         name, self.pending = self.pending, None
         if name is None:
             return
@@ -4012,8 +4042,16 @@ class PickerScreen(Screen):
         elif result["status"] == "taken":
             self.say(f"live room already exists ({clean(result['key'])}); archive or clear it first")
         elif result["status"] == "present":
-            force = cli_command(self.url, verb, "--room", name, "--force")
-            self.say(f"{shown} has {result['present']} member(s) present; `{force}` does it anyway")
+            if verb == "archive":
+                self.pending = None
+                self.pending_archive = name
+                self._pending_archive_present = result["present"]
+                self.message, self.notes = "", ""
+                self.render_header()
+                self.render_status()
+            else:
+                force = cli_command(self.url, verb, "--room", name, "--force")
+                self.say(f"{shown} has {result['present']} member(s) present; `{force}` does it anyway")
         else:
             self.say(f"{shown} is already gone")
         self.poll()
@@ -4043,6 +4081,10 @@ class RoomPicker(App):
     @property
     def pending(self):
         return self.picker.pending
+
+    @property
+    def pending_archive(self):
+        return self.picker.pending_archive
 
     @property
     def notes(self):
