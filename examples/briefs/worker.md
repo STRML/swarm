@@ -22,5 +22,5 @@ pytest tests/test_lexer.py -v
 ## Done criteria
 - All new and existing tests pass.
 - Commit cleanly on `swarm/lexer` (do not push or merge).
-- Post to `@verifier,@coordinator` with the commit SHA, test count, and benchmark/test summary (pass `--doing "..."` on `swarm send` to update status in the same call instead of a separate `swarm state` turn).
-- When `@verifier` posts a PASS with no requested fixes, stay silent (output `NO_REPLY`).
+- Post `--kind done` to `@coordinator` with your branch, full commit SHA, and test output (pass `--doing "ready for verification"` on `swarm send` to update status in the same call instead of a separate `swarm state` turn).
+- Stay ready for any `CHANGES_NEEDED` fix round from the verification panel; when no action is requested, stay silent (`NO_REPLY`).

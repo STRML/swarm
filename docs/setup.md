@@ -166,22 +166,28 @@ before the first message is sent, a second session starting in the same repo see
    ```bash
    git worktree add ../repo-worktrees/track-a -b swarm/track-a main
    ```
-3. Open a room, join as coordinator, and spawn workers:
+3. Open a room, join as coordinator, and spawn implementation workers:
    ```bash
    R=swarm-demo
    swarm --room "$R" title "Demo swarm"
    swarm --room "$R" join --as coordinator --role coordinator --harness claude
-   swarm spawn --room "$R" --as track-a --role worker --group workers \
+   swarm spawn --room "$R" --as track-a --role worker --group workers --track "Track A" \
      --workspace ../repo-worktrees/track-a --brief examples/briefs/worker.md
-   swarm spawn --room "$R" --as verifier --role verifier \
-     --workspace ../repo-worktrees/track-a --base main --brief examples/briefs/verifier.md
    ```
 4. Open the live TUI board in another terminal pane:
    ```bash
    swarm
    ```
-5. End the swarm once verified:
+5. Once `track-a` posts `--kind done`, run `swarm panel-check` and spawn cold cross-vendor diff verifiers:
    ```bash
+   swarm panel-check --base main --workspace ../repo-worktrees/track-a --json
+   swarm spawn --room "$R" --as v-executor --lens executor --track "Track A" \
+     --workspace ../repo-worktrees/track-a --base main --brief examples/briefs/verifier.md
+   swarm --room "$R" verdicts --sha <head-sha> --track "Track A"
+   ```
+6. End the swarm once verified:
+   ```bash
+   swarm --room "$R" verify track-a
    swarm done --room "$R" --from coordinator "All tracks verified."
    ```
 

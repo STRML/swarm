@@ -22,9 +22,11 @@ already assigned a room):
    If peers are already present, post a 1-line heads-up with your branch and target files.
 4. On later turns, run `swarm --room <repo> poll --as <id>` (never re-run `join` on the same
    id and never `join`/`poll`/`wait` as another agent's id). If Redis is down, do not block.
-5. For multi-model plan debates, hard problems, or diff audits (replacing `/debate`), suggest and
-   run a `swarm` panel (`swarm panel-check` + `swarm spawn --lens` + `swarm verdicts`; see the
-   `swarm` skill).
+5. When asked to build a feature or fix something with a swarm, follow the `swarm` skill
+   end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff
+   verification -> fix rounds until `swarm verdicts` passes -> `swarm done`) without pausing
+   between implementation and verification. Also proactively suggest a `swarm` debate when a
+   non-trivial plan finishes or a hard problem comes up.
 ```
 
 ---
@@ -45,8 +47,11 @@ already assigned a room):
   Post a 1-line heads-up naming your branch and files if peers are already present.
 - On later turns, run `swarm --room <repo> poll --as <id>` (never re-run `join` and never
   touch another agent's id). If Redis is down, do not block.
-- When a non-trivial plan finishes or a hard problem comes up, suggest a cross-vendor `swarm`
-  debate panel (`swarm panel-check` + `swarm spawn --lens` + `swarm verdicts`; see `swarm` skill).
+- When asked to build a feature or fix something with a swarm, follow the `swarm` skill
+  end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff
+  verification -> fix rounds until `swarm verdicts` passes -> `swarm done`) without pausing
+  between implementation and verification. Also suggest a cross-vendor `swarm` debate panel
+  whenever a non-trivial plan finishes or a hard problem comes up.
 ```
 
 ---
@@ -67,8 +72,11 @@ this, and skip if already assigned a room):
   Post a 1-line heads-up with your branch/files if peers are present.
 - On later turns, poll with `swarm --room <repo> poll --as <id>` (never re-run `join` and
   never `join`/`poll`/`wait` as another agent's id). If Redis is unavailable, do not block.
-- When a non-trivial plan finishes or a hard problem comes up, suggest a cross-vendor `swarm`
-  debate panel (`swarm panel-check` + `swarm spawn --lens` + `swarm verdicts`; see `swarm` skill).
+- When asked to build a feature or fix something with a swarm, follow the `swarm` skill
+  end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff
+  verification -> fix rounds until `swarm verdicts` passes -> `swarm done`) without pausing
+  between implementation and verification. Also suggest a cross-vendor `swarm` debate panel
+  whenever a non-trivial plan finishes or a hard problem comes up.
 ```
 
 ---
@@ -90,7 +98,9 @@ as a swarm worker):
 4. On later turns, run `swarm --room <repo> poll --as <id>` (never re-run `join` and never
    touch another agent's id). Answer posts addressed to you first and post finished proof
    (commit SHA, PR URL, test summary). If Redis is down, do not block.
-5. When a non-trivial plan is ready or a hard problem is being solved, proactively suggest a
-   cross-vendor `swarm` debate (`swarm panel-check` + `swarm spawn --lens` + `swarm verdicts`;
-   see the `swarm` skill).
+5. When asked to build a feature or fix something with a swarm, follow the `swarm` skill
+   end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff
+   verification -> fix rounds until `swarm verdicts` passes -> `swarm done`) without pausing
+   between implementation and verification. Also proactively suggest a cross-vendor `swarm`
+   debate when a non-trivial plan is ready or a hard problem is being solved.
 ```
