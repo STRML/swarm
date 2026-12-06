@@ -334,10 +334,21 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 clear.assert_not_called()
                 self.assertTrue(all(not call.kwargs.get("force", False) for call in arch.call_args_list))
 
-                # Moving cursor to another room cancels pending_archive; pressing a there starts unforced.
+                # Arrow keys at list boundaries still cancel pending_archive; pressing a again starts unforced.
                 await pilot.press("a")
                 await pilot.pause()
                 self.assertEqual(app.pending_archive, "swarm-new")
+                await pilot.press("up")
+                await pilot.pause()
+                self.assertIsNone(app.pending_archive)
+                self.assertEqual(app.selected_name(), "swarm-new")
+                self.assertEqual(app.query_one("#status").content.plain, "cancelled")
+                await pilot.press("a")
+                await pilot.pause()
+                self.assertEqual(arch.call_args.args[1], "swarm-new")
+                self.assertFalse(arch.call_args.kwargs.get("force", False))
+
+                # Moving cursor to another room cancels pending_archive; pressing a there starts unforced.
                 await pilot.press("down")
                 await pilot.pause()
                 self.assertIsNone(app.pending_archive)
@@ -348,9 +359,19 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(arch.call_args.args[1], "swarm-old")
                 self.assertFalse(arch.call_args.kwargs.get("force", False))
 
+                # Down arrow at the bottom boundary also cancels pending_archive and clear prompts.
+                await pilot.press("down")
+                await pilot.pause()
+                self.assertIsNone(app.pending_archive)
+                self.assertEqual(app.query_one("#status").content.plain, "cancelled")
+                await pilot.press("x", "down")
+                await pilot.pause()
+                self.assertIsNone(app.pending)
+                self.assertEqual(app.query_one("#status").content.plain, "cancelled")
+
                 # Pressing a while clear prompt is active cancels clear without archiving.
                 before_calls = arch.call_count
-                await pilot.press("escape", "x", "a")
+                await pilot.press("x", "a")
                 await pilot.pause()
                 self.assertIsNone(app.pending)
                 self.assertIsNone(app.pending_archive)

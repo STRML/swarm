@@ -3264,7 +3264,7 @@ TITLE_WIDTH = 40
 PICKER_TABS = ("live", "archived")
 PICKER_TABLES = {"live": "#rooms-live", "archived": "#rooms-archived"}
 PICKER_KEYS = {
-    "1", "2", "a", "x", "y", "r", "q", "escape", "up", "down", "j", "k", "enter", "tab", "v", "u", "slash",
+    "1", "2", "a", "x", "y", "r", "q", "escape", "j", "k", "enter", "tab", "v", "u", "slash",
     "question_mark", "comma",
 }
 BLOCKED_WHILE_PICKER_SEARCHING = frozenset({
@@ -3863,7 +3863,10 @@ class PickerScreen(Screen):
 
     def on_data_table_row_highlighted(self, event):
         if event.data_table is self.active_table():
-            if self.pending_archive is not None and self.selected_name() != self.pending_archive:
+            selected = self.selected_name()
+            if (self.pending is not None and selected != self.pending) or (
+                self.pending_archive is not None and selected != self.pending_archive
+            ):
                 self.say("cancelled")
             self.request_preview()
 
