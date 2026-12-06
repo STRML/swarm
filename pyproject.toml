@@ -17,7 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "fakeredis>=2.20",
+    "fakeredis[lua]>=2.20",
 ]
 
 [project.scripts]
