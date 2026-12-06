@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Replace one waiting swarm worker with a fresh process on the same seat.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: restart-worker.sh [--go] ROOM SEAT -- --harness H --role R --model M --workspace W [more spawn flags]
+Without --go it only checks the seat and prints the plan.
+Honors SWARM_REDIS_URL, SWARM_KEY_PREFIX, SWARM_STATE_DIR and XDG_STATE_HOME as swarm does.
+EOF
+  exit 2
+}
+
+die() { echo "restart-worker: $*" >&2; exit 1; }
+
+go=0
+if [ "${1:-}" = "--go" ]; then go=1; shift; fi
+[ $# -ge 3 ] || usage
+room=$1
+seat=$2
+shift 2
+[ "$1" = "--" ] || usage
+shift
+
+for v in "$room" "$seat"; do
+  case $v in ''|-*|.*|*/*) die "bad room or seat name: $v" ;; esac
+done
+for flag in --harness --role --model --workspace; do
+  found=0
+  for a in "$@"; do
+    case $a in "$flag"|"$flag"=*) found=1 ;; esac
+  done
+  [ "$found" = 1 ] || die "missing spawn flag: $flag"
+done
+for a in "$@"; do
+  case $a in --as|--as=*|--room|--room=*) die "do not pass $a after --; use the ROOM and SEAT arguments" ;; esac
+done
+
+state_root=${SWARM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/swarm}
+case $state_root in /*) ;; *) state_root=$PWD/$state_root ;; esac
+pidfile="$state_root/$room/$seat.pid"
+key="${SWARM_KEY_PREFIX:-swarm}:member:$room:$seat"
+url=${SWARM_REDIS_URL:-}
+confirm_secs=${RESTART_CONFIRM_SECS:-60}
+
+rcli() {
+  if [ -n "$url" ]; then redis-cli -u "$url" "$@"; else redis-cli "$@"; fi
+}
+state() { rcli hget "$key" state; }
+read_pid() { tr -d '[:space:]' < "$pidfile"; }
+
+[ -f "$pidfile" ] || die "no pid file: $pidfile"
+old=$(read_pid)
+case $old in ''|0|1|*[!0-9]*) die "bad pid in $pidfile: '$old'" ;; esac
+cmd=$(ps -p "$old" -o command=) || die "pid $old is not running (stale pid file)"
+# spawn starts workers as: python -m swarm --url U --room R worker SEAT HARNESS ...
+case " $cmd " in *" -m swarm "*) ;; *) die "pid $old is not a swarm worker: $cmd" ;; esac
+case " $cmd " in *" --room $room "*) ;; *) die "pid $old is not in room $room (moved or reused pid): $cmd" ;; esac
+case " $cmd " in *" worker $seat "*) ;; *) die "pid $old is not seat $seat: $cmd" ;; esac
+worker_url=$(printf '%s\n' "$cmd" | sed -n 's/.* --url \([^ ]*\).*/\1/p')
+[ -n "$worker_url" ] && url=$worker_url
+
+s=$(state) || die "cannot read $key from redis"
+[ "$s" = waiting ] || die "seat state is '$s', not 'waiting'; nothing stopped"
+
+echo "seat:    $room/$seat"
+echo "pid:     $old (state $s)"
+echo "command: $cmd"
+printf 'respawn: swarm%s --room %q spawn --as %q' "${url:+ --url $url}" "$room" "$seat"
+printf ' %q' "$@"
+printf '\n'
+
+if [ "$go" != 1 ]; then
+  echo "dry run: add --go to restart"
+  exit 0
+fi
+
+s=$(state) || die "cannot re-read $key; nothing stopped"
+[ "$s" = waiting ] || die "seat state changed to '$s'; nothing stopped"
+kill -TERM "$old" || die "could not signal pid $old"
+
+i=0
+while kill -0 "$old" 2>/dev/null; do
+  i=$((i + 1))
+  [ "$i" -le 15 ] || die "pid $old still alive after 15s; not respawning"
+  sleep 1
+done
+
+swarm ${url:+--url "$url"} --room "$room" spawn --as "$seat" "$@" ||
+  die "spawn failed and the seat is down; fix the cause, then run the respawn line above"
+
+i=0
+new=''
+s=''
+while [ "$i" -lt "$confirm_secs" ]; do
+  new=$(read_pid 2>/dev/null || true)
+  s=$(state 2>/dev/null || true)
+  case $new in
+    ''|*[!0-9]*|"$old") ;;
+    *)
+      # A respawned seat with queued messages starts a turn at once, so working counts too.
+      if { [ "$s" = waiting ] || [ "$s" = working ]; } && kill -0 "$new" 2>/dev/null; then
+        echo "restarted: pid $old -> $new, state $s"
+        echo "now compare role, model, group and workspace in: swarm --room $room roster"
+        exit 0
+      fi
+      ;;
+  esac
+  i=$((i + 1))
+  sleep 1
+done
+die "not confirmed after ${confirm_secs}s (pid '$new', state '$s'); do not re-run, check: swarm --room $room roster"
