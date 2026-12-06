@@ -283,6 +283,80 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("swarm --url redis://h:6379/3 clear --room swarm-new --force",
                           app.query_one("#status").content.plain)
 
+    async def test_a_twice_force_archives_when_members_present(self):
+        app = self.make_app()
+        responses = [
+            {"status": "present", "present": 2},
+            {"status": "ok", "archive_id": "swarm-new:123", "keys": 3, "room": "swarm-new"},
+        ]
+        with mock.patch.object(store, "archive_room", side_effect=responses) as arch:
+            async with app.run_test(size=SIZE) as pilot:
+                await self.load(app, pilot)
+                await pilot.press("a")
+                await pilot.pause()
+                self.assertEqual(arch.call_count, 1)
+                self.assertFalse(arch.call_args.kwargs.get("force", False))
+                self.assertEqual(app.pending_archive, "swarm-new")
+                self.assertIsNone(app.pending)
+                self.assertEqual(
+                    app.query_one("#status").content.plain,
+                    'Force archive "swarm-new" (2 members present)? press a again to confirm, esc cancels',
+                )
+                # Prompt survives background refreshes and row reordering while swarm-new stays selected.
+                await self.load(app, pilot)
+                self.assertEqual(app.pending_archive, "swarm-new")
+                seed(self.r, "swarm-old", age_ms=0, count=1)
+                await self.load(app, pilot)
+                self.assertEqual(app.selected_name(), "swarm-new")
+                self.assertEqual(app.pending_archive, "swarm-new")
+                await pilot.press("a")
+                await pilot.pause()
+                self.assertEqual(arch.call_count, 2)
+                self.assertTrue(arch.call_args.kwargs.get("force"))
+                self.assertIsNone(app.pending_archive)
+                self.assertIn("archived swarm-new", app.query_one("#status").content.plain)
+
+    async def test_force_archive_prompt_cancels_on_other_keys_and_cursor_move(self):
+        app = self.make_app()
+        with (
+            mock.patch.object(store, "archive_room", return_value={"status": "present", "present": 2}) as arch,
+            mock.patch.object(store, "clear_room") as clear,
+        ):
+            async with app.run_test(size=SIZE) as pilot:
+                await self.load(app, pilot)
+                for key in ("escape", "y", "x", "enter", "z"):
+                    await pilot.press("a", key)
+                    await pilot.pause()
+                    self.assertTrue(app.is_running)
+                    self.assertIsNone(app.pending_archive)
+                    self.assertIsNone(app.pending)
+                    self.assertEqual(app.query_one("#status").content.plain, "cancelled")
+                clear.assert_not_called()
+                self.assertTrue(all(not call.kwargs.get("force", False) for call in arch.call_args_list))
+
+                # Moving cursor to another room cancels pending_archive; pressing a there starts unforced.
+                await pilot.press("a")
+                await pilot.pause()
+                self.assertEqual(app.pending_archive, "swarm-new")
+                await pilot.press("down")
+                await pilot.pause()
+                self.assertIsNone(app.pending_archive)
+                self.assertEqual(app.selected_name(), "swarm-old")
+                self.assertEqual(app.query_one("#status").content.plain, "cancelled")
+                await pilot.press("a")
+                await pilot.pause()
+                self.assertEqual(arch.call_args.args[1], "swarm-old")
+                self.assertFalse(arch.call_args.kwargs.get("force", False))
+
+                # Pressing a while clear prompt is active cancels clear without archiving.
+                before_calls = arch.call_count
+                await pilot.press("escape", "x", "a")
+                await pilot.pause()
+                self.assertIsNone(app.pending)
+                self.assertIsNone(app.pending_archive)
+                self.assertEqual(app.query_one("#status").content.plain, "cancelled")
+                self.assertEqual(arch.call_count, before_calls)
+
     def seed_archived(self, room="swarm-past", title="Past run", messages=4):
         stamp = int(time.time() * 1000) - 3600_000
         aid = f"{room}:{stamp}"
@@ -466,6 +540,24 @@ class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):
             await settle(pilot, lambda: room not in [row["room"] for row in app.rooms])
             self.assertIn("archived", app.query_one("#status").content.plain)
         self.assertEqual(self.r.exists(store.k_stream(room)), 0)
+
+    async def test_a_twice_force_archives_room_with_present_members(self):
+        room = self.rooms["busy"]
+        seed(self.r, room, present=2)
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.select(app, pilot, room)
+            await pilot.press("a")
+            await pilot.pause()
+            self.assertEqual(self.r.exists(store.k_stream(room)), 1)
+            self.assertEqual(app.pending_archive, room)
+            self.assertIn("press a again", app.query_one("#status").content.plain)
+            await pilot.press("a")
+            await settle(pilot, lambda: room not in [row["room"] for row in app.rooms])
+            self.assertIn("archived", app.query_one("#status").content.plain)
+        self.assertEqual(self.r.exists(store.k_stream(room)), 0)
+        self.assertEqual(list(self.r.scan_iter(match=store.k_presence(room, "*"))), [])
+        self.assertIn(room, [store.archive_room_name(row["archive_id"]) for row in store.list_archived(self.r)])
 
     async def test_x_then_y_clears_selected_room(self):
         room = self.rooms["fresh"]

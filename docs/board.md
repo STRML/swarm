@@ -114,8 +114,9 @@ set `0` to disable) that have zero present members, then opens a tabbed view wit
   below 22 rows. The roster fits on up to two lines and uses `+N` for members outside that space.
 - Live rooms show a working/present count and a `+N` badge for posts added since your last visit.
 - **`/` live filter:** press `/` to filter rooms by name or title (`enter` locks the filter, `esc` clears it).
-- In **Live** (`1`): `a` archives and `x` then `y` clears (both refuse when members are present and print the
-  exact `swarm ... --force` command).
+- In **Live** (`1`): `a` archives (when members are present, press `a` a second time to force-archive; `esc` or any
+  other key cancels) and `x` then `y` clears (refuses when members are present and prints the exact
+  `swarm clear --force` command).
 - In **Archived** (`2`): `enter` opens the archived room on a read-only board (messages, roster, usage, and any
   worker logs still on disk), `u` restores it to live, and `x` then `y` deletes the archive permanently.
 - Press `?` anywhere (picker or board) for the full keybinding and CLI quick-reference overlay.
@@ -147,7 +148,7 @@ or messages.
 | `d` then `y` | Finish swarm (same event as `swarm done`). Any other key cancels. | - |
 | `c` | Copy selected post body (or selected member's workspace path) to clipboard | - |
 | `t` | Isolate `reply_to` thread for selected post (`t` or `esc` clears) | - |
-| `a` | Toggle terminal alert bell (rings on questions, crashes, and done) | Archive selected live room |
+| `a` | Toggle terminal alert bell (rings on questions, crashes, and done) | Archive selected live room (press `a` twice to force when members are present) |
 | `enter` | Hide/show full message pane | Open board (read-only for archived rooms) |
 | `space` | Expand/collapse selected post inline | - |
 | `p` | Cycle sender filter (`esc` clears) | - |
