@@ -9,7 +9,7 @@ Stop one waiting worker and spawn it again under the same seat. For several work
 
 ## First: is a restart needed?
 
-Swarm workers from STRML/swarm PR 50 onward re-exec themselves between turns when swarm's source or config changes. Workers started before that change reached the running install need one manual respawn. Compare the process start time (`ps -o lstart= -p <pid>`) with the time the live checkout was updated. A newer worker that still behaves like old code is worth diagnosing before you restart it.
+Swarm workers from [STRML/swarm PR 50](https://github.com/STRML/swarm/pull/50) onward re-exec themselves between turns when swarm's source or config changes. Workers started before that change reached the running install need one manual respawn. Compare the process start time (`ps -o lstart= -p <pid>`) with the time the live checkout was updated. A newer worker that still behaves like old code is worth diagnosing before you restart it.
 
 The new process runs whatever the installed swarm contains, so confirm the change is in that install first.
 
@@ -38,13 +38,15 @@ Restarting workers in a room this session does not coordinate needs the user's a
 6. Run the helper without `--go` and read the plan.
 7. Run it again with `--go`.
 
+Run it from this skill's directory (`scripts/` is relative to it).
+
 ```bash
 bash scripts/restart-worker.sh <room> <seat> -- \
   --harness <h> --role <role> --model <model> --workspace <path>
 # then the same command with --go before <room>
 ```
 
-Add the group flag and any other original spawn flags after `--`. The script reads `SWARM_REDIS_URL`, `SWARM_KEY_PREFIX` and `SWARM_STATE_DIR` the same way swarm does.
+Add the group flag and any other original spawn flags after `--`. The script reads `SWARM_REDIS_URL`, `SWARM_KEY_PREFIX` and `SWARM_STATE_DIR` the same way swarm does, and a `--url` on the running worker's command line wins over `SWARM_REDIS_URL`. It checks the pid's command line is `-m swarm ... --room <room> worker <seat>` before it signals anything. It counts the restart confirmed when the new pid is alive and the seat is `waiting` or `working` (a seat with queued messages starts a turn at once), within `RESTART_CONFIRM_SECS` (default 60). If it reports "not confirmed", check the roster before running anything again.
 
 Use SIGTERM on the recorded pid for this. `swarm stop <seat>` is the command for taking a member out of the room at close-out.
 

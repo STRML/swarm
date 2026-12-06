@@ -37,11 +37,14 @@ for a in "$@"; do
 done
 
 state_root=${SWARM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/swarm}
+case $state_root in /*) ;; *) state_root=$PWD/$state_root ;; esac
 pidfile="$state_root/$room/$seat.pid"
 key="${SWARM_KEY_PREFIX:-swarm}:member:$room:$seat"
+url=${SWARM_REDIS_URL:-}
+confirm_secs=${RESTART_CONFIRM_SECS:-60}
 
 rcli() {
-  if [ -n "${SWARM_REDIS_URL:-}" ]; then redis-cli -u "$SWARM_REDIS_URL" "$@"; else redis-cli "$@"; fi
+  if [ -n "$url" ]; then redis-cli -u "$url" "$@"; else redis-cli "$@"; fi
 }
 state() { rcli hget "$key" state; }
 read_pid() { tr -d '[:space:]' < "$pidfile"; }
@@ -50,8 +53,12 @@ read_pid() { tr -d '[:space:]' < "$pidfile"; }
 old=$(read_pid)
 case $old in ''|0|1|*[!0-9]*) die "bad pid in $pidfile: '$old'" ;; esac
 cmd=$(ps -p "$old" -o command=) || die "pid $old is not running (stale pid file)"
-case $cmd in *swarm*) ;; *) die "pid $old does not look like a swarm worker: $cmd" ;; esac
-case $cmd in *"$seat"*) ;; *) die "pid $old command does not name seat $seat, inspect it: $cmd" ;; esac
+# spawn starts workers as: python -m swarm --url U --room R worker SEAT HARNESS ...
+case " $cmd " in *" -m swarm "*) ;; *) die "pid $old is not a swarm worker: $cmd" ;; esac
+case " $cmd " in *" --room $room "*) ;; *) die "pid $old is not in room $room (moved or reused pid): $cmd" ;; esac
+case " $cmd " in *" worker $seat "*) ;; *) die "pid $old is not seat $seat: $cmd" ;; esac
+worker_url=$(printf '%s\n' "$cmd" | sed -n 's/.* --url \([^ ]*\).*/\1/p')
+[ -n "$worker_url" ] && url=$worker_url
 
 s=$(state) || die "cannot read $key from redis"
 [ "$s" = waiting ] || die "seat state is '$s', not 'waiting'; nothing stopped"
@@ -59,7 +66,7 @@ s=$(state) || die "cannot read $key from redis"
 echo "seat:    $room/$seat"
 echo "pid:     $old (state $s)"
 echo "command: $cmd"
-printf 'respawn: swarm --room %q spawn --as %q' "$room" "$seat"
+printf 'respawn: swarm%s --room %q spawn --as %q' "${url:+ --url $url}" "$room" "$seat"
 printf ' %q' "$@"
 printf '\n'
 
@@ -79,19 +86,20 @@ while kill -0 "$old" 2>/dev/null; do
   sleep 1
 done
 
-swarm --room "$room" spawn --as "$seat" "$@" ||
+swarm ${url:+--url "$url"} --room "$room" spawn --as "$seat" "$@" ||
   die "spawn failed and the seat is down; fix the cause, then run the respawn line above"
 
 i=0
 new=''
 s=''
-while [ "$i" -lt 30 ]; do
+while [ "$i" -lt "$confirm_secs" ]; do
   new=$(read_pid 2>/dev/null || true)
   s=$(state 2>/dev/null || true)
   case $new in
     ''|*[!0-9]*|"$old") ;;
     *)
-      if [ "$s" = waiting ] && kill -0 "$new" 2>/dev/null; then
+      # A respawned seat with queued messages starts a turn at once, so working counts too.
+      if { [ "$s" = waiting ] || [ "$s" = working ]; } && kill -0 "$new" 2>/dev/null; then
         echo "restarted: pid $old -> $new, state $s"
         echo "now compare role, model, group and workspace in: swarm --room $room roster"
         exit 0
@@ -101,4 +109,4 @@ while [ "$i" -lt 30 ]; do
   i=$((i + 1))
   sleep 1
 done
-die "not confirmed after 30s (pid '$new', state '$s'); check: swarm --room $room roster"
+die "not confirmed after ${confirm_secs}s (pid '$new', state '$s'); do not re-run, check: swarm --room $room roster"
