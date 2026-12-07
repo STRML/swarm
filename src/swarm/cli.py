@@ -114,6 +114,15 @@ def cmd_send(r, args):
     if body == store.SHUTDOWN:
         print("swarm send: use swarm stop to stop a member", file=sys.stderr)
         return 2
+    topic = args.topic or ""
+    if topic.startswith(store.PANEL_REVIEW_PREFIX):
+        sender_role = r.hget(store.k_member(args.room, args.frm), "role")
+        if os.environ.get("SWARM_AGENT") or sender_role != "coordinator":
+            print(
+                f"swarm send: --topic {store.PANEL_REVIEW_PREFIX}* is reserved for the coordinator",
+                file=sys.stderr,
+            )
+            return 2
     done_report = args.kind == "done"
     if done_report and r.hget(store.k_member(args.room, args.frm), "role") == "coordinator":
         print("swarm send: use swarm done to finish the swarm", file=sys.stderr)

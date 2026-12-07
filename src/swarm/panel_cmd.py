@@ -72,10 +72,10 @@ def _git(cwd, *args, stdin=None):
     return res.returncode, res.stdout, res.stderr.decode("utf-8", "replace").strip()
 
 
-def _git_out(cwd, *args, what, stdin=None, code=2):
+def _git_out(cwd, *args, what, stdin=None):
     status, out, err = _git(cwd, *args, stdin=stdin)
     if status:
-        raise PanelError(code, f"{what}: {err or 'git failed'}")
+        raise PanelError(2, f"{what}: {err or 'git failed'}")
     return out
 
 
@@ -252,22 +252,31 @@ def _ensure_panel_worktree(repo, room, track, sha):
 
 # ---- panel state and roster -------------------------------------------------
 
-def _read_state(r, room, track):
+def _read_state(r, room, track, *, allow_corrupt=False):
     raw = r.hget(store.k_meta(room), store.panel_state_field(track))
     if raw is None:
         return None
     state = store.parse_panel_state(raw)
     if state is None:
+        if allow_corrupt:
+            sys.stderr.write(
+                f"swarm panel spawn: warning: replacing unreadable panel state for track {track or '-'}\n"
+            )
+            return None
         raise PanelError(2, f"the panel state of track {track!r} cannot be read; run `swarm panel spawn` to declare it again")
     return state
 
 
 def _refuse_other_repo(state, repo):
     """Refuse to mix repositories in one panel: its recorded worktrees belong to the one that declared it."""
+    if not state:
+        return
     declared = state.get("repo_root")
-    if declared and os.path.realpath(str(declared)) != repo.root:
+    if not isinstance(declared, str) or not declared.strip():
+        raise PanelError(2, "this track's panel state is missing repo_root; run `swarm panel spawn` to declare it again")
+    if os.path.realpath(declared) != repo.root:
         raise PanelError(
-            2, f"this track's panel was declared from {store.terminal_line(str(declared))}, not {repo.root}; "
+            2, f"this track's panel was declared from {store.terminal_line(declared)}, not {repo.root}; "
             "run it from that repository, or pick another --track",
         )
 
@@ -593,10 +602,6 @@ def _context(args, r, room, track, repo):
     )
 
 
-def _emit(args, result, lines):
-    print(json.dumps(result) if getattr(args, "json", False) else "\n".join(lines))
-
-
 def _lens_plan(args, check):
     """(every expected lens, the ones this run may spawn), each as [(spec, label)]."""
     if getattr(args, "lenses", None):
@@ -642,7 +647,7 @@ def _cmd_spawn(args, r):
     invariants = _checked_invariants(getattr(args, "invariants", None), workspace, check)
     mutants = _mutant_rows(getattr(args, "mutate_file", None), workspace, head, merge_base)
 
-    state = _read_state(r, room, track) or {}
+    state = _read_state(r, room, track, allow_corrupt=True) or {}
     _refuse_other_repo(state, repo)
     state.update(
         expected_lenses=[label for _, label in expected], base_sha=merge_base, repo_root=repo.root,
@@ -723,7 +728,7 @@ def _finish(args, action, result):
             lines.append(f"{label}: {', '.join(result[label])}")
     for failure in result["failed"]:
         lines.append(f"failed: {failure['agent']} (exit {failure['exit']}) {failure['error']}")
-    _emit(args, result, lines)
+    print(json.dumps(result) if getattr(args, "json", False) else "\n".join(lines))
     return 1 if result["failed"] else 0
 
 
@@ -744,7 +749,8 @@ def _recorded_path_problem(path, state_root, repo):
 def _clean_track(r, room, track, state, repo, state_root):
     """Remove one track's recorded worktrees and empty its `sha_wts`; returns whether everything checked out."""
     recorded = _sha_wts(state)
-    if os.path.realpath(str(state.get("repo_root") or "")) != repo.root:
+    declared = state.get("repo_root")
+    if not isinstance(declared, str) or not declared.strip() or os.path.realpath(declared) != repo.root:
         sys.stderr.write(
             f"swarm panel clean: track {track or '-'} belongs to another repository than {repo.root}; skipped\n"
         )
@@ -807,7 +813,6 @@ def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_p
         return 1
     state_root = os.path.realpath(store.state_root())
     results = [_clean_track(r, room, name, state, repo, state_root) for name, state in sorted(pending.items())]
-    _git(repo.root, "worktree", "prune")
     return 0 if all(results) and not corrupt else 1
 
 

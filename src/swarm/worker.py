@@ -1800,10 +1800,28 @@ class Worker:
             return ""
         return res.stdout.decode("utf-8", "replace").strip().lower() if res.returncode == 0 else ""
 
+    def _is_panel_authority(self, msg):
+        sender = msg.get("from") or ""
+        if sender and sender == getattr(self, "coordinator", None):
+            return True
+        r = getattr(self, "r", None)
+        if r is not None and sender:
+            return r.hget(store.k_member(self.room, sender), "role") == "coordinator"
+        return False
+
     def drop_stale_reviews(self, msgs):
         if not any(store.panel_review_sha(m) is not None for m in msgs):
             return msgs
-        fresh = filter_stale_panel_reviews(msgs, self.workspace_head())
+        groups = self.groups() if getattr(self, "r", None) is not None else ()
+        fresh = filter_stale_panel_reviews(
+            msgs,
+            self.workspace_head(),
+            is_authoritative=lambda m: (
+                store.addressed_to(m.get("to", ""), self.agent, groups)
+                and store.wakes(m, self.agent, groups)
+                and self._is_panel_authority(m)
+            ),
+        )
         if len(fresh) != len(msgs):
             print(
                 f"swarm worker: {self.agent}: skipped {len(msgs) - len(fresh)} panel review post(s) for a commit "
@@ -1937,14 +1955,18 @@ def parse_verdict_line(body):
     return (m.group(1), m.group(2)) if m else None
 
 
-def filter_stale_panel_reviews(msgs, workspace_head):
+def filter_stale_panel_reviews(msgs, workspace_head, *, is_authoritative=None):
     """`msgs` without the panel review posts whose commit is no longer the one under review.
 
-    A review post names its commit in its topic (`panel-review:<sha>`). It is stale when a newer review post in
-    the batch names another commit, or when `workspace_head` is not None and is not that commit. Every other
-    post is kept as it is.
+    A review post names its commit in its topic (`panel-review:<sha>`). Only authoritative posts (by default
+    every `panel-review:` post when no predicate is given, or waking coordinator posts when called by `Worker`)
+    participate in supersession. Every other post is kept as it is.
     """
-    reviews = [(m, sha) for m in msgs if (sha := store.panel_review_sha(m)) is not None]
+    reviews = [
+        (m, sha) for m in msgs
+        if (sha := store.panel_review_sha(m)) is not None
+        and (is_authoritative is None or is_authoritative(m))
+    ]
     if not reviews:
         return msgs
     newest = max(reviews, key=lambda review: store.id_key(review[0]["id"]))[1]

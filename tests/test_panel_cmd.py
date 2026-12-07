@@ -24,7 +24,7 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import lenses, panel, panel_cmd, spawn, store, worker
+from swarm import cli, lenses, panel, panel_cmd, spawn, store, worker
 
 try:
     from tests.test_worker_e2e import SwarmE2E, pid_alive, redis_up
@@ -32,7 +32,7 @@ except ModuleNotFoundError:
     from test_worker_e2e import SwarmE2E, pid_alive, redis_up
 
 ROOM = "panel-room"
-HARDENED = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"]
+HARDENED = list(panel.HARDENED_GIT[1:])
 
 
 def git(repo, *args):
@@ -366,11 +366,20 @@ class PanelSpawnTests(PanelCase):
             self.assertEqual(self.reverify(head_b)[0], 0)
             self.assertEqual(run_panel("clean", "--room", self.room, "--repo", self.repo, "--force")[0], 0)
         git_calls = [argv for argv in seen if argv and argv[0] == "git"]
-        verbs = {argv[9] for argv in git_calls}
+        n = len(HARDENED)
+        verbs = {argv[3 + n] for argv in git_calls}
         self.assertLessEqual({"worktree", "ls-tree", "status", "rev-parse", "merge-base", "diff"}, verbs)
         for argv in git_calls:
-            self.assertEqual(argv[1:7], HARDENED, argv)
+            self.assertEqual(argv[1 : 1 + n], HARDENED, argv)
         self.assertNotEqual(head_a, head_b)
+
+    def test_spawn_recovers_from_corrupt_panel_state(self):
+        chaos_change(self.repo, "x")
+        self.r.hset(store.k_meta(self.room), store.panel_state_field("api"), "{corrupt")
+        code, out, _, err = self.spawn_panel("--track", "api", "--lenses", "executor")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out["spawned"], ["v-api-executor"])
+        self.assertEqual(self.state_of("api")["expected_lenses"], ["executor"])
 
 
 class PanelWorktreeTests(PanelCase):
@@ -990,6 +999,33 @@ class PanelCleanTests(PanelCase):
         self.assertFalse(os.path.lexists(self.wt(head)))
         self.assertEqual(self.r.hget(store.k_meta(self.room), store.panel_state_field("broken")), "{")
 
+    def test_clean_refuses_missing_repo_root_and_does_not_call_global_worktree_prune(self):
+        head = self.start_panel()
+        self.retire("v-executor", "v-deslop")
+        for bad_root in ("", "   ", None):
+            state = self.state_of()
+            state["repo_root"] = bad_root
+            self.r.hset(store.k_meta(self.room), store.panel_state_field(""), json.dumps(state))
+            code, _, _, err = self.clean()
+            self.assertEqual(code, 1)
+            self.assertIn("belongs to another repository", err)
+            self.assertTrue(os.path.isdir(self.wt(head)))
+
+        state = self.state_of()
+        state["repo_root"] = self.repo
+        self.r.hset(store.k_meta(self.room), store.panel_state_field(""), json.dumps(state))
+        git_calls = []
+        real_git = panel.hardened_git
+
+        def spy_git(ws, args, **kw):
+            git_calls.append(list(args))
+            return real_git(ws, args, **kw)
+
+        with mock.patch.object(panel, "hardened_git", side_effect=spy_git):
+            code, _, _, err = self.clean()
+        self.assertEqual(code, 0, err)
+        self.assertFalse(any(call[:2] == ["worktree", "prune"] for call in git_calls), git_calls)
+
 
 @unittest.skipIf(fakeredis is None, "fakeredis not installed")
 class PanelQuorumStoreTests(unittest.TestCase):
@@ -1100,9 +1136,9 @@ class PanelQuorumStoreTests(unittest.TestCase):
         for bad_head in (None, "", "not-a-sha", 7):
             with self.subTest(head=bad_head):
                 self.declare("", ("executor",), head=bad_head)
-                self.verdict("v-executor", "d" * 40, "CHANGES_NEEDED")
-                self.assertEqual(self.summary()[0], store.VERDICT_EXIT_CHANGES, "no usable head: newest verdict decides")
-                self.verdict("v-executor", "d" * 40)
+                code, rows = self.summary()
+                self.assertEqual(code, store.VERDICT_EXIT_PENDING, "invalid head_sha must fail closed as corrupt")
+                self.assertIn("<corrupt:panel_state>", [row[1] for row in rows])
 
     def test_no_track_verifiers_match_the_empty_track(self):
         self.verifier("v-none", "executor")
@@ -1188,7 +1224,7 @@ class StaleReviewFilterTests(unittest.TestCase):
 
     def fake_worker(self, workspace):
         w = worker.Worker.__new__(worker.Worker)
-        w.agent, w.room, w.workspace, w.turn_started_at = "v1", ROOM, workspace, None
+        w.agent, w.room, w.workspace, w.turn_started_at, w.coordinator = "v1", ROOM, workspace, None, "coordinator"
         w.r = fakeredis.FakeStrictRedis(decode_responses=True)
         w.woken = []
         w.wake = lambda msgs, retry=None, blocked_reason=None: w.woken.append(self.ids(msgs)) or True
@@ -1241,6 +1277,60 @@ class StaleReviewFilterTests(unittest.TestCase):
         self.assertIsNone(w.workspace_head())
         w.wake_safely([self.review(3, self.A)])
         self.assertEqual(w.woken[-1], ["3-0"])
+
+    @unittest.skipIf(fakeredis is None, "fakeredis not installed")
+    def test_spoofed_or_non_waking_panel_review_posts_cannot_supersede_coordinator_reviews(self):
+        tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = os.path.join(tmp, "repo")
+        init_repo(repo)
+        head = git(repo, "rev-parse", "HEAD")
+        w = self.fake_worker(repo)
+        store.join_member(w.r, ROOM, "coordinator", role="coordinator")
+        store.join_member(w.r, ROOM, "b-rogue", role="worker")
+
+        # Non-coordinator spoofed panel-review:<other> must not suppress coordinator's real review for head.
+        batch = [self.review(1, head), self.review(2, self.B, frm="b-rogue")]
+        self.assertTrue(w.wake_safely(batch))
+        self.assertEqual(w.woken[-1], ["1-0", "2-0"])
+
+        # Non-waking (fyi / other recipient / cc-only) panel-review:<other> from coordinator must not suppress real review.
+        batch2 = [
+            self.review(3, head),
+            self.review(4, self.B, kind="fyi"),
+            self.review(5, self.B, to="v2"),
+            self.review(6, self.B, to="v2,v1", cc="v1"),
+        ]
+        self.assertTrue(w.wake_safely(batch2))
+        self.assertEqual(w.woken[-1], ["3-0", "4-0", "5-0", "6-0"])
+
+    @unittest.skipIf(fakeredis is None, "fakeredis not installed")
+    def test_cmd_send_rejects_panel_review_topic_for_workers_and_non_coordinators(self):
+        r = fakeredis.FakeStrictRedis(decode_responses=True)
+        store.join_member(r, ROOM, "coord", role="coordinator")
+        store.join_member(r, ROOM, "b-worker", role="worker")
+        base_args = dict(
+            room=ROOM, to="v1", body="review", body_file=None, topic=f"panel-review:{self.A}",
+            reply_to="", kind="msg", sha="", status="", cc="", auto=False, json=False,
+        )
+        # Non-coordinator role rejected even without SWARM_AGENT.
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stderr(io.StringIO()) as err:
+            os.environ.pop("SWARM_AGENT", None)
+            rc = cli.cmd_send(r, SimpleNamespace(frm="b-worker", **base_args))
+        self.assertEqual(rc, 2)
+        self.assertIn("reserved for the coordinator", err.getvalue())
+
+        # Worker env rejected even when claiming --from coord.
+        with mock.patch.dict(os.environ, {"SWARM_AGENT": "b-worker"}), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = cli.cmd_send(r, SimpleNamespace(frm="coord", **base_args))
+        self.assertEqual(rc, 2)
+        self.assertIn("reserved for the coordinator", err.getvalue())
+
+        # Real coordinator without SWARM_AGENT succeeds.
+        with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("SWARM_AGENT", None)
+            rc = cli.cmd_send(r, SimpleNamespace(frm="coord", **base_args))
+        self.assertEqual(rc, 0)
 
 
 class WorkerGuardTests(unittest.TestCase):

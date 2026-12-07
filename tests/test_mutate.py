@@ -1276,10 +1276,25 @@ class CommandTest(ScratchCase):
 
     def test_empty_tail_and_dash_base_are_usage_errors(self):
         repo = _src_layout_repo(self.tmp)
-        for args in (_args(repo, []), _args(repo, None), _args(repo, UNITTEST_CMD, base="-x")):
+        for args in (
+            _args(repo, []),
+            _args(repo, None),
+            _args(repo, UNITTEST_CMD, base="-x"),
+            _args(repo, UNITTEST_CMD, timeout=float("nan")),
+            _args(repo, UNITTEST_CMD, timeout=float("inf")),
+        ):
             code, out, err = self.run_cmd(args)
             self.assertEqual((code, out), (2, ""))
             self.assertTrue(err.startswith("swarm mutate: "), err)
+
+    def test_unclosed_php_heredoc_and_rust_raw_string_mask_in_linear_time(self):
+        php_src = "<?php\n$s = <<<EOF\n" + ("a\n" * 20000)
+        rs_src = 'let s = r#"' + ("a" * 32000)
+        for path, src in (("a.php", php_src), ("a.rs", rs_src)):
+            started = time.monotonic()
+            cands = mutate.extract_candidates(path, src)
+            self.assertLess(time.monotonic() - started, 0.5, path)
+            self.assertEqual(cands, [], path)
 
     def test_json_output_is_the_frozen_schema_without_source_or_output(self):
         repo = _src_layout_repo(self.tmp)

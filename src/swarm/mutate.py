@@ -12,6 +12,7 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import posixpath
 import re
@@ -28,7 +29,7 @@ import warnings
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
-from swarm import spawn
+from swarm import panel, spawn
 
 OPERATOR_RE = re.compile(r"^[A-Za-z0-9_<>=!&|+*/%~^-]{1,32}$")
 
@@ -66,10 +67,7 @@ DRAIN_SECONDS = 5
 OUTPUT_TAIL_BYTES = 4096
 OUTPUT_TAIL_LINES = 15
 
-GIT_HARDENING = (
-    "--no-optional-locks", "--literal-pathspecs",
-    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
-)
+GIT_EXTRA_OPTIONS = ("--no-optional-locks", "--literal-pathspecs")
 DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M")
 LINK_MODES = frozenset({b"120000", b"160000"})
 HUNK_RE = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
@@ -228,10 +226,10 @@ def _mask_re(ext: str) -> re.Pattern[str]:
             r"#[^\n]*",
             r"\A.*?(?:<\?(?:php|=)|\Z)",
             r"\?>.*?(?:<\?(?:php|=)|\Z)",
-            r"<<<[ \t]*(?P<quote>['\"]?)(?P<tag>[A-Za-z_]\w*)(?P=quote)\n.*?\n[ \t]*(?P=tag)\b",
+            r"<<<[ \t]*(?P<quote>['\"]?)(?P<tag>[A-Za-z_]\w*)(?P=quote)\n(?:.*?\n[ \t]*(?P=tag)\b|.*\Z)",
         ]
     if ext == ".rs":
-        parts.append(r'(?<!\w)b?r(?P<hashes>#*)".*?"(?P=hashes)')
+        parts.append(r'(?<!\w)b?r(?P<hashes>#*)"(?:.*?"(?P=hashes)|.*\Z)')
     if ext in (".java", ".swift"):
         parts.append(r'"""(?:\\.|[^\\])*?(?:"""|\Z)')
     parts.append(_quoted('"', php or ext == ".rs"))
@@ -331,9 +329,8 @@ def _printable(text: str) -> str:
 
 def _git(workspace: str, *args: str, stdin: bytes | None = None) -> bytes:
     try:
-        res = subprocess.run(
-            ["git", *GIT_HARDENING, "-C", workspace, *args],
-            input=stdin, capture_output=True, timeout=GIT_TIMEOUT,
+        res = panel.hardened_git(
+            workspace, list(args), timeout=GIT_TIMEOUT, stdin=stdin, git_options=GIT_EXTRA_OPTIONS,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MutateError(f"git {args[0]} could not run: {exc}") from exc
@@ -696,7 +693,7 @@ def _run(workspace, base, paths, max_mutants, timeout, argv, quiet):
         raise MutateError("a test command is required: swarm mutate [options] -- TEST_CMD [ARGS...]")
     if base and base.startswith("-"):
         raise MutateError("--base must be a ref, not an option")
-    if max_mutants < 1 or timeout <= 0:
+    if max_mutants < 1 or not math.isfinite(timeout) or timeout <= 0:
         raise MutateError("--max and --timeout must be positive")
     if os.path.realpath(_git_line(workspace, "rev-parse", "--show-toplevel")) != os.path.realpath(workspace):
         raise MutateError("--workspace must be the root of a git work tree")

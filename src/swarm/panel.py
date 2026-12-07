@@ -32,7 +32,7 @@ EXECUTABLE_AGENT_EXACT = frozenset({"examples/global-rules.md", ".mcp.json"})
 SECURITY_GREP_RE = re.compile(
     r"auth|credential|password|passwd|secret|token|api[_-]?key|crypt|hmac|"
     r"signature|permission|sudo|chmod|eval|exec\(|subprocess|shell=True|"
-    r"sanitiz|escape|injection|curl.*\|.*sh|sandbox|symlink|O_NOFOLLOW|"
+    r"sanitiz|escape|injection|curl[^|\n]*\|[^\n]*sh|sandbox|symlink|O_NOFOLLOW|"
     r"refuse_if_sandboxed|os\.system|os\.popen|os\.exec|pickle|yaml\.load|"
     r"ctypes|r\.eval|verify\s*=\s*False|dangerously-skip-permissions|"
     r"allowedTools|claude_flags",
@@ -120,13 +120,28 @@ CHAOS_RULES = (
 )
 
 
+AGENT_MARKDOWN_BASENAMES_LOWER = frozenset(name.lower() for name in AGENT_MARKDOWN_BASENAMES)
+EXECUTABLE_AGENT_PREFIXES_LOWER = tuple(prefix.lower() for prefix in EXECUTABLE_AGENT_PREFIXES)
+EXECUTABLE_AGENT_EXACT_LOWER = frozenset(path.lower() for path in EXECUTABLE_AGENT_EXACT)
+
+
 def _is_executable_agent_file(rel_path: str) -> bool:
-    norm = PurePosixPath(rel_path).as_posix()
-    if norm in EXECUTABLE_AGENT_EXACT:
+    norm = PurePosixPath(rel_path).as_posix().lower()
+    if norm in EXECUTABLE_AGENT_EXACT_LOWER:
         return True
-    if PurePosixPath(norm).name in AGENT_MARKDOWN_BASENAMES:
+    if PurePosixPath(norm).name in AGENT_MARKDOWN_BASENAMES_LOWER:
         return True
-    return any(norm.startswith(prefix) for prefix in EXECUTABLE_AGENT_PREFIXES)
+    return any(norm.startswith(prefix) for prefix in EXECUTABLE_AGENT_PREFIXES_LOWER)
+
+
+def _split_lf_lines(text: str) -> list[str]:
+    """Split strictly on LF (stripping one trailing CR for CRLF), never on form feed or Unicode breaks."""
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
 def _is_prose_file(rel_path: str) -> bool:
@@ -403,19 +418,29 @@ def _discover_repo_context(
 
 # Hooks, the fsmonitor command and submodule recursion can each run code a checkout or its config names.
 HARDENED_GIT = (
-    "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+    "git",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "submodule.recurse=false",
+    "-c", "diff.noprefix=false",
+    "-c", "diff.mnemonicPrefix=false",
 )
 
 
 def hardened_git(
-    workspace: str, args: list[str], *, timeout: float = 15, stdin: bytes | None = None,
+    workspace: str,
+    args: list[str],
+    *,
+    timeout: float = 15,
+    stdin: bytes | None = None,
+    git_options: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        [*HARDENED_GIT, "-C", workspace, *args], capture_output=True, timeout=timeout, input=stdin,
+        [*HARDENED_GIT, *git_options, "-C", workspace, *args],
+        capture_output=True,
+        timeout=timeout,
+        input=stdin,
     )
-
-
-_run_git = hardened_git
 
 
 def resolve_merge_base(workspace: str, base: str | None) -> tuple[str | None, str | None]:
@@ -424,7 +449,7 @@ def resolve_merge_base(workspace: str, base: str | None) -> tuple[str | None, st
     candidates = [base] if base else ["main", "master"]
     last_err = ""
     for ref in candidates:
-        res = _run_git(workspace, ["merge-base", "--end-of-options", "HEAD", ref])
+        res = hardened_git(workspace, ["merge-base", "--end-of-options", "HEAD", ref])
         if res.returncode == 0:
             sha = res.stdout.decode("utf-8", errors="replace").strip()
             if sha:
@@ -495,7 +520,7 @@ def _inspect_untracked(workspace: str, rel_paths: list[str], scan: _SignalScan) 
                 os.close(dir_fd)
 
         scan.start_file(rel)
-        file_lines = text.splitlines()
+        file_lines = _split_lf_lines(text)
         for lineno, line in enumerate(file_lines, start=1):
             scan.added(lineno, line)
         if any(SECURITY_GREP_RE.search(line) for line in file_lines):
@@ -509,7 +534,7 @@ def _scan_unified_diff(diff_text: str, scan: _SignalScan) -> None:
     old_rem = new_rem = 0
     old_lineno = new_lineno = 0
 
-    for line in diff_text.splitlines():
+    for line in _split_lf_lines(diff_text):
         if old_rem > 0 or new_rem > 0:
             if line.startswith("\\"):
                 continue
@@ -611,7 +636,7 @@ def _select_diff_lenses(
 
 def _git_text(workspace: str, args: list[str], failure: str, scan: _SignalScan) -> str | None:
     """Stdout of a git call, or None after recording why it failed."""
-    res = _run_git(workspace, args)
+    res = hardened_git(workspace, args)
     if res.returncode == 0:
         return res.stdout.decode("utf-8", errors="replace")
     scan.sec_reasons.append(res.stderr.decode("utf-8", errors="replace").strip() or failure)
@@ -620,8 +645,15 @@ def _git_text(workspace: str, args: list[str], failure: str, scan: _SignalScan) 
 
 def _scan_workspace(ws: str, merge_base: str, scan: _SignalScan) -> tuple[list[str], list[str], bool]:
     """Scan the merge-base diff and untracked files; returns (changed paths, untracked paths, every git call ok)."""
-    names = _git_text(ws, ["diff", "--no-ext-diff", "--name-only", "-z", merge_base], "git diff --name-only failed", scan)
-    diff_text = _git_text(ws, ["diff", "--no-ext-diff", "--no-textconv", merge_base], "git diff failed", scan)
+    names = _git_text(
+        ws, ["diff", "--no-ext-diff", "--no-color", "--no-renames", "--name-only", "-z", merge_base],
+        "git diff --name-only failed", scan,
+    )
+    diff_text = _git_text(
+        ws,
+        ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short", "--ignore-submodules=none", merge_base],
+        "git diff failed", scan,
+    )
     others = _git_text(ws, ["ls-files", "-z", "--others", "--exclude-standard"], "git ls-files failed", scan)
     _scan_unified_diff(diff_text or "", scan)
     diff_paths = [p for p in (names or "").split("\x00") if p]
@@ -752,7 +784,7 @@ def check_plan(plan_path: str, *, workspace: str = ".") -> dict:
     dirty_paths: set[str] = set()
     workspace_clean_known = False
     try:
-        res = _run_git(ws, ["status", "--porcelain=v1", "-uall", "-z"])
+        res = hardened_git(ws, ["status", "--porcelain=v1", "-uall", "-z"])
     except (OSError, subprocess.TimeoutExpired):
         res = None
     if res is not None and res.returncode == 0:

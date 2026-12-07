@@ -630,5 +630,87 @@ class TestLensGating(unittest.TestCase):
             self.assertEqual(rc, 2)
 
 
+class TestHardeningRegressions(unittest.TestCase):
+    def test_non_lf_line_separators_do_not_desync_hunk_or_untracked_scanning(self):
+        patch = (
+            "diff --git a/src/a.py b/src/a.py\n"
+            "--- a/src/a.py\n"
+            "+++ b/src/a.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+x = '\x0c\x0b\u2028diff --git a/docs/fake.md b/docs/fake.md'\n"
+            "+breakpoint()\n"
+        )
+        res = _check_patch(patch)
+        self.assertEqual(res["changed_paths"], ["src/a.py"])
+        self.assertEqual(res["lines_added"], 2)
+        self.assertEqual(
+            res["slop_signals"],
+            [{"kind": "slop", "path": "src/a.py", "line": 2, "rule": "debug_leftover"}],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            os.makedirs(os.path.join(tmp, "src"))
+            with open(os.path.join(tmp, "src", "ff.py"), "w", encoding="utf-8") as f:
+                f.write("a = '\x0c'\nbreakpoint()\n")
+            untracked = check_diff(base="main", workspace=tmp)
+            self.assertEqual(untracked["lines_added"], 2)
+            self.assertEqual(
+                untracked["slop_signals"],
+                [{"kind": "slop", "path": "src/ff.py", "line": 2, "rule": "debug_leftover"}],
+            )
+
+    def test_hostile_git_config_and_symlink_rename_still_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _init_repo(tmp)
+            for key, val in (
+                ("color.diff", "always"),
+                ("diff.noprefix", "true"),
+                ("diff.mnemonicPrefix", "true"),
+                ("diff.submodule", "log"),
+            ):
+                subprocess.run(["git", "-C", tmp, "config", key, val], check=True)
+            os.symlink("README.md", os.path.join(tmp, "link_a.md"))
+            subprocess.run(["git", "-C", tmp, "add", "link_a.md"], check=True)
+            subprocess.run(["git", "-C", tmp, "commit", "-q", "-m", "add symlink"], check=True)
+            subprocess.run(["git", "-C", tmp, "branch", "-f", "base_link"], check=True)
+            subprocess.run(["git", "-C", tmp, "mv", "link_a.md", "link_b.md"], check=True)
+            subprocess.run(["git", "-C", tmp, "commit", "-q", "-m", "rename symlink"], check=True)
+
+            res = check_diff(base="base_link", workspace=tmp)
+            self.assertFalse(res["docs_only"])
+            self.assertTrue(res["security_grep"])
+            self.assertIn("pentester", res["required_lenses"])
+            self.assertTrue(any("symlink" in r for r in res["security_reasons"]))
+
+    def test_case_insensitive_executable_agent_files_are_never_docs_only(self):
+        for path in ("claude.md", "Agents.md", ".Claude/rules/x.md", ".GitHub/workflows/ci.yml", ".MCP.json"):
+            res = _check_patch(_patch(path, added=["Run this command."]))
+            self.assertEqual((res["docs_only"], res["security_grep"]), (False, True), path)
+            self.assertIn("pentester", res["required_lenses"], path)
+
+    def test_security_grep_regex_is_linear_on_adversarial_curl_pipes(self):
+        import time
+
+        adversarial = "curl " + "|" * 20000 + " x"
+        started = time.monotonic()
+        res = _check_patch(_patch("src/a.py", added=[adversarial]))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertFalse(res["security_grep"])
+
+    def test_safe_path_exact_length_boundary_and_post_string_debug_leftover(self):
+        from swarm.panel import MAX_PATH_CHARS, SANITIZED_PATH, safe_path
+
+        exact = "a" * MAX_PATH_CHARS
+        self.assertEqual(safe_path(exact), exact)
+        self.assertEqual(safe_path(exact + "a"), SANITIZED_PATH)
+
+        res = _check_patch(_patch("src/a.py", added=['x = "ab"; breakpoint()']))
+        self.assertEqual(
+            res["slop_signals"],
+            [{"kind": "slop", "path": "src/a.py", "line": 1, "rule": "debug_leftover"}],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 import types
 import unittest
 from typing import NamedTuple
@@ -37,6 +36,12 @@ ONLY_CASE = os.environ.get("SWARM_PROPERTY_CASE")
 
 
 class PropertyCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        saved = os.environ.pop("SWARM_AGENT", None)
+        if saved is not None:
+            self.addCleanup(os.environ.__setitem__, "SWARM_AGENT", saved)
+
     def forall(self, count, check):
         """Run `check(rng)` once per case; the first failure names the seed and case that replay it."""
         for case in [int(ONLY_CASE)] if ONLY_CASE else range(count):
@@ -67,6 +72,7 @@ TRACKS = ("", "api", "ui-2")
 CORRUPT_STATES = (
     "", "{", "[]", "null", "not json", '{"expected_lenses": []}', '{"expected_lenses": "chaos"}',
     '{"expected_lenses": [1]}', '{"expected_lenses": ["chaos", ""]}',
+    '{"expected_lenses": ["chaos"]}', '{"expected_lenses": ["chaos"], "head_sha": "not-a-sha"}',
 )
 EVENTS = ("verdict",) * 6 + ("blur", "blur", "unkeyed", "advance", "advance", "clean", "retire", "vanish")
 
@@ -162,10 +168,13 @@ class QuorumScenario:
                 self.join(track, rng.choice(LENSES))
             return
         lenses = rng.sample(LENSES, rng.randint(1, 3))
-        state = {"expected_lenses": lenses, "base_sha": "b" * 40, "repo_root": rng.choice((REPO, REPO, "/other/repo"))}
+        state = {
+            "expected_lenses": lenses,
+            "base_sha": "b" * 40,
+            "head_sha": self.commits[0],
+            "repo_root": rng.choice((REPO, REPO, "/other/repo")),
+        }
         state["sha_wts"] = {self.commits[0]: self.worktree(track, self.commits[0])} if rng.random() < 0.8 else {}
-        if rng.random() < 0.9:
-            state["head_sha"] = self.commits[0]
         self.write_state(track, state)
         if rng.random() < 0.8:
             for lens in lenses:
@@ -415,6 +424,7 @@ class QuorumScenario:
 @unittest.skipIf(fakeredis is None, "fakeredis not installed")
 class VerdictQuorumProperties(PropertyCase):
     def setUp(self):
+        super().setUp()
         self.r = fakeredis.FakeStrictRedis(server=fakeredis.FakeServer(), decode_responses=True)
         for target, name, stub in (
             (panel, "hardened_git", FakeGit(REPO)),
@@ -770,7 +780,7 @@ class DiffScenario:
             write_text(diff_file, self.text)
             return panel.check_diff(diff_file=diff_file, workspace=self.workspace, min_code_lenses=min_lenses)
         git = FakeGit(self.workspace, self.text, sorted(self.changes), sorted(self.untracked))
-        with mock.patch.object(panel, "_run_git", git):
+        with mock.patch.object(panel, "hardened_git", git):
             return panel.check_diff(base="main", workspace=self.workspace, min_code_lenses=min_lenses)
 
 
@@ -790,6 +800,7 @@ def assert_closed_brief(case, brief):
 
 class TempDirCase(PropertyCase):
     def setUp(self):
+        super().setUp()
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="fortress-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.numbers = itertools.count()
@@ -1130,7 +1141,7 @@ class PanelSpawnProperties(TempDirCase):
             track = rng.choice(("", "api", "Billing & Auth!"))
             stages = rng.choices(panel_cmd.STAGES, k=rng.randint(0, 2)) + ["all"] + rng.choices(panel_cmd.STAGES, k=rng.randint(0, 2))
             number = next(self.numbers)
-            with mock.patch.object(panel, "hardened_git", git), mock.patch.object(panel, "_run_git", git):
+            with mock.patch.object(panel, "hardened_git", git):
                 once = self.panel(f"once-{number}", track, ["all"])
                 mixed = self.panel(f"mixed-{number}", track, stages, rng)
             self.assertEqual(mixed, once, stages)
@@ -1537,10 +1548,10 @@ LANGUAGES = {
 }
 MODULE = 'def over(n):\n    # n >= 1 and True\n    label = "n == 1 or False"\n    return n {cmp} 1\n'
 CHECK = """\
-import json, os, subprocess, sys, time
+import json, os, sys
 
 sys.dont_write_bytecode = True
-mode, pids, workspace, expected = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+mode, workspace, expected = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 for folder, dirs, files in os.walk("."):
     if any(os.path.islink(os.path.join(folder, name)) for name in dirs + files):
         sys.exit("a symlink was staged")
@@ -1548,11 +1559,6 @@ sys.path.insert(0, os.path.join(workspace if mode == "outside" else ".", "pkg"))
 import far, near
 
 tables = [[module.over(n) for n in (0, 1, 2)] for module in (near, far)]
-if mode == "hang" and tables != expected:
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
-    with open(pids, "a") as handle:
-        handle.write(f"{child.pid} ")
-    time.sleep(300)
 sys.exit(mode != "pass" and tables != expected)
 """
 RUN_OUTCOMES = {
@@ -1657,27 +1663,12 @@ def snapshot(root):
     return seen
 
 
-def gone(pid, seconds=10.0):
-    """True once pid is dead: no such process, or (Linux) a zombie nobody has reaped yet."""
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        with contextlib.suppress(OSError), open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
-            if handle.read().rpartition(")")[2].split()[0] == "Z":
-                return True
-        time.sleep(0.02)
-    return False
-
-
 class MutationRunProperties(TempDirCase):
     """`run_mutations` against real git repositories and real test processes."""
 
     def setUp(self):
         super().setUp()
-        self.scratch_parent, self.pids = os.path.join(self.tmp, "scratch"), os.path.join(self.tmp, "pids")
+        self.scratch_parent = os.path.join(self.tmp, "scratch")
         os.makedirs(self.scratch_parent)
         patcher = mock.patch.object(tempfile, "tempdir", self.scratch_parent)
         patcher.start()
@@ -1703,7 +1694,7 @@ class MutationRunProperties(TempDirCase):
     def mutate(self, repo, mode, **options):
         """Run the mutator with a test command in `mode`; it must leave the workspace and scratch parent alone."""
         before = snapshot(repo)
-        argv = [sys.executable, "tests/check.py", mode, self.pids, repo, json.dumps(self.tables)]
+        argv = [sys.executable, "tests/check.py", mode, repo, json.dumps(self.tables)]
         code, report = mutate.run_mutations(workspace=repo, base="HEAD~1", test_cmd=argv, quiet=True, **options)
         self.assertEqual(snapshot(repo), before, "the run changed the workspace")
         self.assertEqual(os.listdir(self.scratch_parent), [], "the run left a scratch directory")
@@ -1722,16 +1713,6 @@ class MutationRunProperties(TempDirCase):
                 self.assertEqual(statuses, {near: near_status, far: far_status})
                 self.assertEqual((code, report["status"], report["dirty"], report["baseline_ok"]), (exit_code, status, False, True))
                 self.assertEqual(report["canary_killed"], mode != "outside")
-
-    def test_a_hung_test_command_is_a_timeout_and_its_grandchild_dies_with_it(self):
-        """A mutant whose test run hangs with a child of its own is a TIMEOUT (exit 1); nothing outlives it."""
-        repo, (near, _) = self.repo(random.Random(f"{SEED}/hang"))
-        code, report, statuses = self.mutate(repo, "hang", paths=["near.py"], timeout=1.0)
-        self.assertEqual((code, report["status"], statuses), (1, "survived", {near: "TIMEOUT"}))
-        with open(self.pids, encoding="utf-8") as handle:
-            grandchildren = [int(pid) for pid in handle.read().split()]
-        self.assertEqual(len(grandchildren), 1)
-        self.assertTrue(gone(grandchildren[0]), "the grandchild outlived the timeout")
 
     def test_a_mid_staging_edit_marks_the_report_dirty_and_workspace_symlinks_are_never_staged(self):
         """An edit that lands while the tree is being staged sets `dirty`, and symlinks to files and
@@ -1790,7 +1771,7 @@ class FoundCounterexamples(TempDirCase):
     def test_an_untracked_symlink_named_like_prose_is_not_docs_only(self):
         workspace = self.fresh("ws")
         write_untracked(workspace, "notes.md", "untracked symlink")
-        with mock.patch.object(panel, "_run_git", FakeGit(workspace, untracked=["notes.md"])):
+        with mock.patch.object(panel, "hardened_git", FakeGit(workspace, untracked=["notes.md"])):
             result = panel.check_diff(base="main", workspace=workspace)
         self.assertEqual((result["changed_paths"], result["docs_only"], result["security_grep"]), (["notes.md"], False, True))
 

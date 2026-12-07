@@ -1140,13 +1140,18 @@ def panel_state_field(track):
 
 
 def parse_panel_state(raw):
-    """A stored panel state as a dict, or None when it is not JSON or names no expected lenses."""
+    """A stored panel state as a dict, or None when it is not JSON, names no expected lenses, or lacks a valid head_sha."""
     try:
         state = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    lenses = state.get("expected_lenses") if isinstance(state, dict) else None
+    if not isinstance(state, dict):
+        return None
+    lenses = state.get("expected_lenses")
     if not isinstance(lenses, list) or not lenses or not all(isinstance(lens, str) and lens for lens in lenses):
+        return None
+    head = state.get("head_sha")
+    if not isinstance(head, str) or not _is_hex_target(head.strip()):
         return None
     return state
 
