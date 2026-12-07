@@ -437,6 +437,11 @@ def _inspect_untracked(workspace: str, rel_paths: list[str], scan: _SignalScan) 
     """Safely inspect untracked files via O_NOFOLLOW; fail closed on symlinks/binary/errors."""
     sec_reasons = scan.sec_reasons
     ws_real = os.path.realpath(workspace)
+
+    def unreadable(reason: str) -> None:
+        sec_reasons.append(reason)
+        scan.special_mode = True
+
     for rel in rel_paths:
         if _is_executable_agent_file(rel):
             sec_reasons.append(f"executable agent/workflow file: {rel}")
@@ -445,7 +450,7 @@ def _inspect_untracked(workspace: str, rel_paths: list[str], scan: _SignalScan) 
 
         parts = [p for p in rel.split("/") if p and p != "."]
         if not parts or ".." in parts:
-            sec_reasons.append(f"invalid untracked path: {rel}")
+            unreadable(f"invalid untracked path: {rel}")
             continue
 
         dir_fd = None
@@ -468,22 +473,22 @@ def _inspect_untracked(workspace: str, rel_paths: list[str], scan: _SignalScan) 
             with os.fdopen(fd, "rb") as handle:
                 info = os.fstat(handle.fileno())
                 if not stat.S_ISREG(info.st_mode):
-                    sec_reasons.append(f"untracked non-regular file: {rel}")
+                    unreadable(f"untracked non-regular file: {rel}")
                     continue
                 if info.st_size > MAX_UNTRACKED_BYTES:
-                    sec_reasons.append(f"untracked oversized file: {rel}")
+                    unreadable(f"untracked oversized file: {rel}")
                     continue
                 data = handle.read(MAX_UNTRACKED_BYTES + 1)
                 if len(data) > MAX_UNTRACKED_BYTES or b"\x00" in data:
-                    sec_reasons.append(f"untracked binary or oversized file: {rel}")
+                    unreadable(f"untracked binary or oversized file: {rel}")
                     continue
                 try:
                     text = data.decode("utf-8")
                 except UnicodeDecodeError:
-                    sec_reasons.append(f"untracked non-UTF-8 file: {rel}")
+                    unreadable(f"untracked non-UTF-8 file: {rel}")
                     continue
         except OSError as exc:
-            sec_reasons.append(f"untracked read error ({rel}): {exc}")
+            unreadable(f"untracked read error ({rel}): {exc}")
             continue
         finally:
             if dir_fd is not None:
