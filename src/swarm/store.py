@@ -1925,7 +1925,7 @@ def _open_successor(r, old, new, roster, p, snapshot_head=None):
     pipe = r.pipeline(transaction=True)
     carried_meta = {
         field: value for field, value in r.hgetall(k_meta(old, p)).items()
-        if value and (field in ("title", "local_mode") or field.startswith(PANEL_STATE_PREFIX))
+        if field.startswith(PANEL_STATE_PREFIX) or (value and field in ("title", "local_mode"))
     }
     if carried_meta:
         pipe.hset(k_meta(new, p), mapping=carried_meta)
