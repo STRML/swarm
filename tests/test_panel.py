@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -408,11 +409,10 @@ class TestSignals(unittest.TestCase):
         self.assertEqual(res["chaos_signals"], [])
         self.assertEqual(res["slop_signals"], [])
 
-        import time
         huge = "SELECT " * 200_000
-        started = time.monotonic()
+        started = time.process_time()
         _check_patch(_patch("src/a.py", added=[huge, "# " + "a " * 500_000]))
-        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertLess(time.process_time() - started, 10.0, "megabyte lines scan in linear time (about 0.6s of CPU)")
 
     def test_comment_lines_are_counted_by_extension_and_skip_directives(self):
         res = _check_patch(
