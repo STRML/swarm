@@ -1370,6 +1370,17 @@ class CommandTest(ScratchCase):
                     [("calc.py", 7, ">_to_>=", "SURVIVED")],
                 )
 
+    def test_dirty_line_mapping_is_linear_on_large_repetitive_files(self):
+        base_body = "x = 1\n" * 8000
+        staged_body = "# inserted\n" + base_body
+        staged_path = os.path.join(self.tmp, "rep.py")
+        with open(staged_path, "w", encoding="utf-8") as handle:
+            handle.write(staged_body)
+        started = time.monotonic()
+        lines = mutate._diff_staged_lines(self.tmp, base_body.encode("utf-8"), staged_path)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(lines, {1})
+
     def test_json_output_is_the_frozen_schema_without_source_or_output(self):
         repo = _src_layout_repo(self.tmp)
         code, out, err = self.run_cmd(_args(repo, UNITTEST_CMD, json=True))

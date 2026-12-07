@@ -6,7 +6,6 @@ import ast
 import collections
 import contextlib
 import dataclasses
-import difflib
 import errno
 import functools
 import hashlib
@@ -360,10 +359,17 @@ def _nul_paths(listing: bytes) -> list[str]:
     return [os.fsdecode(raw) for raw in listing.split(b"\0") if raw]
 
 
-def _changed_lines(workspace, revs, wanted, *, base_paths=None):
-    """Map each wanted changed path to its added line numbers, from `git diff --raw` plus -U0 hunks."""
+def _hunk_lines(patch: bytes) -> set[int]:
+    return {
+        line
+        for start, count in HUNK_RE.findall(patch)
+        for line in range(int(start), int(start) + int(count or 1))
+    }
+
+
+def _raw_changed_entries(workspace, revs, wanted):
+    """Yield `(old_path, new_path)` for each non-deleted, non-link wanted path in `git diff --raw`."""
     fields = _git(workspace, *DIFF, "--raw", "-z", "--no-abbrev", *revs, "--").split(b"\0")
-    targets = {}
     index = 0
     while fields[index].startswith(b":"):
         old_mode, new_mode, _, _, status = fields[index][1:].split(b" ")
@@ -372,14 +378,17 @@ def _changed_lines(workspace, revs, wanted, *, base_paths=None):
         index += 1 + path_count
         if status[:1] == b"D" or {old_mode, new_mode} & LINK_MODES or not wanted(paths[-1]):
             continue
+        yield paths[0], paths[-1]
+
+
+def _changed_lines(workspace, revs, wanted, *, base_paths=None):
+    """Map each wanted changed path to its added line numbers, from `git diff --raw` plus -U0 hunks."""
+    targets = {}
+    for old_path, new_path in _raw_changed_entries(workspace, revs, wanted):
         if base_paths is not None:
-            base_paths[paths[-1]] = paths[0]
-        patch = _git(workspace, *DIFF, "-U0", *revs, "--", *paths)
-        targets[paths[-1]] = {
-            line
-            for start, count in HUNK_RE.findall(patch)
-            for line in range(int(start), int(start) + int(count or 1))
-        }
+            base_paths[new_path] = old_path
+        paths = [old_path, new_path] if old_path != new_path else [new_path]
+        targets[new_path] = _hunk_lines(_git(workspace, *DIFF, "-U0", *revs, "--", *paths))
     return targets
 
 
@@ -390,16 +399,30 @@ def _git_blob(workspace: str, rev: str, rel: str) -> bytes | None:
     return res.stdout if res.returncode == 0 else None
 
 
-def _added_line_numbers(base_text: str, staged_text: str) -> set[int]:
-    """1-based line numbers in `staged_text` inserted or changed relative to `base_text`."""
-    base_lines = base_text.split("\n")
-    staged_lines = staged_text.split("\n")
-    return {
-        line
-        for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, base_lines, staged_lines, autojunk=False).get_opcodes()
-        if tag in ("insert", "replace")
-        for line in range(j1 + 1, j2 + 1)
-    }
+def _diff_staged_lines(scratch_root: str, base_bytes: bytes, staged_file: str) -> set[int]:
+    """1-based added/changed line numbers in `staged_file` vs raw `base_bytes`, via bounded git --no-index."""
+    base_file = os.path.join(scratch_root, "base-blob")
+    try:
+        with open(base_file, "wb") as handle:
+            handle.write(base_bytes)
+        res = panel.hardened_git(
+            scratch_root,
+            [
+                "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--text",
+                "--diff-algorithm=histogram", "-U0", "--", base_file, staged_file,
+            ],
+            timeout=GIT_TIMEOUT,
+            git_options=GIT_EXTRA_OPTIONS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MutateError(f"git diff --no-index could not run: {exc}") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(base_file)
+    if res.returncode not in (0, 1):
+        detail = _printable(res.stderr.decode("utf-8", "replace").strip())
+        raise MutateError(f"git diff --no-index failed: {detail or res.returncode}")
+    return _hunk_lines(res.stdout)
 
 
 def _open_under(root_fd: int, rel: str, flags: int) -> int:
@@ -734,10 +757,9 @@ def _run(workspace, base, paths, max_mutants, timeout, argv, quiet):
     committed = _changed_lines(workspace, [merge_base, head], wanted, base_paths=base_paths)
     targets: dict[str, set[int] | None] = dict(committed)
     if status_before:
-        wt_base_paths: dict[str, str] = {}
-        for rel in _changed_lines(workspace, [merge_base], wanted, base_paths=wt_base_paths):
-            targets.setdefault(rel, set())
-            base_paths.setdefault(rel, wt_base_paths[rel])
+        for old_path, new_path in _raw_changed_entries(workspace, [merge_base], wanted):
+            targets.setdefault(new_path, set())
+            base_paths.setdefault(new_path, old_path)
     untracked = _nul_paths(_git(workspace, "ls-files", "-z", "--others", "--exclude-standard"))
     targets.update((rel, None) for rel in untracked if wanted(rel))
     if not targets:
@@ -761,8 +783,10 @@ def _run(workspace, base, paths, max_mutants, timeout, argv, quiet):
                     targets[rel] = committed[rel]
                 else:
                     base_raw = _git_blob(workspace, merge_base, base_paths.get(rel, rel))
-                    base_text = base_raw.decode("utf-8", "replace") if base_raw is not None else ""
-                    targets[rel] = _added_line_numbers(base_text, text)
+                    if base_raw is None:
+                        targets[rel] = None
+                    else:
+                        targets[rel] = _diff_staged_lines(scratch.root, base_raw, os.path.join(stage, rel))
         found = [c for rel, text in texts.items() for c in extract_candidates(rel, text, targets[rel])]
         chosen = _select(found, texts, max_mutants)
         if not chosen:
