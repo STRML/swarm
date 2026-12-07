@@ -2,7 +2,7 @@
 
 > Generated: 2026-12-06 | Base commit: 0120c6c | Token-lean codemap
 
-Sources: `src/swarm/spawn.py`, `src/swarm/config.py`, `src/swarm/headroom.py`, `src/swarm/usage_live.py`, `src/swarm/local.py`, `src/swarm/lenses.py`, `src/swarm/panel.py`, `src/swarm/rates.py`, `src/swarm/ratings.py`.
+Sources: `src/swarm/spawn.py`, `src/swarm/config.py`, `src/swarm/headroom.py`, `src/swarm/usage_live.py`, `src/swarm/local.py`, `src/swarm/lenses.py`, `src/swarm/panel.py`, `src/swarm/panel_cmd.py`, `src/swarm/mutate.py`, `src/swarm/rates.py`, `src/swarm/ratings.py`.
 
 ## Spawn & Restart Flow (`src/swarm/spawn.py`)
 
@@ -35,4 +35,6 @@ Sources: `src/swarm/spawn.py`, `src/swarm/config.py`, `src/swarm/headroom.py`, `
 | Module | Symbols | Purpose |
 |---|---|---|
 | `src/swarm/lenses.py` | `resolve_lens`, `list_lenses`, `cmd_lenses`, `Lens`, `LensError` | Loads 11 bundled (`prompts/lenses/*.md`, including `deslop` & `chaos`), user (`$SWARM_LENSES_DIR` / `~/.config/swarm/lenses`), or explicit-path lenses; parses frontmatter (`needs_tools`, `min_role`, `label`) via symlink-safe fd reads |
-| `src/swarm/panel.py` | `check_diff`, `check_plan`, `cmd_panel_check`, `_select_diff_lenses` | Deterministic diff/plan preflight: inspects merge-base diff + untracked files, flags risky patterns, and recommends verifier lens panel (`executor`, `deslop`, `chaos` floor for code diffs) without LLM calls |
+| `src/swarm/panel.py` | `check_diff`, `check_plan`, `cmd_panel_check`, `_select_diff_lenses`, `hardened_git` | Deterministic diff/plan preflight: merge-base diff + untracked files, tracked `120000`/`160000` symlink/gitlink fail-closed check, closed-vocab `slop_signals`/`chaos_signals`, signal+size gated lens selection (`min_code_lenses=2`) |
+| `src/swarm/panel_cmd.py` | `cmd_panel`, `add_arguments`, `cleanup_room_panel_worktrees` | One-command gauntlet (`check`/`spawn`/`reverify`/`clean`): immutable per-SHA detached worktrees with two-hop symlink escape checks, roll-safe `panel_state:<track>`, unified pre-checked retargeting, injection-safe briefs |
+| `src/swarm/mutate.py` | `run_mutations`, `cmd_mutate`, `extract_candidates`, `OPERATOR_RE`, `ALLOWED_OPERATORS` | Zero-LLM diff-scoped mutator: `.py` `tokenize`+`ast.parse` & masked non-Python extraction, `O_NOFOLLOW` `ls-files` staging with clean-tree TOCTOU binding, pristine per-run scratch copies, per-file canary provenance, `killpg` timeout containment |

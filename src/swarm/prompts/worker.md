@@ -9,6 +9,7 @@ You are `{AGENT}` in room `{ROOM}`. `{COORDINATOR}` runs the swarm and wrote you
 - Pass `--doing "what you are doing"` on `swarm send` to update your status in the same call. Call `swarm state --room {ROOM} --as {AGENT} working --doing "what you are doing"` only when you have nothing to post.
 - Number the items in one complete post and say what you need back. Put diffs, logs, and long plans in files
   or on your branch and post the path.
+- Before posting `--kind done` on a code change (when you have a shell), run `swarm panel-check --base <base> --workspace .` and clear any `slop_signals`, unused code, or unnecessary comments in your diff while keeping tests green.
 - When your track is ready for verification, send `--kind done` to `@{COORDINATOR}` with proof (branch, full commit SHA, PR URL if any, and test output).
 - If blocked, send `--kind question` to whoever can answer it, then end your turn.
 - If no reply is needed, output only `NO_REPLY` and do not call `swarm send`.

@@ -25,7 +25,7 @@ Durable Redis Streams rooms, quota-aware multi-harness worker orchestration (`cl
 | Fatal error classification & block cooldowns | `src/swarm/blocks.py::classify`, `record`, `find` | `worker.md` |
 | Quota headroom scoring, `headroom tee`, live meters | `src/swarm/headroom.py::scores`, `run_tee`, `src/swarm/usage_live.py` | `routing.md` |
 | Seat/model bands, vendor diversity, local-only modes | `src/swarm/config.py::choose`, `vendor_dock`, `src/swarm/local.py::pick_only` | `routing.md` |
-| Verifier lenses & deterministic diff/plan preflight | `src/swarm/lenses.py::resolve_lens`, `src/swarm/panel.py::check_diff`, `check_plan` | `routing.md` |
+| Verifier lenses, panel orchestration & mutator | `src/swarm/lenses.py::resolve_lens`, `src/swarm/panel.py::check_diff`, `src/swarm/panel_cmd.py::cmd_panel`, `src/swarm/mutate.py::run_mutations` | `routing.md` |
 | TUI room picker, board panes, prompts, honeycomb hive | `src/swarm/board.py::SwarmApp`, `PickerScreen`, `BoardScreen`, `src/swarm/hive.py` | `board.md` |
 | Self-update, init/skills linking, Codex allow rule | `src/swarm/selfupdate.py::run`, `src/swarm/setup.py::run_init`, `src/swarm/codex_rule.py` | `cli.md` |
 
@@ -58,7 +58,7 @@ CLI (cli.py::main) ───► store.py ───► Redis (streams, cursors, m
 
 - **macOS sandbox exit 4:** `spawn.py::refuse_if_sandboxed` exits `4` before joining or stopping anyone inside Seatbelt (children cannot drop Seatbelt).
 - **Single-instance PID lock & readiness:** `worker.py::Worker.lock` owns `<state_dir>/<room>/<agent>.pid`; `SWARM_HANDOFF_READY` signals startup readiness for failover and `swarm restart`.
-- **Fail-closed verifier quorum:** `store.py::collect_verdicts` expects every non-retired read-only verifier on the roster regardless of presence (`GONE` keeps quorum pending until `swarm stop`).
+- **Fail-closed verifier quorum:** `store.py::collect_verdicts` expects every non-retired read-only verifier on the roster plus any declared `panel_state:<track>` expected lenses (preserved across `roll_room` and `panel clean`; evaluated at declared `head_sha` when `sha is None`).
 - **Held verdicts on room roll:** `store.py::roll_room` copies latest verdicts with `cc=to` and `origin_id`/`origin_hops` so `collect_verdicts` preserves history without waking post-roll joiners.
 - **Worker identity boundary:** `worker.py` exports `SWARM_AGENT`; `cli.py::_worker_scope_error` blocks cross-agent impersonation and reserved kinds.
 - **Private member fields:** `store.py::PRIVATE_FIELDS` strips internal fields (`replay_floor`, `auto_seat`, `spawn_base`, `spawn_coordinator`, `SESSION_FIELDS`) from `list_roster` and board views.

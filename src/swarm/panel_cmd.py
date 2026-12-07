@@ -833,7 +833,13 @@ def cmd_panel(args):
     if (refused := spawn.refuse_if_worker(f"panel {action}")) is not None:
         return refused
     try:
-        return handler(args, store.connect(args.url))
+        r = store.connect(args.url)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"swarm: cannot reach Redis at {args.url}: {exc}\n")
+        sys.stderr.write("  run `swarm doctor` or start Redis locally\n")
+        return 3
+    try:
+        return handler(args, r)
     except PanelError as exc:
         sys.stderr.write(f"swarm panel {action}: {exc}\n")
         return exc.code

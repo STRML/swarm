@@ -178,6 +178,9 @@ def cmd_done(r, args):
     receipt = store.finish_room(r, args.room, store.finish_fields(args.frm, body or DONE_SUMMARY))
     store.touch_presence(r, args.room, args.frm)
     session_model.sync_caller_session(r, args.room, args.frm)
+    if not os.environ.get("SWARM_AGENT"):
+        from swarm import panel_cmd
+        panel_cmd.cleanup_room_panel_worktrees(r, args.room, allow_present=True)
     print(
         json.dumps({"id": receipt, "room": args.room, "kind": "done"})
         if args.json else f"sent {receipt} to room={args.room} to=all (done)"
@@ -1527,6 +1530,19 @@ def build_parser():
     options.add_argument("--workspace", default=".", help="git workspace directory (default: .)")
     options.add_argument("--diff-file", help="unified diff file to analyze instead of git diff")
     options.add_argument("--plan", help="plan markdown file to analyze instead of diff")
+    options.add_argument("--min-lenses", type=store.positive_int, default=2, help="fewest lenses a code diff gets (default 2)")
+
+    from swarm import panel_cmd
+    options = command("panel", "preflight, spawn, reverify or clean a verifier panel")
+    panel_cmd.add_arguments(options)
+
+    options = command("mutate", "run diff-scoped guard mutations in isolated scratch copies (no Redis needed)")
+    options.add_argument("--workspace", default=".", help="git repository root to mutate (default: .)")
+    options.add_argument("--base", help="base git ref for merge-base diff (default: main or master)")
+    options.add_argument("--path", action="append", help="restrict mutations to this repo-relative path (repeatable)")
+    options.add_argument("--max", type=store.positive_int, default=12, help="maximum mutants to run (default: 12)")
+    options.add_argument("--timeout", type=float, default=60.0, help="seconds per test run before SIGKILL (default: 60)")
+    options.add_argument("--quiet", action="store_true", help="suppress unsandboxed warning and stderr progress")
 
     options = command("worker", "run one headless swarm member loop (usually launched by `swarm spawn`)")
     options.add_argument("agent", type=store.ident)
@@ -1594,13 +1610,16 @@ DISPATCH = {
 }
 
 
-OPTIONS_WITH_VALUE = ("--url", "--room", "--account", "--pick", "--track", "--if-older", "--lens")
+OPTIONS_WITH_VALUE = (
+    "--url", "--room", "--account", "--pick", "--track", "--if-older", "--lens",
+    "--workspace", "--base", "--path", "--max", "--timeout",
+)
 
 
-def split_tee_command(argv):
-    """`swarm headroom tee [--account A] -- CMD ARGS...`: the wrapped command keeps its own flags and words.
+def split_tail_command(argv):
+    """Split `-- CMD ARGS...` for verbs that wrap an external command (`headroom tee`, `mutate`).
 
-    Only a command that is `headroom tee` (its first two non-option words) splits at `--`."""
+    Splits only at the first `--`, so literal `--` inside `CMD ARGS...` is preserved verbatim."""
     if "--" not in argv:
         return argv, []
     cut, words, i = argv.index("--"), [], 0
@@ -1610,14 +1629,21 @@ def split_tee_command(argv):
         elif not argv[i].startswith("-"):
             words.append(argv[i])
         i += 1
-    return (argv[:cut], argv[cut + 1:]) if words[:2] == ["headroom", "tee"] else (argv, [])
+    if words[:2] == ["headroom", "tee"] or words[:1] == ["mutate"]:
+        return argv[:cut], argv[cut + 1:]
+    return argv, []
+
+
+split_tee_command = split_tail_command
 
 
 def _uses_room(args):
     if args.cmd in (
         "doctor", "init", "selfupdate", "self-update", "rates", "ratings",
-        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses",
+        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate",
     ):
+        return False
+    if args.cmd == "panel" and getattr(args, "panel_action", None) == "check":
         return False
     if getattr(args, "archive", None) or getattr(args, "idle_hours", None) is not None:
         return False
@@ -1638,7 +1664,7 @@ def _worker_scope_error(args):
 
 
 def main(argv=None):
-    argv, tail = split_tee_command(list(sys.argv[1:] if argv is None else argv))
+    argv, tail = split_tail_command(list(sys.argv[1:] if argv is None else argv))
     args = build_parser().parse_args(argv)
     args.tail = tail
     if args.cmd == "headroom" and args.action == "tee":
@@ -1657,6 +1683,10 @@ def main(argv=None):
     if error := _worker_scope_error(args):
         print(f"swarm {args.cmd}: {error}", file=sys.stderr)
         return 2
+    if args.cmd in ("stop", "done"):
+        from swarm import spawn
+        if (refused := spawn.refuse_if_worker(args.cmd)) is not None:
+            return refused
     if not args.room_given and _uses_room(args):
         args.room = store.env_room()
 
@@ -1669,6 +1699,12 @@ def main(argv=None):
     if args.cmd == "panel-check":
         from swarm import panel
         return panel.cmd_panel_check(args)
+    if args.cmd == "panel":
+        from swarm import panel_cmd
+        return panel_cmd.cmd_panel(args)
+    if args.cmd == "mutate":
+        from swarm import mutate
+        return mutate.cmd_mutate(args)
     if args.cmd == "rates":
         return cmd_rates(args)
     if args.cmd == "doctor":

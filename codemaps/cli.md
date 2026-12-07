@@ -8,7 +8,7 @@ Entry: `swarm = swarm.cli:main` (`pyproject.toml`), `python -m swarm` (`src/swar
 
 | Stage | Symbol | Behavior |
 |---|---|---|
-| Tee split | `cli.py::split_tee_command` | Splits `swarm headroom tee [--account A] -- CMD...` before argparse |
+| Tail split | `cli.py::split_tail_command` | Splits `-- CMD ARGS...` at the first `--` for `headroom tee` and `mutate` (`split_tee_command` alias) |
 | Parser | `cli.py::build_parser` | Shared global flags (`--url`, `--room`, `--json`) via `parents=[shared]`, `allow_abbrev=False` |
 | Default verb | `cli.py::main` | No subcommand -> `board` on TTY, else `rooms` |
 | Worker guard | `cli.py::_worker_scope_error` | When `SWARM_AGENT` is set, enforces `--room`/`SWARM_ROOM` and identity match on `codex_rule.py::VERBS` |
@@ -23,13 +23,13 @@ Entry: `swarm = swarm.cli:main` (`pyproject.toml`), `python -m swarm` (`src/swar
 | Membership | `join`, `agents`, `roster`, `state`, `title`, `verify`, `verdicts`, `usage` | `cli.py::cmd_*` + `session_model.py::sync_caller_session` |
 | Rooms & logs | `rooms`, `room` (`roll`), `archive`, `unarchive`, `clear`, `logs`/`log`, `stats` | `cli.py::cmd_*` + `wakeups.py::count_room` |
 | Spawning & lifecycle | `spawn`, `restart`, `worker` | `spawn.py::run_spawn`, `spawn.py::run_restart`, `worker.py::run_worker` |
-| Review & lenses | `panel-check`, `lenses`, `verdicts` | `panel.py::cmd_panel_check`, `lenses.py::cmd_lenses`, `cli.py::cmd_verdicts` |
+| Review, panels & mutator | `panel-check`, `panel`, `lenses`, `verdicts`, `mutate` | `panel.py::cmd_panel_check`, `panel_cmd.py::cmd_panel`, `lenses.py::cmd_lenses`, `cli.py::cmd_verdicts`, `mutate.py::cmd_mutate` |
 | Quotas & seats | `headroom` (`refresh`/`tee`/`detect`/`pick`), `local`, `rates`, `ratings`, `unblock` | `headroom.py::run`, `local.py::cmd_local`, `cli.py::cmd_rates`, `ratings_fetch.py::run`, `cli.py::cmd_unblock` |
 | TUI & setup | `board`, `view`, `doctor`, `init`, `selfupdate`/`self-update` | `board.py::run_board`, `cli.py::cmd_doctor`, `setup.py::run_init`, `selfupdate.py::run` |
 
 ## Direct-Dispatch Commands (bypass `DISPATCH`)
 
-Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `rates`, `doctor`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `spawn`, `restart`, `worker`, `board`, `view`.
+Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `mutate`, `rates`, `doctor`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`mutate`/`stop`/`done` with exit `2` when `SWARM_AGENT` is set.
 
 ## Key CLI Contracts & Exit Codes
 

@@ -25,7 +25,7 @@ run_worker(args) -> install SIGTERM/SIGHUP exit_on_signal -> Worker(args, cfg)
 
 | Area | Symbols | Behavior |
 |---|---|---|
-| Wake batching | `worker.py::WakeCollector` (`add_many`, `finish`), `Worker.coalesce` | Bounds wake batches (`WAKE_MAX_POSTS=100`, `WAKE_MAX_BYTES=200 KiB`), preserves brief & stop signals, skips carried posts already handled |
+| Wake batching | `worker.py::WakeCollector` (`add_many`, `finish`), `Worker.coalesce`, `filter_stale_panel_reviews` | Bounds wake batches (`WAKE_MAX_POSTS=100`, `WAKE_MAX_BYTES=200 KiB`), preserves brief & stop signals, skips carried posts already handled, drops superseded or checkout-mismatched `panel-review:<sha>` wakes |
 | Seat launchers | `worker.py::claude_seat`, `codex_seat`, `omp_seat`, `agy_seat`, `cmd_seat`, `launcher` | Builds per-harness CLI argv, resume flags, read-only lockdown (Claude `--disallowedTools` / `agy --sandbox --mode plan`), and workspace snapshots (`workspace_snapshot`, skipped with `--no-snapshot`) |
 | Prompts & lenses | `worker.py::default_worker_prompt`, `Worker.system_prompt` | Loads `prompts/worker.md` + appends `<state_dir>/<room>/<agent>.lens` if present |
 | Verdict promotion | `worker.py::auto_kind`, `Worker.wake` | Promotes trailing `VERDICT:` lines from read-only seats to `kind="verdict"` with parsed `sha`/`status` |

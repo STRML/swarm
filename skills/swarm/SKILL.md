@@ -105,9 +105,10 @@ git worktree add ../repo-worktrees/auth-db -b swarm/auth-db main
 ```
 
 3. **Write standalone brief files** for each worker containing: goal, owned files (and "do NOT touch" bounds),
-   `plan-invariants.md` (if any), acceptance criteria, exact test/lint commands, commit expectations, and instruction to
-   finish with `swarm send --room "$R" --from <id> --to coordinator --kind done` naming its branch, full HEAD SHA, and
-   test output.
+   `plan-invariants.md` (if any), acceptance criteria, exact test/lint commands, commit expectations, a pre-`done`
+   self-deslop step (`swarm panel-check --base <base> --workspace .` to clear `slop_signals` before committing), and
+   instruction to finish with `swarm send --room "$R" --from <id> --to coordinator --kind done` naming its branch, full
+   HEAD SHA, and test output.
 
 4. **Spawn implementation workers ONLY** (do **not** spawn diff verifiers yet — Phase 2 verifiers must start cold once
    diffs exist). On macOS, run `swarm spawn` outside any Seatbelt sandbox (inside a sandbox it exits `4` before joining
@@ -146,42 +147,37 @@ preserves the member's cursor).
 Spawn **cold** cross-vendor diff-panel verifiers (never reuse Phase 0 plan-panel sessions — cold sessions prevent
 sunk-context planner bias):
 
-1. **Run deterministic preflight** on each finished track worktree (or integrated branch):
+1. **Run deterministic preflight (and optional diff mutation proof)** on each finished track worktree (or integrated branch):
 
 ```bash
-swarm panel-check --base main --workspace ../repo-worktrees/auth-db --json
+swarm panel check --base main --workspace ../repo-worktrees/auth-db --json
+# Optional zero-LLM mutation proof (hands v-chaos live surviving/unverified mutants on turn 0):
+swarm mutate --workspace ../repo-worktrees/auth-db --base main --json -- pytest tests/test_auth.py > /tmp/mutate-auth.json
 ```
 
-`panel-check` computes the unified merge-base diff + untracked files, runs fail-closed `security_grep`, flags any
-`untrusted_in_diff` repo context files, and outputs required floor lenses:
-- `docs_only` → `grounder` (suggests `deslop` to strip AI prose tells and "lessons learned" bloat)
-- code diff → `executor`, `deslop`, `chaos` (core 3-lens gauntlet: runtime correctness + minimal reviewable diff + adversarial break/mutation hunt)
-- `files_changed >= 3` or `touches_filesystem` → `state` (suggested)
-- `files_changed >= 5` → `cartographer` (suggested)
-- `security_grep` → `pentester` (`--role verifier`, required)
-- `lines_added >= 150` → `simplifier` (suggested)
+`panel check` (alias for `panel-check`) computes the unified merge-base diff + untracked files, runs fail-closed
+`security_grep` (including committed `120000`/`160000` symlinks/gitlinks), extracts closed-vocabulary `slop_signals`
+(`+` lines) and `chaos_signals` (`+`/`-` lines), flags `untrusted_in_diff` repo context paths, and gates lenses by
+signals + size (with a default `--min-lenses 2` floor on code diffs):
+- `docs_only` → `grounder` (`deslop` required on `slop_signals` or `lines_added >= 60`, else suggested)
+- code diff → `executor`, plus:
+  - `deslop` required when `lines_added >= 40`, `non_test_files_changed >= 2`, or `slop_signals` fire (or promoted by `--min-lenses 2`)
+  - `chaos` required when `lines_added + lines_removed >= 60`, `non_test_files_changed >= 3`, `touches_filesystem`, `security_grep`, or `chaos_signals` fire
+  - `pentester` (`--role verifier`) required on `security_grep`
+  - `state` (`files_changed >= 3` or `touches_filesystem`), `cartographer` (`files_changed >= 5`), `simplifier` (`lines_added >= 150`) suggested
 
-2. **Spawn the required cold lenses automatically** — always include `v-deslop` (`--lens deslop`) and `v-chaos` (`--lens chaos`) alongside `v-executor` on every code diff (unless the user explicitly opts out). Passing `--lens` defaults `--role` to the lens's `min_role` (`verifier` for `chaos`/`pentester`, `verifier-lite` for `executor`/`deslop`), promotes `verifier-lite` to `verifier` when required, excludes tool-less seats when `needs_tools: true`, and spreads verifiers across distinct vendors via `panel_vendor_penalty`:
+2. **Launch the cold cross-vendor gauntlet in one command (`swarm panel spawn`)** — creates an immutable per-SHA detached
+   worktree under the room state dir, persists `panel_state:<track>` (roll-safe fail-closed expected-lens quorum),
+   generates injection-safe briefs with exact `file:line` signal/mutant hotspots, and spawns across distinct vendors:
 
 ```bash
-swarm spawn --room "$R" --as v-executor --lens executor --track "Sessions schema" \
-  --workspace ../repo-worktrees/auth-db --base main --brief briefs/verify-auth-db.md
-swarm spawn --room "$R" --as v-deslop --lens deslop --track "Sessions schema" \
-  --workspace ../repo-worktrees/auth-db --base main --brief briefs/verify-auth-db.md
-swarm spawn --room "$R" --as v-chaos --lens chaos --track "Sessions schema" \
-  --workspace ../repo-worktrees/auth-db --base main --brief briefs/verify-auth-db.md
-# Add `--as v-pentester --lens pentester` whenever panel-check flags security_grep=true,
-# and suggested lenses (`state`, `cartographer`, `simplifier`) when scope warrants them.
+swarm panel spawn --room "$R" --workspace ../repo-worktrees/auth-db --base main --track "Sessions schema" \
+  [--invariants plan-invariants.md] [--mutate-file /tmp/mutate-auth.json]
 ```
 
-On complex or high-stakes tracks (parsers, state machines, formal proofs, money paths), you may also launch `v-chaos`
-first right after Phase 1 builds complete to fuzz edge inputs and mutation-test guards in `$TMPDIR`, then run `v-deslop`
-and the remaining cold verifiers once chaos fixes land.
-
-Hand each verifier **only** the diff (`--base`), the repo/worktree (anchor at the main repo root if a single verifier
-inspects multiple worktrees that may later be removed), `plan-invariants.md`, and clean Tier-0 pointers. Use
-`--role verifier-lite` only for routine checks when a lens permits it; use `--role verifier` for money, security,
-concurrency, or disputed findings.
+On complex or high-stakes tracks (parsers, state machines, formal proofs, money paths), pass `--stage chaos-first` to
+spawn `v-chaos` alone first (while keeping the full `expected_lenses` fail-closed in `swarm verdicts`), fix any breaks,
+then re-run `swarm panel spawn` (roster-idempotent) to launch the remaining lenses (`v-executor`, `v-deslop`, etc.).
 
 3. **Wait for every lens to post its verdict:**
 
@@ -201,7 +197,12 @@ swarm --room "$R" wait --as coordinator --wake-kinds question,verdict,done,syste
      message).
    - Send one consolidated, numbered fix post (`--to <worker>`) with `file:line` citations and required tests.
    - Wait (`swarm wait`) for the worker to report a **new** HEAD SHA via `--kind done`.
-   - Re-wake active track verifiers on the new SHA (retire satisfied non-overlapping lenses with `swarm stop`).
+   - Retarget the entire track panel onto the new immutable SHA in one command:
+     ```bash
+     swarm panel reverify --room "$R" --sha <new-head-sha> --track "Sessions schema" --workspace ../repo-worktrees/auth-db --note "fixed race + tightened tests"
+     ```
+     (`reverify` pre-checks all live verifiers are idle with no unread wakes, creates a new immutable per-SHA detached
+     checkout, restarts seats onto it, and posts exact `prev_sha..new_sha` delta review wakes.)
    - If a verifier rejects the same track twice, promote the track's worker role band (`simple` → `worker` → `deep`) or
      escalate to the user if blocked on a product/design call.
 3. **Gate completion on fail-closed quorum:**
@@ -210,8 +211,9 @@ swarm --room "$R" wait --as coordinator --wake-kinds question,verdict,done,syste
 swarm --room "$R" verdicts --sha <head-sha> [--track "<T>"]
 ```
 
-Do not advance to Phase 4 until `swarm verdicts` exits `0` (every expected non-retired verifier `PASS`, none
-`PENDING`/`GONE`).
+Do not advance to Phase 4 until `swarm verdicts` exits `0` (every declared expected lens and non-retired verifier `PASS`,
+none `PENDING`/`GONE`). `swarm done` automatically cleans up detached panel worktrees while preserving `panel_state:*`
+for room archives (or run `swarm panel clean --room "$R"` after stopping verifiers).
 
 ---
 
@@ -259,8 +261,7 @@ To debate an existing plan or audit a branch/PR diff without implementing anythi
 run Phase 0 alone (on a plan) or Phase 2 alone (on a diff — zero worktrees required), then call `swarm done`:
 
 ```bash
-swarm panel-check --base main --workspace <repo> --json
-# Spawn required floor lenses (executor, deslop, chaos, plus pentester if flagged; add state/cartographer as needed) with --base main
+swarm panel spawn --room "$R" --workspace <repo> --base main
 # Wait for verdicts, collapse/refute overlapping findings, check `swarm verdicts --sha <head>`, then `swarm done`.
 ```
 

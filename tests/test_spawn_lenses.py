@@ -82,6 +82,9 @@ class SpawnLensesTest(unittest.TestCase):
         self.room = "lens-room"
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
+        prev_agent = os.environ.pop("SWARM_AGENT", None)
+        if prev_agent is not None:
+            self.addCleanup(os.environ.__setitem__, "SWARM_AGENT", prev_agent)
 
     def _run_cli(self, argv, cfg=None):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -347,6 +350,9 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
     def setUp(self):
         self.r = fakeredis.FakeStrictRedis(decode_responses=True)
         self.room = "v-room"
+        prev_agent = os.environ.pop("SWARM_AGENT", None)
+        if prev_agent is not None:
+            self.addCleanup(os.environ.__setitem__, "SWARM_AGENT", prev_agent)
 
     def _run_cli(self, argv, *, cfg=None, env=None):
         stdout, stderr = io.StringIO(), io.StringIO()
