@@ -1,34 +1,46 @@
 # Contributing to swarm
 
-## Keep embedded skills and prompts in sync
+## Keep embedded skills, prompts, and docs in sync
 
-Whenever a feature is added, changed, or removed, update the embedded skills, worker prompt, and user-facing docs in the **same commit or PR**. Coding agents rely directly on these files at runtime—stale skills cause coordinators and workers to miss flags, misuse commands, or break presence and wakeup rules.
+Whenever a feature is added, changed, or removed, update the embedded skills, worker/lens prompts, and reference docs in the **same commit or PR**. Coding agents read these files directly at runtime - stale skills cause coordinators and workers to miss flags, misuse commands, or break presence and wakeup rules.
 
-Check every file below that touches your change:
+Check every row that touches your change:
 
 | Surface | Files to update |
 |---|---|
-| Coordinator workflow, spawning, watching/waiting, presence, verification, reaping, wakeups, room roll | `skills/swarm/SKILL.md` |
-| Joining rooms, `swarm wait` / `poll` / `watch.sh`, addressing (`--to`, `--cc`, `--kind`), notes, search | `skills/rooms/SKILL.md`, `skills/rooms/scripts/watch.sh` |
+| Coordinator workflow, spawning, `swarm restart`, watching/waiting, presence, verification, reaping, wakeups, room roll | `skills/swarm/SKILL.md` |
+| Joining rooms, `swarm wait` / `poll` / `watch.sh`, addressing (`--to`, `--cc`, `--kind`), verdicts, notes, search | `skills/rooms/SKILL.md`, `skills/rooms/scripts/watch.sh` |
 | Headroom meters, seat/model/role selection, local inference seats, rates/ratings, cost/compaction settings | `skills/headroom/SKILL.md` |
 | Behavior expected of spawned headless workers and verifiers | `src/swarm/prompts/worker.md` |
+| Built-in verifier lenses (`swarm lenses`, `swarm panel-check`, `--lens`) | `src/swarm/prompts/lenses/*.md`, `src/swarm/lenses.py`, `src/swarm/panel.py` |
 | Reference docs & starter config | `docs/cli.md`, `docs/seats.md`, `docs/board.md`, `docs/setup.md`, `docs/architecture.md`, `examples/config.yaml`, `examples/global-rules.md` |
+| Agent architecture maps (after structural changes) | `codemaps/architecture.md` and the matching `codemaps/<subsystem>.md` |
 
 Notes:
 - `swarm init --link-skills` symlinks `skills/*` directly into `~/.agents/skills/` (and agent skill dirs), so skill edits apply immediately once saved.
-- `src/swarm/prompts/worker.md` is bundled as package data (`pyproject.toml`), so reinstall after editing it or Python modules.
+- `src/swarm/prompts/*.md` and `src/swarm/prompts/lenses/*.md` are bundled as package data (`pyproject.toml`), so reinstall (or use an editable install) after editing them or Python modules.
 
 ## Development & testing
 
-```bash
-# Run the test suite
-PYTHONPATH=src:tests:. python -m unittest discover -s tests -v
+Requires Python 3.10+ and a local Redis server for E2E tests (`./examples/start-redis.sh`).
 
-# Run targeted tests
+```bash
+# Editable install with dev dependencies (fakeredis[lua])
+pip install -e ".[dev]"
+
+# Full unit + Redis E2E suite (matches CI in .github/workflows/ci.yml)
+SWARM_TEST_REQUIRE_REDIS=1 SWARM_TEST_URL=redis://127.0.0.1:6379/15 \
+  PYTHONPATH=src:tests:. python -m unittest discover -s tests -v
+
+# Targeted tests (unit/fake-Redis classes run without a live Redis server)
 PYTHONPATH=src:tests:. python -m unittest tests/test_config.py tests/test_blocks.py -v
 
-# Pull latest commits and rebuild the installed `swarm` CLI (or reinstall from this checkout directly)
+# Pull latest commits and rebuild the installed `swarm` CLI
 swarm selfupdate          # or: uv tool install --reinstall .
 ```
 
-Add or update unit tests under `tests/` for every behavioral change, and verify relevant tests pass before committing or pushing.
+## Pull requests
+
+- Add or update tests under `tests/` for every behavioral change (E2E against Redis when touching streams, locks, spawning, restarting, or room rolls).
+- Keep `codemaps/` and `docs/` current when adding commands, modules, or Redis fields; put internal member hash keys in `store.PRIVATE_FIELDS`.
+- Verify the relevant unit and Redis E2E tests pass before pushing; CI runs the full suite on Python 3.10 and 3.12 against `redis:7-alpine`.

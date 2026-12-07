@@ -1,0 +1,39 @@
+# Store: Redis Streams Rooms & State
+
+> Generated: 2026-12-06 | Base commit: 0120c6c | Token-lean codemap
+
+Source: `src/swarm/store.py` (with `src/swarm/wakeups.py` for wake modeling).
+
+## Key Schema (`prefix = SWARM_KEY_PREFIX or "swarm"`)
+
+| Builder | Redis Type | Purpose |
+|---|---|---|
+| `store.py::k_stream(room)` | Stream | Ordered room posts (`from`, `to`, `cc`, `body`, `kind`, `topic`, `reply_to`, `sha`, `status`, `carried_from`, `origin_id`, `origin_hops`, `auto`) |
+| `store.py::k_cursor(room, agent)` | String | Last examined stream ID for `agent` |
+| `store.py::k_presence(room, agent)` | String (TTL `PRESENCE_TTL` = 90s) | Liveness heartbeat; expired presence marks non-retired members `gone` |
+| `store.py::k_member(room, agent)` | Hash | Member metadata (`role`, `track`, `harness`, `model`, `effort`, `workspace`, `state`, `doing`, `lens`, `verified`, usage counters, plus `PRIVATE_FIELDS`) |
+| `store.py::k_groups(room, agent)` | Set | Group names matching `@group` recipients |
+| `store.py::k_meta(room)` | Hash | Room `title`, `local_mode`, rollover metadata |
+| `store.py::k_notes(room, agent)` | Hash | Persistent scratchpad (`body`, `at`, capped at `NOTES_MAX_BYTES` = 16 KiB) |
+| `store.py::k_moved(room)` | String (TTL) | Redirect pointer set by `roll_room` (`old -> new`) |
+| `store.py::k_spawn_lock(room)` / `k_pool_lock(pool)` | Lock | Distributed spawn & local-pool slot serialization |
+| `store.py::archive_*` | Parallel keys | Archived copies under `archive_prefix` keyed by `<room>:<epoch-ms>` (`ARCHIVE_ID_RE`) |
+
+## Member Privacy & State Constants
+
+- `store.py::PRIVATE_FIELDS`: stripped from `list_roster` / board display (`replay_floor`, `backlog_floor`, `auto_seat`, `failover_at`, `lens_needs_tools`, `no_snapshot`, `spawn_base`, `spawn_coordinator`, `SESSION_FIELDS`).
+- `store.py::FAILURE_FIELDS`: `failure_id`, `failure_at`, `failure_kind`, `failure_reason` (written atomically via `RECORD_FAILURE` Lua).
+- `store.py::SHUTDOWN = "__SHUTDOWN__"`; completion is `kind="done"` from coordinator (not `done_report=1`).
+
+## Core Operations
+
+| Area | Symbols (`src/swarm/store.py`) | Contract |
+|---|---|---|
+| Config & IDs | `default_url`, `env_room`, `resolve_room`, `sanitize_room`, `state_root`, `room_file`, `ident`, `archive_id` | `REPO_ROOM = "."` resolves to git common dir basename; state lives in `$SWARM_STATE_DIR` or `$XDG_STATE_HOME/swarm` |
+| Delivery | `addressed_to`, `split_cc`, `wakes`, `deliverable`, `read_cursor_batch`, `read_from_cursor`, `commit_cursor` | `cc` recipients stay in `to` for delivery but do not trigger wakes; `commit_cursor` returns `False` if room rolled |
+| Verdicts | `supersede_verdicts`, `_verdict_order`, `_scan_verdicts`, `collect_verdicts`, `latest_verdict_by_verifier` | Bidirectional SHA prefix match (exact for `plan-*`); fail-closed quorum over all non-retired read-only verifiers (`PASS`/`CHANGES_NEEDED`/`PENDING`/`GONE`) |
+| Membership | `join_member`, `touch_presence`, `shown_state`, `roster_entry`, `list_roster`, `list_archived_roster` | `replay=True` with `backlog=SPAWN_BACKLOG` (20) sets `backlog_floor` so broadcasts are capped while direct `@agent` posts replay |
+| Archiving | `archive_room` (`_LUA_ARCHIVE`), `unarchive_room` (`_LUA_UNARCHIVE`), `delete_archive`, `clear_room` (`_LUA_CLEAR`), `sweep_idle` | Lua scripts check present members unless `force=True`; `sweep_idle` also checks `has_worker_process` (`*.pid`) |
+| Room Rollover | `roll_room`, `moved_to`, `_open_successor`, `_carry_latest_verdicts`, `_carry_pending_posts`, `_held_verdict` | Creates `new` + cursors before redirect; carries latest verdicts with `origin_id`/`origin_hops` and `cc=to` (held, non-waking) plus unread/roll-window posts |
+| Stalls | `room_state_counts`, `stall_members`, `failed_state`, `stalled_room`, `claim_stall_alert` | Flags rooms with no working members and an unaddressed crash/block older than `DEFAULT_STALL_MINUTES` (15) |
+| Analytics | `wakeups.py::count_room`, `wakeups.py::count_seat`, `wakeups.py::seats_from_roster` | Reconstructs turn wakes, held posts, and ack ratios from stream history |
