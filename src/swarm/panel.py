@@ -121,7 +121,7 @@ CHAOS_RULES = (
 
 
 def _is_executable_agent_file(rel_path: str) -> bool:
-    norm = rel_path.lstrip("./")
+    norm = PurePosixPath(rel_path).as_posix()
     if norm in EXECUTABLE_AGENT_EXACT:
         return True
     if PurePosixPath(norm).name in AGENT_MARKDOWN_BASENAMES:
