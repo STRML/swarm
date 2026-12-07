@@ -1119,13 +1119,59 @@ def _resolve_query(sha, canon, ambiguous):
     return (matches[0] if matches else query), False
 
 
+PANEL_STATE_PREFIX = "panel_state:"
+PANEL_REVIEW_PREFIX = "panel-review:"
+
+
+def panel_review_topic(sha):
+    """The topic of a post asking a panel verifier to review commit `sha`."""
+    return PANEL_REVIEW_PREFIX + sha
+
+
+def panel_review_sha(msg):
+    """The commit a panel review post names in its topic, or None for any other post."""
+    topic = msg.get("topic") or ""
+    return topic[len(PANEL_REVIEW_PREFIX):] if topic.startswith(PANEL_REVIEW_PREFIX) else None
+
+
+def panel_state_field(track):
+    """The `k_meta` field holding the declared panel of `track` (the empty track when a panel names none)."""
+    return PANEL_STATE_PREFIX + (track or "")
+
+
+def parse_panel_state(raw):
+    """A stored panel state as a dict, or None when it is not JSON or names no expected lenses."""
+    try:
+        state = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    lenses = state.get("expected_lenses") if isinstance(state, dict) else None
+    if not isinstance(lenses, list) or not lenses or not all(isinstance(lens, str) and lens for lens in lenses):
+        return None
+    return state
+
+
+def parse_panel_states(r, room, archive=None):
+    """{track: panel state, or None when corrupt} for every panel declared in a room or an archive."""
+    meta = r.hgetall(archive_meta(archive) if archive else k_meta(room))
+    return {
+        field[len(PANEL_STATE_PREFIX):]: parse_panel_state(raw)
+        for field, raw in meta.items() if field.startswith(PANEL_STATE_PREFIX)
+    }
+
+
+def _declared_head(state):
+    head = state.get("head_sha")
+    return _normal_target(head) if isinstance(head, str) and _is_hex_target(head.strip()) else None
+
+
 def _verdict_members(r, room, archive, track, is_readonly):
     roster = list_archived_roster(r, archive) if archive else list_roster(r, room)
     return [
         m for m in roster
         if is_readonly(m.get("role"))
         and (archive or m.get("state") != "retired")
-        and (track is None or m.get("track") == track)
+        and (track is None or (m.get("track") or "") == track)
     ]
 
 
@@ -1144,6 +1190,27 @@ def _verdict_row(member, target, verdict):
         "status": status,
         "msg_id": verdict["id"] if verdict else "",
     }
+
+
+def _synthetic_row(verifier, track, lens, target):
+    """A PENDING row for a verifier the declared panel expects and the roster does not have."""
+    member = {"agent": verifier, "track": track, "lens": lens, "present": True}
+    return _verdict_row(member, target, None) | {"present": False}
+
+
+def _declared_gaps(states, members, target_of):
+    """PENDING rows for each corrupt panel state and each declared (track, lens) no verifier holds."""
+    held = {((m.get("track") or ""), (m.get("lens") or "")) for m in members}
+    rows = []
+    for track, state in sorted(states.items()):
+        if state is None:
+            rows.append(_synthetic_row("<corrupt:panel_state>", track, "", target_of(track)))
+            continue
+        rows.extend(
+            _synthetic_row(f"<missing:{lens}>", track, lens, target_of(track))
+            for lens in dict.fromkeys(state["expected_lenses"]) if (track, lens) not in held
+        )
+    return rows
 
 
 def _quorum_exit(statuses):
@@ -1165,10 +1232,17 @@ def collect_verdicts(r, room, *, sha=None, track=None, archive=None, is_readonly
 
     A live room expects every verifier on the roster that has not been retired, present or not, so a crashed verifier
     shows as GONE and blocks a pass until `swarm stop` retires it. An archive lists all of them, retired ones too.
+
+    A panel declared in the room's meta (`panel_state:<track>`) adds to that: every lens it expects on its track must
+    be held by a verifier, a lens nobody holds or a state that cannot be read is a PENDING row, and with no `sha` the
+    verifiers on a declared track are judged at the head commit the panel declares, not at their newest verdict.
     """
     is_readonly = is_readonly or _default_readonly
     stream = archive_stream(archive) if archive else k_stream(room)
     members = _verdict_members(r, room, archive, track, is_readonly)
+    states = parse_panel_states(r, room, archive)
+    if track is not None:
+        states = {t: state for t, state in states.items() if t == track}
     newest, unkeyed = _scan_verdicts(r, stream)
     canon, ambiguous = _merge_targets({target for _, target in newest})
     by_verifier = {}
@@ -1181,26 +1255,42 @@ def collect_verdicts(r, room, *, sha=None, track=None, archive=None, is_readonly
 
     result = {
         "room": room, "archive": archive, "sha": sha, "track": track,
-        "expected": [m["agent"] for m in members], "unkeyed": unkeyed, "ambiguous": sorted(ambiguous),
-        "target": None,
+        "unkeyed": unkeyed, "ambiguous": sorted(ambiguous), "target": None,
     }
     if sha:
         target, clash = _resolve_query(sha, canon, ambiguous)
-        verdicts = [latest(m["agent"], target) for m in members]
-        rows = [_verdict_row(m, target, v) for m, v in zip(members, verdicts)]
+        rows = [_verdict_row(m, target, latest(m["agent"], target)) for m in members]
+        rows += _declared_gaps(states, members, lambda _track: target)
         code = VERDICT_EXIT_CHANGES if clash else _quorum_exit([row["status"] for row in rows])
-        result.update(target=target, rows=rows, exit_code=code, ambiguous_query=clash)
+        result.update(
+            target=target, rows=rows, exit_code=code, ambiguous_query=clash,
+            expected=[row["verifier"] for row in rows],
+        )
         return result
+
+    heads = {}
+    for declared, state in states.items():
+        head = _declared_head(state) if state else None
+        if head:
+            heads[declared] = _resolve_query(head, canon, ambiguous)
     rows, finals = [], []
     for m in members:
         agent = m["agent"]
-        finals.append(_verdict_row(m, "", latest(agent)))
+        head, clash = heads.get(m.get("track") or "", (None, False))
+        final = _verdict_row(m, head or "", None if clash else latest(agent, head))
+        finals.append(final)
         targets = sorted({t for t, _ in by_verifier.get(agent, ())}, key=lambda t: latest(agent, t)["order"])
         rows.extend(_verdict_row(m, t, latest(agent, t)) for t in targets)
-        if not targets:
-            rows.append(finals[-1])
+        if not targets or (head and head not in targets):
+            rows.append(final)
+    gaps = _declared_gaps(states, members, lambda declared: heads.get(declared, ("", False))[0])
+    rows += gaps
+    finals += gaps
     rows.sort(key=lambda row: (row["target"] == "", row["verifier"]))
-    result.update(rows=rows, exit_code=_quorum_exit([row["status"] for row in finals]), ambiguous_query=False)
+    result.update(
+        rows=rows, exit_code=_quorum_exit([row["status"] for row in finals]), ambiguous_query=False,
+        expected=[row["verifier"] for row in finals],
+    )
     return result
 
 
@@ -1833,9 +1923,12 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
 def _open_successor(r, old, new, roster, p, snapshot_head=None):
     stream = k_stream(new, p)
     pipe = r.pipeline(transaction=True)
-    title = r.hget(k_meta(old, p), "title")
-    if title:
-        pipe.hset(k_meta(new, p), "title", title)
+    carried_meta = {
+        field: value for field, value in r.hgetall(k_meta(old, p)).items()
+        if value and (field in ("title", "local_mode") or field.startswith(PANEL_STATE_PREFIX))
+    }
+    if carried_meta:
+        pipe.hset(k_meta(new, p), mapping=carried_meta)
     for member in roster:
         agent = member["agent"]
         fields = {k: v for k, v in r.hgetall(k_member(old, agent, p)).items() if k not in CARRY_FIELDS_SKIPPED}

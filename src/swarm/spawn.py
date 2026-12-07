@@ -259,6 +259,21 @@ def refuse_if_sandboxed():
     sys.exit(4)
 
 
+def refuse_if_worker(cmd_name):
+    """2 after saying why when the caller is a worker's seat (SWARM_AGENT is set), else None.
+
+    Spawning, restarting and panel orchestration belong to the coordinator: a seat that could run them could
+    replace its own verifiers."""
+    agent = os.environ.get("SWARM_AGENT")
+    if not agent:
+        return None
+    sys.stderr.write(
+        f"swarm {cmd_name}: refused for worker {store.terminal_line(agent)} (SWARM_AGENT is set); "
+        "only the coordinator runs this\n"
+    )
+    return 2
+
+
 def refuse_if_running(room, agent):
     try:
         pid = int(open(os.path.join(state_dir(room), f"{agent}.pid")).read().strip())
@@ -379,10 +394,14 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
 
 
 def post_brief(r, args):
-    if not args.brief:
-        return
-    text = sys.stdin.read() if args.brief == "-" else open(args.brief).read()
-    r.xadd(store.k_stream(args.room), store.make_fields(args.frm, "@" + args.agent, text.strip(), topic="brief"))
+    """Post the member's first instructions: `brief_text` under `brief_topic` when a caller built them, else --brief."""
+    text = getattr(args, "brief_text", None)
+    if text is None:
+        if not args.brief:
+            return
+        text = sys.stdin.read() if args.brief == "-" else open(args.brief).read()
+    topic = getattr(args, "brief_topic", None) or "brief"
+    r.xadd(store.k_stream(args.room), store.make_fields(args.frm, "@" + args.agent, text.strip(), topic=topic))
 
 
 def launch_worker(args, seat, *, extra_env=None):
@@ -546,6 +565,8 @@ def failover_pick_and_join(cfg, args, r, now, current_seat):
 
 
 def run_spawn(args):
+    if (refused := refuse_if_worker("spawn")) is not None:
+        return refused
     if not getattr(args, "room_given", False):
         sys.stderr.write("swarm spawn: --room is required (joining replays the room's broadcasts)\n")
         return 2
@@ -715,8 +736,13 @@ def _wait_for_restart_confirm(r, room, agent, new_pid, ready_path, timeout):
         time.sleep(0.05)
 
 
-def run_restart(args):
-    """Stop one worker process and respawn it in place with its recorded spawn flags."""
+def run_restart(args, *, before_launch=None):
+    """Stop one worker process and respawn it in place with its recorded spawn flags.
+
+    `before_launch` runs once the old process has exited and before its replacement starts, so a caller can
+    queue posts that only the replacement may read."""
+    if (refused := refuse_if_worker("restart")) is not None:
+        return refused
     refuse_if_sandboxed()
     try:
         r = store.connect(args.url)
@@ -844,6 +870,9 @@ def run_restart(args):
         preserve_auto_seat=(member.get("auto_seat") == "1"),
         preserve_verified=True,
     )
+
+    if before_launch is not None:
+        before_launch()
 
     ready_fd, ready_path = tempfile.mkstemp(prefix=f".restart-ready-{agent}-", dir=state_dir(room))
     os.close(ready_fd)

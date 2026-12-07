@@ -31,7 +31,7 @@ import redis
 
 from swarm import config as swarm_config
 from swarm import spawn as swarm_spawn
-from swarm import blocks, headroom, isolate, local, rates, store, usage_live
+from swarm import blocks, headroom, isolate, local, panel, rates, store, usage_live
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -275,6 +275,7 @@ class Worker:
         self.cold_rotating = False
         self.wake_omitted = None
         self.handled_carried = set()
+        self.riders = []
         self.failover_tried = None
         self.loaded = on_disk()
         self.refused_reload = None
@@ -1789,12 +1790,46 @@ class Worker:
     def ends_swarm(self, msg):
         return store.ends_swarm(msg, self.r.hget(store.k_member(self.room, msg["from"]), "role"))
 
-    def wake_safely(self, msgs, retry=None, blocked_reason=None):
+    def workspace_head(self):
+        """The commit checked out in the workspace: "" when it cannot be read, None with no workspace to read."""
+        if not self.workspace:
+            return None
         try:
-            return self.wake(msgs, retry, blocked_reason)
+            res = panel.hardened_git(self.workspace, ["rev-parse", "HEAD"])
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return res.stdout.decode("utf-8", "replace").strip().lower() if res.returncode == 0 else ""
+
+    def drop_stale_reviews(self, msgs):
+        if not any(store.panel_review_sha(m) is not None for m in msgs):
+            return msgs
+        fresh = filter_stale_panel_reviews(msgs, self.workspace_head())
+        if len(fresh) != len(msgs):
+            print(
+                f"swarm worker: {self.agent}: skipped {len(msgs) - len(fresh)} panel review post(s) for a commit "
+                "that is no longer under review",
+                file=sys.stderr,
+            )
+        return fresh
+
+    def wake_safely(self, msgs, retry=None, blocked_reason=None):
+        """Wake the seat on `msgs`; True when they are handled and the cursor may move past them.
+
+        Review posts for a superseded commit are dropped first. When nothing that wakes is left, the seat is not
+        run, and the posts that only ride along wait in memory for the next wake."""
+        riders = getattr(self, "riders", [])
+        try:
+            fresh = self.drop_stale_reviews(msgs)
+            if len(fresh) != len(msgs) and not self.any_wakes(fresh):
+                self.riders = riders + fresh
+                return True
+            handled = self.wake(riders + fresh, retry, blocked_reason)
         except Exception as exc:
             self.report_wake_error(exc, keep_block=bool(retry) and self.turn_started_at is None)
-            return True
+            handled = True
+        if handled:
+            self.riders = []
+        return handled
 
     def report_wake_error(self, exc, *, keep_block=False):
         reason = f"swarm worker error: {type(exc).__name__}: {exc}"
@@ -1900,6 +1935,27 @@ def parse_verdict_line(body):
             last = last[1:-1].strip()
     m = _VERDICT_RE.match(last)
     return (m.group(1), m.group(2)) if m else None
+
+
+def filter_stale_panel_reviews(msgs, workspace_head):
+    """`msgs` without the panel review posts whose commit is no longer the one under review.
+
+    A review post names its commit in its topic (`panel-review:<sha>`). It is stale when a newer review post in
+    the batch names another commit, or when `workspace_head` is not None and is not that commit. Every other
+    post is kept as it is.
+    """
+    reviews = [(m, sha) for m in msgs if (sha := store.panel_review_sha(m)) is not None]
+    if not reviews:
+        return msgs
+    newest = max(reviews, key=lambda review: store.id_key(review[0]["id"]))[1]
+
+    def current(sha):
+        if sha != newest:
+            return False
+        return workspace_head is None or (len(sha) >= 7 and workspace_head.startswith(sha.lower()))
+
+    stale = {m["id"] for m, sha in reviews if not current(sha)}
+    return [m for m in msgs if m["id"] not in stale]
 
 
 def auto_kind(msgs):
