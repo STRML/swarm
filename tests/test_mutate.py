@@ -1296,6 +1296,37 @@ class CommandTest(ScratchCase):
             self.assertLess(time.monotonic() - started, 0.5, path)
             self.assertEqual(cands, [], path)
 
+    def test_gitattributes_minus_diff_does_not_hide_candidates_and_run_dirs_are_reaped_between_mutants(self):
+        check_script = textwrap.dedent("""\
+            import os, sys
+            scratch_root = os.path.dirname(os.getcwd())
+            entries = sorted(os.listdir(scratch_root))
+            run_dirs = [e for e in entries if e.startswith("run-")]
+            if len(run_dirs) != 1:
+                sys.exit(f"stale run dirs left behind: {entries}")
+            sys.path.insert(0, "src")
+            from pkg.mod import allowed, bonus
+            assert allowed(18) is True and allowed(17) is False
+            assert bonus(5) == 5
+        """)
+        repo = _src_layout_repo(self.tmp)
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as f:
+            f.write("*.py -diff\n")
+        with open(os.path.join(repo, "tests", "check_clean.py"), "w", encoding="utf-8") as f:
+            f.write(check_script)
+        _git(repo, "add", ".gitattributes", "tests/check_clean.py")
+        _git(repo, "commit", "-q", "-m", "mark py -diff")
+
+        code, out, err = self.run_cmd(
+            _args(repo, [sys.executable, "tests/check_clean.py"], max=3, json=True)
+        )
+        report = json.loads(out)
+        self.assertEqual(code, 1, err)
+        self.assertTrue(report["baseline_ok"])
+        self.assertEqual(report["summary"]["total"], 3)
+        self.assertEqual(report["summary"]["killed"], 2)
+        self.assertEqual(report["summary"]["survived"], 1)
+
     def test_json_output_is_the_frozen_schema_without_source_or_output(self):
         repo = _src_layout_repo(self.tmp)
         code, out, err = self.run_cmd(_args(repo, UNITTEST_CMD, json=True))

@@ -32,7 +32,13 @@ except ModuleNotFoundError:
     from test_worker_e2e import SwarmE2E, pid_alive, redis_up
 
 ROOM = "panel-room"
-HARDENED = list(panel.HARDENED_GIT[1:])
+HARDENED = [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "submodule.recurse=false",
+    "-c", "diff.noprefix=false",
+    "-c", "diff.mnemonicPrefix=false",
+]
 
 
 def git(repo, *args):
@@ -375,11 +381,20 @@ class PanelSpawnTests(PanelCase):
 
     def test_spawn_recovers_from_corrupt_panel_state(self):
         chaos_change(self.repo, "x")
-        self.r.hset(store.k_meta(self.room), store.panel_state_field("api"), "{corrupt")
+        for bad_raw in (
+            "{corrupt",
+            json.dumps({"expected_lenses": ["executor"], "base_sha": self.base, "head_sha": "a" * 40, "repo_root": ""}),
+            json.dumps({"expected_lenses": ["executor"], "base_sha": self.base, "head_sha": "a" * 40, "repo_root": 7}),
+        ):
+            self.r.hset(store.k_meta(self.room), store.panel_state_field("api"), bad_raw)
+            code, _, _, dry_err = self.spawn_panel("--track", "api", "--lenses", "executor", "--dry-run")
+            self.assertEqual(code, 0, dry_err)
+            self.assertNotIn("replacing unreadable", dry_err)
         code, out, _, err = self.spawn_panel("--track", "api", "--lenses", "executor")
         self.assertEqual(code, 0, err)
         self.assertEqual(out["spawned"], ["v-api-executor"])
         self.assertEqual(self.state_of("api")["expected_lenses"], ["executor"])
+        self.assertEqual(self.state_of("api")["repo_root"], self.repo)
 
 
 class PanelWorktreeTests(PanelCase):
@@ -446,6 +461,20 @@ class PanelWorktreeTests(PanelCase):
         self.assertEqual(code, 2)
         self.assertIn("holds a symlink that leaves it", err)
         self.assertEqual([call.agent for call in self.spawned], ["v-executor", "v-deslop"])
+
+        os.remove(os.path.join(self.wt(head), "src", "etc"))
+        git(self.wt(head), "checkout", "-q", "--detach", self.base)
+        code, _, _, err = self.spawn_panel("--lenses", "executor,deslop,chaos")
+        self.assertEqual(code, 2)
+        self.assertIn("is not at the expected commit", err)
+
+    def test_inside_requires_path_separator_boundary(self):
+        root = os.path.join(self.tmp, "state")
+        sibling = os.path.join(self.tmp, "state2", "wt")
+        os.makedirs(root)
+        os.makedirs(sibling)
+        self.assertFalse(panel_cmd._inside(sibling, root))
+        self.assertTrue(panel_cmd._inside(os.path.join(root, "wt"), root))
 
     def test_track_keys_are_path_safe_short_and_distinct_for_titles_that_slug_alike(self):
         self.assertEqual(panel_cmd.track_key(""), "main")
@@ -786,6 +815,22 @@ class PanelRetargetTests(PanelCase):
         code, out, _, _ = self.reverify(head_b)
         self.assertEqual((code, out["current"]), (0, ["v-deslop", "v-executor"]))
         self.assertEqual(len(self.reviews("v-deslop", head_b)), 1, "a repeat run queues no second request")
+
+    def test_reverify_refuses_missing_base_sha_or_repo_root(self):
+        self.start_panel("executor")
+        head_b = chaos_change(self.repo, "b")
+        self.idle()
+        good = self.state_of()
+        for mutate_state, expected_err in (
+            (lambda s: s.update(base_sha="not-a-sha"), "cannot be read"),
+            (lambda s: s.update(repo_root=""), "missing repo_root"),
+        ):
+            state = dict(good)
+            mutate_state(state)
+            self.r.hset(store.k_meta(self.room), store.panel_state_field(""), json.dumps(state))
+            code, _, _, err = self.reverify(head_b, "--repo", self.repo)
+            self.assertEqual(code, 2)
+            self.assertIn(expected_err, err)
 
     def test_a_failed_restart_is_reported_and_retried_by_the_next_run(self):
         head_a = self.start_panel("executor", "deslop")
@@ -1278,6 +1323,14 @@ class StaleReviewFilterTests(unittest.TestCase):
         w.wake_safely([self.review(3, self.A)])
         self.assertEqual(w.woken[-1], ["3-0"])
 
+        w.workspace = "/nonexistent/workspace"
+        with mock.patch.object(panel, "hardened_git", side_effect=OSError("git missing")):
+            self.assertEqual(w.workspace_head(), "")
+            w.woken.clear()
+            with contextlib.redirect_stderr(io.StringIO()):
+                w.wake_safely([self.review(4, self.A)])
+        self.assertEqual(w.woken, [], "a git OSError must drop the review rather than waking")
+
     @unittest.skipIf(fakeredis is None, "fakeredis not installed")
     def test_spoofed_or_non_waking_panel_review_posts_cannot_supersede_coordinator_reviews(self):
         tmp = os.path.realpath(tempfile.mkdtemp())
@@ -1287,6 +1340,7 @@ class StaleReviewFilterTests(unittest.TestCase):
         head = git(repo, "rev-parse", "HEAD")
         w = self.fake_worker(repo)
         store.join_member(w.r, ROOM, "coordinator", role="coordinator")
+        store.join_member(w.r, ROOM, "lead", role="coordinator")
         store.join_member(w.r, ROOM, "b-rogue", role="worker")
 
         # Non-coordinator spoofed panel-review:<other> must not suppress coordinator's real review for head.
@@ -1303,6 +1357,12 @@ class StaleReviewFilterTests(unittest.TestCase):
         ]
         self.assertTrue(w.wake_safely(batch2))
         self.assertEqual(w.woken[-1], ["3-0", "4-0", "5-0", "6-0"])
+
+        # A coordinator with a custom member id is recognized via Redis role lookup and can supersede stale reviews.
+        w.woken.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(w.wake_safely([self.review(7, self.A, frm="lead"), self.review(8, head, frm="lead")]))
+        self.assertEqual(w.woken[-1], ["8-0"])
 
     @unittest.skipIf(fakeredis is None, "fakeredis not installed")
     def test_cmd_send_rejects_panel_review_topic_for_workers_and_non_coordinators(self):

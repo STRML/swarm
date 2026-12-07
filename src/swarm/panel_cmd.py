@@ -252,18 +252,18 @@ def _ensure_panel_worktree(repo, room, track, sha):
 
 # ---- panel state and roster -------------------------------------------------
 
-def _read_state(r, room, track, *, allow_corrupt=False):
+def _read_state(r, room, track, *, dry_run=False):
     raw = r.hget(store.k_meta(room), store.panel_state_field(track))
     if raw is None:
         return None
     state = store.parse_panel_state(raw)
-    if state is None:
-        if allow_corrupt:
+    repo_root = state.get("repo_root") if state is not None else None
+    if state is None or not isinstance(repo_root, str) or not repo_root.strip():
+        if not dry_run:
             sys.stderr.write(
                 f"swarm panel spawn: warning: replacing unreadable panel state for track {track or '-'}\n"
             )
-            return None
-        raise PanelError(2, f"the panel state of track {track!r} cannot be read; run `swarm panel spawn` to declare it again")
+        return None
     return state
 
 
@@ -647,7 +647,7 @@ def _cmd_spawn(args, r):
     invariants = _checked_invariants(getattr(args, "invariants", None), workspace, check)
     mutants = _mutant_rows(getattr(args, "mutate_file", None), workspace, head, merge_base)
 
-    state = _read_state(r, room, track, allow_corrupt=True) or {}
+    state = _read_state(r, room, track, dry_run=dry_run) or {}
     _refuse_other_repo(state, repo)
     state.update(
         expected_lenses=[label for _, label in expected], base_sha=merge_base, repo_root=repo.root,

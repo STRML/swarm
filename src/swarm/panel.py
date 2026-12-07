@@ -14,7 +14,7 @@ from pathlib import PurePosixPath
 
 PROSE_EXTENSIONS = frozenset({".md", ".txt", ".rst", ".adoc"})
 AGENT_MARKDOWN_BASENAMES = frozenset(
-    {"CLAUDE.md", "AGENTS.md", "CONTEXT.md", "GEMINI.md", "CONTRIBUTING.md"}
+    {"claude.md", "agents.md", "context.md", "gemini.md", "contributing.md"}
 )
 EXECUTABLE_AGENT_PREFIXES = (
     "docs/adr/",
@@ -32,7 +32,7 @@ EXECUTABLE_AGENT_EXACT = frozenset({"examples/global-rules.md", ".mcp.json"})
 SECURITY_GREP_RE = re.compile(
     r"auth|credential|password|passwd|secret|token|api[_-]?key|crypt|hmac|"
     r"signature|permission|sudo|chmod|eval|exec\(|subprocess|shell=True|"
-    r"sanitiz|escape|injection|curl[^|\n]*\|[^\n]*sh|sandbox|symlink|O_NOFOLLOW|"
+    r"sanitiz|escape|injection|sandbox|symlink|O_NOFOLLOW|"
     r"refuse_if_sandboxed|os\.system|os\.popen|os\.exec|pickle|yaml\.load|"
     r"ctypes|r\.eval|verify\s*=\s*False|dangerously-skip-permissions|"
     r"allowedTools|claude_flags",
@@ -53,6 +53,7 @@ SPECIAL_MODE_RE = re.compile(
     r"^(?:(?:new file|new|old|deleted file) mode (?:120000|160000)"
     r"|index [0-9a-f]+\.\.[0-9a-f]+ (?:120000|160000))$"
 )
+BINARY_DIFF_RE = re.compile(r"^(?:Binary files .+ differ|GIT binary patch)$")
 BACKTICK_RE = re.compile(r"`([^`\n]{2,200})`")
 CITATION_RE = re.compile(
     r"(?:/|\.(?:py|md|toml|yaml|yml|json|sh|ts|tsx|js|jsx|rs|go|sql)\b|[a-z0-9]+_[a-z0-9_]+|\(\)$)"
@@ -120,18 +121,27 @@ CHAOS_RULES = (
 )
 
 
-AGENT_MARKDOWN_BASENAMES_LOWER = frozenset(name.lower() for name in AGENT_MARKDOWN_BASENAMES)
-EXECUTABLE_AGENT_PREFIXES_LOWER = tuple(prefix.lower() for prefix in EXECUTABLE_AGENT_PREFIXES)
-EXECUTABLE_AGENT_EXACT_LOWER = frozenset(path.lower() for path in EXECUTABLE_AGENT_EXACT)
+def _has_curl_pipe_sh(text: str) -> bool:
+    """Linear-time check for `curl ... | ... sh` without regex backtracking."""
+    low = text.lower()
+    idx = low.find("curl")
+    if idx == -1:
+        return False
+    pipe = low.find("|", idx + 4)
+    return pipe != -1 and "sh" in low[pipe + 1:]
+
+
+def _matches_security_pattern(text: str) -> bool:
+    return bool(SECURITY_GREP_RE.search(text)) or _has_curl_pipe_sh(text)
 
 
 def _is_executable_agent_file(rel_path: str) -> bool:
     norm = PurePosixPath(rel_path).as_posix().lower()
-    if norm in EXECUTABLE_AGENT_EXACT_LOWER:
+    if norm in EXECUTABLE_AGENT_EXACT:
         return True
-    if PurePosixPath(norm).name in AGENT_MARKDOWN_BASENAMES_LOWER:
+    if PurePosixPath(norm).name in AGENT_MARKDOWN_BASENAMES:
         return True
-    return any(norm.startswith(prefix) for prefix in EXECUTABLE_AGENT_PREFIXES_LOWER)
+    return any(norm.startswith(prefix) for prefix in EXECUTABLE_AGENT_PREFIXES)
 
 
 def _split_lf_lines(text: str) -> list[str]:
@@ -282,9 +292,15 @@ class _SignalScan:
         self._scan_code(line, code, added=added)
 
     def security(self, sign: str, content: str) -> None:
-        if SECURITY_GREP_RE.search(content):
+        if "\x00" in content:
+            self.special_mode = True
+            self.sec_reasons.append(f"binary content in {sign}{self.path}")
+        if len(content) > MAX_SCAN_CHARS:
+            self.sec_reasons.append(f"oversized diff line in {sign}{self.path}")
+        sample = content[:MAX_SCAN_CHARS]
+        if _matches_security_pattern(sample):
             self.sec_reasons.append(f"security pattern in {sign}{self.path}")
-        if FILESYSTEM_RE.search(content):
+        if FILESYSTEM_RE.search(sample):
             self.touches_fs = True
 
     def added(self, line: int, content: str) -> None:
@@ -523,9 +539,11 @@ def _inspect_untracked(workspace: str, rel_paths: list[str], scan: _SignalScan) 
         file_lines = _split_lf_lines(text)
         for lineno, line in enumerate(file_lines, start=1):
             scan.added(lineno, line)
-        if any(SECURITY_GREP_RE.search(line) for line in file_lines):
+            if len(line) > MAX_SCAN_CHARS:
+                sec_reasons.append(f"oversized line in untracked {rel}")
+        if any(_matches_security_pattern(line[:MAX_SCAN_CHARS]) for line in file_lines):
             sec_reasons.append(f"security pattern in untracked {rel}")
-        if FILESYSTEM_RE.search(text):
+        if any(FILESYSTEM_RE.search(line[:MAX_SCAN_CHARS]) for line in file_lines):
             scan.touches_fs = True
 
 
@@ -571,6 +589,11 @@ def _scan_unified_diff(diff_text: str, scan: _SignalScan) -> None:
         if SPECIAL_MODE_RE.match(line):
             scan.special_mode = True
             scan.sec_reasons.append(f"symlink or gitlink in diff: {scan.path}")
+            continue
+
+        if BINARY_DIFF_RE.match(line):
+            scan.special_mode = True
+            scan.sec_reasons.append(f"binary diff in {scan.path}")
             continue
 
         plus_path = _parse_header_path(line, "+++ ", "b/")
@@ -646,12 +669,13 @@ def _git_text(workspace: str, args: list[str], failure: str, scan: _SignalScan) 
 def _scan_workspace(ws: str, merge_base: str, scan: _SignalScan) -> tuple[list[str], list[str], bool]:
     """Scan the merge-base diff and untracked files; returns (changed paths, untracked paths, every git call ok)."""
     names = _git_text(
-        ws, ["diff", "--no-ext-diff", "--no-color", "--no-renames", "--name-only", "-z", merge_base],
+        ws,
+        ["diff", "--no-ext-diff", "--no-color", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", merge_base],
         "git diff --name-only failed", scan,
     )
     diff_text = _git_text(
         ws,
-        ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short", "--ignore-submodules=none", merge_base],
+        ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--text", "--submodule=short", "--ignore-submodules=none", merge_base],
         "git diff failed", scan,
     )
     others = _git_text(ws, ["ls-files", "-z", "--others", "--exclude-standard"], "git ls-files failed", scan)

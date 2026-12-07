@@ -68,7 +68,7 @@ OUTPUT_TAIL_BYTES = 4096
 OUTPUT_TAIL_LINES = 15
 
 GIT_EXTRA_OPTIONS = ("--no-optional-locks", "--literal-pathspecs")
-DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M")
+DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "-M")
 LINK_MODES = frozenset({b"120000", b"160000"})
 HUNK_RE = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
