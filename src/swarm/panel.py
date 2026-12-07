@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import glob
 import hashlib
 import json
 import os
@@ -10,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+from collections import Counter
 from pathlib import PurePosixPath
 
 PROSE_EXTENSIONS = frozenset({".md", ".txt", ".rst", ".adoc"})
@@ -49,12 +49,75 @@ FILESYSTEM_RE = re.compile(
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
 MODE_755_RE = re.compile(r"^(?:new mode|new file mode) 100755$")
+SPECIAL_MODE_RE = re.compile(
+    r"^(?:(?:new file|new|old|deleted file) mode (?:120000|160000)"
+    r"|index [0-9a-f]+\.\.[0-9a-f]+ (?:120000|160000))$"
+)
 BACKTICK_RE = re.compile(r"`([^`\n]{2,200})`")
 CITATION_RE = re.compile(
     r"(?:/|\.(?:py|md|toml|yaml|yml|json|sh|ts|tsx|js|jsx|rs|go|sql)\b|[a-z0-9]+_[a-z0-9_]+|\(\)$)"
 )
 
 MAX_UNTRACKED_BYTES = 1024 * 1024
+MAX_SCAN_CHARS = 2000
+MAX_SIGNALS = 20
+MAX_SIGNALS_PER_FILE_RULE = 3
+MAX_PATH_CHARS = 200
+SANITIZED_PATH = "<sanitized-path>"
+SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+
+COMMENT_MARKERS = {
+    **dict.fromkeys((".py", ".sh", ".rb", ".yaml", ".yml", ".toml"), "#"),
+    **dict.fromkeys((".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".php", ".c", ".cpp", ".java", ".swift"), "//"),
+    **dict.fromkeys((".sql", ".lua"), "--"),
+}
+# What follows the marker on a shebang or doc-comment line, which is never counted as a comment.
+DOC_COMMENT_STARTS = {"#": ("!",), "//": ("/", "!"), "--": ("-",)}
+COMMENT_EXEMPT_RE = re.compile(
+    r"SPDX-License-Identifier|\bcopyright\b|\blicen[sc]e|noqa|type:\s?ignore|pragma|"
+    r"eslint-disable|phpcs:ignore|shellcheck disable",
+    re.IGNORECASE,
+)
+TEST_DIRS = frozenset({"tests", "test", "__tests__"})
+
+SLOP_COMMENT_RULES = (
+    ("ai_tell_comment", re.compile(
+        r"\bstep \d+:|\bnow we\b|lessons learned|fix round \d|per review|"
+        r"\b(?:delve|seamless|streamline|comprehensive|leverage|tapestry|pivotal)\b",
+        re.IGNORECASE,
+    )),
+    ("excuse_comment", re.compile(
+        r"\b(?:TODO|FIXME|HACK|XXX)\b|(?i:\bfor now\b|\bworkaround\b|\btemporary\b)"
+    )),
+)
+DEBUG_LEFTOVER_RE = re.compile(
+    r"\bbreakpoint\(\)|\bpdb\.set_trace\b|\bconsole\.log\(|\bvar_dump\(|\bdd\("
+)
+BROAD_EXCEPT_RE = re.compile(
+    r"^except(?:\s+(?:Exception|BaseException)(?:\s+as\s+\w+)?)?\s*:\s*(pass)?$"
+)
+EMPTY_CATCH_RE = re.compile(r"\bcatch\s*\([^)]*\)\s*\{\s*\}")
+CHAOS_RULES = (
+    ("concurrency_lock", re.compile(
+        r"\b(?:threading|multiprocessing|asyncio|flock|rlock|mutex|semaphore|lock)\b|"
+        r"subprocess\.(?:Popen|run)|os\.(?:kill|killpg|replace)|shutil\.rmtree",
+        re.IGNORECASE,
+    )),
+    ("database_sql", re.compile(
+        r"\bSELECT\b.+\bFROM\b|"
+        r"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|ALTER\s+TABLE|CREATE\s+TABLE)\b|"
+        r"(?i:\b(?:wpdb|sqlite3|cursor\.execute|redis)\b)"
+    )),
+    ("parser_codec", re.compile(
+        r"\b(?:re\.compile|json\.loads|yaml\.|pickle|struct\.|parse_|decode\(|encode\()|eval\("
+    )),
+    ("hooks_ipc", re.compile(
+        r"\b(?:add_action|add_filter|wp_ajax\w*|socket|requests|urllib)\b|\bSIG[A-Z0-9_]+\b"
+    )),
+    ("money_state", re.compile(
+        r"\b(?:invoice|payment|refund|billing|balance|ledger|state_machine)\b", re.IGNORECASE
+    )),
+)
 
 
 def _is_executable_agent_file(rel_path: str) -> bool:
@@ -73,6 +136,164 @@ def _is_prose_file(rel_path: str) -> bool:
     if p.name == "LICENSE":
         return True
     return p.suffix.lower() in PROSE_EXTENSIONS
+
+
+def is_test_path(rel_path: str) -> bool:
+    p = PurePosixPath(rel_path)
+    name = p.name
+    if TEST_DIRS.intersection(p.parts[:-1]):
+        return True
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    return p.stem.endswith("_test") or ".spec." in name or ".test." in name
+
+
+def safe_path(rel_path: str) -> str:
+    """`rel_path` when it is short and made of plain path characters, else a fixed placeholder."""
+    if len(rel_path) <= MAX_PATH_CHARS and SAFE_PATH_RE.match(rel_path):
+        return rel_path
+    return SANITIZED_PATH
+
+
+def _mask_code(text: str, marker: str | None) -> str:
+    """`text` with string-literal bodies dropped and a trailing comment cut, in one pass."""
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+                out.append(ch)
+        elif ch in "\"'`":
+            quote = ch
+            out.append(ch)
+        elif marker and text.startswith(marker, i):
+            break
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _SignalScan:
+    """Accumulates diff stats, fail-closed security reasons, and closed-vocabulary slop/chaos signals."""
+
+    def __init__(self) -> None:
+        self.paths: set[str] = set()
+        self.lines_added = 0
+        self.lines_removed = 0
+        self.sec_reasons: list[str] = []
+        self.touches_fs = False
+        self.special_mode = False
+        self.code_lines = 0
+        self.comment_lines = 0
+        self.slop: list[dict] = []
+        self.chaos: list[dict] = []
+        self._per_file_rule: Counter = Counter()
+        self._comment_spots: dict[str, list[int]] = {}
+        self._pending_except: int | None = None
+        self.start_file("<diff>")
+
+    def start_file(self, path: str) -> None:
+        self.path = path
+        self.marker = COMMENT_MARKERS.get(PurePosixPath(path).suffix.lower())
+        self.is_test = is_test_path(path)
+        self.is_prose = _is_prose_file(path)
+        self._pending_except = None
+
+    def _emit(self, bucket: list[dict], kind: str, rule: str, line: int) -> None:
+        key = (kind, rule, self.path)
+        if len(bucket) >= MAX_SIGNALS or self._per_file_rule[key] >= MAX_SIGNALS_PER_FILE_RULE:
+            return
+        self._per_file_rule[key] += 1
+        bucket.append({"kind": kind, "path": self.path, "line": line, "rule": rule})
+
+    def _scan_chaos(self, kind: str, line: int, text: str) -> None:
+        if self.is_prose:
+            return
+        for rule, pattern in CHAOS_RULES:
+            if pattern.search(text):
+                self._emit(self.chaos, kind, rule, line)
+
+    def _comment_body(self, text: str) -> str | None:
+        """The text after the marker on a comment-only line, else None."""
+        stripped = text.lstrip()
+        if not self.marker or not stripped.startswith(self.marker):
+            return None
+        return stripped[len(self.marker):]
+
+    def _scan_comment(self, line: int, body: str) -> None:
+        if body.startswith(DOC_COMMENT_STARTS[self.marker]) or COMMENT_EXEMPT_RE.search(body):
+            return
+        self.comment_lines += 1
+        spot = self._comment_spots.setdefault(self.path, [0, line])
+        spot[0] += 1
+        for rule, pattern in SLOP_COMMENT_RULES:
+            if pattern.search(body):
+                self._emit(self.slop, "slop", rule, line)
+
+    def _scan_code(self, line: int, code: str, *, added: bool) -> None:
+        pending, self._pending_except = self._pending_except, None
+        if self.is_test:
+            return
+        if pending is not None and code == "pass":
+            self._emit(self.slop, "slop", "swallowed_error", pending)
+        if not added:
+            return
+        if DEBUG_LEFTOVER_RE.search(code):
+            self._emit(self.slop, "slop", "debug_leftover", line)
+        broad = BROAD_EXCEPT_RE.match(code)
+        if (broad and broad.group(1)) or EMPTY_CATCH_RE.search(code):
+            self._emit(self.slop, "slop", "swallowed_error", line)
+        elif broad:
+            self._pending_except = line
+
+    def _scan_new_side(self, line: int, text: str, *, added: bool) -> None:
+        body = self._comment_body(text)
+        if body is not None:
+            if added:
+                self._scan_comment(line, body)
+            return
+        code = _mask_code(text, self.marker).strip()
+        if not code:
+            return
+        if added and self.marker:
+            self.code_lines += 1
+        self._scan_code(line, code, added=added)
+
+    def security(self, sign: str, content: str) -> None:
+        if SECURITY_GREP_RE.search(content):
+            self.sec_reasons.append(f"security pattern in {sign}{self.path}")
+        if FILESYSTEM_RE.search(content):
+            self.touches_fs = True
+
+    def added(self, line: int, content: str) -> None:
+        self.lines_added += 1
+        text = content[:MAX_SCAN_CHARS]
+        self._scan_chaos("chaos", line, text)
+        self._scan_new_side(line, text, added=True)
+
+    def removed(self, line: int, content: str) -> None:
+        self.lines_removed += 1
+        self._scan_chaos("chaos_removed", line, content[:MAX_SCAN_CHARS])
+
+    def context(self, line: int, content: str) -> None:
+        self._scan_new_side(line, content[:MAX_SCAN_CHARS], added=False)
+
+    def finish(self) -> None:
+        """Add the aggregate comment-ratio signal, pointed at the file with the most added comments."""
+        total = self.code_lines + self.comment_lines
+        heavy = self.code_lines >= 20 and self.comment_lines / total >= 0.30
+        if not (heavy or self.comment_lines >= 20):
+            return
+        path, (_, line) = max(self._comment_spots.items(), key=lambda item: item[1][0])
+        self.slop.insert(0, {"kind": "slop", "path": path, "line": line, "rule": "high_comment_ratio"})
+        del self.slop[MAX_SIGNALS:]
 
 
 _SKIP_CONTEXT_DIRS = frozenset({
@@ -180,19 +401,30 @@ def _discover_repo_context(
     ]
 
 
-def _run_git(workspace: str, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+# Hooks, the fsmonitor command and submodule recursion can each run code a checkout or its config names.
+HARDENED_GIT = (
+    "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+)
+
+
+def hardened_git(
+    workspace: str, args: list[str], *, timeout: float = 15, stdin: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        ["git", "-C", workspace, *args],
-        capture_output=True,
-        timeout=15,
+        [*HARDENED_GIT, "-C", workspace, *args], capture_output=True, timeout=timeout, input=stdin,
     )
 
 
-def _resolve_merge_base(workspace: str, base: str | None) -> tuple[str | None, str | None]:
+_run_git = hardened_git
+
+
+def resolve_merge_base(workspace: str, base: str | None) -> tuple[str | None, str | None]:
+    if base and base.startswith("-"):
+        return None, "invalid base ref (must not start with '-')"
     candidates = [base] if base else ["main", "master"]
     last_err = ""
     for ref in candidates:
-        res = _run_git(workspace, ["merge-base", "HEAD", ref])
+        res = _run_git(workspace, ["merge-base", "--end-of-options", "HEAD", ref])
         if res.returncode == 0:
             sha = res.stdout.decode("utf-8", errors="replace").strip()
             if sha:
@@ -201,27 +433,18 @@ def _resolve_merge_base(workspace: str, base: str | None) -> tuple[str | None, s
     return None, last_err
 
 
-def _inspect_untracked(
-    workspace: str, rel_paths: list[str]
-) -> tuple[int, bool, list[str], bool]:
+def _inspect_untracked(workspace: str, rel_paths: list[str], scan: _SignalScan) -> None:
     """Safely inspect untracked files via O_NOFOLLOW; fail closed on symlinks/binary/errors."""
-    lines_added = 0
-    sec_hit = False
-    sec_reasons: list[str] = []
-    touches_fs = False
-
+    sec_reasons = scan.sec_reasons
     ws_real = os.path.realpath(workspace)
     for rel in rel_paths:
         if _is_executable_agent_file(rel):
-            sec_hit = True
             sec_reasons.append(f"executable agent/workflow file: {rel}")
         if SECURITY_GREP_RE.search(rel):
-            sec_hit = True
             sec_reasons.append(f"security pattern in path: {rel}")
 
         parts = [p for p in rel.split("/") if p and p != "."]
         if not parts or ".." in parts:
-            sec_hit = True
             sec_reasons.append(f"invalid untracked path: {rel}")
             continue
 
@@ -245,118 +468,98 @@ def _inspect_untracked(
             with os.fdopen(fd, "rb") as handle:
                 info = os.fstat(handle.fileno())
                 if not stat.S_ISREG(info.st_mode):
-                    sec_hit = True
                     sec_reasons.append(f"untracked non-regular file: {rel}")
                     continue
                 if info.st_size > MAX_UNTRACKED_BYTES:
-                    sec_hit = True
                     sec_reasons.append(f"untracked oversized file: {rel}")
                     continue
                 data = handle.read(MAX_UNTRACKED_BYTES + 1)
                 if len(data) > MAX_UNTRACKED_BYTES or b"\x00" in data:
-                    sec_hit = True
                     sec_reasons.append(f"untracked binary or oversized file: {rel}")
                     continue
                 try:
                     text = data.decode("utf-8")
                 except UnicodeDecodeError:
-                    sec_hit = True
                     sec_reasons.append(f"untracked non-UTF-8 file: {rel}")
                     continue
         except OSError as exc:
-            sec_hit = True
             sec_reasons.append(f"untracked read error ({rel}): {exc}")
             continue
         finally:
             if dir_fd is not None:
                 os.close(dir_fd)
 
+        scan.start_file(rel)
         file_lines = text.splitlines()
-        lines_added += len(file_lines)
-        for line in file_lines:
-            if SECURITY_GREP_RE.search(line):
-                sec_hit = True
-                sec_reasons.append(f"security pattern in untracked {rel}")
-                break
+        for lineno, line in enumerate(file_lines, start=1):
+            scan.added(lineno, line)
+        if any(SECURITY_GREP_RE.search(line) for line in file_lines):
+            sec_reasons.append(f"security pattern in untracked {rel}")
         if FILESYSTEM_RE.search(text):
-            touches_fs = True
-
-    return lines_added, sec_hit, sec_reasons, touches_fs
+            scan.touches_fs = True
 
 
-def _scan_unified_diff(
-    diff_text: str,
-) -> tuple[list[str], int, int, bool, list[str], bool]:
-    """Parse hunk-scoped stats and fail-closed security signals from unified diff."""
-    paths: set[str] = set()
-    lines_added = 0
-    lines_removed = 0
-    sec_hit = False
-    sec_reasons: list[str] = []
-    touches_fs = False
-
-    old_rem = 0
-    new_rem = 0
-    current_file = "<diff>"
+def _scan_unified_diff(diff_text: str, scan: _SignalScan) -> None:
+    """Parse hunk-scoped stats, line-numbered signals and fail-closed security signals from a unified diff."""
+    old_rem = new_rem = 0
+    old_lineno = new_lineno = 0
 
     for line in diff_text.splitlines():
         if old_rem > 0 or new_rem > 0:
             if line.startswith("\\"):
                 continue
+            content = line[1:]
             if line.startswith("+"):
-                lines_added += 1
+                scan.security("+", content)
+                scan.added(new_lineno, content)
                 new_rem = max(0, new_rem - 1)
-                content = line[1:]
-                if SECURITY_GREP_RE.search(content):
-                    sec_hit = True
-                    sec_reasons.append(f"security pattern in +{current_file}")
-                if FILESYSTEM_RE.search(content):
-                    touches_fs = True
+                new_lineno += 1
                 continue
             if line.startswith("-"):
-                lines_removed += 1
+                scan.security("-", content)
+                scan.removed(old_lineno, content)
                 old_rem = max(0, old_rem - 1)
-                content = line[1:]
-                if SECURITY_GREP_RE.search(content):
-                    sec_hit = True
-                    sec_reasons.append(f"security pattern in -{current_file}")
-                if FILESYSTEM_RE.search(content):
-                    touches_fs = True
+                old_lineno += 1
                 continue
+            scan.context(new_lineno, content)
             old_rem = max(0, old_rem - 1)
             new_rem = max(0, new_rem - 1)
+            old_lineno += 1
+            new_lineno += 1
             continue
 
         parsed_git = _parse_diff_git_line(line)
         if parsed_git:
-            old_path, new_path = parsed_git
-            current_file = new_path
-            paths.add(old_path)
-            paths.add(new_path)
+            scan.paths.update(parsed_git)
+            scan.start_file(parsed_git[1])
             continue
 
         if MODE_755_RE.match(line):
-            sec_hit = True
-            sec_reasons.append(f"executable mode change in {current_file}")
+            scan.sec_reasons.append(f"executable mode change in {scan.path}")
+            continue
+
+        if SPECIAL_MODE_RE.match(line):
+            scan.special_mode = True
+            scan.sec_reasons.append(f"symlink or gitlink in diff: {scan.path}")
             continue
 
         plus_path = _parse_header_path(line, "+++ ", "b/")
         if plus_path is not None:
-            current_file = plus_path
-            paths.add(plus_path)
+            scan.paths.add(plus_path)
+            if plus_path != scan.path:
+                scan.start_file(plus_path)
             continue
 
         minus_path = _parse_header_path(line, "--- ", "a/")
         if minus_path is not None:
-            paths.add(minus_path)
+            scan.paths.add(minus_path)
             continue
 
         m_hunk = HUNK_HEADER_RE.match(line)
         if m_hunk:
+            old_lineno, new_lineno = int(m_hunk.group(1)), int(m_hunk.group(3))
             old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
             new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
-
-    return sorted(paths), lines_added, lines_removed, sec_hit, sec_reasons, touches_fs
 
 
 def _select_diff_lenses(
@@ -366,26 +569,61 @@ def _select_diff_lenses(
     files_changed: int,
     lines_added: int,
     touches_filesystem: bool,
+    lines_removed: int = 0,
+    non_test_files_changed: int = 0,
+    slop_signals: list[dict] | tuple = (),
+    chaos_signals: list[dict] | tuple = (),
+    min_code_lenses: int = 2,
 ) -> tuple[list[str], list[str]]:
-    required: list[str] = []
-    suggested: list[str] = []
-
+    """(required, suggested) lenses: the one authority shared by panel-check, panel check and panel spawn."""
     if docs_only:
-        required.append("grounder")
-        suggested.append("deslop")
-    else:
-        required.extend(["executor", "deslop", "chaos"])
-        if files_changed >= 3 or touches_filesystem:
-            suggested.append("state")
-        if files_changed >= 5:
-            suggested.append("cartographer")
-        if lines_added >= 150:
-            suggested.append("simplifier")
+        wanted = {"grounder": True, "deslop": bool(slop_signals) or lines_added >= 60, "pentester": security_grep}
+        required = [lens for lens, needed in wanted.items() if needed]
+        return required, [] if wanted["deslop"] else ["deslop"]
 
-    if security_grep:
-        required.append("pentester")
-
+    wanted = {
+        "executor": True,
+        "deslop": lines_added >= 40 or non_test_files_changed >= 2 or bool(slop_signals),
+        "chaos": (
+            lines_added + lines_removed >= 60 or non_test_files_changed >= 3
+            or touches_filesystem or security_grep or bool(chaos_signals)
+        ),
+        "pentester": security_grep,
+    }
+    for lens in ("deslop", "chaos")[: 2 if min_code_lenses >= 3 else 1]:
+        if sum(wanted.values()) < min_code_lenses:
+            wanted[lens] = True
+    required = [lens for lens, needed in wanted.items() if needed]
+    suggested = [lens for lens in ("deslop", "chaos") if not wanted[lens]]
+    if files_changed >= 3 or touches_filesystem:
+        suggested.append("state")
+    if files_changed >= 5:
+        suggested.append("cartographer")
+    if lines_added >= 150:
+        suggested.append("simplifier")
     return required, suggested
+
+
+def _git_text(workspace: str, args: list[str], failure: str, scan: _SignalScan) -> str | None:
+    """Stdout of a git call, or None after recording why it failed."""
+    res = _run_git(workspace, args)
+    if res.returncode == 0:
+        return res.stdout.decode("utf-8", errors="replace")
+    scan.sec_reasons.append(res.stderr.decode("utf-8", errors="replace").strip() or failure)
+    return None
+
+
+def _scan_workspace(ws: str, merge_base: str, scan: _SignalScan) -> tuple[list[str], list[str], bool]:
+    """Scan the merge-base diff and untracked files; returns (changed paths, untracked paths, every git call ok)."""
+    names = _git_text(ws, ["diff", "--no-ext-diff", "--name-only", "-z", merge_base], "git diff --name-only failed", scan)
+    diff_text = _git_text(ws, ["diff", "--no-ext-diff", "--no-textconv", merge_base], "git diff failed", scan)
+    others = _git_text(ws, ["ls-files", "-z", "--others", "--exclude-standard"], "git ls-files failed", scan)
+    _scan_unified_diff(diff_text or "", scan)
+    diff_paths = [p for p in (names or "").split("\x00") if p]
+    untracked_paths = [p for p in (others or "").split("\x00") if p]
+    _inspect_untracked(ws, untracked_paths, scan)
+    complete = None not in (names, diff_text, others)
+    return sorted(set(diff_paths) | set(untracked_paths)), untracked_paths, complete
 
 
 def check_diff(
@@ -393,17 +631,13 @@ def check_diff(
     base: str | None = None,
     workspace: str = ".",
     diff_file: str | None = None,
+    min_code_lenses: int = 2,
 ) -> dict:
     """Analyze a git diff (or diff file) + untracked files deterministically."""
     ws = os.path.abspath(workspace)
-    sec_reasons: list[str] = []
-    sec_hit = False
+    scan = _SignalScan()
     merge_base: str | None = None
     untracked_paths: list[str] = []
-    touches_fs = False
-    lines_added = 0
-    lines_removed = 0
-    changed_paths: list[str] = []
     cleanliness_unknown = False
 
     if diff_file is not None:
@@ -411,113 +645,45 @@ def check_diff(
             with open(diff_file, "r", encoding="utf-8", errors="replace") as handle:
                 diff_text = handle.read()
         except OSError as exc:
-            sec_hit = True
             cleanliness_unknown = True
-            sec_reasons.append(f"cannot read diff file: {exc}")
+            scan.sec_reasons.append(f"cannot read diff file: {exc}")
             diff_text = ""
-        (
-            changed_paths,
-            lines_added,
-            lines_removed,
-            diff_sec,
-            diff_reasons,
-            touches_fs,
-        ) = _scan_unified_diff(diff_text)
-        sec_hit = sec_hit or diff_sec
-        sec_reasons.extend(diff_reasons)
+        _scan_unified_diff(diff_text, scan)
+        changed_paths = sorted(scan.paths)
     else:
-        merge_base, mb_err = _resolve_merge_base(ws, base)
+        merge_base, mb_err = resolve_merge_base(ws, base)
         if mb_err or not merge_base:
-            sec_hit = True
             cleanliness_unknown = True
-            sec_reasons.append(mb_err or "failed to resolve merge-base")
+            scan.sec_reasons.append(mb_err or "failed to resolve merge-base")
+            changed_paths = []
         else:
-            name_res = _run_git(
-                ws, ["diff", "--no-ext-diff", "--name-only", "-z", merge_base]
-            )
-            if name_res.returncode != 0:
-                sec_hit = True
-                cleanliness_unknown = True
-                sec_reasons.append(
-                    name_res.stderr.decode("utf-8", errors="replace").strip()
-                    or "git diff --name-only failed"
-                )
-                diff_paths: list[str] = []
-            else:
-                diff_paths = [
-                    p
-                    for p in name_res.stdout.decode("utf-8", errors="replace").split("\x00")
-                    if p
-                ]
-
-            diff_res = _run_git(
-                ws, ["diff", "--no-ext-diff", "--no-textconv", merge_base]
-            )
-            if diff_res.returncode != 0:
-                sec_hit = True
-                cleanliness_unknown = True
-                sec_reasons.append(
-                    diff_res.stderr.decode("utf-8", errors="replace").strip()
-                    or "git diff failed"
-                )
-                diff_text = ""
-            else:
-                diff_text = diff_res.stdout.decode("utf-8", errors="replace")
-
-            (
-                parsed_paths,
-                lines_added,
-                lines_removed,
-                diff_sec,
-                diff_reasons,
-                touches_fs,
-            ) = _scan_unified_diff(diff_text)
-            sec_hit = sec_hit or diff_sec
-            sec_reasons.extend(diff_reasons)
-
-            untracked_res = _run_git(
-                ws, ["ls-files", "-z", "--others", "--exclude-standard"]
-            )
-            if untracked_res.returncode != 0:
-                sec_hit = True
-                cleanliness_unknown = True
-                sec_reasons.append(
-                    untracked_res.stderr.decode("utf-8", errors="replace").strip()
-                    or "git ls-files failed"
-                )
-            else:
-                untracked_paths = [
-                    p
-                    for p in untracked_res.stdout.decode(
-                        "utf-8", errors="replace"
-                    ).split("\x00")
-                    if p
-                ]
-
-            u_added, u_sec, u_reasons, u_fs = _inspect_untracked(ws, untracked_paths)
-            lines_added += u_added
-            sec_hit = sec_hit or u_sec
-            sec_reasons.extend(u_reasons)
-            touches_fs = touches_fs or u_fs
-
-            changed_paths = sorted(set(diff_paths) | set(untracked_paths))
+            changed_paths, untracked_paths, complete = _scan_workspace(ws, merge_base, scan)
+            cleanliness_unknown = not complete
+    scan.finish()
 
     for path in changed_paths:
         if _is_executable_agent_file(path):
-            sec_hit = True
-            sec_reasons.append(f"executable agent/workflow file: {path}")
+            scan.sec_reasons.append(f"executable agent/workflow file: {path}")
         if SECURITY_GREP_RE.search(path):
-            sec_hit = True
-            sec_reasons.append(f"security pattern in path: {path}")
+            scan.sec_reasons.append(f"security pattern in path: {path}")
 
-    docs_only = bool(changed_paths) and all(_is_prose_file(p) for p in changed_paths)
+    sec_hit = bool(scan.sec_reasons)
+    docs_only = (
+        bool(changed_paths) and not scan.special_mode and all(_is_prose_file(p) for p in changed_paths)
+    )
     files_changed = len(changed_paths)
+    non_test_files_changed = sum(1 for p in changed_paths if not is_test_path(p))
     required_lenses, suggested_lenses = _select_diff_lenses(
         docs_only=docs_only,
         security_grep=sec_hit,
         files_changed=files_changed,
-        lines_added=lines_added,
-        touches_filesystem=touches_fs,
+        lines_added=scan.lines_added,
+        touches_filesystem=scan.touches_fs,
+        lines_removed=scan.lines_removed,
+        non_test_files_changed=non_test_files_changed,
+        slop_signals=scan.slop,
+        chaos_signals=scan.chaos,
+        min_code_lenses=min_code_lenses,
     )
 
     repo_context = _discover_repo_context(
@@ -528,14 +694,20 @@ def check_diff(
         "mode": "diff",
         "merge_base": merge_base,
         "files_changed": files_changed,
-        "lines_added": lines_added,
-        "lines_removed": lines_removed,
+        "non_test_files_changed": non_test_files_changed,
+        "lines_added": scan.lines_added,
+        "lines_removed": scan.lines_removed,
+        "added_code_lines": scan.code_lines,
+        "added_comment_lines": scan.comment_lines,
         "changed_paths": changed_paths,
         "untracked_paths": untracked_paths,
         "docs_only": docs_only,
-        "touches_filesystem": touches_fs,
+        "touches_filesystem": scan.touches_fs,
         "security_grep": sec_hit,
-        "security_reasons": list(dict.fromkeys(sec_reasons)),
+        "security_reasons": list(dict.fromkeys(scan.sec_reasons)),
+        "slop_signals": scan.slop,
+        "chaos_signals": scan.chaos,
+        "min_code_lenses": min_code_lenses,
         "required_lenses": required_lenses,
         "suggested_lenses": suggested_lenses,
         "repo_context": repo_context,
@@ -613,18 +785,60 @@ def check_plan(plan_path: str, *, workspace: str = ".") -> dict:
     }
 
 
+def _signal_summary(label: str, signals: list[dict]) -> str:
+    counts = Counter(sig["rule"] for sig in signals)
+    spots = ", ".join(f"{safe_path(sig['path'])}:{sig['line']}" for sig in signals[:5])
+    more = f" (+{len(signals) - 5} more)" if len(signals) > 5 else ""
+    return f"{label}: {len(signals)} ({', '.join(f'{rule}={n}' for rule, n in counts.items())}) at {spots}{more}"
+
+
+def _panel_check_usage_error(plan, diff_file, base, min_lenses) -> str | None:
+    if base and base.startswith("-"):
+        return "--base must be a git ref, not an option"
+    if min_lenses < 1:
+        return "--min-lenses must be at least 1"
+    if plan and (diff_file or base):
+        return "--plan cannot be combined with --base or --diff-file"
+    return None
+
+
+def _panel_check_heading(result: dict) -> list[str]:
+    if result["mode"] == "plan":
+        return [f"target: {result['target']}", f"citations: {len(result['citations'])}"]
+    size = f"(+{result['lines_added']}/-{result['lines_removed']})"
+    return [
+        f"merge_base: {result['merge_base'] or '-'}",
+        f"files_changed: {result['files_changed']} {size} docs_only={result['docs_only']}",
+    ]
+
+
+def _panel_check_lines(result: dict) -> list[str]:
+    lines = _panel_check_heading(result)
+    lines.append(f"security_grep: {result['security_grep']}")
+    lines.append(f"required_lenses: {', '.join(result['required_lenses'])}")
+    if result["suggested_lenses"]:
+        lines.append(f"suggested_lenses: {', '.join(result['suggested_lenses'])}")
+    if result["security_reasons"]:
+        lines.append(f"security_reasons: {'; '.join(result['security_reasons'])}")
+    lines += [_signal_summary(label, result[label]) for label in ("slop_signals", "chaos_signals") if result.get(label)]
+    if result["repo_context"]:
+        ctx_items = [f"{c['path']}{'*' if c['untrusted_in_diff'] else ''}" for c in result["repo_context"]]
+        lines.append(f"repo_context: {', '.join(ctx_items)}")
+    return lines
+
+
 def cmd_panel_check(args) -> int:
     """CLI handler for `swarm panel-check` (no Redis required)."""
     plan = getattr(args, "plan", None)
     diff_file = getattr(args, "diff_file", None)
     base = getattr(args, "base", None)
     workspace = getattr(args, "workspace", ".") or "."
+    min_lenses = getattr(args, "min_lenses", None)
+    min_lenses = 2 if min_lenses is None else min_lenses
 
-    if plan and (diff_file or base):
-        print(
-            "swarm panel-check: --plan cannot be combined with --base or --diff-file",
-            file=sys.stderr,
-        )
+    problem = _panel_check_usage_error(plan, diff_file, base, min_lenses)
+    if problem:
+        print(f"swarm panel-check: {problem}", file=sys.stderr)
         return 2
 
     if plan:
@@ -634,32 +848,7 @@ def cmd_panel_check(args) -> int:
             print(f"swarm panel-check: cannot read plan {plan!r}: {exc}", file=sys.stderr)
             return 2
     else:
-        result = check_diff(base=base, workspace=workspace, diff_file=diff_file)
+        result = check_diff(base=base, workspace=workspace, diff_file=diff_file, min_code_lenses=min_lenses)
 
-    if getattr(args, "json", False):
-        print(json.dumps(result))
-        return 0
-
-    if result["mode"] == "plan":
-        print(f"target: {result['target']}")
-        print(f"citations: {len(result['citations'])}")
-    else:
-        print(f"merge_base: {result['merge_base'] or '-'}")
-        print(
-            f"files_changed: {result['files_changed']} "
-            f"(+{result['lines_added']}/-{result['lines_removed']}) "
-            f"docs_only={result['docs_only']}"
-        )
-    print(f"security_grep: {result['security_grep']}")
-    print(f"required_lenses: {', '.join(result['required_lenses'])}")
-    if result["suggested_lenses"]:
-        print(f"suggested_lenses: {', '.join(result['suggested_lenses'])}")
-    if result["security_reasons"]:
-        print(f"security_reasons: {'; '.join(result['security_reasons'])}")
-    if result["repo_context"]:
-        ctx_items = [
-            f"{c['path']}{'*' if c['untrusted_in_diff'] else ''}"
-            for c in result["repo_context"]
-        ]
-        print(f"repo_context: {', '.join(ctx_items)}")
+    print(json.dumps(result) if getattr(args, "json", False) else "\n".join(_panel_check_lines(result)))
     return 0
