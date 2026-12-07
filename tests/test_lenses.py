@@ -28,6 +28,8 @@ class TestLenses(unittest.TestCase):
             "architect": (False, "verifier", "plan"),
             "operator": (False, "verifier-lite", "both"),
             "skeptic": (False, "verifier", "plan"),
+            "deslop": (True, "verifier-lite", "diff"),
+            "chaos": (True, "verifier", "diff"),
         }
         self.assertEqual(set(BUILTIN_LENSES.keys()), set(expected.keys()))
         for name, (needs_tools, min_role, phase) in expected.items():

@@ -154,22 +154,29 @@ swarm panel-check --base main --workspace ../repo-worktrees/auth-db --json
 
 `panel-check` computes the unified merge-base diff + untracked files, runs fail-closed `security_grep`, flags any
 `untrusted_in_diff` repo context files, and outputs required floor lenses:
-- `docs_only` → `grounder`
-- code diff → `executor`
-- `files_changed >= 3` or `touches_filesystem` → `state`
-- `files_changed >= 5` → `cartographer`
-- `security_grep` → `pentester` (`--role verifier`)
-- `lines_added >= 150` → `simplifier`
+- `docs_only` → `grounder` (suggests `deslop` to strip AI prose tells and "lessons learned" bloat)
+- code diff → `executor`, `deslop`, `chaos` (core 3-lens gauntlet: runtime correctness + minimal reviewable diff + adversarial break/mutation hunt)
+- `files_changed >= 3` or `touches_filesystem` → `state` (suggested)
+- `files_changed >= 5` → `cartographer` (suggested)
+- `security_grep` → `pentester` (`--role verifier`, required)
+- `lines_added >= 150` → `simplifier` (suggested)
 
-2. **Spawn the required cold lenses** (passing `--lens` defaults `--role` to the lens's `min_role`, promotes
-   `verifier-lite` to `verifier` when required, and spreads verifiers across distinct vendors via `panel_vendor_penalty`):
+2. **Spawn the required cold lenses automatically** — always include `v-deslop` (`--lens deslop`) and `v-chaos` (`--lens chaos`) alongside `v-executor` on every code diff (unless the user explicitly opts out). Passing `--lens` defaults `--role` to the lens's `min_role` (`verifier` for `chaos`/`pentester`, `verifier-lite` for `executor`/`deslop`), promotes `verifier-lite` to `verifier` when required, excludes tool-less seats when `needs_tools: true`, and spreads verifiers across distinct vendors via `panel_vendor_penalty`:
 
 ```bash
 swarm spawn --room "$R" --as v-executor --lens executor --track "Sessions schema" \
   --workspace ../repo-worktrees/auth-db --base main --brief briefs/verify-auth-db.md
-swarm spawn --room "$R" --as v-state --lens state --track "Sessions schema" \
+swarm spawn --room "$R" --as v-deslop --lens deslop --track "Sessions schema" \
   --workspace ../repo-worktrees/auth-db --base main --brief briefs/verify-auth-db.md
+swarm spawn --room "$R" --as v-chaos --lens chaos --track "Sessions schema" \
+  --workspace ../repo-worktrees/auth-db --base main --brief briefs/verify-auth-db.md
+# Add `--as v-pentester --lens pentester` whenever panel-check flags security_grep=true,
+# and suggested lenses (`state`, `cartographer`, `simplifier`) when scope warrants them.
 ```
+
+On complex or high-stakes tracks (parsers, state machines, formal proofs, money paths), you may also launch `v-chaos`
+first right after Phase 1 builds complete to fuzz edge inputs and mutation-test guards in `$TMPDIR`, then run `v-deslop`
+and the remaining cold verifiers once chaos fixes land.
 
 Hand each verifier **only** the diff (`--base`), the repo/worktree (anchor at the main repo root if a single verifier
 inspects multiple worktrees that may later be removed), `plan-invariants.md`, and clean Tier-0 pointers. Use
@@ -253,7 +260,7 @@ run Phase 0 alone (on a plan) or Phase 2 alone (on a diff — zero worktrees req
 
 ```bash
 swarm panel-check --base main --workspace <repo> --json
-# Spawn required floor lenses (e.g. executor, state, cartographer, pentester) with --base main
+# Spawn required floor lenses (executor, deslop, chaos, plus pentester if flagged; add state/cartographer as needed) with --base main
 # Wait for verdicts, collapse/refute overlapping findings, check `swarm verdicts --sha <head>`, then `swarm done`.
 ```
 

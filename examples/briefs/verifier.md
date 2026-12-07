@@ -1,7 +1,7 @@
-# Brief: Cold Diff Verifier (`executor` / `state` lens)
+# Brief: Cold Diff Verifier (`executor` / `deslop` / `chaos` lens)
 
 ## Goal
-Independently verify the completed diff for Track 1 (`lexer`) once Phase 1 commits are ready.
+Independently verify the completed diff for Track 1 (`lexer`) once Phase 1 commits are ready, staying inside your assigned `--lens` scope.
 
 ## Target
 - Worktree: `/path/to/repo-worktrees/lexer` (branch `swarm/lexer`, base `main`)

@@ -181,6 +181,32 @@ class SpawnLensesTest(unittest.TestCase):
         self.assertIn("promoted from 'verifier-lite'", err)
         self.assertEqual(self.r.hget(store.k_member(self.room, "v3"), "role"), "verifier")
 
+        # --lens chaos promotes verifier-lite to verifier and requires tools; --lens deslop defaults to verifier-lite and requires tools
+        code, out, err = self._run_cli(
+            ["--room", self.room, "spawn", "--as", "v-chaos", "--role", "verifier-lite", "--lens", "chaos", "--harness", "codex"],
+            cfg=cfg,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("promoted from 'verifier-lite'", err)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "v-chaos"), "role"), "verifier")
+        self.assertEqual(self.r.hget(store.k_member(self.room, "v-chaos"), "lens_needs_tools"), "1")
+
+        code, out, err = self._run_cli(
+            ["--room", self.room, "spawn", "--as", "v-deslop", "--lens", "deslop", "--harness", "codex"],
+            cfg=cfg,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "v-deslop"), "role"), "verifier-lite")
+        self.assertEqual(self.r.hget(store.k_member(self.room, "v-deslop"), "lens_needs_tools"), "1")
+
+        for tool_lens in ("deslop", "chaos"):
+            code, _, err = self._run_cli(
+                ["--room", self.room, "spawn", "--as", f"bad-{tool_lens}", "--lens", tool_lens, "--harness", "agy"],
+                cfg=cfg,
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("no filesystem/shell tools", err)
+
         # Invalid lens exits 2
         code, _, err = self._run_cli(
             ["--room", self.room, "spawn", "--as", "v4", "--lens", "pentester.md", "--harness", "codex"],

@@ -370,14 +370,11 @@ def _select_diff_lenses(
     required: list[str] = []
     suggested: list[str] = []
 
-    if docs_only and not security_grep:
-        required.append("grounder")
-        return required, suggested
-
     if docs_only:
         required.append("grounder")
+        suggested.append("deslop")
     else:
-        required.append("executor")
+        required.extend(["executor", "deslop", "chaos"])
         if files_changed >= 3 or touches_filesystem:
             suggested.append("state")
         if files_changed >= 5:

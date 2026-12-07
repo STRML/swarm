@@ -44,6 +44,7 @@ class TestPanelCheck(unittest.TestCase):
             self.assertTrue(res["docs_only"])
             self.assertFalse(res["security_grep"])
             self.assertEqual(res["required_lenses"], ["grounder"])
+            self.assertEqual(res["suggested_lenses"], ["deslop"])
             self.assertEqual(res["repo_context"], [{"path": "CLAUDE.md", "untrusted_in_diff": False}])
 
             # Docs-only README adding curl | sh requires pentester
@@ -53,6 +54,7 @@ class TestPanelCheck(unittest.TestCase):
             self.assertTrue(res2["docs_only"])
             self.assertTrue(res2["security_grep"])
             self.assertIn("pentester", res2["required_lenses"])
+            self.assertEqual(res2["suggested_lenses"], ["deslop"])
 
             # docs/conf.py is never docs_only
             os.makedirs(os.path.join(tmp, "docs"), exist_ok=True)
@@ -60,7 +62,7 @@ class TestPanelCheck(unittest.TestCase):
                 f.write("project = 'demo'\n")
             res3 = check_diff(base="main", workspace=tmp)
             self.assertFalse(res3["docs_only"])
-            self.assertIn("executor", res3["required_lenses"])
+            self.assertEqual(res3["required_lenses"][:3], ["executor", "deslop", "chaos"])
 
     def test_security_grep_catches_deleted_guard_and_nested_agent_markdown(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -159,8 +161,7 @@ class TestPanelCheck(unittest.TestCase):
             self.assertEqual(res["lines_added"], 157)
             self.assertEqual(res["lines_removed"], 2)
             self.assertTrue(res["security_grep"])  # 100755 mode
-            self.assertIn("executor", res["required_lenses"])
-            self.assertIn("pentester", res["required_lenses"])
+            self.assertEqual(res["required_lenses"], ["executor", "deslop", "chaos", "pentester"])
             self.assertIn("state", res["suggested_lenses"])
             self.assertIn("simplifier", res["suggested_lenses"])
 

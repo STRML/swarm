@@ -183,6 +183,10 @@ before the first message is sent, a second session starting in the same repo see
    swarm panel-check --base main --workspace ../repo-worktrees/track-a --json
    swarm spawn --room "$R" --as v-executor --lens executor --track "Track A" \
      --workspace ../repo-worktrees/track-a --base main --brief examples/briefs/verifier.md
+   swarm spawn --room "$R" --as v-deslop --lens deslop --track "Track A" \
+     --workspace ../repo-worktrees/track-a --base main --brief examples/briefs/verifier.md
+   swarm spawn --room "$R" --as v-chaos --lens chaos --track "Track A" \
+     --workspace ../repo-worktrees/track-a --base main --brief examples/briefs/verifier.md
    swarm --room "$R" verdicts --sha <head-sha> --track "Track A"
    ```
 6. End the swarm once verified:

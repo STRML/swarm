@@ -34,5 +34,5 @@ Sources: `src/swarm/spawn.py`, `src/swarm/config.py`, `src/swarm/headroom.py`, `
 
 | Module | Symbols | Purpose |
 |---|---|---|
-| `src/swarm/lenses.py` | `resolve_lens`, `list_lenses`, `cmd_lenses`, `Lens`, `LensError` | Loads bundled (`prompts/lenses/*.md`), user (`$SWARM_LENSES_DIR` / `~/.config/swarm/lenses`), or explicit-path lenses; parses frontmatter (`needs_tools`, `min_role`, `label`) via symlink-safe fd reads |
-| `src/swarm/panel.py` | `check_diff`, `check_plan`, `cmd_panel_check`, `_select_diff_lenses` | Deterministic diff/plan preflight: inspects merge-base diff + untracked files, flags risky patterns, and recommends verifier lens panel without LLM calls |
+| `src/swarm/lenses.py` | `resolve_lens`, `list_lenses`, `cmd_lenses`, `Lens`, `LensError` | Loads 11 bundled (`prompts/lenses/*.md`, including `deslop` & `chaos`), user (`$SWARM_LENSES_DIR` / `~/.config/swarm/lenses`), or explicit-path lenses; parses frontmatter (`needs_tools`, `min_role`, `label`) via symlink-safe fd reads |
+| `src/swarm/panel.py` | `check_diff`, `check_plan`, `cmd_panel_check`, `_select_diff_lenses` | Deterministic diff/plan preflight: inspects merge-base diff + untracked files, flags risky patterns, and recommends verifier lens panel (`executor`, `deslop`, `chaos` floor for code diffs) without LLM calls |

@@ -104,6 +104,20 @@ BUILTIN_LENSES: dict[str, LensMeta] = {
         min_role="verifier",
         phase="plan",
     ),
+    "deslop": LensMeta(
+        name="deslop",
+        description="Minimal reviewable diffs: AI tells, dead code, comment/lessons-learned bloat, defensive wrappers",
+        needs_tools=True,
+        min_role="verifier-lite",
+        phase="diff",
+    ),
+    "chaos": LensMeta(
+        name="chaos",
+        description="Adversarial breaker: bypasses, boundary/fuzz inputs, failure/race traps, mutation-testing guards",
+        needs_tools=True,
+        min_role="verifier",
+        phase="diff",
+    ),
 }
 
 
