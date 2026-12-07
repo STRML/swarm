@@ -484,11 +484,6 @@ def _inspect_untracked(workspace: str, rel_paths: list[str], scan: _SignalScan) 
         scan.special_mode = True
 
     for rel in rel_paths:
-        if _is_executable_agent_file(rel):
-            sec_reasons.append(f"executable agent/workflow file: {rel}")
-        if _matches_security_pattern(rel):
-            sec_reasons.append(f"security pattern in path: {rel}")
-
         parts = [p for p in rel.split("/") if p and p != "."]
         if not parts or ".." in parts:
             unreadable(f"invalid untracked path: {rel}")

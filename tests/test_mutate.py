@@ -1343,6 +1343,33 @@ class CommandTest(ScratchCase):
         self.assertEqual(report["summary"]["killed"], 2)
         self.assertEqual(report["summary"]["survived"], 1)
 
+    def test_dirty_worktree_line_shift_above_committed_comparison_targets_working_tree_line(self):
+        for with_filter in (False, True):
+            with self.subTest(with_filter=with_filter):
+                sub = os.path.join(self.tmp, f"shift-{int(with_filter)}")
+                os.makedirs(sub)
+                repo = _make_repo(
+                    sub,
+                    {"calc.py": "def ok(x):\n    return x\n"},
+                    {"calc.py": "def ok(x):\n    return x > 2\n", "tests/check.py": "from calc import ok\nassert ok(3)\n"},
+                )
+                if with_filter:
+                    _write(repo, ".gitattributes", "*.py filter=badclean\n")
+                    _git(repo, "add", ".gitattributes")
+                    _git(repo, "commit", "-q", "-m", "add filter")
+                    _git(repo, "config", "filter.badclean.clean", "printf 'pointer\\n'")
+                _write(repo, "calc.py", "# c1\n# c2\n# c3\n# c4\n# c5\ndef ok(x):\n    return x > 2\n")
+                code, out, err = self.run_cmd(
+                    _args(repo, [sys.executable, "tests/check.py"], max=4, json=True)
+                )
+                report = json.loads(out)
+                self.assertEqual(code, 1, err)
+                self.assertTrue(report["dirty"])
+                self.assertEqual(
+                    [(m["path"], m["line"], m["operator"], m["status"]) for m in report["mutants"]],
+                    [("calc.py", 7, ">_to_>=", "SURVIVED")],
+                )
+
     def test_json_output_is_the_frozen_schema_without_source_or_output(self):
         repo = _src_layout_repo(self.tmp)
         code, out, err = self.run_cmd(_args(repo, UNITTEST_CMD, json=True))
