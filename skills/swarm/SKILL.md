@@ -217,19 +217,22 @@ Do not advance to Phase 4 until `swarm verdicts` exits `0` (every expected non-r
 swarm --room "$R" verify auth-db
 ```
 
-2. **Reap finished workers** once their work is safe (branch committed/pushed/merged and nobody is waiting on them; check
-   `git status` first):
+2. **Reap finished workers and immediately remove their worktrees** once their work is safe (branch committed/pushed/merged or dropped as a dead end, nobody is waiting on them, and `git -C <wt> status --porcelain` is empty):
 
 ```bash
 swarm --room "$R" stop auth-db "verified at <sha>"
+# Remove immediately after merge/drop — do not let retired worktrees pile up across rounds:
+git -C <repo> worktree remove <wt> || (trash <wt> && git -C <repo> worktree prune)
 ```
 
+(`git worktree remove` refuses worktrees containing git submodules like `sushi` or `mlx-serve`; `trash <wt> && git -C <repo> worktree prune` cleans them safely on macOS while keeping commits/branches intact. Never delete a worktree with uncommitted changes.)
 `swarm stop` lets a running turn finish first. Never use `kill`, which cuts the turn off. Reaping is cheap to undo:
 `swarm spawn` with the same `--as` id and harness resumes its session and cursor.
 
 3. **Integrate / deliver:** Merge verified branches into the target branch or open/update PRs according to the user's
    goal (re-verify on the integrated HEAD if merging multiple tracks changes behavior; ask before pushing/merging to a
-   shared remote unless the user already asked to ship/push/merge).
+   shared remote unless the user already asked to ship/push/merge). Immediately remove each merged track's worktree
+   right after merging it (step 2 above).
 
 4. **End the swarm and clean up** once proof (commit SHAs, test output, verifier verdicts, PR URLs) is on the board:
 
@@ -237,8 +240,9 @@ swarm --room "$R" stop auth-db "verified at <sha>"
 swarm done --room "$R" --from coordinator "Auth refactor landed and verified."
 ```
 
-Every remaining worker retires (`state=retired`) and exits cleanly. `swarm board` marks the room `✓ finished`. Remove
-merged worktrees and report the complete, verified summary to the user.
+Every remaining worker retires (`state=retired`) and exits cleanly. `swarm board` marks the room `✓ finished`. Audit
+`git -C <repo> worktree list`, remove any remaining clean merged/retired worktrees (`git worktree remove` or `trash` +
+`git worktree prune`), prune temporary briefs, and report the complete, verified summary to the user.
 
 ---
 
