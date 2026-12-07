@@ -39,7 +39,8 @@ SCAN_COUNT = 5000
 ECHO = "echo"
 SESSION_FIELDS = ("session_kind", "session_dir", "session_file", "session_pid", "session_model")
 PRIVATE_FIELDS = (
-    "replay_floor", "backlog_floor", "auto_seat", "failover_at", "lens_needs_tools", "no_snapshot", *SESSION_FIELDS,
+    "replay_floor", "backlog_floor", "auto_seat", "failover_at", "lens_needs_tools", "no_snapshot",
+    "spawn_base", "spawn_coordinator", *SESSION_FIELDS,
 )
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100

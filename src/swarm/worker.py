@@ -1256,9 +1256,25 @@ class Worker:
 
     # ---- main loop -----------------------------------------------------------
 
+    def record_spawn_flags(self):
+        """Ensure runtime spawn flags are persisted in the member hash for `swarm restart`."""
+        key = store.k_member(self.room, self.agent)
+        with contextlib.suppress(redis.RedisError):
+            if not self.r.exists(key):
+                return
+            fields = {"harness": self.harness}
+            if self.model:
+                fields["model"] = self.model
+            if self.effort:
+                fields["effort"] = self.effort
+            if self.workspace:
+                fields["workspace"] = self.workspace
+            self.r.hset(key, mapping=fields)
+
     def run(self):
         self.lock()
         try:
+            self.record_spawn_flags()
             if exit_code := self.refuse_if_not_local():
                 return exit_code
             self.signal_handoff_ready()

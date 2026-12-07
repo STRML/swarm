@@ -1500,6 +1500,20 @@ def build_parser():
     options.add_argument("--from", dest="frm", type=store.ident, default="coordinator", help="who posts the brief")
     options.add_argument("--base", help="ref the member's work starts from; read-only seats see commits since it")
 
+    options = command("restart", "stop a waiting worker and respawn it in place with its recorded flags")
+    options.add_argument("agent", type=store.ident, help="member id to restart")
+    options.add_argument(
+        "--force", action="store_true", help="restart even if the seat is not waiting (or its pid is stale)",
+    )
+    options.add_argument(
+        "--timeout", type=float, default=15.0,
+        help="seconds to wait for the old worker to exit after SIGTERM (default: 15)",
+    )
+    options.add_argument(
+        "--confirm-timeout", type=float, default=60.0,
+        help="seconds to wait for the respawned worker to report ready (default: 60)",
+    )
+
     options = command("verdicts", "show verifier verdicts and quorum status for a commit or plan")
     options.add_argument("--sha", help="commit SHA (7-40 hex chars) or plan target id")
     options.add_argument("--track", help="only include verifiers on this track")
@@ -1675,6 +1689,9 @@ def main(argv=None):
     if args.cmd == "spawn":
         from swarm import spawn
         return spawn.run_spawn(args)
+    if args.cmd == "restart":
+        from swarm import spawn
+        return spawn.run_restart(args)
     if args.cmd == "worker":
         from swarm import worker
         return worker.run_worker(args)

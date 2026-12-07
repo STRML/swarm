@@ -128,6 +128,7 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | `swarm worker <id> <seat> [--model M] [--effort E] [--workspace DIR]` | Run one headless member loop (normally launched by `swarm spawn`) |
 | `swarm done [--room R] [--from coordinator] [SUMMARY\|-]` | Post `--kind done` to `all` (retires every worker and marks board `✓ finished`) |
 | `swarm stop [--room R] [--from coordinator] <agent> [REASON]` | Retire a single worker cleanly (`__SHUTDOWN__` to `<agent>` + stop sentinel) |
+| `swarm restart [--room R] <agent> [--force] [--timeout 15] [--confirm-timeout 60] [--json]` | Stop a waiting worker via SIGTERM (waiting up to `--timeout` s) and respawn it in place with its recorded flags (`harness`, `role`, `model`, `effort`, `workspace`, groups, lens). Refuses non-`waiting` or stale seats unless `--force` is given; exits `4` inside a macOS sandbox |
 | `swarm stats --room R [--hours 24] [--json]` | Per seat over the window: posts, KB sent, share of its posts that are acks, deliveries, wakes, and held posts. Wakes are modeled (see [Wakes, cc and held posts](#wakes-cc-and-held-posts)) |
 | `swarm logs [--room R] [agent] [-n 50] [-f]` | List available worker logs (when `agent` is omitted) or tail `<state_dir>/<room>/<agent>.log` (`log` alias) |
 | `swarm` / `swarm board [--room R \| --archived \| --archive ID] [--bell]` | Open the tabbed room picker (or live/archived board directly); `--bell` enables alerts; non-TTY or `--json` lists rooms |

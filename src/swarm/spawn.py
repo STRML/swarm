@@ -9,10 +9,13 @@ import ctypes
 import datetime
 import json
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import redis
 
@@ -24,6 +27,8 @@ PICKER_TIMEOUT = 20
 LOCK_LIFE = 120  # a spawn's locks outlive the most it can do under them: the wait below, the picker and the probes
 LOCK_WAIT = 50  # all the locks of one spawn together, so waiting never eats into a lock's life
 SCORE_ATTEMPTS = 3
+RESTART_STOP_TIMEOUT = 15.0
+RESTART_CONFIRM_TIMEOUT = 60.0
 READ = object()  # pick_seat reads the room's mode itself unless it is handed the one read under the lock
 
 
@@ -271,7 +276,7 @@ def clear_stop_sentinel(room, agent):
         pass
 
 
-def join_or_rejoin(r, args, seat, *, preserve_stop=False):
+def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=False, preserve_verified=False):
     """First spawn replays every post naming the member, and the newest SPAWN_BACKLOG group and `all` posts.
 
     A respawn keeps the existing cursor so work resumes where it stopped, clears any leftover stop sentinel, and
@@ -279,10 +284,14 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
     sentinel and existing replay_floor are kept so an in-flight `swarm stop` or `swarm done` is never lost."""
     if not preserve_stop:
         clear_stop_sentinel(args.room, args.agent)
-    auto_seat = not getattr(args, "harness", None) and not getattr(args, "model", None)
+    auto_seat = preserve_auto_seat or (not getattr(args, "harness", None) and not getattr(args, "model", None))
     lens_label = getattr(args, "lens_label", None) or ""
     lens_needs_tools = bool(getattr(args, "lens_needs_tools", False))
     no_snapshot = bool(getattr(args, "no_snapshot", False))
+    effort = seat.get("effort") or ""
+    spawn_base = getattr(args, "base", None) or ""
+    coordinator = getattr(args, "frm", None) or ""
+    spawn_coordinator = coordinator if coordinator and coordinator != "coordinator" else ""
     member = store.k_member(args.room, args.agent)
     if r.exists(member):
         fields = {
@@ -290,6 +299,7 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
             "track": args.track,
             "harness": seat["harness"],
             "model": seat["model"],
+            "effort": effort,
             "workspace": args.workspace,
             "state": "waiting",
         }
@@ -304,16 +314,28 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
             fields["lens_needs_tools"] = "1"
         if no_snapshot:
             fields["no_snapshot"] = "1"
+        if spawn_base:
+            fields["spawn_base"] = spawn_base
+        if spawn_coordinator:
+            fields["spawn_coordinator"] = spawn_coordinator
         previous_seat, failure_id = r.hmget(member, "harness", "failure_id")
         pipe = r.pipeline()
         pipe.hset(member, mapping={k: v for k, v in fields.items() if v})
-        drop = ["verified", *store.FAILURE_FIELDS, *store.SESSION_FIELDS]
+        drop = [*store.FAILURE_FIELDS, *store.SESSION_FIELDS]
+        if not preserve_verified:
+            drop.append("verified")
         if not auto_seat:
             drop.append("auto_seat")
         if not lens_needs_tools:
             drop.append("lens_needs_tools")
         if not no_snapshot:
             drop.append("no_snapshot")
+        if not effort:
+            drop.append("effort")
+        if not spawn_base:
+            drop.append("spawn_base")
+        if not spawn_coordinator:
+            drop.append("spawn_coordinator")
         pipe.hdel(member, *drop)
         if failure_id or previous_seat != seat["harness"]:
             pipe.hdel(member, "doing")
@@ -338,6 +360,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
         workspace=args.workspace,
     )
     extra = {}
+    if effort:
+        extra["effort"] = effort
     if auto_seat:
         extra["auto_seat"] = "1"
     if lens_label:
@@ -346,6 +370,10 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False):
         extra["lens_needs_tools"] = "1"
     if no_snapshot:
         extra["no_snapshot"] = "1"
+    if spawn_base:
+        extra["spawn_base"] = spawn_base
+    if spawn_coordinator:
+        extra["spawn_coordinator"] = spawn_coordinator
     if extra:
         r.hset(member, mapping=extra)
 
@@ -556,4 +584,305 @@ def run_spawn(args):
     if getattr(args, "lens_label", None):
         out["lens"] = args.lens_label
     print(json.dumps(out))
+    return 0
+
+
+def _pid_alive(pid):
+    """True when `pid` is running (reaping a direct zombie child if this process spawned it)."""
+    with contextlib.suppress(ChildProcessError, OSError):
+        waited, _ = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _read_pid_file(room, agent):
+    path = store.room_file(room, f"{agent}.pid")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = handle.read().strip()
+    except FileNotFoundError:
+        return None, path, f"no pid file: {path}"
+    except OSError as exc:
+        return None, path, f"cannot read pid file {path}: {exc}"
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None, path, f"invalid pid in {path}: {raw!r}"
+    if pid <= 1:
+        return None, path, f"invalid pid in {path}: {pid}"
+    return pid, path, None
+
+
+def _process_command(pid):
+    """Command line of `pid` from `ps`, or None if the process is gone or ps failed."""
+    try:
+        res = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    cmd = res.stdout.strip()
+    return cmd or None
+
+
+def _parse_worker_cmd(cmd):
+    """Parse a running `swarm worker` command line; returns a dict or None if it is not a swarm worker."""
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    is_swarm = False
+    for i, tok in enumerate(tokens):
+        if tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "swarm":
+            is_swarm = True
+            break
+        if os.path.basename(tok) == "swarm":
+            is_swarm = True
+            break
+    if not is_swarm or "worker" not in tokens:
+        return None
+    w_idx = tokens.index("worker")
+    if w_idx + 1 >= len(tokens):
+        return None
+    info = {"agent": tokens[w_idx + 1], "harness": None, "room": None, "model": None, "effort": None, "workspace": None}
+    if w_idx + 2 < len(tokens) and not tokens[w_idx + 2].startswith("-"):
+        info["harness"] = tokens[w_idx + 2]
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        for flag, key in (("--room", "room"), ("--model", "model"), ("--effort", "effort"), ("--workspace", "workspace")):
+            if tok == flag and i + 1 < len(tokens):
+                info[key] = tokens[i + 1]
+                i += 1
+                break
+            if tok.startswith(flag + "="):
+                info[key] = tok.split("=", 1)[1]
+                break
+        i += 1
+    return info
+
+
+def _verify_worker_pid(r, pid, room, agent):
+    """Confirm `pid` belongs to a `swarm worker` for `(room, agent)` (allowing rolled rooms)."""
+    cmd = _process_command(pid)
+    if cmd is None:
+        return False, {}, f"pid {pid} is not running"
+    info = _parse_worker_cmd(cmd)
+    if info is None:
+        return False, {}, f"pid {pid} is not a swarm worker: {cmd}"
+    if info["agent"] != agent:
+        return False, {}, f"pid {pid} belongs to seat {info['agent']!r}, not {agent!r}"
+    cmd_room = info.get("room")
+    if cmd_room and cmd_room != room and store.moved_to(r, cmd_room) != room:
+        return False, {}, f"pid {pid} belongs to room {cmd_room!r}, not {room!r}"
+    return True, info, None
+
+
+def _wait_for_exit(pid, timeout):
+    deadline = time.monotonic() + max(0.0, timeout)
+    while _pid_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def _wait_for_restart_confirm(r, room, agent, new_pid, ready_path, timeout):
+    """Wait until the respawned worker writes its handoff-ready file and reports waiting/working."""
+    deadline = time.monotonic() + max(0.1, timeout)
+    state = None
+    while True:
+        if not _pid_alive(new_pid):
+            return False, state, f"respawned worker pid {new_pid} exited before becoming ready"
+        ready = False
+        with contextlib.suppress(OSError):
+            with open(ready_path, encoding="utf-8") as handle:
+                ready = handle.read().strip() == str(new_pid)
+        if ready:
+            state = r.hget(store.k_member(room, agent), "state")
+            if state in ("waiting", "working"):
+                return True, state, None
+        if time.monotonic() >= deadline:
+            state = r.hget(store.k_member(room, agent), "state")
+            return False, state, f"not confirmed within {timeout:g}s (pid {new_pid}, state {state or 'unknown'})"
+        time.sleep(0.05)
+
+
+def run_restart(args):
+    """Stop one worker process and respawn it in place with its recorded spawn flags."""
+    refuse_if_sandboxed()
+    try:
+        r = store.connect(args.url)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"swarm restart: cannot reach Redis at {args.url}: {exc}\n")
+        return 3
+
+    room = store.moved_to(r, args.room)
+    if room != args.room:
+        sys.stderr.write(f"swarm restart: room {args.room} moved to {room}; using {room}\n")
+        args.room = room
+    agent = args.agent
+
+    member = r.hgetall(store.k_member(room, agent))
+    if not member:
+        sys.stderr.write(f"swarm restart: no member {agent!r} in room={room}\n")
+        return 1
+
+    old_pid, pid_path, pid_err = _read_pid_file(room, agent)
+    if pid_err:
+        sys.stderr.write(f"swarm restart: {pid_err}\n")
+        return 1
+
+    alive = _pid_alive(old_pid)
+    cmd_info = {}
+    if not alive:
+        if not args.force:
+            sys.stderr.write(
+                f"swarm restart: pid {old_pid} for {agent} in room={room} is not running (stale pid file; "
+                "pass --force to respawn anyway)\n"
+            )
+            return 1
+    else:
+        ok, cmd_info, reason = _verify_worker_pid(r, old_pid, room, agent)
+        if not ok:
+            sys.stderr.write(f"swarm restart: refusing to signal pid {old_pid}: {reason}\n")
+            return 1
+
+    state = member.get("state") or ""
+    if state != "waiting" and not args.force:
+        sys.stderr.write(
+            f"swarm restart: {agent} in room={room} has state {state!r}, not 'waiting' "
+            "(pass --force to restart anyway)\n"
+        )
+        return 1
+
+    harness = member.get("harness") or cmd_info.get("harness")
+    if not harness:
+        sys.stderr.write(f"swarm restart: member {agent!r} in room={room} has no recorded harness\n")
+        return 1
+
+    cfg = swarm_config.load()
+    try:
+        swarm_config.seat(cfg, harness)
+    except SystemExit as exc:
+        sys.stderr.write(f"swarm restart: {exc}\n")
+        return 1
+
+    model = member.get("model") or cmd_info.get("model") or None
+    effort = member.get("effort") or cmd_info.get("effort") or None
+    workspace = member.get("workspace") or cmd_info.get("workspace") or None
+    role = member.get("role") or "worker"
+    track = member.get("track") or None
+    base = member.get("spawn_base") or None
+    coordinator = member.get("spawn_coordinator") or "coordinator"
+    groups = sorted(r.smembers(store.k_groups(room, agent)))
+
+    if local.get_mode(r, room) == "only":
+        if problem := local.only_violation(cfg, room, harness, model):
+            sys.stderr.write(f"swarm restart: {problem}\n")
+            return local.EXIT_REFUSED
+
+    # Re-check state right before SIGTERM to avoid killing a worker that just started a turn.
+    if alive and not args.force:
+        current_state = r.hget(store.k_member(room, agent), "state") or ""
+        if current_state != "waiting":
+            sys.stderr.write(
+                f"swarm restart: {agent} in room={room} changed state to {current_state!r}; nothing stopped\n"
+            )
+            return 1
+
+    if alive:
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            sys.stderr.write(f"swarm restart: could not send SIGTERM to pid {old_pid}: {exc}\n")
+            return 1
+        if not _wait_for_exit(old_pid, args.timeout):
+            sys.stderr.write(
+                f"swarm restart: pid {old_pid} for {agent} did not exit within {args.timeout:g}s; not respawning\n"
+            )
+            return 1
+
+    # Remove stale pid file if the exited worker did not unlink it.
+    with contextlib.suppress(OSError, ValueError):
+        with open(pid_path, encoding="utf-8") as handle:
+            on_disk_pid = int(handle.read().strip())
+        if on_disk_pid == old_pid:
+            os.remove(pid_path)
+
+    seat = {"harness": harness, "model": model, "effort": effort}
+    spawn_args = SimpleNamespace(
+        url=args.url,
+        room=room,
+        agent=agent,
+        role=role,
+        track=track,
+        workspace=workspace,
+        group=groups,
+        base=base,
+        frm=coordinator,
+        harness=harness,
+        model=model,
+        effort=effort,
+        lens_label=member.get("lens") or "",
+        lens_needs_tools=member.get("lens_needs_tools") == "1",
+        no_snapshot=member.get("no_snapshot") == "1",
+    )
+    join_or_rejoin(
+        r,
+        spawn_args,
+        seat,
+        preserve_auto_seat=(member.get("auto_seat") == "1"),
+        preserve_verified=True,
+    )
+
+    ready_fd, ready_path = tempfile.mkstemp(prefix=f".restart-ready-{agent}-", dir=state_dir(room))
+    os.close(ready_fd)
+    with contextlib.suppress(OSError):
+        os.unlink(ready_path)
+    try:
+        proc, log = launch_worker(spawn_args, seat, extra_env={"SWARM_HANDOFF_READY": ready_path})
+        ok, new_state, err = _wait_for_restart_confirm(
+            r, room, agent, proc.pid, ready_path, args.confirm_timeout,
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(ready_path)
+
+    if not ok:
+        sys.stderr.write(f"swarm restart: {agent} respawned as pid {proc.pid} but failed confirmation: {err}\n")
+        return 1
+
+    out = {
+        "agent": agent,
+        "room": room,
+        "old_pid": old_pid,
+        "pid": proc.pid,
+        "state": new_state,
+        "harness": harness,
+        "model": model,
+        "effort": effort,
+        "role": role,
+        "workspace": workspace,
+        "groups": groups,
+        "log": log,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(out))
+    else:
+        details = [f"state={new_state}", f"harness={harness}"]
+        if model:
+            details.append(f"model={model}")
+        if effort:
+            details.append(f"effort={effort}")
+        print(f"restarted {agent} in room={room}: pid {old_pid} -> {proc.pid} ({', '.join(details)})")
     return 0
