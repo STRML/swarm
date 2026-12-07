@@ -708,7 +708,10 @@ def _run(workspace, base, paths, max_mutants, timeout, argv, quiet):
         return is_target_path(rel) and _selected(rel, filters)
 
     status_before = _status(workspace)
-    targets = _changed_lines(workspace, [merge_base] if status_before else [merge_base, head], wanted)
+    targets = _changed_lines(workspace, [merge_base, head], wanted)
+    if status_before:
+        for rel, lines in _changed_lines(workspace, [head], wanted).items():
+            targets[rel] = targets.get(rel, set()) | lines
     untracked = _nul_paths(_git(workspace, "ls-files", "-z", "--others", "--exclude-standard"))
     targets.update((rel, None) for rel in untracked if wanted(rel))
     if not targets:

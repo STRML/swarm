@@ -486,7 +486,7 @@ def _inspect_untracked(workspace: str, rel_paths: list[str], scan: _SignalScan) 
     for rel in rel_paths:
         if _is_executable_agent_file(rel):
             sec_reasons.append(f"executable agent/workflow file: {rel}")
-        if SECURITY_GREP_RE.search(rel):
+        if _matches_security_pattern(rel):
             sec_reasons.append(f"security pattern in path: {rel}")
 
         parts = [p for p in rel.split("/") if p and p != "."]
@@ -667,23 +667,23 @@ def _git_text(workspace: str, args: list[str], failure: str, scan: _SignalScan) 
 
 
 def _scan_workspace(ws: str, merge_base: str, scan: _SignalScan) -> tuple[list[str], list[str], bool]:
-    """Scan the merge-base diff and untracked files; returns (changed paths, untracked paths, every git call ok)."""
-    names = _git_text(
-        ws,
-        ["diff", "--no-ext-diff", "--no-color", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", merge_base],
-        "git diff --name-only failed", scan,
-    )
-    diff_text = _git_text(
-        ws,
-        ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--text", "--submodule=short", "--ignore-submodules=none", merge_base],
-        "git diff failed", scan,
-    )
+    """Scan committed tree-to-tree, working-tree, and untracked changes; returns (paths, untracked, ok)."""
+    name_args = ["diff", "--no-ext-diff", "--no-color", "--no-renames", "--ignore-submodules=none", "--name-only", "-z"]
+    diff_args = [
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+        "--text", "--submodule=short", "--ignore-submodules=none",
+    ]
+    names_committed = _git_text(ws, [*name_args, merge_base, "HEAD"], "git diff --name-only failed", scan)
+    names_wt = _git_text(ws, [*name_args, "HEAD"], "git diff --name-only HEAD failed", scan)
+    diff_committed = _git_text(ws, [*diff_args, merge_base, "HEAD"], "git diff failed", scan)
+    diff_wt = _git_text(ws, [*diff_args, "HEAD"], "git diff HEAD failed", scan)
     others = _git_text(ws, ["ls-files", "-z", "--others", "--exclude-standard"], "git ls-files failed", scan)
-    _scan_unified_diff(diff_text or "", scan)
-    diff_paths = [p for p in (names or "").split("\x00") if p]
+    _scan_unified_diff(diff_committed or "", scan)
+    _scan_unified_diff(diff_wt or "", scan)
+    diff_paths = [p for raw in (names_committed, names_wt) for p in (raw or "").split("\x00") if p]
     untracked_paths = [p for p in (others or "").split("\x00") if p]
     _inspect_untracked(ws, untracked_paths, scan)
-    complete = None not in (names, diff_text, others)
+    complete = None not in (names_committed, names_wt, diff_committed, diff_wt, others)
     return sorted(set(diff_paths) | set(untracked_paths)), untracked_paths, complete
 
 
@@ -725,7 +725,7 @@ def check_diff(
     for path in changed_paths:
         if _is_executable_agent_file(path):
             scan.sec_reasons.append(f"executable agent/workflow file: {path}")
-        if SECURITY_GREP_RE.search(path):
+        if _matches_security_pattern(path):
             scan.sec_reasons.append(f"security pattern in path: {path}")
 
     sec_hit = bool(scan.sec_reasons)
@@ -786,8 +786,11 @@ def check_plan(plan_path: str, *, workspace: str = ".") -> dict:
 
     sec_reasons: list[str] = []
     sec_hit = False
-    for idx, line in enumerate(text.splitlines(), start=1):
-        if SECURITY_GREP_RE.search(line):
+    for idx, line in enumerate(_split_lf_lines(text), start=1):
+        if len(line) > MAX_SCAN_CHARS:
+            sec_hit = True
+            sec_reasons.append(f"oversized line at plan line {idx}")
+        if _matches_security_pattern(line[:MAX_SCAN_CHARS]):
             sec_hit = True
             sec_reasons.append(f"security pattern at plan line {idx}")
 

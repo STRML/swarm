@@ -103,6 +103,8 @@ class FakeGit:
         return (1, "") if "--is-ancestor" in args else (0, BASE_SHA + "\n")
 
     def git_diff(self, args):
+        if BASE_SHA not in args:
+            return 0, ""
         return 0, "\0".join(self.changed) if "--name-only" in args else self.diff
 
     def git_ls_files(self, args):
