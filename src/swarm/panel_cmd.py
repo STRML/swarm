@@ -97,7 +97,7 @@ def _resolve_commit(cwd, ref):
         raise PanelError(2, f"{ref!r} is not a commit")
     status, out, _ = _git(cwd, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
     sha = out.decode("ascii", "replace").strip()
-    if status or not FULL_SHA_RE.match(sha):
+    if status or not FULL_SHA_RE.fullmatch(sha):
         raise PanelError(2, f"cannot resolve {ref!r} to a commit")
     return sha
 
@@ -118,7 +118,7 @@ def _validated_workspace(repo, workspace):
 
 
 def _is_ancestor(repo_root, older, newer):
-    if not isinstance(older, str) or not FULL_SHA_RE.match(older) or older == newer:
+    if not isinstance(older, str) or not FULL_SHA_RE.fullmatch(older) or older == newer:
         return False
     return _git(repo_root, "merge-base", "--is-ancestor", older, newer)[0] == 0
 
@@ -141,7 +141,7 @@ def track_key(track):
     raw = track or ""
     if not raw:
         return NO_TRACK_KEY
-    if raw != NO_TRACK_KEY and len(raw) <= TRACK_KEY_MAX and CLEAN_TRACK_RE.match(raw):
+    if raw != NO_TRACK_KEY and len(raw) <= TRACK_KEY_MAX and CLEAN_TRACK_RE.fullmatch(raw):
         return _checked_ident(raw, TRACK_KEY_MAX, "track key")
     slug = re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-_")[: TRACK_KEY_MAX - 7].rstrip("-_") or "track"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
@@ -398,7 +398,7 @@ def _mutant_row(mutant):
     valid = (
         isinstance(mutant, dict)
         and mutant.get("status") in MUTANT_STATUSES
-        and isinstance(mutant.get("operator"), str) and OPERATOR_RE.match(mutant["operator"])
+        and isinstance(mutant.get("operator"), str) and OPERATOR_RE.fullmatch(mutant["operator"])
         and type(mutant.get("line")) is int and mutant["line"] >= 0
         and isinstance(mutant.get("path"), str)
     )
@@ -625,7 +625,7 @@ def _cmd_spawn(args, r):
         raise PanelError(2, "--workspace is required")
     workspace, head = _validated_workspace(repo, args.workspace)
     merge_base, problem = panel.resolve_merge_base(workspace, getattr(args, "base", None))
-    if problem or not merge_base or not FULL_SHA_RE.match(merge_base):
+    if problem or not merge_base or not FULL_SHA_RE.fullmatch(merge_base):
         raise PanelError(2, f"cannot resolve the merge base: {problem or 'no commit'}")
     min_lenses = getattr(args, "min_lenses", None) or 2
     check = panel.check_diff(base=merge_base, workspace=workspace, min_code_lenses=min_lenses)
@@ -685,7 +685,7 @@ def _cmd_reverify(args, r):
     states = store.parse_panel_states(r, room)
     track = _pick_track(getattr(args, "track", None), states)
     state = states[track]
-    if state is None or not FULL_SHA_RE.match(str(state.get("base_sha") or "")):
+    if state is None or not FULL_SHA_RE.fullmatch(str(state.get("base_sha") or "")):
         raise PanelError(2, f"the panel state of track {track!r} cannot be read; run `swarm panel spawn` to declare it again")
     dry_run = bool(getattr(args, "dry_run", False))
     if not dry_run:

@@ -150,7 +150,7 @@ def is_test_path(rel_path: str) -> bool:
 
 def safe_path(rel_path: str) -> str:
     """`rel_path` when it is short and made of plain path characters, else a fixed placeholder."""
-    if len(rel_path) <= MAX_PATH_CHARS and SAFE_PATH_RE.match(rel_path):
+    if len(rel_path) <= MAX_PATH_CHARS and SAFE_PATH_RE.fullmatch(rel_path):
         return rel_path
     return SANITIZED_PATH
 

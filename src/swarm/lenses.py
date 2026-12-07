@@ -250,7 +250,7 @@ def _load_explicit_path(spec: str, cwd: str | None) -> Lens:
 
     leaf = raw_parts[-1]
     stem = leaf[:-3]
-    if not VALID_NAME_RE.match(stem):
+    if not VALID_NAME_RE.fullmatch(stem):
         raise LensError(
             f"Explicit lens filename stem {stem!r} is invalid; "
             "must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"
@@ -348,13 +348,13 @@ def resolve_lens(
 
     if spec.endswith(".md"):
         stem = spec[:-3]
-        hint = stem if VALID_NAME_RE.match(stem) else "<name>"
+        hint = stem if VALID_NAME_RE.fullmatch(stem) else "<name>"
         raise LensError(
             f"Bare lens name must not end with '.md': {spec!r}. "
             f"Use '--lens {hint}' or an explicit path containing '/'."
         )
 
-    if not VALID_NAME_RE.match(spec):
+    if not VALID_NAME_RE.fullmatch(spec):
         raise LensError(
             f"Invalid bare lens name {spec!r}; must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"
         )
@@ -394,7 +394,7 @@ def list_lenses(*, lenses_dir: str | None = None) -> list[dict]:
             if not entry.name.endswith(".md"):
                 continue
             stem = entry.name[:-3]
-            if not VALID_NAME_RE.match(stem) or stem in BUILTIN_LENSES:
+            if not VALID_NAME_RE.fullmatch(stem) or stem in BUILTIN_LENSES:
                 continue
             try:
                 raw_text = _read_lens_fd(dir_fd, entry.name, f"user:{stem}")
