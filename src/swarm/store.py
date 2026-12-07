@@ -1779,7 +1779,7 @@ def _carry_latest_verdicts(r, old, snapshot_head, p):
     for msg_id, fields in _stream_pages(r, k_stream(old, p)):
         if snapshot_head and id_key(msg_id) > id_key(snapshot_head):
             break
-        if fields.get("kind") == VERDICT and fields.get("sha"):
+        if fields.get("kind") == VERDICT and fields.get("sha") and fields.get("status") in VERDICT_STATUSES:
             key = (fields.get("from", "?"), fields["sha"])
             order = _verdict_order(msg_id, fields)
             if key not in latest or order > latest[key][0]:
