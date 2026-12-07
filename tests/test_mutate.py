@@ -1,5 +1,6 @@
 import ast
 import contextlib
+import errno
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -276,7 +278,10 @@ class PythonExtractionTest(unittest.TestCase):
         self.assertEqual(len(only_line_two), 4)
 
     def test_guard_replaces_the_whole_condition_and_respects_lambda_colons(self):
-        source = "if (lambda: 1)() and ready:\n    pass\nif lambda: 1:\n    pass\nif True:\n    pass\n"
+        source = (
+            "if (lambda: 1)() and ready:\n    pass\nif lambda: 1:\n    pass\nif True:\n    pass\n"
+            'if f":" == sep:\n    pass\n'
+        )
         guards = {
             (c.line, c.operator): mutate.mutated_source(source, c).split("\n")[c.line - 1]
             for c in mutate.extract_candidates("m.py", source)
@@ -290,6 +295,8 @@ class PythonExtractionTest(unittest.TestCase):
                 (3, "if_to_False"): "if False:",
                 (3, "if_to_True"): "if True:",
                 (5, "if_to_False"): "if False:",
+                (7, "if_to_False"): "if False:",
+                (7, "if_to_True"): "if True:",
             },
         )
 
@@ -319,6 +326,9 @@ class PythonExtractionTest(unittest.TestCase):
 
     def test_unparseable_python_yields_no_candidates(self):
         self.assertEqual(mutate.extract_candidates("m.py", "def broken(:\n    return a >= b\n"), [])
+
+    def test_bare_carriage_returns_are_not_guessed_at(self):
+        self.assertEqual(mutate.extract_candidates("m.py", "x = a >= b\ry = c >= d"), [])
 
     def test_random_modules_keep_strings_and_comments_intact(self):
         rng = random.Random(20261207)
@@ -364,6 +374,8 @@ class MaskedExtractionTest(unittest.TestCase):
             "const t = `tpl ${a <= b} == `;",
             "if (a === b && c !== d) { return (x) => y >= 1; }",
             "ptr->flag <=> other; a <<= 2; b >>= 3; ok ||= true; z &&= w;",
+            "const tpl = `line one",
+            "  a >= b && ${c}`;",
             "",
         ])
         self.assertEqual(
@@ -408,11 +420,15 @@ class MaskedExtractionTest(unittest.TestCase):
             'let raw = r#"a "x != y" b"#; let bytes = br"p == q"; let ok = raw.len() <= 3;',
             'let long = "first line',
             '    a != b && c";',
+            "fn first(x: &'a str) -> bool { x.len() >= 1 }",
             "",
         ])
         self.assertEqual(
             [(line, operator) for line, operator, _ in _mutated_lines("src/lib.rs", source)],
-            [(2, ">=_to_>"), (2, "&&_to_||"), (2, "!=_to_=="), (4, "==_to_!="), (5, "<=_to_<")],
+            [
+                (2, ">=_to_>"), (2, "&&_to_||"), (2, "!=_to_=="), (4, "==_to_!="), (5, "<=_to_<"),
+                (8, ">=_to_>"),
+            ],
         )
 
     def test_go_raw_strings_and_java_text_blocks(self):
@@ -428,6 +444,18 @@ class MaskedExtractionTest(unittest.TestCase):
         )
         script = 'const r = raw; const s = r"a" == r"b";\n'
         self.assertEqual([operator for _, operator, _ in _mutated_lines("a.js", script)], ["==_to_!="])
+
+    def test_language_specific_literals_stay_language_specific(self):
+        cases = {
+            "a.js": 'const re = /"/;\nif (a >= b) {}\n',
+            "a.tsx": "const t = <p>don't</p>;\nif (a >= b) {}\n",
+            "a.c": 'const char *s = """";\nint ok = a >= b;\n',
+            "a.php": '<?php\n$r#"\nif ($a >= $b) {}\n$y = "#";\n',
+        }
+        for path, source in cases.items():
+            found = _operators(mutate.extract_candidates(path, source))
+            self.assertEqual(found, [(source.split("\n").index(next(
+                line for line in source.split("\n") if ">=" in line)) + 1, ">=_to_>")], path)
 
     def test_added_line_filter(self):
         source = "let a = x >= 1;\nlet b = y <= 2;\n"
@@ -679,6 +707,16 @@ class PristineRunTest(ScratchCase):
         self.assertEqual(code, 1)
         self.assertEqual(_statuses(report)[("calc.py", 2, "if_to_True")], "KILLED")
 
+    def test_bare_command_name_is_a_path_lookup(self):
+        repo = _calc_repo(self.tmp)
+        _write(repo, "sh", "#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(repo, "sh"), 0o755)
+        _git(repo, "add", "sh")
+        _git(repo, "commit", "-m", "decoy sh in the workspace root")
+        command = ["sh", "-c", f"exec '{sys.executable}' tests/check.py"]
+        code, report = self.run_mutations(repo, command, max_mutants=1)
+        self.assertEqual((code, report["baseline_ok"]), (1, True))
+
     def test_child_env_is_an_allowlist_with_advisory_agent(self):
         seen = os.path.join(self.tmp, "seen.json")
         dump = (
@@ -717,8 +755,10 @@ class PristineRunTest(ScratchCase):
 class StagingTest(ScratchCase):
     def test_mid_staging_edit_sets_dirty(self):
         repo = _src_layout_repo(self.tmp)
-        code, report = self.run_mutations(repo, UNITTEST_CMD, max_mutants=1)
+        with mock.patch.object(mutate, "_git", wraps=mutate._git) as git:
+            code, report = self.run_mutations(repo, UNITTEST_CMD, max_mutants=1)
         self.assertIs(report["dirty"], False)
+        self.assertNotIn("hash-object", [call.args[1] for call in git.call_args_list])
 
         real_stage = mutate._stage_tree
         original = _read(repo, "src/pkg/mod.py")
@@ -735,6 +775,41 @@ class StagingTest(ScratchCase):
         self.assertEqual(_git(repo, "status", "--porcelain"), "")
         self.assertIs(report["dirty"], True)
         self.assertEqual(report["head"], _git(repo, "rev-parse", "HEAD").strip())
+
+    def test_edit_landing_after_staging_sets_dirty(self):
+        repo = _src_layout_repo(self.tmp)
+        real_stage = mutate._stage_tree
+
+        def late_edit(workspace, stage):
+            staged = real_stage(workspace, stage)
+            _write(repo, "README.md", "# changed after staging\n")
+            return staged
+
+        with mock.patch.object(mutate, "_stage_tree", late_edit):
+            code, report = self.run_mutations(repo, UNITTEST_CMD, max_mutants=1)
+        self.assertIs(report["dirty"], True)
+
+    def test_commit_landing_mid_staging_sets_dirty(self):
+        repo = _src_layout_repo(self.tmp)
+        real_stage = mutate._stage_tree
+        head = _git(repo, "rev-parse", "HEAD").strip()
+
+        def racing_commit(workspace, stage):
+            _git(repo, "commit", "--allow-empty", "-m", "lands mid-staging")
+            return real_stage(workspace, stage)
+
+        with mock.patch.object(mutate, "_stage_tree", racing_commit):
+            code, report = self.run_mutations(repo, UNITTEST_CMD, max_mutants=1)
+        self.assertEqual(report["head"], head)
+        self.assertNotEqual(_git(repo, "rev-parse", "HEAD").strip(), head)
+        self.assertIs(report["dirty"], True)
+
+    def test_mode_only_change_is_dirty(self):
+        repo = _src_layout_repo(self.tmp)
+        os.chmod(os.path.join(repo, "README.md"), 0o755)
+        self.assertNotEqual(_git(repo, "status", "--porcelain"), "")
+        code, report = self.run_mutations(repo, UNITTEST_CMD, max_mutants=1)
+        self.assertIs(report["dirty"], True)
 
     def test_file_vanishing_mid_staging_sets_dirty(self):
         repo = _src_layout_repo(self.tmp)
@@ -848,24 +923,39 @@ class StagingTest(ScratchCase):
 
     def test_file_and_byte_caps_fail_closed(self):
         repo = _calc_repo(self.tmp)
+        check = [sys.executable, "tests/check.py"]
+        total = sum(os.path.getsize(os.path.join(repo, rel)) for rel in ("calc.py", "tests/check.py"))
         with mock.patch.object(mutate, "MAX_FILES", 1):
-            code, report = self.run_mutations(repo, [sys.executable, "tests/check.py"])
+            code, report = self.run_mutations(repo, check)
         self.assertEqual(code, 2)
         self.assertIn("files", report["error"])
-        with mock.patch.object(mutate, "MAX_BYTES", 10):
-            code, report = self.run_mutations(repo, [sys.executable, "tests/check.py"])
+        with mock.patch.object(mutate, "MAX_BYTES", total - 1):
+            code, report = self.run_mutations(repo, check)
         self.assertEqual(code, 2)
         self.assertIn("bytes", report["error"])
+        with mock.patch.object(mutate, "MAX_FILES", 2), mock.patch.object(mutate, "MAX_BYTES", total):
+            code, report = self.run_mutations(repo, check, max_mutants=1)
+        self.assertEqual((code, report["baseline_ok"]), (1, True))
+
+    def test_unsafe_listed_paths_are_refused(self):
+        root_fd = os.open(self.tmp, os.O_RDONLY)
+        try:
+            for rel in ("../x", "/etc/passwd", "a//b", "./a", "a/..", ""):
+                with self.assertRaises(mutate.MutateError, msg=rel):
+                    os.close(mutate._open_under(root_fd, rel, os.O_RDONLY))
+        finally:
+            os.close(root_fd)
 
 
 class NoCandidatesTest(ScratchCase):
-    def test_docs_and_tests_only_diff_skips_baseline(self):
+    def test_docs_and_tests_only_diff_skips_staging_and_baseline(self):
         repo = _make_repo(
             self.tmp,
             {"README.md": "# x\n", "src/pkg/mod.py": MOD_BASE},
             {"README.md": "# x\n\nIf a >= b and True.\n", "tests/test_mod.py": "assert 1 >= 0\n"},
         )
-        code, report = self.run_mutations(repo, ["false"])
+        with mock.patch.object(mutate, "_stage_tree", side_effect=AssertionError("staged a docs-only diff")):
+            code, report = self.run_mutations(repo, ["false"])
         self.assertEqual(code, 0)
         self.assertEqual(set(report), REPORT_KEYS)
         self.assertEqual(report["status"], "no_candidates")
@@ -891,7 +981,6 @@ class NoCandidatesTest(ScratchCase):
             {"README.md": "x\n"},
             {
                 "big.js": "let ok = a >= b;\n" * (mutate.MAX_TARGET_BYTES // 17 + 1),
-                "nul.js": "let ok = a >= b;\0\n",
                 "edge.js": "// pad\n" * 10,
             },
             commit=False,
@@ -900,7 +989,31 @@ class NoCandidatesTest(ScratchCase):
             handle.write(b"let caf\xe9 = a >= b;\n")
         _git(repo, "add", "-A")
         _git(repo, "commit", "-m", "feature")
+        _write(repo, "untracked-nul.js", "let ok = a >= b;\0\n")
         code, report = self.run_mutations(repo, ["false"])
+        self.assertEqual((code, report["status"]), (0, "no_candidates"))
+        self.assertIs(report["dirty"], True)
+
+    def test_target_size_limit_is_inclusive(self):
+        text = "let ok = a >= b;\n"
+        _write(self.tmp, "stage/f.js", text)
+        stage = os.path.join(self.tmp, "stage")
+        with mock.patch.object(mutate, "MAX_TARGET_BYTES", len(text)):
+            self.assertEqual(mutate._staged_text(stage, "f.js"), text)
+        with mock.patch.object(mutate, "MAX_TARGET_BYTES", len(text) - 1):
+            self.assertIsNone(mutate._staged_text(stage, "f.js"))
+
+    def test_symlink_replaced_by_a_file_is_not_mutated(self):
+        repo = _make_repo(self.tmp, {"real.py": "x = 1\n"}, {}, commit=False)
+        os.symlink("real.py", os.path.join(repo, "link.py"))
+        _git(repo, "add", "link.py")
+        _git(repo, "commit", "-m", "link")
+        base = _git(repo, "rev-parse", "HEAD").strip()
+        os.unlink(os.path.join(repo, "link.py"))
+        _write(repo, "link.py", "def over(n):\n    return n > 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "typechange")
+        code, report = self.run_mutations(repo, ["false"], base=base)
         self.assertEqual((code, report["status"]), (0, "no_candidates"))
 
 
@@ -945,6 +1058,27 @@ class FailureTest(ScratchCase):
             self.assertEqual(code, 2, kwargs)
             self.assertTrue(report["error"], kwargs)
             self.assertEqual(os.listdir(self.scratch_parent), [])
+        for base in ("--output=/tmp/x", "--fork-point", "-h"):
+            code, report = mutate.run_mutations(workspace=repo, base=base, test_cmd=["true"], quiet=True)
+            self.assertEqual((code, report["error"]), (2, "--base must be a ref, not an option"))
+
+    def test_progress_notes_are_on_by_default(self):
+        repo = _calc_repo(self.tmp)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            mutate.run_mutations(
+                workspace=repo, base="main", max_mutants=1, test_cmd=[sys.executable, "tests/check.py"]
+            )
+        self.assertIn("swarm mutate: canary calc.py killed\n", stderr.getvalue())
+        self.assertIn("swarm mutate: calc.py:2 >_to_>= SURVIVED\n", stderr.getvalue())
+
+    def test_scratch_io_failure_exits_two_not_one(self):
+        repo = _calc_repo(self.tmp)
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        with mock.patch.object(mutate.shutil, "copytree", side_effect=full):
+            code, report = self.run_mutations(repo, [sys.executable, "tests/check.py"])
+        self.assertEqual(code, 2)
+        self.assertIn("scratch I/O failed", report["error"])
 
     def test_base_defaults_to_main(self):
         repo = _calc_repo(self.tmp)
@@ -1063,6 +1197,44 @@ class ProcessGroupTest(ScratchCase):
         self.assertTrue(_gone(spawned[0]), "child spawned under a pending signal survived")
         self.assertEqual(os.listdir(self.scratch_parent), [])
 
+    def test_signal_during_staging_exits_before_any_test_runs(self):
+        repo = _calc_repo(self.tmp)
+        real_stage, real_popen = mutate._stage_tree, subprocess.Popen
+        spawned = []
+
+        def signalled_stage(workspace, stage):
+            staged = real_stage(workspace, stage)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return staged
+
+        def recording_popen(*args, **kwargs):
+            if kwargs.get("start_new_session"):
+                spawned.append(args)
+            return real_popen(*args, **kwargs)
+
+        with mock.patch.object(mutate, "_stage_tree", signalled_stage), \
+                mock.patch.object(subprocess, "Popen", side_effect=recording_popen):
+            with self.assertRaises(SystemExit) as raised:
+                mutate.run_mutations(
+                    workspace=repo, base="main", quiet=True, test_cmd=[sys.executable, "tests/check.py"]
+                )
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(spawned, [])
+        self.assertEqual(os.listdir(self.scratch_parent), [])
+
+    def test_runs_off_the_main_thread_without_touching_signal_handlers(self):
+        repo = _calc_repo(self.tmp)
+        before = signal.getsignal(signal.SIGTERM)
+        results = []
+        worker = threading.Thread(target=lambda: results.append(mutate.run_mutations(
+            workspace=repo, base="main", quiet=True, max_mutants=1,
+            test_cmd=[sys.executable, "tests/check.py"],
+        )))
+        worker.start()
+        worker.join(120)
+        self.assertEqual([code for code, _ in results], [1])
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
     def test_signal_handlers_are_restored(self):
         repo = _calc_repo(self.tmp)
         marker = lambda signum, frame: None  # noqa: E731
@@ -1133,8 +1305,20 @@ class CommandTest(ScratchCase):
         self.assertIn(["M2", "KILLED", "True_to_False", "src/pkg/mod.py:3"], rows)
         self.assertIn(["M3", "SURVIVED", ">_to_>=", "src/pkg/mod.py:8"], rows)
         self.assertRegex(out, r"(?m)^summary: 3 mutants, 2 killed, 1 survived, 0 timeout, 0 unverified$")
-        self.assertRegex(out, r"(?m)^status: survived ")
+        self.assertRegex(out, r"(?m)^status: survived \(base [0-9a-f]{12} head [0-9a-f]{12}, clean\)$")
+        self.assertRegex(out, r"(?m)^canary: src/pkg/mod.py killed$")
+        self.assertNotIn("baseline", out)
         self.assertNotIn("\x1b", out)
+
+    def test_table_reports_a_failed_baseline(self):
+        repo = _src_layout_repo(self.tmp)
+        code, out, err = self.run_cmd(_args(repo, [sys.executable, "-c", "raise SystemExit(3)"], max=2))
+        self.assertEqual(code, 2)
+        rows = [line.split() for line in out.splitlines()]
+        self.assertIn(["M1", "UNVERIFIED", ">=_to_>", "src/pkg/mod.py:2"], rows)
+        self.assertRegex(out, r"(?m)^baseline: failed$")
+        self.assertRegex(out, r"(?m)^summary: 2 mutants, 0 killed, 0 survived, 0 timeout, 2 unverified$")
+        self.assertRegex(out, r"(?m)^status: unverified ")
 
     def test_sandbox_notice_is_printed_only_when_unsandboxed_and_not_quiet(self):
         repo = _src_layout_repo(self.tmp)

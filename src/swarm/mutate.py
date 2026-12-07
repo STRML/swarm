@@ -155,21 +155,24 @@ def _code_tokens(tokens):
             yield index, tok, head, starts_statement
 
 
+OPENERS = frozenset({tokenize.LPAR, tokenize.LSQB, tokenize.LBRACE})
+CLOSERS = frozenset({tokenize.RPAR, tokenize.RSQB, tokenize.RBRACE})
+
+
 def _guard_colon(tokens, index):
     """The colon ending the `if` at tokens[index], skipping bracketed and lambda colons."""
     depth = lambdas = 0
     for tok in itertools.islice(tokens, index + 1, None):
-        if tok.type == tokenize.NEWLINE:
-            return None
-        if tok.type == tokenize.NAME and tok.string == "lambda" and depth == 0:
-            lambdas += 1
-        if tok.type != tokenize.OP:
-            continue
-        if tok.string in ("(", "[", "{"):
+        kind = tok.exact_type
+        if kind in OPENERS:
             depth += 1
-        elif tok.string in (")", "]", "}"):
+        elif kind in CLOSERS:
             depth -= 1
-        elif tok.string == ":" and depth == 0:
+        elif depth:
+            continue
+        elif kind == tokenize.NAME and tok.string == "lambda":
+            lambdas += 1
+        elif kind == tokenize.COLON:
             if not lambdas:
                 return tok
             lambdas -= 1
@@ -313,12 +316,8 @@ def _canary_source(text: str, first: Candidate) -> str:
     if _ext(first.path) != ".py":
         return mutated_source(text, dataclasses.replace(first, replacement=SYNTAX_CANARY))
     tree = _parse(text)
-    index = 0 if ast.get_docstring(tree, clean=False) is None else 1
-    while (
-        index < len(tree.body)
-        and isinstance(tree.body[index], ast.ImportFrom)
-        and tree.body[index].module == "__future__"
-    ):
+    index = 0 if ast.get_docstring(tree) is None else 1
+    while isinstance(tree.body[index], ast.ImportFrom) and tree.body[index].module == "__future__":
         index += 1
     node = tree.body[index]
     lines = text.split("\n")
@@ -368,7 +367,7 @@ def _changed_lines(workspace, revs, wanted):
     fields = _git(workspace, *DIFF, "--raw", "-z", "--no-abbrev", *revs, "--").split(b"\0")
     targets = {}
     index = 0
-    while index < len(fields) and fields[index].startswith(b":"):
+    while fields[index].startswith(b":"):
         old_mode, new_mode, _, _, status = fields[index][1:].split(b" ")
         path_count = 2 if status[:1] in (b"R", b"C") else 1
         paths = [os.fsdecode(raw) for raw in fields[index + 1:index + 1 + path_count]]
@@ -703,7 +702,7 @@ def _run(workspace, base, paths, max_mutants, timeout, argv, quiet):
         raise MutateError("--workspace must be the root of a git work tree")
     head = _git_line(workspace, "rev-parse", "--verify", "HEAD^{commit}")
     merge_base = _merge_base(workspace, base)
-    if "/" in argv[0] and not os.path.isabs(argv[0]):
+    if "/" in argv[0]:
         argv = [os.path.join(workspace, argv[0]), *argv[1:]]
 
     filters = [posixpath.normpath(path) for path in paths or []]
@@ -713,9 +712,8 @@ def _run(workspace, base, paths, max_mutants, timeout, argv, quiet):
 
     status_before = _status(workspace)
     targets = _changed_lines(workspace, [merge_base] if status_before else [merge_base, head], wanted)
-    if status_before:
-        untracked = _nul_paths(_git(workspace, "ls-files", "-z", "--others", "--exclude-standard"))
-        targets.update((rel, None) for rel in untracked if wanted(rel))
+    untracked = _nul_paths(_git(workspace, "ls-files", "-z", "--others", "--exclude-standard"))
+    targets.update((rel, None) for rel in untracked if wanted(rel))
     if not targets:
         return _report(merge_base, head, bool(status_before), True, {}, [])
 
@@ -757,12 +755,14 @@ def run_mutations(
     """Mutate lines changed since `base` in scratch copies of `workspace`; return (exit code, report).
 
     The report is the frozen v1 schema, or `{"version": 1, "error": ...}` with exit 2 when the run
-    could not start.
+    could not finish: exit 1 always means a mutant survived, never an I/O failure.
     """
     try:
         return _run(os.path.abspath(workspace), base, paths, max_mutants, timeout, list(test_cmd or []), quiet)
     except MutateError as exc:
         return 2, {"version": 1, "error": str(exc)}
+    except OSError as exc:
+        return 2, {"version": 1, "error": f"scratch I/O failed: {exc.strerror or type(exc).__name__}"}
 
 
 def _table(report: dict) -> str:
@@ -798,16 +798,16 @@ def cmd_mutate(args) -> int:
         )
         return 2
     code, report = run_mutations(
-        workspace=getattr(args, "workspace", None) or ".",
-        base=getattr(args, "base", None),
-        paths=getattr(args, "path", None),
-        max_mutants=getattr(args, "max", 12),
-        timeout=getattr(args, "timeout", 60.0),
-        test_cmd=getattr(args, "tail", None),
-        quiet=getattr(args, "quiet", False),
+        workspace=args.workspace or ".",
+        base=args.base,
+        paths=args.path,
+        max_mutants=args.max,
+        timeout=args.timeout,
+        test_cmd=args.tail,
+        quiet=args.quiet,
     )
     if "error" in report:
         print(f"swarm mutate: {report['error']}", file=sys.stderr)
         return code
-    print(json.dumps(report) if getattr(args, "json", False) else _table(report))
+    print(json.dumps(report) if args.json else _table(report))
     return code
