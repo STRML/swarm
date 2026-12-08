@@ -1,6 +1,6 @@
 # Architecture: swarm
 
-> Generated: 2026-12-06 | Base commit: 0120c6c | Token-lean codemap
+> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
 
 Durable Redis Streams rooms, quota-aware multi-harness worker orchestration (`claude`, `codex`, `omp`, `agy`, local), cross-vendor verifier panels, and a Textual TUI board (`Python >=3.10`, entry `src/swarm/cli.py::main` / `python -m swarm`).
 

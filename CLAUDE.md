@@ -24,6 +24,7 @@ PYTHONPATH=src:tests:. python -m unittest tests/test_store.py tests/test_panel.p
 - **Package data:** `src/swarm/prompts/*.md` and `src/swarm/prompts/lenses/*.md` are bundled via `pyproject.toml`. Reinstall (or use editable install) after editing them or Python modules.
 - **Redis member privacy:** Any internal metadata added to `swarm:member:<room>:<agent>` must be listed in `src/swarm/store.py::PRIVATE_FIELDS` so `swarm roster` and board views stay clean.
 - **State paths & env:** Resolve room state files through `store.room_file()` (honoring `SWARM_STATE_DIR` / `XDG_STATE_HOME`), Redis URL through `store.default_url()` (`SWARM_REDIS_URL`), and prefix through `store.key_prefix()` (`SWARM_KEY_PREFIX`).
-- **macOS sandbox:** `swarm spawn` and `swarm restart` exit `4` inside a Seatbelt sandbox because children inherit it and cannot drop it. Run them outside the sandbox.
+- **macOS sandbox:** `swarm spawn`, `swarm restart`, `swarm panel spawn`, and `swarm panel reverify` exit `4` inside a Seatbelt sandbox because children inherit it and cannot drop it. Run them outside the sandbox.
+- **Mutation test isolation:** `swarm mutate` sets `SWARM_AGENT=mutate-<nonce>` in test subprocesses so mutated code cannot spawn workers; tests exercising coordinator-only paths must scrub `SWARM_AGENT` in `setUp`.
 - **TUI safety:** Sanitize untrusted Redis text (`store.terminal_line` / `clean`) in all `board.py` render paths, and keep `PICKER_HINTS` / `ARCHIVE_PICKER_HINTS` slot parity.
 - **Codemaps:** Refresh `codemaps/` whenever modules, CLI verbs, or Redis/worker invariants change.

@@ -1,6 +1,6 @@
 # Routing, Spawning, Lenses & Preflight
 
-> Generated: 2026-12-06 | Base commit: 0120c6c | Token-lean codemap
+> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
 
 Sources: `src/swarm/spawn.py`, `src/swarm/config.py`, `src/swarm/headroom.py`, `src/swarm/usage_live.py`, `src/swarm/local.py`, `src/swarm/lenses.py`, `src/swarm/panel.py`, `src/swarm/panel_cmd.py`, `src/swarm/mutate.py`, `src/swarm/rates.py`, `src/swarm/ratings.py`.
 

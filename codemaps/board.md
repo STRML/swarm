@@ -1,6 +1,6 @@
 # Board: Textual TUI & Hive Roster
 
-> Generated: 2026-12-06 | Base commit: 0120c6c | Token-lean codemap
+> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
 
 Sources: `src/swarm/board.py`, `src/swarm/hive.py`, `src/swarm/personality.py`, `src/swarm/pixels.py`, `src/swarm/settings.py`.
 

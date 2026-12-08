@@ -1,6 +1,6 @@
 # Worker: Headless Member Runtime
 
-> Generated: 2026-12-06 | Base commit: 0120c6c | Token-lean codemap
+> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
 
 Sources: `src/swarm/worker.py`, `src/swarm/blocks.py`, `src/swarm/isolate.py`, `src/swarm/session_model.py`, `src/swarm/omp_providers.py`.
 

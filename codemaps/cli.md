@@ -1,6 +1,6 @@
 # CLI: swarm command
 
-> Generated: 2026-12-06 | Base commit: 0120c6c | Token-lean codemap
+> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
 
 Entry: `swarm = swarm.cli:main` (`pyproject.toml`), `python -m swarm` (`src/swarm/__main__.py`).
 
