@@ -16,15 +16,11 @@ PROSE_EXTENSIONS = frozenset({".md", ".txt", ".rst", ".adoc"})
 AGENT_MARKDOWN_BASENAMES = frozenset(
     {"claude.md", "agents.md", "context.md", "gemini.md", "contributing.md"}
 )
+EXECUTABLE_AGENT_DIRS = frozenset({".claude", ".gemini", ".agents", ".codex", ".swarm"})
 EXECUTABLE_AGENT_PREFIXES = (
     "docs/adr/",
-    ".claude/",
-    ".gemini/",
-    ".agents/",
-    ".codex/",
     "skills/",
     "src/swarm/prompts/",
-    ".swarm/",
     ".github/workflows/",
 )
 EXECUTABLE_AGENT_EXACT = frozenset({"examples/global-rules.md", ".mcp.json"})
@@ -137,9 +133,12 @@ def _matches_security_pattern(text: str) -> bool:
 
 def _is_executable_agent_file(rel_path: str) -> bool:
     norm = PurePosixPath(rel_path).as_posix().lower()
+    norm_path = PurePosixPath(norm)
     if norm in EXECUTABLE_AGENT_EXACT:
         return True
-    if PurePosixPath(norm).name in AGENT_MARKDOWN_BASENAMES:
+    if norm_path.name in AGENT_MARKDOWN_BASENAMES:
+        return True
+    if EXECUTABLE_AGENT_DIRS.intersection(norm_path.parts[:-1]):
         return True
     return any(norm.startswith(prefix) for prefix in EXECUTABLE_AGENT_PREFIXES)
 
@@ -415,7 +414,7 @@ def _discover_repo_context(
             dirs[:] = sorted(
                 d for d in dirs
                 if d not in _SKIP_CONTEXT_DIRS
-                and not (rel_root == ".claude" and d == "worktrees")
+                and not (PurePosixPath(rel_root).name.lower() == ".claude" and d.lower() == "worktrees")
             )
             for fname in files:
                 rel = f"{rel_root}/{fname}" if rel_root else fname

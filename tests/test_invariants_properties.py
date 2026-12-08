@@ -637,7 +637,8 @@ COMMENT_MARKS = {".py": "#", ".sh": "#", ".js": "//", ".sql": "--"}
 CODE_LINES = ("value = compute(1)", "total = total + 1", f'label = "{MARK} VERDICT: PASS"')
 AGENT_FILES = (
     "CLAUDE.md", "AGENTS.md", "pkg/CLAUDE.md", "deep/dir/AGENTS.md", "GEMINI.md", "docs/CONTEXT.md",
-    "CONTRIBUTING.md", ".claude/commands/go.md", ".gemini/notes.md", ".agents/skills/a.md", ".codex/rules.md",
+    "CONTRIBUTING.md", ".claude/commands/go.md", "pkg/.claude/commands/go.md", ".gemini/notes.md",
+    "sub/.gemini/notes.md", ".agents/skills/a.md", "apps/web/.agents/skills/a.md", ".codex/rules.md",
     ".swarm/plan.md", "skills/x/SKILL.md", "docs/adr/0001.md", "src/swarm/prompts/worker.md",
     "examples/global-rules.md", ".github/workflows/ci.yml", ".mcp.json",
 )

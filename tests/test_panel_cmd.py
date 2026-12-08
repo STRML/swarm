@@ -396,6 +396,34 @@ class PanelSpawnTests(PanelCase):
         self.assertEqual(self.state_of("api")["expected_lenses"], ["executor"])
         self.assertEqual(self.state_of("api")["repo_root"], self.repo)
 
+    def test_spawn_preserves_sha_wts_when_recovering_corrupt_repo_root(self):
+        head_a = chaos_change(self.repo, "a")
+        code, _, _, err = self.spawn_panel("--track", "api", "--lenses", "executor")
+        self.assertEqual(code, 0, err)
+        self.idle()
+        wt_a = self.wt(head_a, "api")
+        self.assertTrue(os.path.isdir(wt_a))
+
+        corrupted = self.state_of("api")
+        corrupted["repo_root"] = "   "
+        self.r.hset(store.k_meta(self.room), store.panel_state_field("api"), json.dumps(corrupted))
+
+        head_b = chaos_change(self.repo, "b")
+        code, out, _, err = self.spawn_panel("--track", "api", "--lenses", "executor")
+        self.assertEqual(code, 0, err)
+        self.assertIn("replacing unreadable panel state", err)
+        self.assertEqual(out["retargeted"], ["v-api-executor"])
+        recovered = self.state_of("api")
+        self.assertEqual(recovered["repo_root"], self.repo)
+        self.assertEqual(recovered["head_sha"], head_b)
+        self.assertEqual(recovered["sha_wts"], {head_a: wt_a, head_b: self.wt(head_b, "api")})
+
+        code, _, _, err = run_panel("clean", "--room", self.room, "--repo", self.repo, "--track", "api", "--force")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.lexists(wt_a))
+        self.assertFalse(os.path.lexists(self.wt(head_b, "api")))
+        self.assertEqual(self.state_of("api")["sha_wts"], {})
+
 
 class PanelWorktreeTests(PanelCase):
     def test_a_commit_with_an_absolute_symlink_is_refused_before_any_checkout(self):
@@ -711,6 +739,7 @@ class PanelRetargetTests(PanelCase):
             self.assertEqual(len(review), 1)
             self.assertEqual(review[0]["to"], agent)
             self.assertIn("\nCoordinator note: fixed the race\nEnd your reply", review[0]["body"])
+        self.assertIn("Panel review, executor lens.", self.reviews("v-executor", head_b)[0]["body"])
         self.assertIn(f"git diff {head_a}..{head_b}", self.reviews("v-executor", head_b)[0]["body"], "it reviewed A: delta")
         self.assertIn(f"git diff {self.base}..{head_b}", self.reviews("v-deslop", head_b)[0]["body"], "it never did: full diff")
 
@@ -899,6 +928,34 @@ class PanelRetargetTests(PanelCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(out["undeclared_required_lenses"], ["chaos", "pentester"])
         self.assertIn("now requires lens(es) chaos, pentester", err)
+
+    def test_reverify_leaves_head_sha_and_disk_clean_if_check_diff_raises(self):
+        head_a = self.start_panel("executor")
+        head_b = chaos_change(self.repo, "b")
+        before_state = self.state_of()
+        before_posts = len(self.posts())
+
+        with mock.patch.object(panel, "check_diff", side_effect=RuntimeError("diff failed")):
+            with self.assertRaisesRegex(RuntimeError, "diff failed"):
+                self.reverify(head_b)
+
+        self.assertEqual(self.state_of(), before_state, "head_sha and sha_wts stay at head_a")
+        self.assertEqual(self.restarted, [])
+        self.assertEqual(self.workspace_of("v-executor"), self.wt(head_a))
+        self.assertEqual(len(self.posts()), before_posts)
+        self.assertFalse(os.path.lexists(self.wt(head_b)), "newly created worktree is removed on failure")
+        self.assertNotIn(self.wt(head_b), self.listed_worktrees())
+
+        # When the target worktree already existed, a check_diff failure must not remove it.
+        code, _, _, err = self.reverify(head_b)
+        self.assertEqual(code, 0, err)
+        self.idle()
+        state_at_b = self.state_of()
+        with mock.patch.object(panel, "check_diff", side_effect=RuntimeError("diff failed again")):
+            with self.assertRaisesRegex(RuntimeError, "diff failed again"):
+                self.reverify(head_a)
+        self.assertEqual(self.state_of(), state_at_b)
+        self.assertTrue(os.path.isdir(self.wt(head_a)), "pre-existing worktree is kept intact")
 
     def test_a_rolled_room_is_followed(self):
         head = self.start_panel("executor")

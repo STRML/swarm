@@ -856,6 +856,45 @@ class TestHardeningRegressions(unittest.TestCase):
             [{"kind": "slop", "path": "src/a.py", "line": 1, "rule": "debug_leftover"}],
         )
 
+    def test_nested_agent_dirs_are_non_prose_and_skip_nested_claude_worktrees(self):
+        for rel in (
+            "pkg/.claude/commands/go.md",
+            "apps/web/.agents/skills/a/SKILL.md",
+            "sub/.gemini/notes.md",
+            "sub/.codex/rules.md",
+            "sub/.swarm/plan.md",
+        ):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as tmp:
+                _init_repo(tmp)
+                path = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("# agent instructions\n")
+                wt_noise = os.path.join(tmp, "pkg", ".claude", "worktrees", "wt1", "CLAUDE.md")
+                os.makedirs(os.path.dirname(wt_noise), exist_ok=True)
+                with open(wt_noise, "w", encoding="utf-8") as f:
+                    f.write("# worktree copy\n")
+                root_wt_noise = os.path.join(tmp, ".claude", "worktrees", "wt0", "CLAUDE.md")
+                os.makedirs(os.path.dirname(root_wt_noise), exist_ok=True)
+                with open(root_wt_noise, "w", encoding="utf-8") as f:
+                    f.write("# root worktree copy\n")
+                real_wt_doc = os.path.join(tmp, "worktrees", "CLAUDE.md")
+                os.makedirs(os.path.dirname(real_wt_doc), exist_ok=True)
+                with open(real_wt_doc, "w", encoding="utf-8") as f:
+                    f.write("# real doc under worktrees/\n")
+                with open(os.path.join(tmp, ".git", "info", "exclude"), "a", encoding="utf-8") as f:
+                    f.write("pkg/.claude/worktrees/\n.claude/worktrees/\n")
+
+                res = check_diff(base="main", workspace=tmp)
+                self.assertFalse(res["docs_only"])
+                self.assertTrue(res["security_grep"])
+                self.assertIn("pentester", res["required_lenses"])
+                ctx = {c["path"]: c["untrusted_in_diff"] for c in res["repo_context"]}
+                self.assertTrue(ctx.get(rel))
+                self.assertTrue(ctx.get("worktrees/CLAUDE.md"))
+                self.assertNotIn("pkg/.claude/worktrees/wt1/CLAUDE.md", ctx)
+                self.assertNotIn(".claude/worktrees/wt0/CLAUDE.md", ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

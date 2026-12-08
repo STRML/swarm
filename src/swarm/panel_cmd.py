@@ -255,7 +255,7 @@ def _ensure_panel_worktree(repo, room, track, sha):
 def _read_state(r, room, track, *, dry_run=False):
     raw = r.hget(store.k_meta(room), store.panel_state_field(track))
     if raw is None:
-        return None
+        return None, {}
     state = store.parse_panel_state(raw)
     repo_root = state.get("repo_root") if state is not None else None
     if state is None or not isinstance(repo_root, str) or not repo_root.strip():
@@ -263,8 +263,8 @@ def _read_state(r, room, track, *, dry_run=False):
             sys.stderr.write(
                 f"swarm panel spawn: warning: replacing unreadable panel state for track {track or '-'}\n"
             )
-        return None
-    return state
+        return None, _sha_wts(state) if state is not None else {}
+    return state, _sha_wts(state)
 
 
 def _refuse_other_repo(state, repo):
@@ -526,22 +526,33 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
         report["would_retarget"] = [m["agent"] for m in targets]
         return new_wt, report
 
+    existed = os.path.lexists(new_wt)
     _ensure_panel_worktree(ctx.repo, ctx.room, ctx.track, new_sha)
     prev_sha, base_sha = state.get("head_sha"), state["base_sha"]
+    try:
+        check = check or panel.check_diff(base=base_sha, workspace=new_wt)
+        report["required_lenses"] = check["required_lenses"]
+        delta = _is_ancestor(ctx.repo.root, prev_sha, new_sha)
+        reviewed_prev = _verdict_statuses(ctx, prev_sha) if delta else {}
+        briefs = [
+            (
+                member,
+                review_brief(
+                    lens=panel.safe_path(member.get("lens") or "verifier"), head=new_sha, base=base_sha,
+                    range_from=prev_sha if reviewed_prev.get(member["agent"]) in store.VERDICT_STATUSES else base_sha,
+                    check=check, invariants=invariants, mutants=mutants, note=note,
+                ),
+            )
+            for member in targets
+        ]
+    except Exception:
+        if not existed:
+            _remove_worktree(ctx.repo.root, new_wt)
+        raise
+
     state.update(head_sha=new_sha, sha_wts={**_sha_wts(state), new_sha: new_wt})
     _write_state(ctx.r, ctx.room, ctx.track, state)
-
-    check = check or panel.check_diff(base=base_sha, workspace=new_wt)
-    report["required_lenses"] = check["required_lenses"]
-    delta = _is_ancestor(ctx.repo.root, prev_sha, new_sha)
-    reviewed_prev = _verdict_statuses(ctx, prev_sha) if delta else {}
-    for member in targets:
-        seen_prev = reviewed_prev.get(member["agent"]) in store.VERDICT_STATUSES
-        brief = review_brief(
-            lens=panel.safe_path(member.get("lens") or "verifier"), head=new_sha, base=base_sha,
-            range_from=prev_sha if seen_prev else base_sha,
-            check=check, invariants=invariants, mutants=mutants, note=note,
-        )
+    for member, brief in briefs:
         _retarget_one(ctx, member, new_wt, new_sha, brief, report)
     return new_wt, report
 
@@ -647,11 +658,12 @@ def _cmd_spawn(args, r):
     invariants = _checked_invariants(getattr(args, "invariants", None), workspace, check)
     mutants = _mutant_rows(getattr(args, "mutate_file", None), workspace, head, merge_base)
 
-    state = _read_state(r, room, track, dry_run=dry_run) or {}
+    state, prior_wts = _read_state(r, room, track, dry_run=dry_run)
     _refuse_other_repo(state, repo)
+    state = state or {}
     state.update(
         expected_lenses=[label for _, label in expected], base_sha=merge_base, repo_root=repo.root,
-        sha_wts=_sha_wts(state),
+        sha_wts=prior_wts,
     )
     panel_wt, report = _retarget_track_verifiers(
         ctx, state, head, check=check, invariants=invariants, mutants=mutants, dry_run=dry_run,
