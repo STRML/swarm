@@ -1,10 +1,19 @@
 """End-to-end: `swarm room roll` carries a room's people into a fresh one; `swarm stats`; the busy-room warning."""
+import contextlib
+import io
 import json
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
-from swarm import store
+import redis
+try:
+    import fakeredis
+except ImportError:  # pragma: no cover
+    fakeredis = None
+
+from swarm import cli, store
 try:
     from tests import test_token_savings
     from tests.test_cli_e2e import CliE2E, redis_up
@@ -362,8 +371,172 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
         self.assertIn("follow-up in new", self.seat_calls()[1]["prompt"])
 
 
+@unittest.skipIf(fakeredis is None, "fakeredis not installed")
+class RoomRollNarrowWindowTests(unittest.TestCase):
+    """Deterministic tests for the narrow-window room-roll races tracked in #57."""
+
+    def setUp(self):
+        self.r = fakeredis.FakeStrictRedis(server=fakeredis.FakeServer(), decode_responses=True)
+        self.room = "race-old"
+        self.new = "race-new"
+        self.r.hset(store.k_meta(self.room), "title", "Race Room")
+        self.r.xadd(store.k_stream(self.room), store.make_fields("boss", "all", "hello"))
+        store.join_member(self.r, self.room, "boss", role="coordinator")
+        store.join_member(self.r, self.room, "w1", role="worker")
+
+    def _wait_args(self, room, agent="w1", timeout=2.0):
+        return SimpleNamespace(
+            room=room, as_agent=agent, timeout=timeout, topic=None, reply_to=None,
+            kind=(), wake_kinds=(), json=True,
+        )
+
+    def _run_wait(self, args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.cmd_wait(self.r, args)
+        msgs = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        return rc, msgs, err.getvalue()
+
+    def test_wait_mid_roll_waking_commit_refusal_follows_move_without_duplicate(self):
+        self.r.xadd(store.k_stream(self.room), store.make_fields("boss", "boss,w1", "held-cc", cc="w1"))
+        self.r.xadd(store.k_stream(self.room), store.make_fields("boss", "w1", "wake-race"))
+        real_commit = store.commit_cursor
+        rolled = []
+
+        def roll_before_commit(r, room, agent, cursor, prefix=None):
+            if room == self.room and not rolled:
+                rolled.append(store.roll_room(r, self.room, self.new, 3600))
+            return real_commit(r, room, agent, cursor, prefix=prefix)
+
+        args = self._wait_args(self.room)
+        with mock.patch.object(store, "commit_cursor", side_effect=roll_before_commit):
+            rc, msgs, err = self._run_wait(args)
+
+        self.assertEqual(rolled[0][0], "ok")
+        self.assertEqual(rc, 0)
+        self.assertEqual(args.room, self.new)
+        self.assertIn(f"moved to {self.new}", err)
+        bodies = [m["body"] for m in msgs]
+        self.assertIn("held-cc", bodies)
+        self.assertEqual(bodies[-1], "wake-race")
+        self.assertTrue(any(m.get("topic") == "pinned" for m in msgs))
+
+        rc2, msgs2, _ = self._run_wait(self._wait_args(self.new, timeout=0.05))
+        self.assertEqual(rc2, store.RC_NONE)
+        self.assertEqual(msgs2, [], "carried batch must not be delivered a second time")
+
+    def test_wait_re_reads_after_failed_roll_rollback_on_commit_refusal(self):
+        self.r.xadd(store.k_stream(self.room), store.make_fields("boss", "w1", "wake-after-rollback"))
+        real_commit = store.commit_cursor
+        calls = [0]
+
+        def fail_once(r, room, agent, cursor, prefix=None):
+            calls[0] += 1
+            if calls[0] == 1:
+                return False
+            return real_commit(r, room, agent, cursor, prefix=prefix)
+
+        args = self._wait_args(self.room)
+        with mock.patch.object(store, "commit_cursor", side_effect=fail_once):
+            rc, msgs, _ = self._run_wait(args)
+
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(rc, 0)
+        self.assertEqual([m["body"] for m in msgs], ["wake-after-rollback"])
+        rc2, msgs2, _ = self._run_wait(self._wait_args(self.room, timeout=0.05))
+        self.assertEqual((rc2, msgs2), (store.RC_NONE, []))
+
+    def test_wait_non_waking_empty_held_commit_refusal_follows_move(self):
+        self.r.xadd(store.k_stream(self.room), store.make_fields("boss", "other", "not-for-w1"))
+        real_commit = store.commit_cursor
+        rolled = []
+
+        def roll_on_empty_commit(r, room, agent, cursor, prefix=None):
+            if room == self.room and not rolled:
+                rolled.append(store.roll_room(r, self.room, self.new, 3600))
+                r.xadd(store.k_stream(self.new), store.make_fields("boss", "w1", "wake-in-new"))
+            return real_commit(r, room, agent, cursor, prefix=prefix)
+
+        args = self._wait_args(self.room)
+        with mock.patch.object(store, "commit_cursor", side_effect=roll_on_empty_commit):
+            rc, msgs, err = self._run_wait(args)
+
+        self.assertEqual(rolled[0][0], "ok")
+        self.assertEqual(rc, 0)
+        self.assertEqual(args.room, self.new)
+        self.assertIn(f"moved to {self.new}", err)
+        self.assertEqual([m["body"] for m in msgs][-1], "wake-in-new")
+
+    def test_roll_recovers_archive_summary_and_pending_posts_on_post_rename_redis_error(self):
+        # Seed a pre-existing archive for this room, a sibling room archive, and a malformed key.
+        old_aid = f"{self.room}:1000"
+        self.r.xadd(store.archive_stream(old_aid), store.make_fields("boss", "w1", "ancient-post"))
+        self.r.xadd(store.archive_stream(f"{self.room}-2:9999"), store.make_fields("boss", "w1", "sibling-post"))
+        self.r.set(f"{store.archive_prefix()}{self.room}:bad:123:{store.k_stream(self.room)}", "noise")
+        self.r.set(f"{store.archive_prefix()}{self.room}:notanumber:{store.k_stream(self.room)}", "noise")
+        self.assertEqual(store._room_archive_ids(self.r, self.room, store.key_prefix()), {old_aid})
+
+        self.r.xadd(store.k_stream(self.room), store.make_fields("boss", "w1", "unread-before-roll"))
+        real_archive = store.archive_room
+        captured = {}
+
+        def archive_then_drop_reply(r, room, retain_seconds, force=False, idle_ms=None, prefix=None):
+            r.xadd(store.k_stream(self.room), store.make_fields("boss", "w1", "in-roll-window"))
+            res = real_archive(r, room, retain_seconds, force=force, idle_ms=idle_ms, prefix=prefix)
+            captured["aid"] = res["archive_id"]
+            raise redis.ConnectionError("reply lost after rename")
+
+        with mock.patch.object(store, "archive_room", side_effect=archive_then_drop_reply):
+            status, aid = store.roll_room(self.r, self.room, self.new, 3600)
+
+        self.assertEqual(status, "ok")
+        self.assertEqual(aid, captured["aid"])
+        self.assertNotEqual(aid, old_aid)
+        entries = [fields for _, fields in self.r.xrange(store.k_stream(self.new))]
+        pinned = [f for f in entries if f.get("topic") == "pinned"]
+        self.assertEqual(len(pinned), 1)
+        self.assertIn(captured["aid"], pinned[0]["body"])
+        bodies = [f["body"] for f in entries]
+        self.assertIn("unread-before-roll", bodies)
+        self.assertIn("in-roll-window", bodies)
+        self.assertNotIn("ancient-post", bodies)
+        self.assertFalse(self.r.exists(store.k_cursor(self.room, "w1")))
+
+    def test_roll_without_new_archive_after_stream_vanishes_does_not_replay_prior_archive(self):
+        old_aid = f"{self.room}:1000"
+        self.r.xadd(store.archive_stream(old_aid), store.make_fields("boss", "w1", "ancient-post"))
+
+        def clear_and_raise(r, room, *args, **kwargs):
+            store.clear_room(r, room, force=True)
+            raise redis.ConnectionError("vanished")
+
+        with mock.patch.object(store, "archive_room", side_effect=clear_and_raise):
+            status, aid = store.roll_room(self.r, self.room, self.new, 3600)
+
+        self.assertEqual((status, aid), ("ok", "?"))
+        self.assertFalse(self.r.exists(store.k_cursor(self.room, "w1")))
+        bodies = [f["body"] for _, f in self.r.xrange(store.k_stream(self.new))]
+        self.assertNotIn("ancient-post", bodies)
+
+    def test_roll_error_before_archiving_rolls_back_even_if_old_stream_vanishes(self):
+        real_open = store._open_successor
+
+        def open_then_vanish(r, old, new, roster, p, snapshot_head=None):
+            real_open(r, old, new, roster, p, snapshot_head)
+            r.delete(store.k_stream(old, p))
+            raise redis.ConnectionError("failed during open")
+
+        with mock.patch.object(store, "_open_successor", side_effect=open_then_vanish):
+            status, reason = store.roll_room(self.r, self.room, self.new, 3600)
+
+        self.assertEqual(status, "failed")
+        self.assertIn("failed during open", reason)
+        self.assertFalse(self.r.exists(store.k_moved(self.room)))
+        self.assertFalse(self.r.exists(store.k_stream(self.new)))
+
+
 def load_tests(loader, tests, pattern):
     suite = unittest.TestSuite()
-    for case in (RoomRollE2E, WorkerFollowsRollE2E):
+    for case in (RoomRollE2E, WorkerFollowsRollE2E, RoomRollNarrowWindowTests):
         suite.addTests(case(n) for n in loader.getTestCaseNames(case) if n in vars(case))
     return suite

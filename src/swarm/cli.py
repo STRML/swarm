@@ -338,8 +338,12 @@ def cmd_wait(r, args):
         waking = [m for m in batch if store.wakes(m, agent, groups, wake_kinds)]
         non_waking = [m for m in batch if not store.wakes(m, agent, groups, wake_kinds)]
         if waking:
+            if not store.commit_cursor(r, room, agent, scan):
+                scan = r.get(cursor_key) or "0-0"
+                held = []
+                omitted = 0
+                continue
             deliver, omitted = _cap_wait_batch(held + non_waking, waking, omitted)
-            store.commit_cursor(r, room, agent, scan)
             if omitted:
                 print(
                     f"swarm wait: omitted {omitted:,} older held post(s) "
@@ -352,7 +356,9 @@ def cmd_wait(r, args):
             held, dropped = _trim_held(held + non_waking, WAIT_MAX_POSTS, WAIT_MAX_BYTES)
             omitted += dropped
         if not held and not omitted:
-            store.commit_cursor(r, room, agent, scan)
+            if not store.commit_cursor(r, room, agent, scan):
+                scan = r.get(cursor_key) or "0-0"
+                continue
     return _report_delivery([], args.json, "(timeout, no messages)")
 
 

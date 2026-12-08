@@ -1886,6 +1886,19 @@ def _delete_room_cursors(r, room, p):
         r.delete(*keys)
 
 
+def _room_archive_ids(r, room, p):
+    """Archive IDs (`<room>:<stamp>`) currently holding an archived stream for `room`."""
+    aprefix = archive_prefix(p)
+    suffix = f":{k_stream(room, p)}"
+    ids = set()
+    for key in r.scan_iter(match=f"{aprefix}{room}:*{suffix}", count=SCAN_COUNT):
+        aid = key[len(aprefix):-len(suffix)]
+        name, sep, stamp = aid.rpartition(":")
+        if sep and name == room and stamp.isdigit():
+            ids.add(aid)
+    return ids
+
+
 def roll_room(r, old, new, retain_seconds, prefix=None):
     """Open `new` with `old`'s title, members, groups, notes and newest briefs; archive `old`; point `old` at `new`.
 
@@ -1905,20 +1918,27 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
     head = r.xrevrange(k_stream(old, p), count=1)
     snapshot_head = head[0][0] if head else "0-0"
     roster = [{**m, "notes": load_notes(r, old, m["agent"])[0]} for m in list_roster(r, old)]
+    prior_archives = _room_archive_ids(r, old, p)
+    archiving = False
     try:
         _open_successor(r, old, new, roster, p, snapshot_head)
         r.set(k_moved(old, p), new, ex=max(retain_seconds, 1))
+        archiving = True
         archived = archive_room(r, old, retain_seconds, force=True, prefix=p)
         if archived["status"] != "ok":
             raise RuntimeError(f"archiving {old} returned {archived['status']}")
+        aid = archived["archive_id"]
     except (redis.RedisError, RuntimeError) as exc:
-        if not r.exists(k_stream(old, p)):
-            _delete_room_cursors(r, old, p)
-            return "ok", "?"
-        r.delete(k_moved(old, p))
-        clear_room(r, new, force=True, prefix=p)
-        return "failed", str(exc)
-    aid = archived["archive_id"]
+        if archiving and not r.exists(k_stream(old, p)):
+            recovered = _room_archive_ids(r, old, p) - prior_archives
+            if not recovered:
+                _delete_room_cursors(r, old, p)
+                return "ok", "?"
+            aid = max(recovered, key=lambda a: int(a.rsplit(":", 1)[1]))
+        else:
+            r.delete(k_moved(old, p))
+            clear_room(r, new, force=True, prefix=p)
+            return "failed", str(exc)
     r.xadd(k_stream(new, p), make_fields("swarm", "all", _pinned_summary(old, aid, roster), kind="fyi", topic="pinned"))
     _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p)
     _delete_room_cursors(r, old, p)
