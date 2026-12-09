@@ -754,8 +754,12 @@ class Worker:
         except OSError as exc:
             print(f"swarm worker: {self.agent}: cannot read omp compaction usage: {exc}", file=sys.stderr)
             return {}, None
-        self.follow_move()
-        raw = self.r.hget(store.k_member(self.room, self.agent), store.OMP_COMPACTIONS_COUNTED)
+        try:
+            self.follow_move()
+            raw = self.r.hget(store.k_member(self.room, self.agent), store.OMP_COMPACTIONS_COUNTED)
+        except redis.RedisError as exc:  # the turn's own usage still records; the calls wait in the journal
+            print(f"swarm worker: {self.agent}: cannot read counted compactions: {exc}", file=sys.stderr)
+            return {}, None
         if raw is None:
             return {}, set(calls)
         try:

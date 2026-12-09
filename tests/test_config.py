@@ -738,6 +738,24 @@ class SeatOutputTest(unittest.TestCase):
             w.record_turn(self.TURN, "sid-1")
         self.assertEqual(recorded[0][0]["in"], 1000 + 30465)
 
+    def test_a_failed_counted_set_read_still_records_the_turn_and_leaves_the_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            self.journal(tmp, "a.jsonl", *self.COMPACTION)
+            hget = w.r.hget
+
+            def blip(key, field):
+                raise redis.ConnectionError("blip")
+
+            w.r.hget = blip
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                w.record_turn(self.TURN, "sid-1")
+            self.assertIn("cannot read counted compactions", err.getvalue())
+            w.r.hget = hget
+            w.record_turn(self.TURN, "sid-1")
+        self.assertEqual([usage["in"] for usage, _ in recorded], [1000, 1000 + 30465 + 2314])
+
     def test_a_room_roll_carries_the_counted_set_with_the_totals(self):
         r = fakeredis.FakeRedis(decode_responses=True)
         r.xadd(store.k_stream("old"), store.make_fields("boss", "all", "hello"))
