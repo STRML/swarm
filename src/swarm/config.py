@@ -281,12 +281,14 @@ def parse_local(raw):
         raw = {}
     if not isinstance(raw, dict):
         raise SystemExit(f"swarm config: local must be a mapping, got {raw!r}")
-    roles, hours, days, below = (raw.get(k) for k in ("roles", "hours", "days", "below"))
+    roles, hours, days, below, bonus = (raw.get(k) for k in ("roles", "hours", "days", "below", "bonus"))
     for key, value in (("roles", roles), ("hours", hours), ("days", days)):
         if value is not None and not isinstance(value, list):
             raise SystemExit(f"swarm config: local.{key} must be a list, got {value!r}")
     if below is not None and (isinstance(below, bool) or not isinstance(below, (int, float))):
         raise SystemExit(f"swarm config: local.below must be a number, got {below!r}")
+    if bonus is not None and (not is_finite(bonus) or bonus < 0):
+        raise SystemExit(f"swarm config: local.bonus must be a finite number of at least 0, got {bonus!r}")
     unknown = [d for d in days or [] if not isinstance(d, str) or d.lower() not in DAYS]
     if unknown:
         raise SystemExit(f"swarm config: local.days has {unknown!r}; use {', '.join(DAYS)}")
@@ -295,6 +297,7 @@ def parse_local(raw):
         "hours": [minutes_of(text, "local.hours") for text in hours or []],
         "days": frozenset(DAYS.index(d.lower()) for d in days or []),
         "below": None if below is None else float(below),
+        "bonus": 0.0 if bonus is None else float(bonus),
     }
 
 
