@@ -543,6 +543,8 @@ class SeatOutputTest(unittest.TestCase):
             fatal=lambda r: False,
             idle_compact_due=lambda sid, **kw: worker.Worker.idle_compact_due(w2, sid, **kw),
             compact_idle_session=lambda sid: worker.Worker.compact_idle_session(w2, sid),
+            path=lambda name: os.path.join("/nonexistent", name), key="k",
+            record_compaction_usage=lambda folder, journaled: None,
         )
         worker.Worker.run_seat(w2, "wake")
         self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
@@ -576,6 +578,8 @@ class SeatOutputTest(unittest.TestCase):
             fatal=lambda r: False,
             idle_compact_due=lambda sid, **kw: worker.Worker.idle_compact_due(w3, sid, **kw),
             compact_idle_session=lambda sid: worker.Worker.compact_idle_session(w3, sid),
+            path=lambda name: os.path.join("/nonexistent", name), key="k",
+            record_compaction_usage=lambda folder, journaled: None,
         )
         worker.Worker.run_seat(w3, "wake")
         self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
@@ -595,6 +599,45 @@ class SeatOutputTest(unittest.TestCase):
         )
         worker.Worker.record_turn(w4, "", "sid-1")
         self.assertEqual(refreshed, [("sid-1", 200_000)])
+
+    def test_idle_compaction_counts_the_model_calls_omp_journals_for_it(self):
+        # Lines as omp 19.4.9 wrote them for `omp -p --mode json -c "/compact soft"` (completion text trimmed).
+        # The stdout of that run carried no usage at all; the session journal is the only record of the spend.
+        earlier = {"type": "model_usage", "id": "43191ee3", "purpose": "sharpshooter:extract",
+                   "usage": {"input": 260, "output": 93, "cacheRead": 1024, "cacheWrite": 0,
+                             "cost": {"total": 0.000097872}}}
+        compaction = [
+            {"type": "model_usage", "id": "9b1e04c2", "purpose": "compaction:soft",
+             "usage": {"input": 30465, "output": 2382, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}},
+            {"type": "model_usage", "id": "5d7a0e19", "purpose": "compaction:soft",
+             "usage": {"input": 2314, "output": 70, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}},
+        ]
+        stdout = "\n".join(json.dumps(event) for event in (
+            {"type": "manual_compaction_start"},
+            {"type": "manual_compaction_end", "aborted": False, "result": {"summary": "s", "tokensBefore": 92101}},
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "k.omp")
+            os.makedirs(folder)
+            journal = os.path.join(folder, "2026-12-09T22-19-41-101Z_session.jsonl")
+            with open(journal, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "session", "id": "s"}) + "\n" + json.dumps(earlier) + "\n")
+
+            def compact(prompt, sid):
+                with open(journal, "a", encoding="utf-8") as f:
+                    f.write("".join(json.dumps(entry) + "\n" for entry in compaction))
+                return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+            recorded = []
+            w = types.SimpleNamespace(
+                agent="w1", key="k", path=lambda name: os.path.join(tmp, name),
+                last_context=lambda: ("sid-1", 0.0, 200_000), save_context=lambda sid, peak: None,
+                invoke=compact, record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
+            )
+            w.record_compaction_usage = lambda folder, journaled: worker.Worker.record_compaction_usage(w, folder, journaled)
+            worker.Worker.compact_idle_session(w, "sid-1")
+        # omp reports a local model's cost as 0, which reads as unknown so the board can estimate it
+        self.assertEqual(recorded, [({"in": 32779, "cached": 0, "out": 2452, "cost": None}, False)])
 
     def test_claude_result_parses(self):
         line = {

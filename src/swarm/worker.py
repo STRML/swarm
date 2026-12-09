@@ -715,9 +715,10 @@ class Worker:
     def compact_idle_session(self, sid):
         """Compact the idle session before the next turn resumes it; the idle clock restarts either way."""
         _, _, peak = self.last_context()
-        # No usage to record: a headless omp `/compact` prints only manual_compaction_start/end, and neither they
-        # nor the session journal carry token or cost fields (omp 19.4.9; the default rollover makes no model call).
+        folder = self.path(f"{self.key}.omp")
+        journaled = set(omp_journal_usage(folder))
         result = self.invoke("/compact", sid)
+        self.record_compaction_usage(folder, journaled)
         if result.returncode:
             print(f"swarm worker: {self.agent}: idle compaction failed (exit {result.returncode}): "
                   f"{result.stderr[-300:]}", file=sys.stderr)
@@ -726,6 +727,20 @@ class Worker:
         except OSError as exc:
             print(f"swarm worker: {getattr(self, 'agent', '?')}: could not save idle compaction context: {exc}",
                   file=sys.stderr)
+
+    def record_compaction_usage(self, folder, journaled):
+        """Count what a summarizing `/compact` spent. omp prints none of it: it journals each model call as a
+        `model_usage` entry in the session file, so the entries new since `journaled` are the compaction's."""
+        calls = [usage for entry_id, usage in omp_journal_usage(folder).items() if entry_id not in journaled]
+        if not calls:
+            return
+        costs = [call[3] for call in calls if call[3] is not None]
+        usage = {
+            "in": sum(call[0] for call in calls), "cached": sum(call[1] for call in calls),
+            "out": sum(call[2] for call in calls), "cost": sum(costs) if costs else None,
+        }
+        with contextlib.suppress(redis.RedisError):
+            self.record_usage(usage, count_turn=False)
 
     def notes_nudge(self):
         """A line asking a large session to save notes, since it starts over after `cold_minutes` idle."""
@@ -2410,6 +2425,17 @@ def json_objects(text):
     return json_lines((text or "").split("\n"))
 
 
+def omp_journal_usage(folder):
+    """The `model_usage` entries omp journaled in the session files under `folder`, by entry id."""
+    found = {}
+    for path in glob.glob(os.path.join(glob.escape(folder), "*.jsonl")):
+        with contextlib.suppress(OSError), open(path, errors="replace") as lines:
+            for obj in json_lines(line for line in lines if '"model_usage"' in line):
+                if obj.get("type") == "model_usage" and isinstance(obj.get("usage"), dict):
+                    found[obj.get("id")] = omp_usage(obj["usage"])
+    return found
+
+
 def json_lines(lines):
     for line in lines:
         line = line.strip()
@@ -2565,8 +2591,11 @@ def usage_of(obj):
         cost = obj.get("total_cost_usd")
         return (*usage_tokens(obj["usage"]), None if cost is None else float(cost))
     usage = (omp_turn(obj) or {}).get("usage")
-    if not isinstance(usage, dict):
-        return None
+    return omp_usage(usage) if isinstance(usage, dict) else None
+
+
+def omp_usage(usage):
+    """(fresh, cached, out, cost) of one omp usage record; a zero cost beside tokens means the cost is unknown."""
     fresh = (usage.get("input") or 0) + (usage.get("cacheWrite") or 0)
     cached = usage.get("cacheRead") or 0
     out_tok = usage.get("output") or 0
