@@ -142,6 +142,7 @@ def seat_row(cfg, name, taken, answer):
     pool_name, size = swarm_config.pool(cfg, name), capacity(cfg, name)
     up, why = answer
     free = max(0, size - taken)
+    bonus = (cfg.get("local") or {}).get("bonus", 0.0)
     reasons = ([] if up else [why or "down"]) + ([f"pool {pool_name} full ({taken}/{size})"] if not free else [])
     return {
         "seat": name,
@@ -151,7 +152,7 @@ def seat_row(cfg, name, taken, answer):
         "free": free,
         "up": up,
         "reason": "; ".join(reasons),
-        "score": 100 * free / size if up and free else None,
+        "score": bonus + 100 * free / size if up and free else None,
         "models": models_for(cfg, name),
     }
 
