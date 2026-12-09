@@ -58,7 +58,20 @@ class LocalConfigTest(unittest.TestCase):
 
     def test_without_a_local_section_no_role_uses_local_seats_by_default(self):
         cfg = load(BASE)
-        self.assertEqual(cfg["local"], {"roles": [], "hours": [], "days": frozenset(), "below": None})
+        self.assertEqual(cfg["local"], {"roles": [], "hours": [], "days": frozenset(), "below": None, "bonus": 0.0})
+
+    def test_local_bonus_uprates_available_local_seats_and_rejects_bad_values(self):
+        cfg = load(BASE + "local: {roles: [simple, worker], bonus: 100}\n")
+        self.assertEqual(cfg["local"]["bonus"], 100.0)
+        row = local.seat_row(cfg, "gpu", 3, (True, ""))
+        self.assertEqual(row["score"], 125.0)
+        self.assertIsNone(local.seat_row(cfg, "gpu", 4, (True, ""))["score"])
+        self.assertIsNone(local.seat_row(cfg, "gpu", 0, (False, "down"))["score"])
+        picked = swarm_config.choose(cfg, "worker", {"cloud": 90}, None, local_scores={"gpu": row["score"]})
+        self.assertEqual(picked["harness"], "gpu")
+        for bad in ("-1", "true", "lots", ".inf"):
+            with self.subTest(bad=bad):
+                self.refuses(BASE + f"local: {{bonus: {bad}}}\n", "local.bonus")
 
     def refuses(self, text, key):
         with self.assertRaises(SystemExit) as caught:
