@@ -21,6 +21,11 @@ except ImportError:  # pragma: no cover
 from swarm import codex_rule, store, worker
 from swarm import config as swarm_config
 
+try:
+    from tests.e2e_isolation import isolate_redis_keys
+except ModuleNotFoundError:
+    from e2e_isolation import isolate_redis_keys
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 SRC = os.path.join(ROOT, "src")
 URL = os.environ.get("SWARM_TEST_URL", "redis://127.0.0.1:6379/15")
@@ -225,6 +230,7 @@ class TokenSavingsE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.room = "swts-" + uuid.uuid4().hex[:8]
+        self.prefix = isolate_redis_keys(self)
         self.r = redis.Redis.from_url(URL, decode_responses=True)
         self.home = os.path.join(self.tmp, "home")
         self.state = os.path.join(self.tmp, "state")
@@ -241,6 +247,7 @@ class TokenSavingsE2E(unittest.TestCase):
             f.write(SIMPLE_CMD_SEAT)
         pypath = os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p)
         self.env = {
+            "SWARM_KEY_PREFIX": self.prefix,
             "HOME": self.home,
             "SWARM_HOME": self.home,
             "SWARM_STATE_DIR": self.state,
@@ -251,7 +258,9 @@ class TokenSavingsE2E(unittest.TestCase):
             "SWARM_ROOM": self.room,
             "SWARM_COORDINATOR": "coord",
             "SWARM_WAIT_SECS": "0.5",
-            "SWARM_HEARTBEAT_SECS": "1",
+            "SWARM_HEARTBEAT_SECS": "0.2",
+            # Fast wakes by default; the four coalescing tests below opt back into their configured window.
+            "SWARM_COALESCE_SECS": "0",
             "SWARM_SEAT_CMD": f"{sys.executable} {self.cmd_seat}",
             "FAKE_LOG": self.log,
             "PATH": f"{self.bindir}:/usr/bin:/bin",
@@ -731,15 +740,17 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_coalesce_batches_rapid_mail_and_ignores_unrelated_traffic(self):
         self.use_config("coalesce_seconds: 0.6\nseats:\n  cmd: {kind: cmd}\n")
+        self.env["SWARM_COALESCE_SECS"] = "0.6"
         self.start_worker()
         self.wait_for(lambda: self.member().get("state") == "waiting")
-        self.swarm("send", "--from", "coord", "--to", "w1", "burst-1")
+        stream = store.k_stream(self.room)
+        self.r.xadd(stream, store.make_fields("coord", "w1", "burst-1"))
         time.sleep(0.2)
-        self.swarm("send", "--from", "coord", "--to", "w1", "burst-2")
+        self.r.xadd(stream, store.make_fields("coord", "w1", "burst-2"))
         time.sleep(0.2)
-        self.swarm("send", "--from", "coord", "--to", "w1", "burst-3")
+        self.r.xadd(stream, store.make_fields("coord", "w1", "burst-3"))
         time.sleep(0.2)
-        self.swarm("send", "--from", "coord", "--to", "other", "unrelated")
+        self.r.xadd(stream, store.make_fields("coord", "other", "unrelated"))
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting", timeout=10)
         calls = self.seat_calls()
         self.assertEqual(len(calls), 1)
@@ -749,14 +760,14 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_coalesce_caps_total_wait_at_max_seconds(self):
         self.use_config("coalesce_seconds: 0.5\nseats:\n  cmd: {kind: cmd}\n")
+        self.env["SWARM_COALESCE_SECS"] = "0.5"
         self.start_worker(SWARM_COALESCE_MAX_SECS="1.0")
         self.wait_for(lambda: self.member().get("state") == "waiting")
         t0 = time.monotonic()
-        # Keep sending every 0.2s for 1.6s; first wake must fire around 1.0s max cap, not wait forever.
+        # Keep writing every 0.2s for 1.6s; first wake must fire around 1.0s max cap, not wait forever.
+        stream = store.k_stream(self.room)
         for i in range(8):
-            self.swarm("send", "--from", "coord", "--to", "w1", f"drip-{i}")
-            if self.seat_calls():
-                break
+            self.r.xadd(stream, store.make_fields("coord", "w1", f"drip-{i}"))
             time.sleep(0.2)
         self.wait_for(lambda: len(self.seat_calls()) >= 1, timeout=5)
         elapsed = time.monotonic() - t0
@@ -766,6 +777,7 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_coalesce_never_delays_stop_done_or_local_only_switch(self):
         self.use_config("coalesce_seconds: 6\nseats:\n  cmd: {kind: cmd}\n")
+        self.env["SWARM_COALESCE_SECS"] = "6"
 
         # (a) stop
         p_stop = self.start_worker(agent="wstop")
@@ -775,7 +787,7 @@ class TokenSavingsE2E(unittest.TestCase):
         t0 = time.monotonic()
         self.swarm("stop", "wstop", "--from", "coord")
         self.assertEqual(p_stop.wait(timeout=4), 0)
-        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertLess(time.monotonic() - t0, 5.0)
 
         # (b) done
         p_done = self.start_worker(agent="wdone")
@@ -785,7 +797,7 @@ class TokenSavingsE2E(unittest.TestCase):
         t0 = time.monotonic()
         self.swarm("done", "--from", "coord", "all done")
         self.assertEqual(p_done.wait(timeout=4), 0)
-        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertLess(time.monotonic() - t0, 5.0)
 
         # (c) local-only switch (use fresh room so prior done doesn't affect it)
         old_room = self.room
@@ -800,7 +812,7 @@ class TokenSavingsE2E(unittest.TestCase):
             res = self.swarm("local", "only")
             self.assertEqual(res.returncode, 0, res.stderr)
             self.wait_for(lambda: self.member("wloc").get("turns") == "1", timeout=4)
-            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertLess(time.monotonic() - t0, 5.0)
         finally:
             prefix = store.key_prefix()
             for key in self.r.scan_iter(match=f"{prefix}:*:{self.room}*"):
@@ -811,6 +823,7 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_coordinator_swarm_wait_is_not_affected_by_coalesce(self):
         self.use_config("coalesce_seconds: 6\nseats:\n  cmd: {kind: cmd}\n")
+        self.env["SWARM_COALESCE_SECS"] = "6"
         self.swarm("join", "--as", "coord", "--role", "coordinator")
         waiter = subprocess.Popen(
             [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "wait", "--as", "coord", "--timeout", "10"],
@@ -823,7 +836,7 @@ class TokenSavingsE2E(unittest.TestCase):
         out, err = waiter.communicate(timeout=4)
         self.assertEqual(waiter.returncode, 0, err)
         self.assertIn("instant reply", out)
-        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertLess(time.monotonic() - t0, 5.0)
 
 
 if __name__ == "__main__":

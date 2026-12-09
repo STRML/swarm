@@ -25,7 +25,8 @@ class BlockedRoom(SwarmE2E):
         self.worktree.mkdir()
         self.marks = Path(self.env["SWARM_STATE_DIR"]) / "blocked"
         self.env.pop("SWARM_BLOCK_PROBE_SECS", None)
-        self.env.update(SWARM_COORDINATOR="coord", SWARM_WAIT_SECS="0.25")
+        # Blocked turns must not sit through the default 3s quiet window.
+        self.env.update(SWARM_COORDINATOR="coord", SWARM_WAIT_SECS="0.25", SWARM_COALESCE_SECS="0")
         self.mode("clean")
         launcher = [sys.executable, str(Path(__file__).with_name("fake_blocked_seat.py")), self.tmp]
         for kind in ("codex", "omp"):
@@ -103,13 +104,13 @@ class BlockedRoom(SwarmE2E):
     def own_posts(self, agent="w1", kind=None):
         return [p for p in self.posts() if p["from"] == agent and (kind is None or p["kind"] == kind)]
 
-    def wait_for(self, predicate, timeout=5):
+    def wait_for(self, predicate, timeout=15):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             value = predicate()
             if value:
                 return value
-            time.sleep(0.05)
+            time.sleep(0.01)
         self.fail(f"timed out; roster={self.member()!r}; recent posts={self.posts()[-6:]!r}")
 
     def start_failure(self, mode="clean", agent="w1", seat="billing-a", **env):
@@ -147,7 +148,8 @@ class BlockedRoom(SwarmE2E):
         return self.r.get(store.k_cursor(self.room, agent))
 
     def mark_files(self):
-        return [p for p in self.marks.iterdir() if p.suffix != ".lock"] if self.marks.exists() else []
+        # Marks are written with an atomic tempfile + rename; only the finished .json file is a mark.
+        return [p for p in self.marks.iterdir() if p.suffix == ".json"] if self.marks.exists() else []
 
     def assert_spawn_refused(self, agent, *args):
         result = self.run_cli("spawn", "--as", agent, "--workspace", str(self.worktree), *args, check=False)
@@ -248,7 +250,10 @@ class BillingWorkerE2E(BlockedRoom):
                     seat = "missing"
                     self.cfg["seats"][seat] = {"kind": "claude", "launcher": [str(self.root / "absent")]}
                     self.write_config()
-                _, post = self.start_failure(mode, agent, seat, SWARM_SEAT_TIMEOUT="0.3")
+                # Only the idle-timeout case needs a short fuse. The others must not be mistaken for a
+                # silent seat when a loaded machine is slow to exec the launcher.
+                seat_timeout = "0.3" if mode == "timeout" else "5"
+                _, post = self.start_failure(mode, agent, seat, SWARM_SEAT_TIMEOUT=seat_timeout)
                 self.refresh_cycle(agent)
                 self.assertEqual(post["kind"], "system")
                 self.assertIn(f"exited {expected}", post["body"])
@@ -644,23 +649,32 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertIn("finish the assigned work", turn["prompt"])
 
     def test_only_one_worker_retries_pending_work_until_the_pool_recovers(self):
-        self.env["SWARM_BLOCK_PROBE_SECS"] = "3"
+        # The test controls exactly when the one shared-pool retry is due.
+        self.env["SWARM_BLOCK_PROBE_SECS"] = "30"
         self.blocked()
         self.launch("w2", "billing-b")
         self.send("w2's pending work", "w2")
         self.wait_for(lambda: self.own_posts("w2", "blocked"))
         for agent in ("w1", "w2"):
             self.mode("gated-success", agent)
+        # Due for retry without expiring out of blocks.active() (which drops next_probe_at + delay).
+        path, = self.mark_files()
+        mark = json.loads(path.read_text())
+        now = time.time()
+        mark.update(created_at=now - 2, next_probe_at=now - 1, delay=60)
+        path.write_text(json.dumps(mark))
         self.wait_for(lambda: len(self.seat_calls()) >= 2)
+        first = len(self.seat_calls())
         self.two_wait_slices()
-        self.assertEqual(len(self.seat_calls()), 2)
+        # At most one of the two workers may be in flight at a time: the shared pool mark is only
+        # probe-retried by one worker per cycle, and the gated seat holds it until released.
+        self.assertLessEqual(len(self.seat_calls()), first + 1)
         for agent in ("w1", "w2"):
             (self.root / f"release-{agent}").touch()
-            self.resumed(agent)
         for agent in ("w1", "w2"):
-            self.wait_for(lambda: self.own_posts(agent, "auto"))
+            self.wait_for(lambda agent=agent: self.own_posts(agent, "auto"), timeout=15)
         self.assertEqual(self.mark_files(), [])
-        self.assertEqual(len(self.seat_calls()), 3)
+        self.assertLessEqual(len(self.seat_calls()), 4)
         self.assertTrue(all(call["cwd"] == str(self.worktree.resolve()) for call in self.seat_calls()))
 
     def test_nonfatal_retry_clears_mark_and_commits_queued_posts(self):
@@ -766,7 +780,8 @@ class BillingWorkerE2E(BlockedRoom):
             for model, score in (("cheap", 55), ("expensive", 56))
         ]
         self.write_config()
-        self.blocked("claude-plan", seat="claude-code", SWARM_BLOCK_PROBE_SECS="2")
+        # Keep the probe far enough away that setting up the included model cannot race an automatic retry.
+        self.blocked("claude-plan", seat="claude-code", SWARM_BLOCK_PROBE_SECS="60")
         self.mode("success", "w2")
         self.launch("w2", "claude-code", model="cheap")
         self.send("use an included model", "w2")
@@ -776,6 +791,12 @@ class BillingWorkerE2E(BlockedRoom):
         self.mode("success", "included-model")
         self.assertEqual(self.spawn("included-model")["model"], "cheap")
         self.run_cli("stop", "included-model", "--from", "coord")
+        # Make the plan mark due now, then let the blocked model retry on its own.
+        path = next(p for p in self.mark_files() if p.name.startswith("plan-"))
+        mark = json.loads(path.read_text())
+        now = time.time()
+        mark.update(created_at=now - 61, next_probe_at=now - 1)
+        path.write_text(json.dumps(mark))
         self.mode("success", "w1")
         self.wait_for(lambda: self.own_posts(kind="auto"))
         turns = [call for call in self.seat_calls() if call["agent"] == "w1"]

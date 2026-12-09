@@ -159,7 +159,8 @@ class HeadroomSpawnE2E(SwarmE2E):
                 "import os, redis\n"
                 "r = redis.Redis.from_url(os.environ['SWARM_REDIS_URL'])\n"
                 "room = os.environ['SWARM_ROOM']\n"
-                "held = r.exists(f'swarm:lock:spawn:{room}') or r.exists(f'swarm:lock:pool:gpu-{room}')\n"
+                "prefix = os.environ.get('SWARM_KEY_PREFIX') or 'swarm'\n"
+                "held = r.exists(f'{prefix}:lock:spawn:{room}') or r.exists(f'{prefix}:lock:pool:gpu-{room}')\n"
                 f"open({out!r}, 'a').write('locked' if held else 'free')\n"
                 "print(3)\n"
             )

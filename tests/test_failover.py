@@ -21,6 +21,11 @@ from swarm import blocks, store, worker
 from swarm import config as swarm_config
 
 try:
+    from tests.e2e_isolation import isolate_redis_keys
+except ModuleNotFoundError:
+    from e2e_isolation import isolate_redis_keys
+
+try:
     from tests.probe_server import ProbeServer
 except ModuleNotFoundError:
     from probe_server import ProbeServer
@@ -120,6 +125,7 @@ class FailoverE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.room = "swfo-" + uuid.uuid4().hex[:8]
+        self.prefix = isolate_redis_keys(self)
         self.r = redis.Redis.from_url(URL, decode_responses=True)
         self.home = os.path.join(self.tmp, "home")
         self.state = os.path.join(self.tmp, "state")
@@ -134,8 +140,9 @@ class FailoverE2E(unittest.TestCase):
         self.cfg_path = os.path.join(self.tmp, "swarm.yaml")
         pypath = os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p)
         self.env = {
-            "HOME": self.home,
+            "SWARM_KEY_PREFIX": self.prefix,
             "SWARM_HOME": self.home,
+            "HOME": self.home,
             "SWARM_STATE_DIR": self.state,
             "CODEX_HOME": self.codex,
             "CLAUDE_CONFIG_DIR": self.claude_dir,
@@ -143,8 +150,9 @@ class FailoverE2E(unittest.TestCase):
             "SWARM_REDIS_URL": URL,
             "SWARM_ROOM": self.room,
             "SWARM_COORDINATOR": "coord",
-            "SWARM_WAIT_SECS": "0.25",
-            "SWARM_HEARTBEAT_SECS": "1",
+            "SWARM_WAIT_SECS": "0.1",
+            "SWARM_HEARTBEAT_SECS": "0.2",
+            "SWARM_COALESCE_SECS": "0",
             "SWARM_BLOCK_PROBE_SECS": "30",
             "PATH": "/usr/bin:/bin",
             "PYTHONPATH": pypath,

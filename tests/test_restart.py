@@ -141,6 +141,9 @@ class SwarmRestartE2E(SwarmE2E):
     def test_restart_refuses_working_seat_without_force_and_allows_force(self):
         first = self.spawn_seat("--as", "w1", "--harness", "cmd", "--model", "fake-1")
         self.wait_for(lambda: self.member("w1").get("state") == "waiting" and self._pid_on_disk("w1") == first["pid"])
+        # Freeze the worker so its loop cannot overwrite the state while restart checks it.
+        os.kill(first["pid"], signal.SIGSTOP)
+        self.addCleanup(lambda: os.kill(first["pid"], signal.SIGCONT) if pid_alive(first["pid"]) else None)
         self.r.hset(store.k_member(self.room, "w1"), "state", "working")
 
         refused = self._run_cli("restart", "w1")
@@ -150,6 +153,7 @@ class SwarmRestartE2E(SwarmE2E):
         self.assertTrue(pid_alive(first["pid"]))
         self.assertEqual(self._pid_on_disk("w1"), first["pid"])
 
+        os.kill(first["pid"], signal.SIGCONT)
         forced = self._run_cli("--json", "restart", "w1", "--force", "--confirm-timeout", "15")
         self.assertEqual(forced.returncode, 0, forced.stderr)
         out = json.loads(forced.stdout)

@@ -258,7 +258,11 @@ class LocalE2E(SwarmE2E):
             url=URL, room=self.room, room_given=True, agent="s1", harness=None, model=None, effort=None, role="simple",
             group=None, workspace=None, brief=None, frm="coordinator", base=None, track=None,
         )
-        env = {"SWARM_STATE_DIR": os.path.join(self.tmp, "state"), "SWARM_CONFIG": self.env["SWARM_CONFIG"]}
+        env = {
+            "SWARM_KEY_PREFIX": self.prefix,
+            "SWARM_STATE_DIR": os.path.join(self.tmp, "state"),
+            "SWARM_CONFIG": self.env["SWARM_CONFIG"],
+        }
         with mock.patch.dict(os.environ, env), mock.patch.object(spawn, "refuse_if_sandboxed"), \
                 mock.patch.object(spawn, "start_worker", return_value=(0, "log")), \
                 mock.patch.object(spawn.datetime, "datetime", Clock), contextlib.redirect_stdout(io.StringIO()):

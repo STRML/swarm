@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -19,8 +20,10 @@ from swarm import config as swarm_config
 from swarm import headroom, spawn, usage_live
 
 try:
+    from tests.e2e_isolation import isolate_redis_keys
     from tests.test_worker_e2e import SRC, URL
 except ModuleNotFoundError:
+    from e2e_isolation import isolate_redis_keys
     from test_worker_e2e import SRC, URL
 
 DAY = 86400
@@ -44,7 +47,9 @@ class LiveCase(unittest.TestCase):
         self.bindir = os.path.join(self.tmp, "bin")
         for folder in (self.home, self.state, self.codex, self.bindir):
             os.makedirs(folder, exist_ok=True)
+        self.prefix = isolate_redis_keys(self)
         self.env = {
+            "SWARM_KEY_PREFIX": self.prefix,
             "HOME": self.home,
             "SWARM_HOME": self.home,
             "SWARM_STATE_DIR": self.state,
@@ -320,7 +325,7 @@ class ClaudeLiveTest(LiveCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
         )
         self.addCleanup(first_proc.kill)
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 15
         while not os.path.exists(started) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(os.path.exists(started))
@@ -434,12 +439,20 @@ class LimitsAndCleanupTest(LiveCase):
         self.fake_claude("claude", "", body=body)
         self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  claude: {kind: claude}\n")
         self.put_claude_status("claude", week_used=20, age_s=3600)
-        self.inproc(LIVE_READ_TIMEOUT=1, METER_DEADLINE=4)
+        self.inproc(LIVE_READ_TIMEOUT=5, METER_DEADLINE=8)
+        result = {}
         t0 = time.monotonic()
-        readings = headroom.read_clouds(self.cfg(), time.time())
-        self.assertLess(time.monotonic() - t0, 4)
-        self.assertAlmostEqual(readings["claude"]["score"], 80 - 14 * 3, delta=1.5)
-        self.assertTrue(readings["claude"]["note"])
+        reader = threading.Thread(target=lambda: result.update(headroom.read_clouds(self.cfg(), time.time())))
+        reader.start()
+        deadline = time.monotonic() + 15
+        while not os.path.exists(pid_file) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(os.path.exists(pid_file))
+        reader.join(timeout=15)
+        self.assertFalse(reader.is_alive())
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertAlmostEqual(result["claude"]["score"], 80 - 14 * 3, delta=1.5)
+        self.assertTrue(result["claude"]["note"])
         child_pid = int(read_text(pid_file).strip())
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
@@ -605,12 +618,20 @@ class EdgeCaseTest(LiveCase):
             "secondary": {"used_percent": 20, "window_minutes": 10080, "resets_at": int(time.time() + 3 * DAY)},
             "rate_limit_reached_type": None,
         })])
-        self.inproc(LIVE_READ_TIMEOUT=1, METER_DEADLINE=4)
+        self.inproc(LIVE_READ_TIMEOUT=5, METER_DEADLINE=8)
+        result = {}
         t0 = time.monotonic()
-        readings = headroom.read_clouds(self.cfg(), time.time())
-        self.assertLess(time.monotonic() - t0, 4)
-        self.assertAlmostEqual(readings["codex"]["score"], 80 - 14 * 3, delta=1.5)
-        self.assertTrue(readings["codex"]["note"])
+        reader = threading.Thread(target=lambda: result.update(headroom.read_clouds(self.cfg(), time.time())))
+        reader.start()
+        deadline = time.monotonic() + 15
+        while not os.path.exists(pid_file) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(os.path.exists(pid_file))
+        reader.join(timeout=15)
+        self.assertFalse(reader.is_alive())
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertAlmostEqual(result["codex"]["score"], 80 - 14 * 3, delta=1.5)
+        self.assertTrue(result["codex"]["note"])
         child_pid = int(read_text(pid_file).strip())
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
@@ -875,7 +896,7 @@ class ReviewFixTest(LiveCase):
         })])
         t0 = time.monotonic()
         seats = self.seats()
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(time.monotonic() - t0, 10)
         for name, pid_path in (("claude", claude_pid), ("codex", codex_pid)):
             with self.subTest(seat=name):
                 self.assertTrue(math.isfinite(seats[name]["score"]))

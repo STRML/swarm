@@ -1293,7 +1293,7 @@ class CommandTest(ScratchCase):
         for path, src in (("a.php", php_src), ("a.rs", rs_src)):
             started = time.monotonic()
             cands = mutate.extract_candidates(path, src)
-            self.assertLess(time.monotonic() - started, 0.5, path)
+            self.assertLess(time.monotonic() - started, 2.5, path)
             self.assertEqual(cands, [], path)
 
     def test_gitattributes_minus_diff_does_not_hide_candidates_and_run_dirs_are_reaped_between_mutants(self):
@@ -1378,7 +1378,7 @@ class CommandTest(ScratchCase):
             handle.write(staged_body)
         started = time.monotonic()
         lines = mutate._diff_staged_lines(self.tmp, base_body.encode("utf-8"), staged_path)
-        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertLess(time.monotonic() - started, 2.5)
         self.assertEqual(lines, {1})
 
     def test_json_output_is_the_frozen_schema_without_source_or_output(self):

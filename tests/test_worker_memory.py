@@ -11,9 +11,11 @@ from unittest import mock
 from swarm import store, worker
 
 try:
+    from tests.e2e_isolation import isolate_redis_keys
     from tests.test_cli_e2e import CliE2E
     from tests.test_worker_e2e import URL, redis_up
 except ModuleNotFoundError:
+    from e2e_isolation import isolate_redis_keys
     from test_cli_e2e import CliE2E
     from test_worker_e2e import URL, redis_up
 
@@ -98,6 +100,7 @@ class FreshSessionPrompt(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.room = "swt-mem-" + str(os.getpid()) + "-" + str(time.monotonic_ns())
+        self.prefix = isolate_redis_keys(self)
         self.r = redis.Redis.from_url(URL, decode_responses=True)
         self.addCleanup(self.cleanup_keys)
         store.save_notes(self.r, self.room, "w1", "NOTE: chose plan B, parser half done")

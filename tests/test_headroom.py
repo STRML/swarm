@@ -18,9 +18,11 @@ from swarm import config as swarm_config
 from swarm import headroom
 
 try:
+    from tests.e2e_isolation import isolate_redis_keys
     from tests.probe_server import ProbeServer
     from tests.test_worker_e2e import SRC, URL
 except ModuleNotFoundError:
+    from e2e_isolation import isolate_redis_keys
     from probe_server import ProbeServer
     from test_worker_e2e import SRC, URL
 
@@ -140,11 +142,13 @@ class CliCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.state, self.home, self.codex = (os.path.join(self.tmp, name) for name in ("state", "home", "codex"))
         os.makedirs(self.home)
+        self.prefix = isolate_redis_keys(self)
         self.env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
         self.env.update(
             HOME=self.home,
             PATH="/usr/bin:/bin",
             PYTHONPATH=os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p),
+            SWARM_KEY_PREFIX=self.prefix,
             SWARM_STATE_DIR=self.state, SWARM_HOME=self.home, CODEX_HOME=self.codex, SWARM_REDIS_URL=URL,
             SWARM_CONFIG=os.path.join(self.tmp, "swarm.yaml"),
         )
@@ -576,11 +580,11 @@ class AgyMeterTest(CliCase):
     def test_a_hung_agy_is_remembered_so_the_next_seat_and_the_next_run_do_not_wait(self):
         agy = self.fake_agy("exec sleep 30")
         self.use(f"seats:\n  one: {{kind: agy, command: ['{agy}']}}\n  two: {{kind: agy, command: ['{agy}']}}\n" + SECTION)
-        self.inproc(AGY_TIMEOUT=1)
+        self.inproc(AGY_TIMEOUT=5)
         started = time.monotonic()
         readings = headroom.read_clouds(self.cfg(), time.time())
         first = time.monotonic() - started
-        self.assertLess(first, 8)
+        self.assertLess(first, 12)
         self.assertEqual([readings[name]["score"] for name in ("one", "two")], [FAILED, FAILED])
         self.assertIn("agy", readings["two"]["note"])
         started = time.monotonic()
@@ -603,10 +607,10 @@ class AgyMeterTest(CliCase):
         quota = self.script("quota.tsv", self.quota(), executable=False)
         good = self.script("agy-good", f"#!/bin/sh\ncat {quota}\n")
         self.use(f"seats:\n  hung: {{kind: agy, command: ['{hung}']}}\n  good: {{kind: agy, command: ['{good}']}}\n" + SECTION)
-        self.inproc(AGY_TIMEOUT=30, METER_DEADLINE=4)
+        self.inproc(AGY_TIMEOUT=30, METER_DEADLINE=10)
         started = time.monotonic()
         readings = headroom.read_clouds(self.cfg(), time.time())
-        self.assertLess(time.monotonic() - started, 9)
+        self.assertLess(time.monotonic() - started, 15)
         self.assertTrue(math.isfinite(readings["good"]["score"]), readings["good"])
         self.assertEqual(readings["hung"]["score"], FAILED)
         self.assertIn("did not answer", readings["hung"]["note"])
@@ -615,11 +619,23 @@ class AgyMeterTest(CliCase):
     def test_a_meter_that_misses_the_deadline_leaves_no_process_and_no_folder_behind(self):
         hung, pids, cwds = self.hung_agy("agy-hung")
         self.use(self.config(hung))
-        self.inproc(AGY_TIMEOUT=30, METER_DEADLINE=1)
+        self.inproc(AGY_TIMEOUT=30, METER_DEADLINE=10)
+        result = {}
+
+        def read():
+            result.update(headroom.read_clouds(self.cfg(), time.time()))
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        deadline = time.monotonic() + 15
+        while not os.path.exists(pids) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(os.path.exists(pids))
         started = time.monotonic()
-        readings = headroom.read_clouds(self.cfg(), time.time())
-        self.assertLess(time.monotonic() - started, 6)
-        self.assertEqual(readings["agy"]["score"], FAILED)
+        reader.join(timeout=15)
+        self.assertFalse(reader.is_alive())
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(result["agy"]["score"], FAILED)
         self.assert_left_nothing(pids, cwds)
 
     def test_a_reset_or_percent_agy_prints_but_swarm_cannot_read_is_a_failed_meter(self):

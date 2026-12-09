@@ -269,7 +269,7 @@ class Worker:
         self.compact_tokens = int(cfg.get("compact_tokens", 0))
         self.idle_compact_tokens = int(cfg.get("idle_compact_tokens", 0))
         self.idle_compact_seconds = int(cfg.get("idle_compact_seconds", 0))
-        self.coalesce_seconds = float(cfg.get("coalesce_seconds", 3))
+        self.coalesce_seconds = float(os.environ.get("SWARM_COALESCE_SECS", cfg.get("coalesce_seconds", 3)))
         self.coalesce_max_secs = max(0.05, float(os.environ.get("SWARM_COALESCE_MAX_SECS", str(COALESCE_MAX_SECS))))
         self.resumed_session = ""
         self.cold_rotating = False
