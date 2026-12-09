@@ -18,7 +18,16 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "fakeredis[lua]>=2.20",
+    "pytest>=8.0",
+    "pytest-xdist>=3.5",
 ]
+
+[tool.pytest.ini_options]
+# E2E tests isolate their Redis state by a per-test SWARM_KEY_PREFIX, so -n auto is safe on the one
+# local Redis. Keep unittest discover working alongside pytest -n auto.
+addopts = "-q"
+testpaths = ["tests"]
+pythonpath = ["src", "tests", "."]
 
 [project.scripts]
 swarm = "swarm.cli:main"

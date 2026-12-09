@@ -650,7 +650,7 @@ POISONS = (*TRACKED_LINKS, "untracked symlink", "untracked fifo", "agent file", 
 def git(repo, *args):
     """Run git in `repo` with no user or system config, so its output is the same on every machine."""
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "maintenance.auto=false")
     return subprocess.run(["git", *identity, "-C", repo, *args], capture_output=True, check=True, env=env).stdout
 
 

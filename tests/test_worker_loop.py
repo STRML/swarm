@@ -23,6 +23,11 @@ except ImportError:  # pragma: no cover
 from swarm import config as swarm_config
 from swarm import headroom, store, worker
 
+try:
+    from tests.e2e_isolation import isolate_redis_keys
+except ModuleNotFoundError:
+    from e2e_isolation import isolate_redis_keys
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 SRC = os.path.join(ROOT, "src")
 URL = os.environ.get("SWARM_TEST_URL", "redis://127.0.0.1:6379/15")
@@ -245,6 +250,11 @@ LOOP_SEAT = textwrap.dedent("""\
         time.sleep(30)
     if "SLEEP_SHORT" in prompt:
         time.sleep(float(os.environ.get("FAKE_SLEEP", "2.6")))
+    elif "GATED_SLEEP" in prompt:
+        gate = os.environ["FAKE_GATE"]
+        deadline = time.monotonic() + 30
+        while not os.path.exists(gate) and time.monotonic() < deadline:
+            time.sleep(0.01)
     elif "SLEEP_LONG" in prompt:
         time.sleep(30)
     subprocess.run([sys.executable, "-m", "swarm", "--url", os.environ["SWARM_REDIS_URL"],
@@ -262,6 +272,7 @@ class WorkerLoopE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.room = "swl-" + uuid.uuid4().hex[:8]
+        self.prefix = isolate_redis_keys(self)
         self.r = redis.Redis.from_url(URL, decode_responses=True)
         self.home = os.path.join(self.tmp, "home")
         self.state = os.path.join(self.tmp, "state")
@@ -277,6 +288,7 @@ class WorkerLoopE2E(unittest.TestCase):
         pypath = os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p)
         self.cfg_path = os.path.join(self.tmp, "swarm.yaml")
         self.env = {
+            "SWARM_KEY_PREFIX": self.prefix,
             "HOME": self.home,
             "SWARM_HOME": self.home,
             "SWARM_STATE_DIR": self.state,
@@ -286,8 +298,9 @@ class WorkerLoopE2E(unittest.TestCase):
             "SWARM_REDIS_URL": URL,
             "SWARM_ROOM": self.room,
             "SWARM_COORDINATOR": "coord",
-            "SWARM_WAIT_SECS": "0.5",
-            "SWARM_HEARTBEAT_SECS": "1",
+            "SWARM_WAIT_SECS": "0.1",
+            "SWARM_HEARTBEAT_SECS": "0.2",
+            "SWARM_COALESCE_SECS": "0",
             "SWARM_SEAT_CMD": f"{sys.executable} {self.seat_path}",
             "FAKE_LOG": self.log,
             "PATH": f"{self.bindir}:/usr/bin:/bin",
@@ -438,8 +451,11 @@ class WorkerLoopE2E(unittest.TestCase):
             "  x: {kind: codex, launcher: [codex-test]}\n"
             "  cmd: {kind: cmd}\n"
         )
-        self.start_worker(FAKE_SLEEP="3.2")
-        self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
+        gate = os.path.join(self.tmp, "release-quota")
+        self.start_worker(FAKE_GATE=gate)
+        self.swarm("send", "--from", "coord", "--to", "w1", "GATED_SLEEP")
+        self.wait_for(lambda: len(self.calls(c_calls)) >= 2 and len(self.calls(x_calls)) >= 2, timeout=15)
+        open(gate, "w").close()
         self.wait_for(lambda: self.member().get("turns") == "1", timeout=15)
         self.wait_for(lambda: self.member().get("state") == "waiting", timeout=10)
         claude_live = os.path.join(self.state, ".headroom", "claude", "claude-test.live.json")
@@ -449,10 +465,21 @@ class WorkerLoopE2E(unittest.TestCase):
         x_after = len(self.calls(x_calls))
         self.assertGreaterEqual(c_after, 2, f"expected >=2 claude refreshes during active turn, got {c_after}")
         self.assertGreaterEqual(x_after, 2, f"expected >=2 codex refreshes during active turn, got {x_after}")
-        # While idle in waiting state, no further refreshes should run.
-        time.sleep(2.2)
-        self.assertEqual(len(self.calls(c_calls)), c_after)
-        self.assertEqual(len(self.calls(x_calls)), x_after)
+        # While idle in waiting state, no further refreshes should run. One may still be finishing, so wait
+        # for the count to settle, then require a full idle cadence without another call.
+        deadline = time.monotonic() + 5
+        settled = time.monotonic()
+        quiet = False
+        while time.monotonic() < deadline:
+            counts = (len(self.calls(c_calls)), len(self.calls(x_calls)))
+            if counts != (c_after, x_after):
+                c_after, x_after = counts
+                settled = time.monotonic()
+            elif time.monotonic() - settled >= 1.5:
+                quiet = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(quiet, f"quota refreshes kept running while idle: claude={c_after} codex={x_after}")
 
     def test_quota_refresh_never_delays_or_breaks_a_turn(self):
         _, c_calls = self.fake_claude("claude-slow", body="sleep 4\nexit 1\n")
@@ -590,13 +617,17 @@ class WorkerLoopE2E(unittest.TestCase):
             "  cmd: {kind: cmd}\n"
         )
         agents = ("w1", "w2", "w3", "w4")
+        # A long enough turn that the background refresh thread always gets to run on a loaded machine.
         for agent in agents:
-            self.start_worker(agent=agent, FAKE_SLEEP="1.5")
+            self.start_worker(agent=agent, FAKE_SLEEP="3.0")
         for agent in agents:
             self.wait_for(lambda a=agent: self.member(a).get("state") == "waiting", timeout=10)
         self.swarm("send", "--from", "coord", "--to", "all", "SLEEP_SHORT")
         for agent in agents:
             self.wait_for(lambda a=agent: self.member(a).get("turns") == "1", timeout=15)
+        # Workers finish their turns at different times; wait for the one shared live read per account.
+        for calls in (c_calls, x_calls, a_calls):
+            self.wait_for(lambda calls=calls: len(self.calls(calls)) >= 1, timeout=10)
         self.assertEqual(len(self.calls(c_calls)), 1, f"claude calls: {self.calls(c_calls)}")
         self.assertEqual(len(self.calls(x_calls)), 1, f"codex calls: {self.calls(x_calls)}")
         self.assertEqual(len(self.calls(a_calls)), 1, f"agy calls: {self.calls(a_calls)}")

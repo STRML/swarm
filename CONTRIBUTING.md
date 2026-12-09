@@ -25,10 +25,14 @@ Notes:
 Requires Python 3.10+ and a local Redis server for E2E tests (`./examples/start-redis.sh`).
 
 ```bash
-# Editable install with dev dependencies (fakeredis[lua])
+# Editable install with dev dependencies (fakeredis[lua], pytest, pytest-xdist)
 pip install -e ".[dev]"
 
-# Full unit + Redis E2E suite (matches CI in .github/workflows/ci.yml)
+# Full unit + Redis E2E suite, parallel (matches CI in .github/workflows/ci.yml)
+SWARM_TEST_REQUIRE_REDIS=1 SWARM_TEST_URL=redis://127.0.0.1:6379/15 \
+  PYTHONPATH=src:tests:. python -m pytest -n auto tests
+
+# The stdlib entry point still works, serially
 SWARM_TEST_REQUIRE_REDIS=1 SWARM_TEST_URL=redis://127.0.0.1:6379/15 \
   PYTHONPATH=src:tests:. python -m unittest discover -s tests -v
 

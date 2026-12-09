@@ -14,6 +14,7 @@ import glob
 import hashlib
 import importlib.resources
 import json
+import math
 import os
 import re
 import select
@@ -269,8 +270,8 @@ class Worker:
         self.compact_tokens = int(cfg.get("compact_tokens", 0))
         self.idle_compact_tokens = int(cfg.get("idle_compact_tokens", 0))
         self.idle_compact_seconds = int(cfg.get("idle_compact_seconds", 0))
-        self.coalesce_seconds = float(cfg.get("coalesce_seconds", 3))
-        self.coalesce_max_secs = max(0.05, float(os.environ.get("SWARM_COALESCE_MAX_SECS", str(COALESCE_MAX_SECS))))
+        self.coalesce_seconds = env_seconds("SWARM_COALESCE_SECS", cfg.get("coalesce_seconds", 3))
+        self.coalesce_max_secs = max(0.05, env_seconds("SWARM_COALESCE_MAX_SECS", COALESCE_MAX_SECS))
         self.resumed_session = ""
         self.cold_rotating = False
         self.wake_omitted = None
@@ -2584,6 +2585,14 @@ def turn_share(total, before):
     if before is None:
         return 0
     return total - before if total >= before else total
+
+def env_seconds(name, default):
+    """A duration from the environment; a value that is not a finite, non-negative number falls back to `default`."""
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+    return value if math.isfinite(value) and value >= 0 else float(default)
 
 
 def failed(argv, code, message):
