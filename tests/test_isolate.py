@@ -167,6 +167,24 @@ class ClaudeSeatTest(unittest.TestCase):
         self.assertEqual(last_value(argv, "--model"), "m")
         self.assertEqual(last_value(argv, "--effort"), "high")
 
+    def test_local_claude_seat_stamps_swarm_custom_headers(self):
+        w = seat_worker("claude", self.tmp.name)
+        w.room, w.agent = "heeler-2", "sushi-3"
+        w.seat = {"kind": "claude", "local": True, "endpoint": "http://127.0.0.1:11234"}
+        argv, _, env = worker.claude_seat(w, "hi", "sess-42")
+        expected = "X-Swarm-Room: heeler-2\nX-Swarm-Member: sushi-3\nX-Session-Id: sess-42"
+        self.assertEqual(env["ANTHROPIC_CUSTOM_HEADERS"], expected)
+        settings = json.loads(last_value(argv, "--settings"))
+        self.assertEqual(settings["env"]["ANTHROPIC_CUSTOM_HEADERS"], expected)
+
+        # Cloud claude seat must not receive swarm custom headers
+        w_cloud = seat_worker("claude", self.tmp.name)
+        w_cloud.seat = {"kind": "claude"}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ANTHROPIC_CUSTOM_HEADERS", None)
+            _, _, cloud_env = worker.claude_seat(w_cloud, "hi", "sess-42")
+        self.assertNotIn("ANTHROPIC_CUSTOM_HEADERS", cloud_env)
+
 
 class CodexSeatTest(unittest.TestCase):
     def setUp(self):
