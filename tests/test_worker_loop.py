@@ -469,15 +469,17 @@ class WorkerLoopE2E(unittest.TestCase):
         # for the count to settle, then require a full idle cadence without another call.
         deadline = time.monotonic() + 5
         settled = time.monotonic()
+        quiet = False
         while time.monotonic() < deadline:
             counts = (len(self.calls(c_calls)), len(self.calls(x_calls)))
             if counts != (c_after, x_after):
                 c_after, x_after = counts
                 settled = time.monotonic()
             elif time.monotonic() - settled >= 1.5:
+                quiet = True
                 break
             time.sleep(0.05)
-        self.assertEqual((len(self.calls(c_calls)), len(self.calls(x_calls))), (c_after, x_after))
+        self.assertTrue(quiet, f"quota refreshes kept running while idle: claude={c_after} codex={x_after}")
 
     def test_quota_refresh_never_delays_or_breaks_a_turn(self):
         _, c_calls = self.fake_claude("claude-slow", body="sleep 4\nexit 1\n")

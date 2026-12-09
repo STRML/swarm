@@ -659,16 +659,16 @@ class BillingWorkerE2E(BlockedRoom):
             self.mode("gated-success", agent)
         # Due for retry without expiring out of blocks.active() (which drops next_probe_at + delay).
         path, = self.mark_files()
+        before = len(self.seat_calls())
         mark = json.loads(path.read_text())
         now = time.time()
         mark.update(created_at=now - 2, next_probe_at=now - 1, delay=60)
         path.write_text(json.dumps(mark))
-        self.wait_for(lambda: len(self.seat_calls()) >= 2)
-        first = len(self.seat_calls())
+        self.wait_for(lambda: len(self.seat_calls()) > before)
         self.two_wait_slices()
-        # At most one of the two workers may be in flight at a time: the shared pool mark is only
-        # probe-retried by one worker per cycle, and the gated seat holds it until released.
-        self.assertLessEqual(len(self.seat_calls()), first + 1)
+        # Exactly one of the two workers retries: the shared pool mark is probe-retried by one worker per
+        # cycle, and the gated seat holds it until released.
+        self.assertEqual(len(self.seat_calls()), before + 1)
         for agent in ("w1", "w2"):
             (self.root / f"release-{agent}").touch()
         for agent in ("w1", "w2"):

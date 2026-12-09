@@ -764,16 +764,20 @@ class TokenSavingsE2E(unittest.TestCase):
         self.start_worker(SWARM_COALESCE_MAX_SECS="1.0")
         self.wait_for(lambda: self.member().get("state") == "waiting")
         t0 = time.monotonic()
-        # Keep writing every 0.2s for 1.6s; first wake must fire around 1.0s max cap, not wait forever.
+        # Keep writing every 0.2s for 4s. The 0.5s quiet window never closes while the drip runs, so only the
+        # 1.0s cap can wake the worker before the drip ends.
         stream = store.k_stream(self.room)
-        for i in range(8):
+        woke_at = None
+        for i in range(20):
             self.r.xadd(stream, store.make_fields("coord", "w1", f"drip-{i}"))
             time.sleep(0.2)
-        self.wait_for(lambda: len(self.seat_calls()) >= 1, timeout=5)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 2.5)
-        self.assertIn("drip-0", self.seat_calls()[0]["prompt"])
-        self.assertIn("drip-1", self.seat_calls()[0]["prompt"])
+            if woke_at is None and self.seat_calls():
+                woke_at = time.monotonic() - t0
+        self.assertIsNotNone(woke_at, "the worker waited out the whole drip: the coalesce cap never fired")
+        self.assertLess(woke_at, 3.0)
+        first = self.seat_calls()[0]["prompt"]
+        self.assertIn("drip-0", first)
+        self.assertNotIn("drip-19", first)
 
     def test_coalesce_never_delays_stop_done_or_local_only_switch(self):
         self.use_config("coalesce_seconds: 6\nseats:\n  cmd: {kind: cmd}\n")

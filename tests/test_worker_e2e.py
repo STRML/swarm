@@ -10,13 +10,13 @@ import textwrap
 import time
 import unittest
 import uuid
-from unittest import mock
 
 try:
     import redis
 except ImportError:  # pragma: no cover
     redis = None
 
+from e2e_isolation import isolate_redis_keys
 from swarm import store
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -52,7 +52,7 @@ FAKE_SEAT = textwrap.dedent("""\
         with open(log + ".child", "w") as f:
             f.write(str(child.pid))
     if "SLEEP" in prompt:
-        time.sleep(5)
+        time.sleep(30)
     if "STEADY" in prompt or "CHATTER" in prompt:
         stream = sys.stdout if "STEADY" in prompt else sys.stderr
         for _ in range(6):
@@ -118,10 +118,7 @@ class SwarmE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.room = "swt-" + uuid.uuid4().hex[:8]
-        self.prefix = "swt-" + uuid.uuid4().hex[:10]
-        patcher = mock.patch.dict(os.environ, {"SWARM_KEY_PREFIX": self.prefix})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.prefix = isolate_redis_keys(self)
         self.r = redis.Redis.from_url(URL, decode_responses=True)
         self.log = os.path.join(self.tmp, "seat.log")
         seat = os.path.join(self.tmp, "fake_seat.py")
