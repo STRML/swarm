@@ -16,7 +16,10 @@ try:
 except ImportError:  # pragma: no cover
     redis = None
 
-from e2e_isolation import isolate_redis_keys
+try:
+    from tests.e2e_isolation import isolate_redis_keys
+except ImportError:  # run from inside tests/
+    from e2e_isolation import isolate_redis_keys
 from swarm import store
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -61,7 +64,7 @@ FAKE_SEAT = textwrap.dedent("""\
         print("steady work finished")
         sys.exit(0)
     if "QUIET" in prompt:
-        time.sleep(2)
+        time.sleep(5)
         print("quiet work finished")
         sys.exit(0)
     if "CRASH" in prompt:

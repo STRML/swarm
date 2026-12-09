@@ -442,7 +442,7 @@ class LimitsAndCleanupTest(LiveCase):
         self.inproc(LIVE_READ_TIMEOUT=5, METER_DEADLINE=8)
         result = {}
         t0 = time.monotonic()
-        reader = threading.Thread(target=lambda: result.update(headroom.read_clouds(self.cfg(), time.time())))
+        reader = threading.Thread(target=lambda: result.update(headroom.read_clouds(self.cfg(), time.time())), daemon=True)
         reader.start()
         deadline = time.monotonic() + 15
         while not os.path.exists(pid_file) and time.monotonic() < deadline:
@@ -621,7 +621,7 @@ class EdgeCaseTest(LiveCase):
         self.inproc(LIVE_READ_TIMEOUT=5, METER_DEADLINE=8)
         result = {}
         t0 = time.monotonic()
-        reader = threading.Thread(target=lambda: result.update(headroom.read_clouds(self.cfg(), time.time())))
+        reader = threading.Thread(target=lambda: result.update(headroom.read_clouds(self.cfg(), time.time())), daemon=True)
         reader.start()
         deadline = time.monotonic() + 15
         while not os.path.exists(pid_file) and time.monotonic() < deadline:

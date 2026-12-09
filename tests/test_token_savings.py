@@ -740,7 +740,7 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_coalesce_batches_rapid_mail_and_ignores_unrelated_traffic(self):
         self.use_config("coalesce_seconds: 0.6\nseats:\n  cmd: {kind: cmd}\n")
-        self.env["SWARM_COALESCE_SECS"] = "0.6"
+        self.env.pop("SWARM_COALESCE_SECS", None)  # the window must come from coalesce_seconds in the config
         self.start_worker()
         self.wait_for(lambda: self.member().get("state") == "waiting")
         stream = store.k_stream(self.room)
@@ -760,7 +760,7 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_coalesce_caps_total_wait_at_max_seconds(self):
         self.use_config("coalesce_seconds: 0.5\nseats:\n  cmd: {kind: cmd}\n")
-        self.env["SWARM_COALESCE_SECS"] = "0.5"
+        self.env.pop("SWARM_COALESCE_SECS", None)  # the window must come from coalesce_seconds in the config
         self.start_worker(SWARM_COALESCE_MAX_SECS="1.0")
         self.wait_for(lambda: self.member().get("state") == "waiting")
         t0 = time.monotonic()

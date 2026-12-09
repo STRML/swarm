@@ -625,7 +625,7 @@ class AgyMeterTest(CliCase):
         def read():
             result.update(headroom.read_clouds(self.cfg(), time.time()))
 
-        reader = threading.Thread(target=read)
+        reader = threading.Thread(target=read, daemon=True)
         reader.start()
         deadline = time.monotonic() + 15
         while not os.path.exists(pids) and time.monotonic() < deadline:
