@@ -15,10 +15,11 @@ import types
 import unittest
 from unittest import mock
 
+import fakeredis
 import redis
 
 from swarm import config as swarm_config
-from swarm import spawn, worker
+from swarm import spawn, store, worker
 
 CFG = {
     "seats": {
@@ -597,22 +598,31 @@ class SeatOutputTest(unittest.TestCase):
             clear_failover_note=lambda: None,
             turn_usage=lambda parsed, _resumed, save=True: parsed,
             record_usage=lambda _usage, *, count_turn=True: None,
-            uncounted_compactions=lambda: {},
+            uncounted_compactions=lambda: ({}, set()),
         )
         worker.Worker.record_turn(w4, "", "sid-1")
         self.assertEqual(refreshed, [("sid-1", 200_000)])
 
     def compaction_worker(self, tmp, recorded):
         """A worker stub running the real accounting methods over an omp session dir in `tmp`."""
+        member = {}
+
+        def record_usage(usage, *, count_turn=True, counted=None):
+            recorded.append((usage, count_turn))
+            if counted is not None:
+                member[store.OMP_COMPACTIONS_COUNTED] = json.dumps(sorted(counted))
+
         w = types.SimpleNamespace(
-            agent="w1", key="k", seat={"kind": "omp"}, path=lambda name: os.path.join(tmp, name), compacting=False,
+            agent="w1", key="k", room="r", seat={"kind": "omp"}, path=lambda name: os.path.join(tmp, name),
+            compacting=False, follow_move=lambda: None, member=member,
+            r=types.SimpleNamespace(hget=lambda key, field: member.get(field)),
             cold_rotating=False, created_session=lambda: "", save_session=lambda sid: None,
             last_context=lambda: ("sid-1", 0.0, 200_000), save_context=lambda sid, peak: None,
             clear_failover_note=lambda: None, turn_usage=lambda parsed, resumed, save=True: parsed,
             estimated_cost=lambda usage, model=None: 0.5 if model == "m-compact" else None,
-            record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
+            record_usage=record_usage,
         )
-        for name in ("uncounted_compactions", "counted_compactions", "mark_compactions_counted", "priced_total",
+        for name in ("uncounted_compactions", "record_compactions", "priced_total",
                      "record_turn", "keep_cut_off_turn", "compact_idle_session"):
             setattr(w, name, functools.partial(getattr(worker.Worker, name), w))
         os.makedirs(os.path.join(tmp, "k.omp"))
@@ -661,17 +671,17 @@ class SeatOutputTest(unittest.TestCase):
             w = self.compaction_worker(tmp, recorded)
             self.journal(tmp, "a.jsonl", *self.COMPACTION)
 
-            def redis_down(usage, *, count_turn=True):
+            def redis_down(usage, *, count_turn=True, counted=None):
                 raise redis.ConnectionError("redis is down")
 
-            w.record_usage = redis_down
+            record_usage, w.record_usage = w.record_usage, redis_down
             with self.assertRaises(redis.ConnectionError):
                 w.record_turn(self.TURN, "sid-1")
-            w.record_usage = lambda usage, *, count_turn=True: recorded.append((usage, count_turn))
+            w.record_usage = record_usage
             w.record_turn(self.TURN, "sid-1")
         self.assertEqual(recorded[0][0]["in"], 1000 + 30465 + 2314)
 
-    def test_a_stop_during_idle_compaction_leaves_no_cut_off_turn_and_its_spend_for_the_next_turn(self):
+    def test_a_stop_during_idle_compaction_records_its_spend_and_no_cut_off_turn(self):
         with tempfile.TemporaryDirectory() as tmp:
             recorded = []
             w = self.compaction_worker(tmp, recorded)
@@ -686,9 +696,21 @@ class SeatOutputTest(unittest.TestCase):
                 w.compact_idle_session("sid-1")
             self.assertFalse(os.path.exists(os.path.join(tmp, "cut-off")))
             self.assertFalse(w.compacting)
-            self.assertEqual(recorded, [])
-            w.record_turn(self.TURN, "sid-1")  # the respawned worker's next turn
-        self.assertEqual(recorded[0][0]["in"], 1000 + 30465)
+            w.record_turn(self.TURN, "sid-1")  # a respawned worker's next turn must not count it again
+        (stop, stop_counts_turn), (turn, _) = recorded
+        self.assertEqual((stop["in"], stop["out"], stop["cost"]), (30465, 2382, 0.5))
+        self.assertFalse(stop_counts_turn)
+        self.assertEqual(turn["in"], 1000)
+
+    def test_the_counted_set_is_written_with_the_totals_and_kept_out_of_the_roster(self):
+        r = fakeredis.FakeRedis(decode_responses=True)
+        w = types.SimpleNamespace(agent="w1", room="r", r=r, follow_move=lambda: None)
+        usage = {"in": 10, "cached": 0, "out": 2, "cost": 0.1, "priced": True}
+        worker.Worker.record_usage(w, usage, count_turn=False, counted={"a.jsonl:9b1e04c2"})
+        member = r.hgetall(store.k_member("r", "w1"))
+        self.assertEqual(json.loads(member[store.OMP_COMPACTIONS_COUNTED]), ["a.jsonl:9b1e04c2"])
+        self.assertEqual(member["tokens_in"], "10")
+        self.assertIn(store.OMP_COMPACTIONS_COUNTED, store.PRIVATE_FIELDS)
 
     def test_an_unreadable_session_dir_counts_nothing_rather_than_everything(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -699,7 +721,7 @@ class SeatOutputTest(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()) as err:
                 w.record_turn(self.TURN, "sid-1")
             self.assertIn("cannot read omp compaction usage", err.getvalue())
-            self.assertFalse(os.path.exists(os.path.join(tmp, "omp-compactions-counted")))
+            self.assertNotIn(store.OMP_COMPACTIONS_COUNTED, w.member)
             w.record_turn(self.TURN, "sid-1")
         self.assertEqual([usage["in"] for usage, _ in recorded], [1000, 1000 + 30465 + 2314])
 

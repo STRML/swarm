@@ -617,10 +617,14 @@ class Worker:
         if actual != self.room:
             self.follow_move()
 
-    def record_usage(self, usage, *, count_turn=True):
+    def record_usage(self, usage, *, count_turn=True, counted=None):
+        """Add one record to the member's totals. `counted`, when given, replaces the set of journaled compaction
+        calls already counted, in the same transaction, so the totals and the set never disagree."""
         self.follow_move()
         key = store.k_member(self.room, self.agent)
         pipe = self.r.pipeline()
+        if counted is not None:
+            pipe.hset(key, store.OMP_COMPACTIONS_COUNTED, json.dumps(sorted(counted)))
         pipe.hincrby(key, "tokens_in", usage["in"])
         pipe.hincrby(key, "tokens_cached", usage["cached"])
         pipe.hincrby(key, "tokens_out", usage["out"])
@@ -735,51 +739,48 @@ class Worker:
                   file=sys.stderr)
 
     def uncounted_compactions(self):
-        """Compaction calls omp journaled for this seat that no recorded turn has counted yet, by `file:id`.
+        """Compaction calls omp journaled for this seat that no record has counted yet (by `file:id`), and the
+        counted set they were checked against.
 
         omp prints no usage for a compaction (an idle `/compact` or its own threshold one): it journals each
-        model call as a `model_usage` entry in the session file. The journal is the record; swarm keeps only
-        which entries it has counted, so a failed write or a stop leaves them for the next turn."""
+        model call as a `model_usage` entry in the session file. The journal is the record; the member hash keeps
+        which entries were counted, so a failed write or a stop leaves them for the next record, and a room roll
+        carries the set with the totals."""
         if self.seat.get("kind") != "omp":
-            return {}
+            return {}, set()
         try:
             calls = omp_compaction_calls(self.path(f"{self.key}.omp"))
         except OSError as exc:
             print(f"swarm worker: {self.agent}: cannot read omp compaction usage: {exc}", file=sys.stderr)
-            return {}
+            return {}, set()
+        self.follow_move()
+        raw = self.r.hget(store.k_member(self.room, self.agent), store.OMP_COMPACTIONS_COUNTED)
         try:
-            counted = self.counted_compactions()
-        except (OSError, ValueError, TypeError) as exc:  # counting against a lost record would count twice
+            counted = set(json.loads(raw or "[]"))
+        except (ValueError, TypeError) as exc:  # counting against a lost set would count twice
             print(f"swarm worker: {self.agent}: cannot read counted compactions: {exc}", file=sys.stderr)
-            return {}
-        return {key: call for key, call in calls.items() if key not in counted}
+            return {}, set()
+        return {key: call for key, call in calls.items() if key not in counted}, counted
 
-    def counted_compactions(self):
-        try:
-            return set(json.loads(read_text(self.path("omp-compactions-counted"))))
-        except FileNotFoundError:
-            return set()
-
-    def mark_compactions_counted(self, keys):
-        """Remember counted entries. A failed write is logged: those entries would be counted again."""
-        try:
-            counted = sorted(self.counted_compactions() | set(keys))
-            with open(self.path("omp-compactions-counted"), "w", encoding="utf-8") as f:
-                json.dump(counted, f)
-        except (OSError, ValueError, TypeError) as exc:
-            print(f"swarm worker: {self.agent}: cannot save counted compactions: {exc}", file=sys.stderr)
+    def record_compactions(self):
+        """Count journaled compaction calls now, outside a turn: a stop during `/compact` may retire the worker."""
+        compactions, counted = self.uncounted_compactions()
+        if compactions:
+            usage = self.priced_total(list(compactions.values()))
+            self.record_usage(usage, count_turn=False, counted=counted | set(compactions))
 
     def priced_total(self, parts):
         """One usage record for several model calls, each priced by its own model before they are summed.
 
-        A part whose cost stays unknown (an unlisted model) adds tokens and no cost, and the total is marked
-        priced so record_usage never prices those tokens as the worker's model."""
+        A part whose cost stays unknown (an unlisted model) adds tokens and no cost; the total is marked
+        estimated, which the board shows as approximate, and priced, so record_usage never prices those tokens
+        as the worker's model."""
         costs, estimated = [], False
         for part in parts:
             cost = part["cost"]
             if cost is None:
                 cost = self.estimated_cost(part, part.get("model"))
-                estimated = estimated or bool(cost)
+                estimated = True  # priced from a list, or not at all: either way the total is approximate
             if cost is not None:
                 costs.append(cost)
         return {
@@ -911,8 +912,12 @@ class Worker:
 
     def keep_cut_off_turn(self, stdout):
         """Save what a stopped turn printed, so the respawned worker resumes it and knows the turn may be half done."""
-        if self.compacting:
-            return  # an idle /compact is not a turn; the next recorded turn counts its journaled spend
+        if self.compacting:  # an idle /compact is not a turn: no cut-off note, only its spend
+            try:
+                self.record_compactions()
+            except (redis.RedisError, OSError) as exc:  # left in the journal for this seat's next record
+                print(f"swarm worker: {self.agent}: could not record compaction usage on stop: {exc}", file=sys.stderr)
+            return
         with contextlib.suppress(redis.RedisError):
             self.follow_move()
         with open(self.path("cut-off"), "w"):
@@ -947,12 +952,12 @@ class Worker:
             if sid:
                 self.clear_failover_note()
         usage = self.turn_usage(parsed, resumed, save=commit_session)
-        compactions = self.uncounted_compactions()
-        if compactions:
-            usage = self.priced_total([usage, *compactions.values()])
-        self.record_usage(usage, count_turn=count_turn)
-        if compactions:
-            self.mark_compactions_counted(compactions)
+        compactions, counted = self.uncounted_compactions()
+        if not compactions:
+            self.record_usage(usage, count_turn=count_turn)
+            return parsed
+        usage = self.priced_total([usage, *compactions.values()])
+        self.record_usage(usage, count_turn=count_turn, counted=counted | set(compactions))
         return parsed
 
     def created_session(self):

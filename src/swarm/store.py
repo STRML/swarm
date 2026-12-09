@@ -38,9 +38,11 @@ TOPIC_SCAN_CAP = 1000
 SCAN_COUNT = 5000
 ECHO = "echo"
 SESSION_FIELDS = ("session_kind", "session_dir", "session_file", "session_pid", "session_model")
+# Journaled omp compaction calls already in a member's totals (`file:id` keys, JSON); rolls carry it with them.
+OMP_COMPACTIONS_COUNTED = "omp_compactions_counted"
 PRIVATE_FIELDS = (
     "replay_floor", "backlog_floor", "auto_seat", "failover_at", "lens_needs_tools", "no_snapshot",
-    "spawn_base", "spawn_coordinator", *SESSION_FIELDS,
+    "spawn_base", "spawn_coordinator", OMP_COMPACTIONS_COUNTED, *SESSION_FIELDS,
 )
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
