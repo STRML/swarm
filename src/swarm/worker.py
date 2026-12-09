@@ -699,6 +699,27 @@ class Worker:
             parts.append(f"Your previous conversation is saved at {transcript}; search it for what you never posted.")
         return "\n\n".join(parts)
 
+    def idle_compact_due(self, sid, *, now=None):
+        """True when an omp session was left idle (no turn running) for `idle_compact_seconds` above `idle_compact_tokens`."""
+        seat = getattr(self, "seat", {})
+        seconds = getattr(self, "idle_compact_seconds", 0)
+        tokens = getattr(self, "idle_compact_tokens", 0)
+        if not sid or seat.get("kind") != "omp" or swarm_config.is_local(seat) or seconds <= 0 or tokens <= 0:
+            return False
+        saved_sid, ended_at, peak = self.last_context()
+        if saved_sid != sid or peak is None or peak < tokens:
+            return False
+        return (time.time() if now is None else now) - ended_at >= seconds
+
+    def compact_idle_session(self, sid):
+        """Compact the idle session before the next turn resumes it; the idle clock restarts either way."""
+        _, _, peak = self.last_context()
+        result = self.invoke("/compact", sid)
+        if result.returncode:
+            print(f"swarm worker: {self.agent}: idle compaction failed (exit {result.returncode}): "
+                  f"{result.stderr[-300:]}", file=sys.stderr)
+        self.save_context(sid, peak)
+
     def notes_nudge(self):
         """A line asking a large session to save notes, since it starts over after `cold_minutes` idle."""
         cold_minutes = getattr(self, "cold_minutes", 0.0)
@@ -754,6 +775,8 @@ class Worker:
         elif not sid and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + self.memory_note() + "\n\n" + prompt
         elif sid:
+            if not (retry or cut_off) and self.idle_compact_due(sid):
+                self.compact_idle_session(sid)
             prompt = self.notes_nudge() + prompt
         self.resumed_session = sid
         result = self.invoke(prompt, sid)
@@ -2165,17 +2188,13 @@ def codex_seat(w, prompt, sid):
     return argv, w.system_prompt() + "\n\n" + prompt, env
 
 
-def write_omp_compact_config(path, threshold_tokens=0, idle_tokens=0, idle_seconds=0):
-    lines = ["compaction:", "  enabled: true"]
+def write_omp_compact_config(path, threshold_tokens=0):
+    # omp's own idle compaction is left off: a headless `omp -p` turn only stays alive while it works or waits on
+    # its background jobs, so its idle timer would fire mid-turn. Swarm compacts after a real idle instead.
+    lines = ["compaction:", "  enabled: true", "  idleEnabled: false"]
     if threshold_tokens > 0:
         lines.append(f"  thresholdTokens: {int(threshold_tokens)}")
         lines.append("  modelThresholdsEnabled: false")
-    if idle_tokens > 0 or idle_seconds > 0:
-        lines.append("  idleEnabled: true")
-        if idle_tokens > 0:
-            lines.append(f"  idleThresholdTokens: {int(idle_tokens)}")
-        if idle_seconds > 0:
-            lines.append(f"  idleTimeoutSeconds: {int(idle_seconds)}")
     content = "\n".join(lines) + "\n"
     try:
         if read_text(path) == content:
@@ -2197,11 +2216,10 @@ def omp_seat(w, prompt, sid):
     effort = ["--thinking", w.effort] if w.effort else []
     profile = ["--profile", w.seat["profile"]] if is_local else []
     compact_tokens = 0 if is_local else int(getattr(w, "compact_tokens", 0) or 0)
-    idle_tokens = 0 if is_local else int(getattr(w, "idle_compact_tokens", 0) or 0)
     idle_seconds = 0 if is_local else int(getattr(w, "idle_compact_seconds", 0) or 0)
     compact = (
-        ["--config", write_omp_compact_config(w.path(f"{w.key}.omp.config.yml"), compact_tokens, idle_tokens, idle_seconds)]
-        if (compact_tokens > 0 or idle_tokens > 0 or idle_seconds > 0)
+        ["--config", write_omp_compact_config(w.path(f"{w.key}.omp.config.yml"), compact_tokens)]
+        if (compact_tokens > 0 or idle_seconds > 0)
         else []
     )
     model = ["--model", w.model] if w.model else []

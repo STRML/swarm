@@ -333,7 +333,7 @@ def load(path=None):
         "cold_context_tokens": setting(raw, "cold_context_tokens", 150_000, minimum=0),
         "compact_tokens": setting(raw, "compact_tokens", 400_000, minimum=0),
         "idle_compact_tokens": setting(raw, "idle_compact_tokens", 120_000, minimum=0),
-        "idle_compact_seconds": setting(raw, "idle_compact_seconds", 120, minimum=0),
+        "idle_compact_seconds": setting(raw, "idle_compact_seconds", 3600, minimum=0),
         "coalesce_seconds": setting(raw, "coalesce_seconds", 3, minimum=0),
         "failover": bool_setting(raw, "failover", False),
         "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats)),

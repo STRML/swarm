@@ -448,19 +448,30 @@ class SeatOutputTest(unittest.TestCase):
             omp_w = types.SimpleNamespace(
                 seat={"kind": "omp"}, model="eden-ai/vertex/gemini-4-hydrogen", effort="high",
                 agent="w1", room="r", url="redis://x", key="omp.h",
-                compact_tokens=400_000, idle_compact_tokens=120_000, idle_compact_seconds=120,
+                compact_tokens=400_000, idle_compact_tokens=120_000, idle_compact_seconds=3600,
                 system_prompt=lambda: "SYS", path=lambda name: os.path.join(tmp, f"w1.{name}"),
             )
             argv, _, _ = worker.omp_seat(omp_w, "hi", "")
-            text = open(argv[argv.index("--config") + 1], encoding="utf-8").read()
+            with open(argv[argv.index("--config") + 1], encoding="utf-8") as f:
+                text = f.read()
             for needle in ("enabled: true", "thresholdTokens: 400000", "modelThresholdsEnabled: false",
-                           "idleEnabled: true", "idleThresholdTokens: 120000", "idleTimeoutSeconds: 120"):
+                           "idleEnabled: false"):
                 self.assertIn(needle, text)
+            # omp's own idle timer would fire mid-turn in a headless run; swarm compacts after a real idle instead
+            self.assertNotIn("idleTimeoutSeconds", text)
 
-            # Disabled when 0 or on a local seat
-            omp_w.compact_tokens = omp_w.idle_compact_tokens = omp_w.idle_compact_seconds = 0
+            # Without a threshold a cloud seat still gets the overlay while idle compaction is configured
+            omp_w.compact_tokens = 0
+            argv, _, _ = worker.omp_seat(omp_w, "hi", "")
+            with open(argv[argv.index("--config") + 1], encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("idleEnabled: false", text)
+            self.assertNotIn("thresholdTokens", text)
+            # When both compact_tokens and idle_compact_seconds are disabled, no overlay flag is emitted
+            omp_w.idle_compact_seconds = 0
             self.assertNotIn("--config", worker.omp_seat(omp_w, "hi", "")[0])
             omp_w.compact_tokens = 400_000
+            omp_w.idle_compact_seconds = 3600
             omp_w.seat = {"kind": "omp", "local": True, "profile": "local"}
             omp_w.model = "gpu-box/m"
             self.assertNotIn("--config", worker.omp_seat(omp_w, "hi", "")[0])
@@ -490,6 +501,49 @@ class SeatOutputTest(unittest.TestCase):
             codex_w.seat = {"kind": "codex", "local": True, "endpoint": "http://127.0.0.1:8080"}
             codex_w.path = lambda name: os.path.join(tmp, f"w3.{name}")
             self.assertNotIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "")[0])
+
+    def test_idle_compaction_is_due_only_after_a_long_idle_since_the_last_turn(self):
+        ended = 1_000_000.0
+        w = types.SimpleNamespace(
+            seat={"kind": "omp"}, idle_compact_tokens=120_000, idle_compact_seconds=3600,
+            last_context=lambda: ("sid-1", ended, 200_000),
+        )
+        due = worker.Worker.idle_compact_due
+        self.assertFalse(due(w, "sid-1", now=ended + 3599))
+        self.assertTrue(due(w, "sid-1", now=ended + 3600))
+        self.assertFalse(due(w, "sid-2", now=ended + 7200))  # another session than the one that stopped
+        w.last_context = lambda: ("sid-1", ended, 100_000)
+        self.assertFalse(due(w, "sid-1", now=ended + 7200))  # context below idle_compact_tokens
+        w.last_context = lambda: ("sid-1", ended, 200_000)
+        w.seat = {"kind": "claude"}
+        self.assertFalse(due(w, "sid-1", now=ended + 7200))
+        w.seat = {"kind": "omp", "local": True}
+        self.assertFalse(due(w, "sid-1", now=ended + 7200))
+        w.seat, w.idle_compact_seconds = {"kind": "omp"}, 0
+        self.assertFalse(due(w, "sid-1", now=ended + 7200))
+        # run_seat triggers /compact once before resuming when due, and skips on retry/cut_off
+        calls = []
+        saved = []
+        w2 = types.SimpleNamespace(
+            seat={"kind": "omp"}, idle_compact_tokens=120_000, idle_compact_seconds=3600,
+            cold_minutes=0.0, cold_context_tokens=0.0,
+            session=lambda: "sid-1",
+            cold_rotation_reason=lambda *a, **kw: None,
+            notes_nudge=lambda: "",
+            last_context=lambda: ("sid-1", 0.0, 200_000),
+            save_context=lambda sid, peak: saved.append((sid, peak)),
+            invoke=lambda prompt, sid: (calls.append((prompt, sid)), types.SimpleNamespace(returncode=0, stderr=""))[1],
+            fatal=lambda r: False,
+            idle_compact_due=lambda sid, **kw: worker.Worker.idle_compact_due(w2, sid, **kw),
+            compact_idle_session=lambda sid: worker.Worker.compact_idle_session(w2, sid),
+        )
+        worker.Worker.run_seat(w2, "wake")
+        self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
+        self.assertEqual(saved, [("sid-1", 200_000)])
+        calls.clear()
+        worker.Worker.run_seat(w2, "wake", retry=1)
+        worker.Worker.run_seat(w2, "wake", cut_off=True)
+        self.assertEqual(calls, [("wake", "sid-1"), ("wake", "sid-1")])
 
     def test_claude_result_parses(self):
         line = {
@@ -544,16 +598,19 @@ class SeatOutputTest(unittest.TestCase):
         self.assertEqual(stdin, "follow-up")
 
     def test_claude_and_omp_seats_get_the_effort_on_the_first_wake_and_on_resume(self):
-        for seat, flag in ((worker.claude_seat, "--effort"), (worker.omp_seat, "--thinking")):
-            for effort in ("xhigh", None):
-                for sid in ("", "session-1"):
-                    w = types.SimpleNamespace(
-                        agent="a", room="r", coordinator="coordinator", seat={"kind": "x"}, model="m", effort=effort,
-                        workspace=None, claude_flags=["--permission-mode", "acceptEdits"], system_prompt=lambda: "sys",
-                        path=lambda name: f"/state/{name}", key="seat",
-                    )
-                    argv, _, _ = seat(w, "go", sid)
-                    self.assertEqual(argv[argv.index(flag) + 1] if effort else flag in argv, effort or False, (seat, effort, sid))
+        with tempfile.TemporaryDirectory() as tmp:
+            for seat, flag in ((worker.claude_seat, "--effort"), (worker.omp_seat, "--thinking")):
+                for effort in ("xhigh", None):
+                    for sid in ("", "session-1"):
+                        w = types.SimpleNamespace(
+                            agent="a", room="r", coordinator="coordinator", seat={"kind": "x"}, model="m", effort=effort,
+                            workspace=None, claude_flags=["--permission-mode", "acceptEdits"], system_prompt=lambda: "sys",
+                            path=lambda name: os.path.join(tmp, name), key="seat",
+                        )
+                        argv, _, _ = seat(w, "go", sid)
+                        self.assertEqual(
+                            argv[argv.index(flag) + 1] if effort else flag in argv, effort or False, (seat, effort, sid)
+                        )
 
     def test_agy_json_output_and_writable_seat(self):
         line = {
