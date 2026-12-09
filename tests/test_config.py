@@ -597,15 +597,16 @@ class SeatOutputTest(unittest.TestCase):
             save_context=lambda sid, peak: refreshed.append((sid, peak)),
             clear_failover_note=lambda: None,
             turn_usage=lambda parsed, _resumed, save=True: parsed,
-            record_usage=lambda _usage, *, count_turn=True: None,
-            uncounted_compactions=lambda: ({}, set()),
+            record_usage=lambda _usage, *, count_turn=True, counted=None: None,
+            uncounted_compactions=lambda: ({}, None),
         )
         worker.Worker.record_turn(w4, "", "sid-1")
         self.assertEqual(refreshed, [("sid-1", 200_000)])
 
     def compaction_worker(self, tmp, recorded):
-        """A worker stub running the real accounting methods over an omp session dir in `tmp`."""
-        member = {}
+        """A worker stub running the real accounting methods over an omp session dir in `tmp`, for a member that
+        has recorded before (its counted set exists)."""
+        member = {store.OMP_COMPACTIONS_COUNTED: "[]"}
 
         def record_usage(usage, *, count_turn=True, counted=None):
             recorded.append((usage, count_turn))
@@ -702,6 +703,51 @@ class SeatOutputTest(unittest.TestCase):
         self.assertFalse(stop_counts_turn)
         self.assertEqual(turn["in"], 1000)
 
+    def test_a_member_without_a_counted_set_takes_the_journal_as_its_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            del w.member[store.OMP_COMPACTIONS_COUNTED]  # rejoined, or recorded before this field existed
+            self.journal(tmp, "a.jsonl", *self.COMPACTION)
+            w.record_turn(self.TURN, "sid-1")
+            self.journal(tmp, "a.jsonl", {**self.COMPACTION[1], "id": "77aa01"})
+            w.record_turn(self.TURN, "sid-1")
+        self.assertEqual([usage["in"] for usage, _ in recorded], [1000, 1000 + 2314])
+
+    def test_a_failed_write_on_stop_is_logged_keeps_the_exit_and_leaves_the_calls_for_the_next_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            record_usage = w.record_usage
+
+            def stopped(prompt, sid):
+                self.journal(tmp, "a.jsonl", self.COMPACTION[0])
+
+                def redis_down(usage, *, count_turn=True, counted=None):
+                    raise redis.ConnectionError("redis is down")
+
+                w.record_usage = redis_down
+                w.keep_cut_off_turn("")
+                raise SystemExit(0)
+
+            w.invoke = stopped
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                w.compact_idle_session("sid-1")
+            self.assertIn("could not record compaction usage on stop", err.getvalue())
+            w.record_usage = record_usage
+            w.record_turn(self.TURN, "sid-1")
+        self.assertEqual(recorded[0][0]["in"], 1000 + 30465)
+
+    def test_a_room_roll_carries_the_counted_set_with_the_totals(self):
+        r = fakeredis.FakeRedis(decode_responses=True)
+        r.xadd(store.k_stream("old"), store.make_fields("boss", "all", "hello"))
+        store.join_member(r, "old", "w1")
+        r.hset(store.k_member("old", "w1"), mapping={"tokens_in": "5", store.OMP_COMPACTIONS_COUNTED: '["a.jsonl:1"]'})
+        self.assertEqual(store.roll_room(r, "old", "new", 60)[0], "ok")
+        member = r.hgetall(store.k_member("new", "w1"))
+        self.assertEqual(member[store.OMP_COMPACTIONS_COUNTED], '["a.jsonl:1"]')
+        self.assertEqual(member["tokens_in"], "5")
+
     def test_the_counted_set_is_written_with_the_totals_and_kept_out_of_the_roster(self):
         r = fakeredis.FakeRedis(decode_responses=True)
         w = types.SimpleNamespace(agent="w1", room="r", r=r, follow_move=lambda: None)
@@ -721,7 +767,7 @@ class SeatOutputTest(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()) as err:
                 w.record_turn(self.TURN, "sid-1")
             self.assertIn("cannot read omp compaction usage", err.getvalue())
-            self.assertNotIn(store.OMP_COMPACTIONS_COUNTED, w.member)
+            self.assertEqual(w.member[store.OMP_COMPACTIONS_COUNTED], "[]")
             w.record_turn(self.TURN, "sid-1")
         self.assertEqual([usage["in"] for usage, _ in recorded], [1000, 1000 + 30465 + 2314])
 
