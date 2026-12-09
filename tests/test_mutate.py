@@ -67,7 +67,8 @@ CHECK_PICK = "from calc import pick\nassert pick(1) == 'small'\n"
 
 def _git(repo, *args):
     return subprocess.run(
-        ["git", "-C", repo, *args], capture_output=True, text=True, check=True
+        # a detached auto-maintenance after a commit would drop maintenance.lock into a workspace snapshot
+        ["git", "-c", "maintenance.auto=false", "-C", repo, *args], capture_output=True, text=True, check=True
     ).stdout
 
 

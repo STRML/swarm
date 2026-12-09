@@ -729,8 +729,9 @@ class HugeIntOverflowTest(LiveCase):
     HUGE = 10 ** 309
 
     def test_finite_and_valid_score_treat_huge_integers_as_not_finite(self):
-        for val in (self.HUGE, -self.HUGE):
-            with self.subTest(val=val):
+        for sign in (1, -1):
+            val = sign * self.HUGE
+            with self.subTest(sign=sign):
                 self.assertFalse(headroom.finite(val))
                 self.assertFalse(swarm_config.valid_score(val))
 

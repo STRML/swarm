@@ -644,7 +644,7 @@ def _read_pid_file(room, agent):
 def _process_command(pid):
     """Command line of `pid` from `ps`, or None if the process is gone or ps failed."""
     try:
-        res = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
+        res = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if res.returncode != 0:

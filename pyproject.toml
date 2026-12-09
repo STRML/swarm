@@ -27,6 +27,7 @@ dev = [
 # local Redis. Keep unittest discover working alongside pytest -n auto.
 addopts = "-q"
 testpaths = ["tests"]
+pythonpath = ["src", "tests", "."]
 
 [project.scripts]
 swarm = "swarm.cli:main"
