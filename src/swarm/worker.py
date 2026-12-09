@@ -877,6 +877,11 @@ class Worker:
             elif rotating and sid:
                 with contextlib.suppress(FileNotFoundError, OSError):
                     os.remove(self.context_path())
+            elif count_turn and (sid or resumed) and hasattr(self, "last_context"):
+                saved_sid, _, prev_peak = self.last_context()
+                if saved_sid == (sid or resumed) and prev_peak is not None:
+                    with contextlib.suppress(OSError):
+                        self.save_context(saved_sid, prev_peak)
             if rotating and sid:
                 self.clear_cold_rotating()
                 self.cold_rotating = False

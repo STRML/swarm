@@ -582,6 +582,22 @@ class SeatOutputTest(unittest.TestCase):
         self.assertEqual((recorded[0][0]["in"], recorded[0][0]["cached"], recorded[0][0]["out"]), (1200, 50000, 300))
         self.assertAlmostEqual(recorded[0][0]["cost"], 0.04)
 
+        # A resumed turn with no parseable peak_context still refreshes ended_at so the next wake does not compact immediately.
+        refreshed = []
+        w4 = types.SimpleNamespace(
+            seat={"kind": "omp"},
+            cold_rotating=False,
+            created_session=lambda: "",
+            save_session=lambda _sid: None,
+            last_context=lambda: ("sid-1", 100.0, 200_000),
+            save_context=lambda sid, peak: refreshed.append((sid, peak)),
+            clear_failover_note=lambda: None,
+            turn_usage=lambda parsed, _resumed, save=True: parsed,
+            record_usage=lambda _usage, *, count_turn=True: None,
+        )
+        worker.Worker.record_turn(w4, "", "sid-1")
+        self.assertEqual(refreshed, [("sid-1", 200_000)])
+
     def test_claude_result_parses(self):
         line = {
             "type": "result",
