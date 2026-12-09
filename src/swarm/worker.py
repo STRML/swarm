@@ -715,16 +715,9 @@ class Worker:
     def compact_idle_session(self, sid):
         """Compact the idle session before the next turn resumes it; the idle clock restarts either way."""
         _, _, peak = self.last_context()
+        # No usage to record: a headless omp `/compact` prints only manual_compaction_start/end, and neither they
+        # nor the session journal carry token or cost fields (omp 19.4.9; the default rollover makes no model call).
         result = self.invoke("/compact", sid)
-        stdout = getattr(result, "stdout", "")
-        record_usage = getattr(self, "record_usage", None)
-        if stdout and callable(record_usage):
-            parsed = parse_output(stdout)
-            if parsed["in"] or parsed["cached"] or parsed["out"] or parsed["cost"] is not None:
-                turn_usage = getattr(self, "turn_usage", None)
-                usage = turn_usage(parsed, sid, save=False) if callable(turn_usage) else parsed
-                with contextlib.suppress(redis.RedisError):
-                    record_usage(usage, count_turn=False)
         if result.returncode:
             print(f"swarm worker: {self.agent}: idle compaction failed (exit {result.returncode}): "
                   f"{result.stderr[-300:]}", file=sys.stderr)

@@ -552,16 +552,12 @@ class SeatOutputTest(unittest.TestCase):
         worker.Worker.run_seat(w2, "wake", cut_off=True)
         self.assertEqual(calls, [("wake", "sid-1"), ("wake", "sid-1")])
 
-        # /compact records usage/cost with count_turn=False and survives OSError from save_context
-        recorded = []
+        # an OSError from save_context after /compact still delivers the wake
         calls.clear()
-        compact_stdout = json.dumps({
-            "type": "turn_end",
-            "message": {
-                "role": "assistant",
-                "usage": {"input": 1200, "cacheRead": 50000, "output": 300, "cost": {"total": 0.04}},
-            },
-        })
+        compact_stdout = "\n".join(json.dumps(event) for event in (
+            {"type": "manual_compaction_start"},
+            {"type": "manual_compaction_end", "aborted": False, "result": {"summary": "s", "tokensBefore": 64639}},
+        ))
         def fail_save(_sid, _peak):
             raise OSError("disk full")
         w3 = types.SimpleNamespace(
@@ -573,7 +569,6 @@ class SeatOutputTest(unittest.TestCase):
             notes_nudge=lambda: "",
             last_context=lambda: ("sid-1", 0.0, 200_000),
             save_context=fail_save,
-            record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
             invoke=lambda prompt, sid: (
                 calls.append((prompt, sid)),
                 types.SimpleNamespace(returncode=0, stdout=compact_stdout if prompt == "/compact" else "", stderr=""),
@@ -584,10 +579,6 @@ class SeatOutputTest(unittest.TestCase):
         )
         worker.Worker.run_seat(w3, "wake")
         self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
-        self.assertEqual(len(recorded), 1)
-        self.assertFalse(recorded[0][1])
-        self.assertEqual((recorded[0][0]["in"], recorded[0][0]["cached"], recorded[0][0]["out"]), (1200, 50000, 300))
-        self.assertAlmostEqual(recorded[0][0]["cost"], 0.04)
 
         # A resumed turn with no parseable peak_context still refreshes ended_at so the next wake does not compact immediately.
         refreshed = []
