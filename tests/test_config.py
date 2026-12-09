@@ -1,4 +1,7 @@
 """Seat choice by intelligence band and quota headroom, seat JSON output parsing, and agy workspace snapshots."""
+import contextlib
+import functools
+import io
 import json
 import os
 import shutil
@@ -544,7 +547,6 @@ class SeatOutputTest(unittest.TestCase):
             idle_compact_due=lambda sid, **kw: worker.Worker.idle_compact_due(w2, sid, **kw),
             compact_idle_session=lambda sid: worker.Worker.compact_idle_session(w2, sid),
             path=lambda name: os.path.join("/nonexistent", name), key="k", compacting=False,
-            hold_compaction_usage=lambda folder, journaled: None,
         )
         worker.Worker.run_seat(w2, "wake")
         self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
@@ -579,7 +581,6 @@ class SeatOutputTest(unittest.TestCase):
             idle_compact_due=lambda sid, **kw: worker.Worker.idle_compact_due(w3, sid, **kw),
             compact_idle_session=lambda sid: worker.Worker.compact_idle_session(w3, sid),
             path=lambda name: os.path.join("/nonexistent", name), key="k", compacting=False,
-            hold_compaction_usage=lambda folder, journaled: None,
         )
         worker.Worker.run_seat(w3, "wake")
         self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
@@ -596,112 +597,111 @@ class SeatOutputTest(unittest.TestCase):
             clear_failover_note=lambda: None,
             turn_usage=lambda parsed, _resumed, save=True: parsed,
             record_usage=lambda _usage, *, count_turn=True: None,
-            pending_usage=None,
+            uncounted_compactions=lambda: {},
         )
         worker.Worker.record_turn(w4, "", "sid-1")
         self.assertEqual(refreshed, [("sid-1", 200_000)])
 
-    def test_idle_compaction_counts_the_model_calls_omp_journals_for_it(self):
-        # Lines as omp 19.4.9 wrote them for `omp -p --mode json -c "/compact soft"` (completion text trimmed).
-        # The stdout of that run carried no usage at all; the session journal is the only record of the spend.
-        earlier = {"type": "model_usage", "id": "43191ee3", "purpose": "sharpshooter:extract",
-                   "usage": {"input": 260, "output": 93, "cacheRead": 1024, "cacheWrite": 0,
-                             "cost": {"total": 0.000097872}}}
-        compaction = [
-            {"type": "model_usage", "id": "9b1e04c2", "purpose": "compaction:soft", "model": "m-compact",
-             "usage": {"input": 30465, "output": 2382, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}},
-            {"type": "model_usage", "id": "5d7a0e19", "purpose": "compaction:soft", "model": "m-compact",
-             "usage": {"input": 2314, "output": 70, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}},
-        ]
-        stdout = "\n".join(json.dumps(event) for event in (
-            {"type": "manual_compaction_start"},
-            {"type": "manual_compaction_end", "aborted": False, "result": {"summary": "s", "tokensBefore": 92101}},
-        ))
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = os.path.join(tmp, "k.omp")
-            os.makedirs(folder)
-            journal = os.path.join(folder, "2026-12-09T22-19-41-101Z_session.jsonl")
-            with open(journal, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"type": "session", "id": "s"}) + "\n" + json.dumps(earlier) + "\n")
-
-            def compact(prompt, sid):
-                with open(journal, "a", encoding="utf-8") as f:
-                    f.write("".join(json.dumps(entry) + "\n" for entry in compaction))
-                return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")
-
-            recorded = []
-            w = types.SimpleNamespace(
-                agent="w1", key="k", path=lambda name: os.path.join(tmp, name), seat={"kind": "omp"},
-                last_context=lambda: ("sid-1", 0.0, 200_000), save_context=lambda sid, peak: None,
-                invoke=compact, record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
-                pending_usage=None, cold_rotating=False, created_session=lambda: "", save_session=lambda sid: None,
-                clear_failover_note=lambda: None, turn_usage=lambda parsed, resumed, save=True: parsed,
-                compacting=False, estimated_cost=lambda usage, model=None: 0.5 if model == "m-compact" else None,
-            )
-            w.hold_compaction_usage = lambda folder, journaled: worker.Worker.hold_compaction_usage(w, folder, journaled)
-            w.priced = lambda usage, model=None: worker.Worker.priced(w, usage, model)
-            worker.Worker.compact_idle_session(w, "sid-1")
-        # Held, not written: the wake's turn writes it. omp's 0 cost beside tokens reads as unknown, so each
-        # call is list-priced by the model the journal names.
-        self.assertEqual(recorded, [])
-        self.assertEqual(
-            {k: w.pending_usage[k] for k in ("in", "cached", "out", "cost", "cost_estimated")},
-            {"in": 32779, "cached": 0, "out": 2452, "cost": 1.0, "cost_estimated": True},
+    def compaction_worker(self, tmp, recorded):
+        """A worker stub running the real accounting methods over an omp session dir in `tmp`."""
+        w = types.SimpleNamespace(
+            agent="w1", key="k", seat={"kind": "omp"}, path=lambda name: os.path.join(tmp, name), compacting=False,
+            cold_rotating=False, created_session=lambda: "", save_session=lambda sid: None,
+            last_context=lambda: ("sid-1", 0.0, 200_000), save_context=lambda sid, peak: None,
+            clear_failover_note=lambda: None, turn_usage=lambda parsed, resumed, save=True: parsed,
+            estimated_cost=lambda usage, model=None: 0.5 if model == "m-compact" else None,
+            record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
         )
+        for name in ("uncounted_compactions", "counted_compactions", "mark_compactions_counted", "priced_total",
+                     "record_turn", "keep_cut_off_turn", "compact_idle_session"):
+            setattr(w, name, functools.partial(getattr(worker.Worker, name), w))
+        os.makedirs(os.path.join(tmp, "k.omp"))
+        return w
 
-        turn = json.dumps({"type": "turn_end", "message": {"role": "assistant", "usage": {
-            "input": 1000, "cacheRead": 5000, "output": 200, "cost": {"total": 0.25}}}})
+    # Lines as omp 19.4.9 journaled them for `omp -p --mode json -c "/compact soft"` (completion text trimmed).
+    # The stdout of that run carried no usage at all; the session journal is the only record of the spend.
+    SIDE_CALL = {"type": "model_usage", "id": "43191ee3", "purpose": "sharpshooter:extract", "model": "deepseek-flash",
+                 "usage": {"input": 260, "output": 93, "cacheRead": 1024, "cacheWrite": 0, "cost": {"total": 0.0001}}}
+    COMPACTION = [
+        {"type": "model_usage", "id": "9b1e04c2", "purpose": "compaction:soft", "model": "m-compact",
+         "usage": {"input": 30465, "output": 2382, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}},
+        {"type": "model_usage", "id": "5d7a0e19", "purpose": "compaction:soft", "model": "m-compact",
+         "usage": {"input": 2314, "output": 70, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}},
+    ]
+    TURN = json.dumps({"type": "turn_end", "message": {"role": "assistant", "usage": {
+        "input": 1000, "cacheRead": 5000, "output": 200, "cost": {"total": 0.25}}}})
 
-        def redis_down(usage, *, count_turn=True):
-            raise redis.ConnectionError("redis is down")
+    @staticmethod
+    def journal(tmp, name, *entries):
+        with open(os.path.join(tmp, "k.omp", name), "a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(entry) + "\n" for entry in entries))
 
-        w.record_usage = redis_down
-        with self.assertRaises(redis.ConnectionError):
-            worker.Worker.record_turn(w, turn, "sid-1")
-        self.assertEqual(w.pending_usage["in"], 32779, "a failed write must keep the compaction spend for the next turn")
-
-        w.record_usage = lambda usage, *, count_turn=True: recorded.append((usage, count_turn))
-        worker.Worker.record_turn(w, turn, "sid-1")
-        self.assertEqual(len(recorded), 1)
-        usage, counted = recorded[0]
-        self.assertTrue(counted)
-        self.assertEqual((usage["in"], usage["cached"], usage["out"], usage["cost"]), (33779, 5000, 2652, 1.25))
-        self.assertTrue(usage["cost_estimated"])
-        self.assertIsNone(w.pending_usage)
-
-    def test_a_stop_during_idle_compaction_records_its_spend_and_leaves_no_cut_off_turn(self):
+    def test_a_turn_counts_each_journaled_compaction_call_once(self):
         with tempfile.TemporaryDirectory() as tmp:
-            folder = os.path.join(tmp, "k.omp")
-            os.makedirs(folder)
-            journal = os.path.join(folder, "session.jsonl")
-            with open(journal, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"type": "session", "id": "s"}) + "\n")
-            recorded, turns = [], []
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            self.journal(tmp, "a.jsonl", {"type": "session", "id": "s"}, self.SIDE_CALL, *self.COMPACTION)
+            # another session file may reuse an id; it is a different call
+            self.journal(tmp, "b.jsonl", {**self.COMPACTION[0], "model": "unlisted", "usage": {
+                "input": 500, "output": 0, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}})
+            w.record_turn(self.TURN, "sid-1")
+            w.record_turn(self.TURN, "sid-1")
+        (first, counted_first), (second, _) = recorded
+        self.assertTrue(counted_first)
+        # omp's 0 cost beside tokens reads as unknown: m-compact calls get its list price, the unlisted one none
+        self.assertEqual((first["in"], first["cached"], first["out"]), (1000 + 30465 + 2314 + 500, 5000, 200 + 2382 + 70))
+        self.assertEqual(first["cost"], 1.25)
+        self.assertTrue(first["cost_estimated"])
+        self.assertTrue(first["priced"], "record_usage must not price the unlisted call's tokens as the worker's model")
+        self.assertEqual((second["in"], second["cost"]), (1000, 0.25), "counted calls are never counted again")
+
+    def test_a_failed_usage_write_leaves_compaction_calls_for_the_next_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            self.journal(tmp, "a.jsonl", *self.COMPACTION)
+
+            def redis_down(usage, *, count_turn=True):
+                raise redis.ConnectionError("redis is down")
+
+            w.record_usage = redis_down
+            with self.assertRaises(redis.ConnectionError):
+                w.record_turn(self.TURN, "sid-1")
+            w.record_usage = lambda usage, *, count_turn=True: recorded.append((usage, count_turn))
+            w.record_turn(self.TURN, "sid-1")
+        self.assertEqual(recorded[0][0]["in"], 1000 + 30465 + 2314)
+
+    def test_a_stop_during_idle_compaction_leaves_no_cut_off_turn_and_its_spend_for_the_next_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
 
             def stopped(prompt, sid):
-                with open(journal, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"type": "model_usage", "id": "c1", "model": "m", "usage": {
-                        "input": 900, "output": 40, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.3}}}) + "\n")
-                worker.Worker.keep_cut_off_turn(w, "")  # what run_watched does on SIGTERM
+                self.journal(tmp, "a.jsonl", self.COMPACTION[0])
+                w.keep_cut_off_turn("")  # what run_watched does on SIGTERM
                 raise SystemExit(0)
 
-            w = types.SimpleNamespace(
-                agent="w1", key="k", path=lambda name: os.path.join(tmp, name), pending_usage=None, compacting=False,
-                last_context=lambda: ("sid-1", 0.0, 200_000), invoke=stopped,
-                record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
-                record_turn=lambda *a, **kw: turns.append(a),
-            )
-            w.hold_compaction_usage = lambda folder, journaled: worker.Worker.hold_compaction_usage(w, folder, journaled)
-            w.priced = lambda usage, model=None: worker.Worker.priced(w, usage, model)
+            w.invoke = stopped
             with self.assertRaises(SystemExit):
-                worker.Worker.compact_idle_session(w, "sid-1")
+                w.compact_idle_session("sid-1")
             self.assertFalse(os.path.exists(os.path.join(tmp, "cut-off")))
-        self.assertEqual(turns, [])
-        self.assertEqual(len(recorded), 1)
-        self.assertEqual((recorded[0][0]["in"], recorded[0][0]["out"], recorded[0][0]["cost"]), (900, 40, 0.3))
-        self.assertFalse(recorded[0][1])
-        self.assertFalse(w.compacting)
-        self.assertIsNone(w.pending_usage)
+            self.assertFalse(w.compacting)
+            self.assertEqual(recorded, [])
+            w.record_turn(self.TURN, "sid-1")  # the respawned worker's next turn
+        self.assertEqual(recorded[0][0]["in"], 1000 + 30465)
+
+    def test_an_unreadable_session_dir_counts_nothing_rather_than_everything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            self.journal(tmp, "a.jsonl", *self.COMPACTION)
+            with mock.patch.object(worker.os, "listdir", side_effect=PermissionError("denied")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                w.record_turn(self.TURN, "sid-1")
+            self.assertIn("cannot read omp compaction usage", err.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(tmp, "omp-compactions-counted")))
+            w.record_turn(self.TURN, "sid-1")
+        self.assertEqual([usage["in"] for usage, _ in recorded], [1000, 1000 + 30465 + 2314])
 
     def test_claude_result_parses(self):
         line = {
