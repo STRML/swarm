@@ -715,10 +715,23 @@ class Worker:
         """Compact the idle session before the next turn resumes it; the idle clock restarts either way."""
         _, _, peak = self.last_context()
         result = self.invoke("/compact", sid)
+        stdout = getattr(result, "stdout", "")
+        record_usage = getattr(self, "record_usage", None)
+        if stdout and callable(record_usage):
+            parsed = parse_output(stdout)
+            if parsed["in"] or parsed["cached"] or parsed["out"] or parsed["cost"] is not None:
+                turn_usage = getattr(self, "turn_usage", None)
+                usage = turn_usage(parsed, sid, save=False) if callable(turn_usage) else parsed
+                with contextlib.suppress(redis.RedisError):
+                    record_usage(usage, count_turn=False)
         if result.returncode:
             print(f"swarm worker: {self.agent}: idle compaction failed (exit {result.returncode}): "
                   f"{result.stderr[-300:]}", file=sys.stderr)
-        self.save_context(sid, peak)
+        try:
+            self.save_context(sid, peak)
+        except OSError as exc:
+            print(f"swarm worker: {getattr(self, 'agent', '?')}: could not save idle compaction context: {exc}",
+                  file=sys.stderr)
 
     def notes_nudge(self):
         """A line asking a large session to save notes, since it starts over after `cold_minutes` idle."""

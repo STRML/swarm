@@ -545,6 +545,43 @@ class SeatOutputTest(unittest.TestCase):
         worker.Worker.run_seat(w2, "wake", cut_off=True)
         self.assertEqual(calls, [("wake", "sid-1"), ("wake", "sid-1")])
 
+        # /compact records usage/cost with count_turn=False and survives OSError from save_context
+        recorded = []
+        calls.clear()
+        compact_stdout = json.dumps({
+            "type": "turn_end",
+            "message": {
+                "role": "assistant",
+                "usage": {"input": 1200, "cacheRead": 50000, "output": 300, "cost": {"total": 0.04}},
+            },
+        })
+        def fail_save(_sid, _peak):
+            raise OSError("disk full")
+        w3 = types.SimpleNamespace(
+            agent="w3",
+            seat={"kind": "omp"}, idle_compact_tokens=120_000, idle_compact_seconds=3600,
+            cold_minutes=0.0, cold_context_tokens=0.0,
+            session=lambda: "sid-1",
+            cold_rotation_reason=lambda *a, **kw: None,
+            notes_nudge=lambda: "",
+            last_context=lambda: ("sid-1", 0.0, 200_000),
+            save_context=fail_save,
+            record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
+            invoke=lambda prompt, sid: (
+                calls.append((prompt, sid)),
+                types.SimpleNamespace(returncode=0, stdout=compact_stdout if prompt == "/compact" else "", stderr=""),
+            )[1],
+            fatal=lambda r: False,
+            idle_compact_due=lambda sid, **kw: worker.Worker.idle_compact_due(w3, sid, **kw),
+            compact_idle_session=lambda sid: worker.Worker.compact_idle_session(w3, sid),
+        )
+        worker.Worker.run_seat(w3, "wake")
+        self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
+        self.assertEqual(len(recorded), 1)
+        self.assertFalse(recorded[0][1])
+        self.assertEqual((recorded[0][0]["in"], recorded[0][0]["cached"], recorded[0][0]["out"]), (1200, 50000, 300))
+        self.assertAlmostEqual(recorded[0][0]["cost"], 0.04)
+
     def test_claude_result_parses(self):
         line = {
             "type": "result",
