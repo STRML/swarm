@@ -100,17 +100,36 @@ def omp_model_problem(model):
     return None
 
 
-def claude_settings_env(endpoint):
+def claude_swarm_headers(room="", agent="", session_id=""):
+    """Format `ANTHROPIC_CUSTOM_HEADERS` for local Claude seats so mlx-router attributes requests by swarm/member/session."""
+    lines = []
+    for name, raw in (
+        ("X-Swarm-Room", room),
+        ("X-Swarm-Member", agent),
+        ("X-Session-Id", session_id),
+    ):
+        val = " ".join(str(raw or "").splitlines()).strip()
+        if val:
+            lines.append(f"{name}: {val}")
+    return "\n".join(lines)
+
+
+def claude_settings_env(endpoint, *, room="", agent="", session_id=""):
     env = {"ANTHROPIC_BASE_URL": endpoint, "ANTHROPIC_API_KEY": DUMMY_KEY, "ANTHROPIC_AUTH_TOKEN": ""}
+    if headers := claude_swarm_headers(room=room, agent=agent, session_id=session_id):
+        env["ANTHROPIC_CUSTOM_HEADERS"] = headers
     env.update({name: "0" for name in PROVIDER_SELECTORS})
     env.update({name: "" for name in PROVIDER_URLS})
     env.update({name: "1" for name in QUIET})
     return env
 
 
-def claude_process_env(endpoint):
+def claude_process_env(endpoint, *, room="", agent="", session_id=""):
     """The same endpoint, key and quiet switches in the process environment, for anything that reads it before settings."""
-    return {"ANTHROPIC_BASE_URL": endpoint, "ANTHROPIC_API_KEY": DUMMY_KEY, **{name: "1" for name in QUIET}}
+    env = {"ANTHROPIC_BASE_URL": endpoint, "ANTHROPIC_API_KEY": DUMMY_KEY, **{name: "1" for name in QUIET}}
+    if headers := claude_swarm_headers(room=room, agent=agent, session_id=session_id):
+        env["ANTHROPIC_CUSTOM_HEADERS"] = headers
+    return env
 
 
 def settings_value(flag, value, read_files=True):
