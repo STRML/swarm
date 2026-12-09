@@ -21,10 +21,10 @@ from swarm import headroom, spawn, usage_live
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
-    from tests.test_worker_e2e import SRC, URL
+    from tests.test_worker_e2e import SRC, URL, wait_gone
 except ModuleNotFoundError:
     from e2e_isolation import isolate_redis_keys
-    from test_worker_e2e import SRC, URL
+    from test_worker_e2e import SRC, URL, wait_gone
 
 DAY = 86400
 ZONE = zoneinfo.ZoneInfo("America/New_York")
@@ -454,8 +454,7 @@ class LimitsAndCleanupTest(LiveCase):
         self.assertAlmostEqual(result["claude"]["score"], 80 - 14 * 3, delta=1.5)
         self.assertTrue(result["claude"]["note"])
         child_pid = int(read_text(pid_file).strip())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        self.assertTrue(wait_gone(child_pid), f"pid {child_pid} outlived its process group")
         self.assertFalse(os.path.exists(read_text(cwd_file).strip()))
 
 
@@ -633,8 +632,7 @@ class EdgeCaseTest(LiveCase):
         self.assertAlmostEqual(result["codex"]["score"], 80 - 14 * 3, delta=1.5)
         self.assertTrue(result["codex"]["note"])
         child_pid = int(read_text(pid_file).strip())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        self.assertTrue(wait_gone(child_pid), f"pid {child_pid} outlived its process group")
         self.assertFalse(os.path.exists(read_text(cwd_file).strip()))
 
     def test_codex_custom_launcher_and_codex_home_are_used(self):
@@ -903,8 +901,7 @@ class ReviewFixTest(LiveCase):
                 self.assertTrue(math.isfinite(seats[name]["score"]))
                 self.assertIn("256", seats[name]["note"])
                 pid = int(read_text(pid_path).strip())
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(pid, 0)
+                self.assertTrue(wait_gone(pid), f"pid {pid} outlived its process group")
 
     def test_refresh_prints_reason_when_cache_cannot_be_written(self):
         self.fake_claude("claude", self.claude_report(week=30))

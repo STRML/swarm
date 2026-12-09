@@ -20,11 +20,11 @@ from swarm import headroom
 try:
     from tests.e2e_isolation import isolate_redis_keys
     from tests.probe_server import ProbeServer
-    from tests.test_worker_e2e import SRC, URL
+    from tests.test_worker_e2e import SRC, URL, wait_gone
 except ModuleNotFoundError:
     from e2e_isolation import isolate_redis_keys
     from probe_server import ProbeServer
-    from test_worker_e2e import SRC, URL
+    from test_worker_e2e import SRC, URL, wait_gone
 
 DAY = 86400
 FAILED = "failed"
@@ -598,8 +598,7 @@ class AgyMeterTest(CliCase):
 
     def assert_left_nothing(self, pids, cwds):
         pid = int(read(pids))
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
+        self.assertTrue(wait_gone(pid), f"pid {pid} outlived its process group")
         self.assertFalse(os.path.exists(read(cwds).strip()))
 
     def test_a_hung_agy_does_not_hold_up_a_different_agy_command(self):

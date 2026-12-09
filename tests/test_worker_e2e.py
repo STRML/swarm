@@ -104,10 +104,25 @@ def redis_up():
 
 
 def pid_alive(pid):
+    """True while `pid` runs. A zombie counts as gone: an orphan waits on whoever adopted it to be reaped."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def wait_gone(pid, timeout=5):
+    """True once `pid` has exited, polling for `timeout` seconds: a killed process group does not vanish at once."""
+    deadline = time.monotonic() + timeout
+    while pid_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
     return True
 
 
