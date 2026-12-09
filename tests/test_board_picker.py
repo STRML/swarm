@@ -14,9 +14,11 @@ except ImportError:  # pragma: no cover
 
 from swarm import board, store
 try:
+    from tests.e2e_isolation import isolate_redis_keys
     from tests.test_board import ROOM, SIZE
     from tests.test_worker_e2e import URL, redis_up
 except ModuleNotFoundError:
+    from e2e_isolation import isolate_redis_keys
     from test_board import ROOM, SIZE
     from test_worker_e2e import URL, redis_up
 
@@ -531,15 +533,15 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(fakeredis is not None and redis_up(), "needs textual and a local Redis")
 class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.prefix = isolate_redis_keys(self)
         self.r = redis.Redis.from_url(URL, decode_responses=True)
         self.sweep_r = redis.Redis.from_url(urlparse(URL)._replace(path="/14").geturl(), decode_responses=True)
         self.tag = "swt-" + uuid.uuid4().hex[:8]
         self.rooms = {name: f"{self.tag}-{name}" for name in ("idle", "busy", "fresh")}
 
     def tearDown(self):
-        prefix = store.key_prefix()
         for client in (self.r, self.sweep_r):
-            for key in client.scan_iter(match=f"{prefix}:*:{self.tag}*"):
+            for key in client.scan_iter(match=f"{self.prefix}:*:{self.tag}*"):
                 client.delete(key)
 
     def make_app(self, idle_hours=0, r=None):

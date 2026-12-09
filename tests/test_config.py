@@ -443,6 +443,13 @@ class SeatOutputTest(unittest.TestCase):
         out = worker.parse_output(json.dumps(zero_cost))
         self.assertEqual((out["in"], out["cached"], out["out"], out["cost"]), (100, 50, 10, None))
 
+    def test_env_seconds_falls_back_on_values_that_are_not_finite_durations(self):
+        for raw, expected in (("0", 0.0), ("2.5", 2.5), ("nan", 3.0), ("inf", 3.0), ("-1", 3.0), ("soon", 3.0)):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"SWARM_COALESCE_SECS": raw}):
+                self.assertEqual(worker.env_seconds("SWARM_COALESCE_SECS", 3), expected)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(worker.env_seconds("SWARM_COALESCE_SECS", 0.6), 0.6)
+
     def test_compact_tokens_and_idle_compact_apply_across_cloud_harnesses_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             omp_w = types.SimpleNamespace(

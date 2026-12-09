@@ -14,6 +14,7 @@ import glob
 import hashlib
 import importlib.resources
 import json
+import math
 import os
 import re
 import select
@@ -269,8 +270,8 @@ class Worker:
         self.compact_tokens = int(cfg.get("compact_tokens", 0))
         self.idle_compact_tokens = int(cfg.get("idle_compact_tokens", 0))
         self.idle_compact_seconds = int(cfg.get("idle_compact_seconds", 0))
-        self.coalesce_seconds = float(cfg.get("coalesce_seconds", 3))
-        self.coalesce_max_secs = max(0.05, float(os.environ.get("SWARM_COALESCE_MAX_SECS", str(COALESCE_MAX_SECS))))
+        self.coalesce_seconds = env_seconds("SWARM_COALESCE_SECS", cfg.get("coalesce_seconds", 3))
+        self.coalesce_max_secs = max(0.05, env_seconds("SWARM_COALESCE_MAX_SECS", COALESCE_MAX_SECS))
         self.resumed_session = ""
         self.cold_rotating = False
         self.wake_omitted = None
@@ -2163,8 +2164,10 @@ def claude_seat(w, prompt, sid):
         flags = _lockdown_claude_flags(flags)
     if sid:
         session = ["--resume", sid]
+        session_id = sid
     else:
-        session = ["--session-id", str(uuid.uuid4()), "--append-system-prompt", w.system_prompt()]
+        session_id = str(uuid.uuid4())
+        session = ["--session-id", session_id, "--append-system-prompt", w.system_prompt()]
     model = ["--model", w.model] if w.model else []
     effort = ["--effort", w.effort] if w.effort else []
     launch = launcher(w, "claude")
@@ -2176,8 +2179,9 @@ def claude_seat(w, prompt, sid):
     if isolated(w.seat):
         endpoint = w.seat["endpoint"]
         flags, user = isolate.split_settings(flags)
-        tail = ["--settings", json.dumps(isolate.merge_settings(user, isolate.claude_settings_env(endpoint)))]
-        env.update(isolate.claude_process_env(endpoint), CLAUDE_CONFIG_DIR=isolate.claude_home(w))
+        header_kw = dict(room=w.room, agent=w.agent, session_id=session_id)
+        tail = ["--settings", json.dumps(isolate.merge_settings(user, isolate.claude_settings_env(endpoint, **header_kw)))]
+        env.update(isolate.claude_process_env(endpoint, **header_kw), CLAUDE_CONFIG_DIR=isolate.claude_home(w))
         isolate.exempt_from_proxy(env, isolate.endpoint_host(endpoint))
     argv = [*launch, "-p", "--output-format", "stream-json", "--verbose", *flags, *compact, *session, *model, *effort, *tail]
     return argv, prompt, env
@@ -2617,6 +2621,14 @@ def turn_share(total, before):
     if before is None:
         return 0
     return total - before if total >= before else total
+
+def env_seconds(name, default):
+    """A duration from the environment; a value that is not a finite, non-negative number falls back to `default`."""
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+    return value if math.isfinite(value) and value >= 0 else float(default)
 
 
 def failed(argv, code, message):

@@ -68,7 +68,7 @@ def main():
         }) + "\n")
 
     if mode == "gated-success":
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         while not (folder / f"release-{agent}").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         mode = "success"

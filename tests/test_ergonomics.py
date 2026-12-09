@@ -683,7 +683,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.rules.parent.mkdir(parents=True)
         self.rules.symlink_to(other)
         for link in (self.rules, self.rules.parent):
-            with self.subTest(link=link):
+            with self.subTest(link=str(link)):
                 res = self.init("--codex-rule", rc=1)
                 self.assertIn("outside CODEX_HOME", res.stderr)
                 self.assertTrue(link.is_symlink())

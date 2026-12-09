@@ -16,6 +16,10 @@ try:
 except ImportError:  # pragma: no cover
     redis = None
 
+try:
+    from tests.e2e_isolation import isolate_redis_keys
+except ImportError:  # run from inside tests/
+    from e2e_isolation import isolate_redis_keys
 from swarm import store
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -56,11 +60,11 @@ FAKE_SEAT = textwrap.dedent("""\
         stream = sys.stdout if "STEADY" in prompt else sys.stderr
         for _ in range(6):
             print("working", file=stream, flush=True)
-            time.sleep(1.5)
+            time.sleep(0.8)
         print("steady work finished")
         sys.exit(0)
     if "QUIET" in prompt:
-        time.sleep(7)
+        time.sleep(5)
         print("quiet work finished")
         sys.exit(0)
     if "CRASH" in prompt:
@@ -100,19 +104,39 @@ def redis_up():
 
 
 def pid_alive(pid):
+    """True while `pid` runs. A zombie counts as gone: an orphan waits on whoever adopted it to be reaped."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def wait_gone(pid, timeout=5):
+    """True once `pid` has exited, polling for `timeout` seconds: a killed process group does not vanish at once."""
+    deadline = time.monotonic() + timeout
+    while pid_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
     return True
 
 
 class SwarmE2E(unittest.TestCase):
-    """Helpers for E2E tests on a throwaway room in db 15."""
+    """Helpers for E2E tests on a throwaway room in db 15.
+
+    Every test gets its own Redis key prefix as well as its own room, so the suite can run in parallel on the
+    one shared Redis DB: room listing, idle sweeps and archives see only this test's keys.
+    """
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.room = "swt-" + uuid.uuid4().hex[:8]
+        self.prefix = isolate_redis_keys(self)
         self.r = redis.Redis.from_url(URL, decode_responses=True)
         self.log = os.path.join(self.tmp, "seat.log")
         seat = os.path.join(self.tmp, "fake_seat.py")
@@ -127,8 +151,11 @@ class SwarmE2E(unittest.TestCase):
             SWARM_STATE_DIR=os.path.join(self.tmp, "state"),
             CODEX_HOME=os.path.join(self.tmp, "codex-home"),
             CLAUDE_CONFIG_DIR=os.path.join(self.tmp, "claude-config"),
-            SWARM_WAIT_SECS="1",
-            SWARM_HEARTBEAT_SECS="1",
+            SWARM_WAIT_SECS="0.1",
+            SWARM_HEARTBEAT_SECS="0.2",
+            # Ordinary tests do not exercise batching; skip the production 3s quiet window per wake.
+            SWARM_COALESCE_SECS="0",
+            SWARM_COALESCE_MAX_SECS="0.05",
             FAKE_LOG=self.log,
             SWARM_CONFIG=os.path.join(self.tmp, "no-config.yaml"),
             SWARM_SEAT_CMD=f"{sys.executable} {seat}",
@@ -143,8 +170,7 @@ class SwarmE2E(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
             p.wait(timeout=5)
-        prefix = store.key_prefix()
-        for key in self.r.scan_iter(match=f"{prefix}:*:{self.room}*"):
+        for key in self.r.scan_iter(match=f"{self.prefix}:*:{self.room}*"):
             self.r.delete(key)
         self.r.delete(store.k_stream(self.room))
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -180,7 +206,7 @@ class SwarmE2E(unittest.TestCase):
             value = predicate()
             if value:
                 return value
-            time.sleep(0.2)
+            time.sleep(0.02)
         self.fail("timed out waiting")
 
     def posts(self):
@@ -347,7 +373,7 @@ class TimedOutCodexE2E(SwarmE2E):
         os.chmod(seat, 0o755)
         with open(self.env["SWARM_CONFIG"], "w") as f:
             json.dump({"seats": {"fake": {"kind": "codex", "launcher": [seat], "models": {}}}}, f)
-        env = dict(self.env, SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="3", PATH=self.tmp + os.pathsep + os.environ["PATH"])
+        env = dict(self.env, SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="10", PATH=self.tmp + os.pathsep + os.environ["PATH"])
         self.join_coordinator()
         self.swarm("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "fake")
         self.procs.append(subprocess.Popen(
@@ -375,7 +401,7 @@ class TimedOutCodexE2E(SwarmE2E):
             if "filter-room" in prompt:
                 env.pop("SWARM_ROOM")
                 env.pop("SWARM_AGENT")
-            result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True, timeout=5)
+            result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True, timeout=15)
             with open(os.environ["FAKE_LOG"], "a") as f:
                 f.write(json.dumps({"prompt": prompt, "rc": result.returncode, "err": result.stderr}) + "\\n")
             print(json.dumps({"type": "thread.started", "thread_id": "t-1"}))
@@ -504,11 +530,11 @@ class SwarmWorkerE2E(SwarmE2E):
         return self.wait_for(lambda: next((p for p in self.posts() if p["from"] == "w1" and text in p["body"]), None))
 
     def test_silent_seat_is_killed_reported_once_and_the_worker_takes_the_next_message(self):
-        p = self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="1")
+        p = self.start_worker(SWARM_COORDINATOR="coord", SWARM_SEAT_TIMEOUT="5")
         self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP now")
         body = self.system_post()["body"]
         self.assertIn("exited 124", body)
-        self.assertIn("printed nothing for 1s (SWARM_SEAT_TIMEOUT)", body)
+        self.assertIn("printed nothing for 5s (SWARM_SEAT_TIMEOUT)", body)
         self.wait_for(lambda: not pid_alive(self.seat_calls()[0]["pid"]))
         self.swarm("send", "--from", "coord", "--to", "w1", "second message")
         self.wait_for(lambda: any(p["body"] == "ack" for p in self.posts()))
