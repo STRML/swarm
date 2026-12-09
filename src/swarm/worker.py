@@ -230,6 +230,9 @@ class WakeCollector:
 
 
 class Worker:
+    # True while an idle `/compact` runs: a stop then is not a cut-off turn.
+    compacting = False
+
     def __init__(self, args, cfg):
         self.cfg = cfg
         self.agent = args.agent
@@ -614,29 +617,35 @@ class Worker:
         if actual != self.room:
             self.follow_move()
 
-    def record_usage(self, usage, *, count_turn=True):
+    def record_usage(self, usage, *, count_turn=True, counted=None):
+        """Add one record to the member's totals. `counted`, when given, replaces the set of journaled compaction
+        calls already counted, in the same transaction, so the totals and the set never disagree."""
         self.follow_move()
         key = store.k_member(self.room, self.agent)
         pipe = self.r.pipeline()
+        if counted is not None:
+            pipe.hset(key, store.OMP_COMPACTIONS_COUNTED, json.dumps(sorted(counted)))
         pipe.hincrby(key, "tokens_in", usage["in"])
         pipe.hincrby(key, "tokens_cached", usage["cached"])
         pipe.hincrby(key, "tokens_out", usage["out"])
         if count_turn:
             pipe.hincrby(key, "turns", 1)
         cost = usage["cost"]
-        if cost is None:
+        estimated = usage.get("cost_estimated", False)
+        if cost is None and not usage.get("priced"):
             cost = self.estimated_cost(usage) or None
-            if cost:
-                pipe.hset(key, "cost_estimated", "1")
+            estimated = bool(cost)
+        if estimated:
+            pipe.hset(key, "cost_estimated", "1")
         if cost is not None:
             pipe.hincrbyfloat(key, "cost_usd", cost)
         pipe.execute()
 
-    def estimated_cost(self, usage):
+    def estimated_cost(self, usage, model=None):
         """List price of a turn whose seat reports tokens but no cost, or None for a local or unknown model."""
         if self.seat.get("local"):
             return None
-        model = self.r.hget(store.k_member(self.room, self.agent), "model") or self.model
+        model = model or self.r.hget(store.k_member(self.room, self.agent), "model") or self.model
         rate = rates.lookup(model, self.rates)
         return rate and rates.cost(rate, usage["in"], usage["cached"], usage["out"])
 
@@ -700,6 +709,94 @@ class Worker:
             parts.append(f"Your previous conversation is saved at {transcript}; search it for what you never posted.")
         return "\n\n".join(parts)
 
+    def idle_compact_due(self, sid, *, now=None):
+        """True when an omp session was left idle (no turn running) for `idle_compact_seconds` above `idle_compact_tokens`."""
+        seat = getattr(self, "seat", {})
+        seconds = getattr(self, "idle_compact_seconds", 0)
+        tokens = getattr(self, "idle_compact_tokens", 0)
+        if not sid or seat.get("kind") != "omp" or swarm_config.is_local(seat) or seconds <= 0 or tokens <= 0:
+            return False
+        saved_sid, ended_at, peak = self.last_context()
+        if saved_sid != sid or peak is None or peak < tokens:
+            return False
+        return (time.time() if now is None else now) - ended_at >= seconds
+
+    def compact_idle_session(self, sid):
+        """Compact the idle session before the next turn resumes it; the idle clock restarts either way."""
+        _, _, peak = self.last_context()
+        self.compacting = True
+        try:
+            result = self.invoke("/compact", sid)
+        finally:
+            self.compacting = False
+        if result.returncode:
+            print(f"swarm worker: {self.agent}: idle compaction failed (exit {result.returncode}): "
+                  f"{result.stderr[-300:]}", file=sys.stderr)
+        try:
+            self.save_context(sid, peak)
+        except OSError as exc:
+            print(f"swarm worker: {self.agent}: could not save idle compaction context: {exc}",
+                  file=sys.stderr)
+
+    def uncounted_compactions(self):
+        """Compaction calls omp journaled for this seat that no record has counted yet (by `file:id`), and the
+        counted set the record should write (None: leave it as it is).
+
+        omp prints no usage for a compaction (an idle `/compact` or its own threshold one): it journals each
+        model call as a `model_usage` entry in the session file. The journal is the record; the member hash keeps
+        which entries were counted, so a failed write or a stop leaves them for the next record, and a room roll
+        carries the set with the totals. A member with no set yet (new, rejoined, or older than this field) takes
+        the journal as it stands as its baseline: totals that never held those calls must not absorb them now."""
+        if self.seat.get("kind") != "omp":
+            return {}, None
+        try:
+            calls = omp_compaction_calls(self.path(f"{self.key}.omp"))
+        except OSError as exc:
+            print(f"swarm worker: {self.agent}: cannot read omp compaction usage: {exc}", file=sys.stderr)
+            return {}, None
+        try:
+            self.follow_move()
+            raw = self.r.hget(store.k_member(self.room, self.agent), store.OMP_COMPACTIONS_COUNTED)
+        except redis.RedisError as exc:  # the turn's own usage still records; the calls wait in the journal
+            print(f"swarm worker: {self.agent}: cannot read counted compactions: {exc}", file=sys.stderr)
+            return {}, None
+        if raw is None:
+            return {}, set(calls)
+        try:
+            counted = set(json.loads(raw))
+        except (ValueError, TypeError) as exc:  # counting against a lost set would count twice
+            print(f"swarm worker: {self.agent}: cannot read counted compactions: {exc}", file=sys.stderr)
+            return {}, None
+        uncounted = {key: call for key, call in calls.items() if key not in counted}
+        return uncounted, (counted | set(uncounted) if uncounted else None)
+
+    def record_compactions(self):
+        """Count journaled compaction calls now, outside a turn: a stop during `/compact` may retire the worker."""
+        compactions, counted = self.uncounted_compactions()
+        if counted is not None:
+            usage = self.priced_total(list(compactions.values())) if compactions else NO_USAGE
+            self.record_usage(usage, count_turn=False, counted=counted)
+
+    def priced_total(self, parts):
+        """One usage record for several model calls, each priced by its own model before they are summed.
+
+        A part whose cost stays unknown (an unlisted model) adds tokens and no cost; the total is marked
+        estimated, which the board shows as approximate, and priced, so record_usage never prices those tokens
+        as the worker's model."""
+        costs, estimated = [], any(part.get("cost_estimated") for part in parts)
+        for part in parts:
+            cost = part["cost"]
+            if cost is None:
+                cost = self.estimated_cost(part, part.get("model"))
+                estimated = True  # priced from a list, or not at all: either way the total is approximate
+            if cost is not None:
+                costs.append(cost)
+        return {
+            **parts[0], "in": sum(p["in"] for p in parts), "cached": sum(p["cached"] for p in parts),
+            "out": sum(p["out"] for p in parts), "cost": sum(costs) if costs else None,
+            "cost_estimated": estimated, "priced": True,
+        }
+
     def notes_nudge(self):
         """A line asking a large session to save notes, since it starts over after `cold_minutes` idle."""
         cold_minutes = getattr(self, "cold_minutes", 0.0)
@@ -755,6 +852,8 @@ class Worker:
         elif not sid and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + self.memory_note() + "\n\n" + prompt
         elif sid:
+            if not (retry or cut_off) and self.idle_compact_due(sid):
+                self.compact_idle_session(sid)
             prompt = self.notes_nudge() + prompt
         self.resumed_session = sid
         result = self.invoke(prompt, sid)
@@ -821,6 +920,12 @@ class Worker:
 
     def keep_cut_off_turn(self, stdout):
         """Save what a stopped turn printed, so the respawned worker resumes it and knows the turn may be half done."""
+        if self.compacting:  # an idle /compact is not a turn: no cut-off note, only its spend
+            try:
+                self.record_compactions()
+            except Exception as exc:  # nothing may replace the stop; the calls stay in the journal for the next record
+                print(f"swarm worker: {self.agent}: could not record compaction usage on stop: {exc}", file=sys.stderr)
+            return
         with contextlib.suppress(redis.RedisError):
             self.follow_move()
         with open(self.path("cut-off"), "w"):
@@ -842,6 +947,11 @@ class Worker:
             elif rotating and sid:
                 with contextlib.suppress(FileNotFoundError, OSError):
                     os.remove(self.context_path())
+            elif count_turn and (sid or resumed) and hasattr(self, "last_context"):
+                saved_sid, _, prev_peak = self.last_context()
+                if saved_sid == (sid or resumed) and prev_peak is not None:
+                    with contextlib.suppress(OSError):
+                        self.save_context(saved_sid, prev_peak)
             if rotating and sid:
                 self.clear_cold_rotating()
                 self.cold_rotating = False
@@ -849,7 +959,11 @@ class Worker:
                 self.clear_cold_rotating()
             if sid:
                 self.clear_failover_note()
-        self.record_usage(self.turn_usage(parsed, resumed, save=commit_session), count_turn=count_turn)
+        usage = self.turn_usage(parsed, resumed, save=commit_session)
+        compactions, counted = self.uncounted_compactions()
+        if compactions:
+            usage = self.priced_total([usage, *compactions.values()])
+        self.record_usage(usage, count_turn=count_turn, counted=counted)
         return parsed
 
     def created_session(self):
@@ -2169,17 +2283,13 @@ def codex_seat(w, prompt, sid):
     return argv, w.system_prompt() + "\n\n" + prompt, env
 
 
-def write_omp_compact_config(path, threshold_tokens=0, idle_tokens=0, idle_seconds=0):
-    lines = ["compaction:", "  enabled: true"]
+def write_omp_compact_config(path, threshold_tokens=0):
+    # omp's own idle compaction is left off: a headless `omp -p` turn only stays alive while it works or waits on
+    # its background jobs, so its idle timer would fire mid-turn. Swarm compacts after a real idle instead.
+    lines = ["compaction:", "  enabled: true", "  idleEnabled: false"]
     if threshold_tokens > 0:
         lines.append(f"  thresholdTokens: {int(threshold_tokens)}")
         lines.append("  modelThresholdsEnabled: false")
-    if idle_tokens > 0 or idle_seconds > 0:
-        lines.append("  idleEnabled: true")
-        if idle_tokens > 0:
-            lines.append(f"  idleThresholdTokens: {int(idle_tokens)}")
-        if idle_seconds > 0:
-            lines.append(f"  idleTimeoutSeconds: {int(idle_seconds)}")
     content = "\n".join(lines) + "\n"
     try:
         if read_text(path) == content:
@@ -2201,11 +2311,10 @@ def omp_seat(w, prompt, sid):
     effort = ["--thinking", w.effort] if w.effort else []
     profile = ["--profile", w.seat["profile"]] if is_local else []
     compact_tokens = 0 if is_local else int(getattr(w, "compact_tokens", 0) or 0)
-    idle_tokens = 0 if is_local else int(getattr(w, "idle_compact_tokens", 0) or 0)
     idle_seconds = 0 if is_local else int(getattr(w, "idle_compact_seconds", 0) or 0)
     compact = (
-        ["--config", write_omp_compact_config(w.path(f"{w.key}.omp.config.yml"), compact_tokens, idle_tokens, idle_seconds)]
-        if (compact_tokens > 0 or idle_tokens > 0 or idle_seconds > 0)
+        ["--config", write_omp_compact_config(w.path(f"{w.key}.omp.config.yml"), compact_tokens)]
+        if (compact_tokens > 0 or idle_seconds > 0)
         else []
     )
     model = ["--model", w.model] if w.model else []
@@ -2381,6 +2490,35 @@ def json_objects(text):
     return json_lines((text or "").split("\n"))
 
 
+NO_USAGE = {"in": 0, "cached": 0, "out": 0, "cost": None, "priced": True}
+
+
+def omp_compaction_calls(folder):
+    """The compaction `model_usage` entries omp journaled in the session files under `folder`, by `file:id`.
+
+    A session's journal sits at the top of its session dir; subdirectories hold advisor journals. Listing the
+    dir raises on any error but a missing dir, so an unreadable dir never reads as an empty journal."""
+    try:
+        names = sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return {}
+    calls = {}
+    for name in names:
+        if not name.endswith(".jsonl"):
+            continue
+        with open(os.path.join(folder, name), errors="replace") as lines:
+            for obj in json_lines(line for line in lines if '"model_usage"' in line):
+                purpose = str(obj.get("purpose") or "")
+                if obj.get("type") != "model_usage" or not purpose.startswith("compaction:"):
+                    continue
+                if isinstance(obj.get("usage"), dict):
+                    fresh, cached, out, cost = omp_usage(obj["usage"])
+                    calls[f"{name}:{obj.get('id')}"] = {
+                        "in": fresh, "cached": cached, "out": out, "cost": cost, "model": obj.get("model"),
+                    }
+    return calls
+
+
 def json_lines(lines):
     for line in lines:
         line = line.strip()
@@ -2536,8 +2674,11 @@ def usage_of(obj):
         cost = obj.get("total_cost_usd")
         return (*usage_tokens(obj["usage"]), None if cost is None else float(cost))
     usage = (omp_turn(obj) or {}).get("usage")
-    if not isinstance(usage, dict):
-        return None
+    return omp_usage(usage) if isinstance(usage, dict) else None
+
+
+def omp_usage(usage):
+    """(fresh, cached, out, cost) of one omp usage record; a zero cost beside tokens means the cost is unknown."""
     fresh = (usage.get("input") or 0) + (usage.get("cacheWrite") or 0)
     cached = usage.get("cacheRead") or 0
     out_tok = usage.get("output") or 0
