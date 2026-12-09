@@ -230,6 +230,10 @@ class WakeCollector:
 
 
 class Worker:
+    # Spend of an idle `/compact` that the next recorded turn writes along with its own.
+    pending_usage = None
+    compacting = False
+
     def __init__(self, args, cfg):
         self.cfg = cfg
         self.agent = args.agent
@@ -624,19 +628,21 @@ class Worker:
         if count_turn:
             pipe.hincrby(key, "turns", 1)
         cost = usage["cost"]
+        estimated = usage.get("cost_estimated", False)
         if cost is None:
             cost = self.estimated_cost(usage) or None
-            if cost:
-                pipe.hset(key, "cost_estimated", "1")
+            estimated = bool(cost)
+        if estimated:
+            pipe.hset(key, "cost_estimated", "1")
         if cost is not None:
             pipe.hincrbyfloat(key, "cost_usd", cost)
         pipe.execute()
 
-    def estimated_cost(self, usage):
+    def estimated_cost(self, usage, model=None):
         """List price of a turn whose seat reports tokens but no cost, or None for a local or unknown model."""
         if self.seat.get("local"):
             return None
-        model = self.r.hget(store.k_member(self.room, self.agent), "model") or self.model
+        model = model or self.r.hget(store.k_member(self.room, self.agent), "model") or self.model
         rate = rates.lookup(model, self.rates)
         return rate and rates.cost(rate, usage["in"], usage["cached"], usage["out"])
 
@@ -716,31 +722,54 @@ class Worker:
         """Compact the idle session before the next turn resumes it; the idle clock restarts either way."""
         _, _, peak = self.last_context()
         folder = self.path(f"{self.key}.omp")
-        journaled = set(omp_journal_usage(folder))
-        result = self.invoke("/compact", sid)
-        self.record_compaction_usage(folder, journaled)
+        try:
+            journaled = set(omp_journal_usage(folder))
+        except OSError:
+            journaled = None  # nothing to tell the compaction's entries apart from, so none are counted
+        self.compacting = True
+        try:
+            result = self.invoke("/compact", sid)
+        except (SystemExit, KeyboardInterrupt):
+            self.hold_compaction_usage(folder, journaled)
+            with contextlib.suppress(Exception):  # nothing may replace the exit
+                if self.pending_usage:
+                    self.record_usage(self.pending_usage, count_turn=False)
+                    self.pending_usage = None
+            raise
+        finally:
+            self.compacting = False
+        self.hold_compaction_usage(folder, journaled)
         if result.returncode:
             print(f"swarm worker: {self.agent}: idle compaction failed (exit {result.returncode}): "
                   f"{result.stderr[-300:]}", file=sys.stderr)
         try:
             self.save_context(sid, peak)
         except OSError as exc:
-            print(f"swarm worker: {getattr(self, 'agent', '?')}: could not save idle compaction context: {exc}",
+            print(f"swarm worker: {self.agent}: could not save idle compaction context: {exc}",
                   file=sys.stderr)
 
-    def record_compaction_usage(self, folder, journaled):
-        """Count what a summarizing `/compact` spent. omp prints none of it: it journals each model call as a
-        `model_usage` entry in the session file, so the entries new since `journaled` are the compaction's."""
-        calls = [usage for entry_id, usage in omp_journal_usage(folder).items() if entry_id not in journaled]
-        if not calls:
+    def hold_compaction_usage(self, folder, journaled):
+        """Hold what a summarizing `/compact` spent until the wake's turn records it in the same write.
+
+        omp prints none of it: it journals each model call as a `model_usage` entry in the session file, so
+        the entries new since `journaled` are the compaction's."""
+        if journaled is None:
             return
-        costs = [call[3] for call in calls if call[3] is not None]
-        usage = {
-            "in": sum(call[0] for call in calls), "cached": sum(call[1] for call in calls),
-            "out": sum(call[2] for call in calls), "cost": sum(costs) if costs else None,
-        }
-        with contextlib.suppress(redis.RedisError):
-            self.record_usage(usage, count_turn=False)
+        try:
+            entries = omp_journal_usage(folder)
+        except OSError as exc:
+            print(f"swarm worker: {self.agent}: cannot read idle compaction usage: {exc}", file=sys.stderr)
+            return
+        for entry_id, call in entries.items():
+            if entry_id not in journaled:
+                self.pending_usage = add_usage(self.pending_usage, self.priced(call, call["model"]))
+
+    def priced(self, usage, model=None):
+        """`usage` with a list price for a cost its seat left unknown, so it can be added to a priced part."""
+        if usage["cost"] is not None:
+            return usage
+        cost = self.estimated_cost(usage, model)
+        return {**usage, "cost": cost, "cost_estimated": True} if cost else usage
 
     def notes_nudge(self):
         """A line asking a large session to save notes, since it starts over after `cold_minutes` idle."""
@@ -865,6 +894,8 @@ class Worker:
 
     def keep_cut_off_turn(self, stdout):
         """Save what a stopped turn printed, so the respawned worker resumes it and knows the turn may be half done."""
+        if self.compacting:
+            return  # an idle /compact is not a turn: compact_idle_session accounts for it
         with contextlib.suppress(redis.RedisError):
             self.follow_move()
         with open(self.path("cut-off"), "w"):
@@ -898,7 +929,11 @@ class Worker:
                 self.clear_cold_rotating()
             if sid:
                 self.clear_failover_note()
-        self.record_usage(self.turn_usage(parsed, resumed, save=commit_session), count_turn=count_turn)
+        usage = self.turn_usage(parsed, resumed, save=commit_session)
+        if self.pending_usage:
+            usage = add_usage(self.priced(usage), self.pending_usage)
+        self.record_usage(usage, count_turn=count_turn)
+        self.pending_usage = None
         return parsed
 
     def created_session(self):
@@ -2426,13 +2461,16 @@ def json_objects(text):
 
 
 def omp_journal_usage(folder):
-    """The `model_usage` entries omp journaled in the session files under `folder`, by entry id."""
+    """The `model_usage` entries omp journaled in the session files under `folder`, by entry id.
+
+    omp keeps a session's journal at the top of its session dir (subdirectories hold advisor journals)."""
     found = {}
     for path in glob.glob(os.path.join(glob.escape(folder), "*.jsonl")):
-        with contextlib.suppress(OSError), open(path, errors="replace") as lines:
+        with open(path, errors="replace") as lines:
             for obj in json_lines(line for line in lines if '"model_usage"' in line):
                 if obj.get("type") == "model_usage" and isinstance(obj.get("usage"), dict):
-                    found[obj.get("id")] = omp_usage(obj["usage"])
+                    fresh, cached, out, cost = omp_usage(obj["usage"])
+                    found[obj.get("id")] = {"in": fresh, "cached": cached, "out": out, "cost": cost, "model": obj.get("model")}
     return found
 
 
@@ -2592,6 +2630,20 @@ def usage_of(obj):
         return (*usage_tokens(obj["usage"]), None if cost is None else float(cost))
     usage = (omp_turn(obj) or {}).get("usage")
     return omp_usage(usage) if isinstance(usage, dict) else None
+
+
+def add_usage(usage, extra):
+    """`usage` with `extra`'s tokens and cost added; a cost stays unknown (None) only when both are."""
+    if not extra:
+        return usage
+    if not usage:
+        return dict(extra)
+    costs = [cost for cost in (usage["cost"], extra["cost"]) if cost is not None]
+    return {
+        **usage, "in": usage["in"] + extra["in"], "cached": usage["cached"] + extra["cached"],
+        "out": usage["out"] + extra["out"], "cost": sum(costs) if costs else None,
+        "cost_estimated": usage.get("cost_estimated", False) or extra.get("cost_estimated", False),
+    }
 
 
 def omp_usage(usage):

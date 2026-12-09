@@ -532,7 +532,7 @@ class SeatOutputTest(unittest.TestCase):
         calls = []
         saved = []
         w2 = types.SimpleNamespace(
-            seat={"kind": "omp"}, idle_compact_tokens=120_000, idle_compact_seconds=3600,
+            agent="w2", seat={"kind": "omp"}, idle_compact_tokens=120_000, idle_compact_seconds=3600,
             cold_minutes=0.0, cold_context_tokens=0.0,
             session=lambda: "sid-1",
             cold_rotation_reason=lambda *a, **kw: None,
@@ -543,8 +543,8 @@ class SeatOutputTest(unittest.TestCase):
             fatal=lambda r: False,
             idle_compact_due=lambda sid, **kw: worker.Worker.idle_compact_due(w2, sid, **kw),
             compact_idle_session=lambda sid: worker.Worker.compact_idle_session(w2, sid),
-            path=lambda name: os.path.join("/nonexistent", name), key="k",
-            record_compaction_usage=lambda folder, journaled: None,
+            path=lambda name: os.path.join("/nonexistent", name), key="k", compacting=False,
+            hold_compaction_usage=lambda folder, journaled: None,
         )
         worker.Worker.run_seat(w2, "wake")
         self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
@@ -578,8 +578,8 @@ class SeatOutputTest(unittest.TestCase):
             fatal=lambda r: False,
             idle_compact_due=lambda sid, **kw: worker.Worker.idle_compact_due(w3, sid, **kw),
             compact_idle_session=lambda sid: worker.Worker.compact_idle_session(w3, sid),
-            path=lambda name: os.path.join("/nonexistent", name), key="k",
-            record_compaction_usage=lambda folder, journaled: None,
+            path=lambda name: os.path.join("/nonexistent", name), key="k", compacting=False,
+            hold_compaction_usage=lambda folder, journaled: None,
         )
         worker.Worker.run_seat(w3, "wake")
         self.assertEqual(calls, [("/compact", "sid-1"), ("wake", "sid-1")])
@@ -596,6 +596,7 @@ class SeatOutputTest(unittest.TestCase):
             clear_failover_note=lambda: None,
             turn_usage=lambda parsed, _resumed, save=True: parsed,
             record_usage=lambda _usage, *, count_turn=True: None,
+            pending_usage=None,
         )
         worker.Worker.record_turn(w4, "", "sid-1")
         self.assertEqual(refreshed, [("sid-1", 200_000)])
@@ -607,9 +608,9 @@ class SeatOutputTest(unittest.TestCase):
                    "usage": {"input": 260, "output": 93, "cacheRead": 1024, "cacheWrite": 0,
                              "cost": {"total": 0.000097872}}}
         compaction = [
-            {"type": "model_usage", "id": "9b1e04c2", "purpose": "compaction:soft",
+            {"type": "model_usage", "id": "9b1e04c2", "purpose": "compaction:soft", "model": "m-compact",
              "usage": {"input": 30465, "output": 2382, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}},
-            {"type": "model_usage", "id": "5d7a0e19", "purpose": "compaction:soft",
+            {"type": "model_usage", "id": "5d7a0e19", "purpose": "compaction:soft", "model": "m-compact",
              "usage": {"input": 2314, "output": 70, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}}},
         ]
         stdout = "\n".join(json.dumps(event) for event in (
@@ -630,14 +631,77 @@ class SeatOutputTest(unittest.TestCase):
 
             recorded = []
             w = types.SimpleNamespace(
-                agent="w1", key="k", path=lambda name: os.path.join(tmp, name),
+                agent="w1", key="k", path=lambda name: os.path.join(tmp, name), seat={"kind": "omp"},
                 last_context=lambda: ("sid-1", 0.0, 200_000), save_context=lambda sid, peak: None,
                 invoke=compact, record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
+                pending_usage=None, cold_rotating=False, created_session=lambda: "", save_session=lambda sid: None,
+                clear_failover_note=lambda: None, turn_usage=lambda parsed, resumed, save=True: parsed,
+                compacting=False, estimated_cost=lambda usage, model=None: 0.5 if model == "m-compact" else None,
             )
-            w.record_compaction_usage = lambda folder, journaled: worker.Worker.record_compaction_usage(w, folder, journaled)
+            w.hold_compaction_usage = lambda folder, journaled: worker.Worker.hold_compaction_usage(w, folder, journaled)
+            w.priced = lambda usage, model=None: worker.Worker.priced(w, usage, model)
             worker.Worker.compact_idle_session(w, "sid-1")
-        # omp reports a local model's cost as 0, which reads as unknown so the board can estimate it
-        self.assertEqual(recorded, [({"in": 32779, "cached": 0, "out": 2452, "cost": None}, False)])
+        # Held, not written: the wake's turn writes it. omp's 0 cost beside tokens reads as unknown, so each
+        # call is list-priced by the model the journal names.
+        self.assertEqual(recorded, [])
+        self.assertEqual(
+            {k: w.pending_usage[k] for k in ("in", "cached", "out", "cost", "cost_estimated")},
+            {"in": 32779, "cached": 0, "out": 2452, "cost": 1.0, "cost_estimated": True},
+        )
+
+        turn = json.dumps({"type": "turn_end", "message": {"role": "assistant", "usage": {
+            "input": 1000, "cacheRead": 5000, "output": 200, "cost": {"total": 0.25}}}})
+
+        def redis_down(usage, *, count_turn=True):
+            raise redis.ConnectionError("redis is down")
+
+        w.record_usage = redis_down
+        with self.assertRaises(redis.ConnectionError):
+            worker.Worker.record_turn(w, turn, "sid-1")
+        self.assertEqual(w.pending_usage["in"], 32779, "a failed write must keep the compaction spend for the next turn")
+
+        w.record_usage = lambda usage, *, count_turn=True: recorded.append((usage, count_turn))
+        worker.Worker.record_turn(w, turn, "sid-1")
+        self.assertEqual(len(recorded), 1)
+        usage, counted = recorded[0]
+        self.assertTrue(counted)
+        self.assertEqual((usage["in"], usage["cached"], usage["out"], usage["cost"]), (33779, 5000, 2652, 1.25))
+        self.assertTrue(usage["cost_estimated"])
+        self.assertIsNone(w.pending_usage)
+
+    def test_a_stop_during_idle_compaction_records_its_spend_and_leaves_no_cut_off_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "k.omp")
+            os.makedirs(folder)
+            journal = os.path.join(folder, "session.jsonl")
+            with open(journal, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "session", "id": "s"}) + "\n")
+            recorded, turns = [], []
+
+            def stopped(prompt, sid):
+                with open(journal, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "model_usage", "id": "c1", "model": "m", "usage": {
+                        "input": 900, "output": 40, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.3}}}) + "\n")
+                worker.Worker.keep_cut_off_turn(w, "")  # what run_watched does on SIGTERM
+                raise SystemExit(0)
+
+            w = types.SimpleNamespace(
+                agent="w1", key="k", path=lambda name: os.path.join(tmp, name), pending_usage=None, compacting=False,
+                last_context=lambda: ("sid-1", 0.0, 200_000), invoke=stopped,
+                record_usage=lambda usage, *, count_turn=True: recorded.append((usage, count_turn)),
+                record_turn=lambda *a, **kw: turns.append(a),
+            )
+            w.hold_compaction_usage = lambda folder, journaled: worker.Worker.hold_compaction_usage(w, folder, journaled)
+            w.priced = lambda usage, model=None: worker.Worker.priced(w, usage, model)
+            with self.assertRaises(SystemExit):
+                worker.Worker.compact_idle_session(w, "sid-1")
+            self.assertFalse(os.path.exists(os.path.join(tmp, "cut-off")))
+        self.assertEqual(turns, [])
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual((recorded[0][0]["in"], recorded[0][0]["out"], recorded[0][0]["cost"]), (900, 40, 0.3))
+        self.assertFalse(recorded[0][1])
+        self.assertFalse(w.compacting)
+        self.assertIsNone(w.pending_usage)
 
     def test_claude_result_parses(self):
         line = {
