@@ -900,9 +900,10 @@ def seats_in_band(cfg, role, *, model_override=None, needs_tools=False, prefer=N
     band = cfg["roles"].get(role)
     if not band or not all(isinstance(band.get(key), (int, float)) for key in ("min", "max")):
         return None
+    effective_prefer = None if model_override else prefer
     return {seat for model in cfg["models"]
             if (band["min"] <= model["index"] <= band["max"]
-                or swarm_config.prefer_matches_explicit_model(cfg, prefer, model["model"]))
+                or swarm_config.prefer_matches_explicit_model(cfg, effective_prefer, model["model"]))
             and (model_override or swarm_config.role_allowed(model, role))
             for seat in model["seats"] if swarm_config.eligible(cfg, band, seat, needs_tools=needs_tools)}
 
@@ -1129,19 +1130,10 @@ def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False, lens=No
             cfg, pick_args, r, now, mode,
             spawn.headroom(cfg, role, needs_tools=needs_tools, prefer=prefer),
         )
-    allowed, below = local.default_offer(cfg, role, now)
-    pref_locals = swarm_config.prefer_local_seats(cfg, prefer)
-    if allowed and r is not None:
-        offered = local.scores_of(local.status(r, cfg))
-    elif pref_locals and r is not None:
-        all_local = local.scores_of(local.status(r, cfg))
-        offered = {k: v for k, v in all_local.items() if k in pref_locals}
-        below = None
-    else:
-        offered = None
+    offered, below, prefer_only_local = local.offer_scores(cfg, role, now, prefer, r)
     return swarm_config.choose(
         cfg, role, spawn.headroom(cfg, role, needs_tools=needs_tools, prefer=prefer),
-        None, offered, below, needs_tools=needs_tools, prefer=prefer,
+        None, offered, below, needs_tools=needs_tools, prefer=prefer, prefer_only_local=prefer_only_local,
     )
 
 

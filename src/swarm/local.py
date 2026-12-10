@@ -84,7 +84,8 @@ def default_offer(cfg, role, now):
 # ---- probe, slots and scores ---------------------------------------------------------------------
 
 def probe_timeout(cfg, name):
-    return float(cfg["seats"][name].get("probe_timeout", PROBE_TIMEOUT))
+    value = cfg["seats"][name].get("probe_timeout")
+    return float(PROBE_TIMEOUT if value is None else value)
 
 
 def failure_reason(exc, timeout=PROBE_TIMEOUT):
@@ -99,7 +100,7 @@ def failure_reason(exc, timeout=PROBE_TIMEOUT):
 def probe_once(url, timeout=PROBE_TIMEOUT):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(url, timeout=max(0.1, timeout - 0.2)):
+        with opener.open(url, timeout=timeout):
             return True, ""
     except urllib.error.HTTPError as exc:
         return False, f"HTTP {exc.code}"
@@ -233,6 +234,22 @@ def pick_only(cfg, args, rows, *, needs_tools=False):
     return {**seat, "model": args.model or seat["model"], "effort": args.effort or seat["effort"]}
 
 
+def offer_scores(cfg, role, now, prefer, r, *, skip=None, model_override=None):
+    """`(local_scores, local_below, prefer_only_seats)` offered in unset room mode."""
+    allowed, below = default_offer(cfg, role, now)
+    if r is None:
+        return None, below, None
+    if allowed:
+        return scores_of(status(r, cfg, skip)), below, None
+    effective_prefer = None if model_override else prefer
+    pref_locals = swarm_config.prefer_local_seats(cfg, effective_prefer, role=role)
+    if not pref_locals:
+        return None, below, None
+    all_local = scores_of(status(r, cfg, skip))
+    offered = {k: v for k, v in all_local.items() if k in pref_locals}
+    return offered, None, pref_locals
+
+
 def may_pick(cfg, args, mode, now):
     """Whether this spawn could end on a local seat, so it must hold the pool locks."""
     if not pools(cfg):
@@ -241,9 +258,10 @@ def may_pick(cfg, args, mode, now):
         return True
     if args.harness:
         return swarm_config.is_local(cfg["seats"].get(args.harness) or {})
-    prefer = swarm_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
-    if swarm_config.prefer_local_seats(cfg, prefer):
-        return True
+    if not getattr(args, "model", None):
+        prefer = swarm_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
+        if swarm_config.prefer_local_seats(cfg, prefer, role=args.role):
+            return True
     return default_offer(cfg, args.role, now)[0]
 
 

@@ -11,7 +11,9 @@ import shlex
 
 import yaml
 
-from swarm import blocks, isolate, rates, ratings, store
+from swarm import blocks, isolate, lenses, rates, ratings, store
+
+MAX_PROBE_TIMEOUT = 30.0
 
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
@@ -76,9 +78,11 @@ def check_seat(name, entry):
     if probe is not None and not (isinstance(probe, str) and probe.startswith(("http://", "https://"))):
         raise SystemExit(f"swarm config: seats.{name}.probe must be an http or https URL, got {probe!r}")
     probe_timeout = entry.get("probe_timeout")
-    if probe_timeout is not None and (not is_finite(probe_timeout) or probe_timeout <= 0):
+    if "probe_timeout" in entry and (
+        probe_timeout is None or not is_finite(probe_timeout) or not 0 < probe_timeout <= MAX_PROBE_TIMEOUT
+    ):
         raise SystemExit(
-            f"swarm config: seats.{name}.probe_timeout must be a finite number above 0, got {probe_timeout!r}"
+            f"swarm config: seats.{name}.probe_timeout must be a finite number above 0 and at most {MAX_PROBE_TIMEOUT:g}, got {probe_timeout!r}"
         )
     capacity = entry.get("capacity", 1)
     if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 1:
@@ -153,11 +157,8 @@ MODEL_VENDORS = (
 )
 
 
-LENS_KEY_RE = re.compile(r"^(?:(?:user|path):)?[A-Za-z0-9][A-Za-z0-9._-]*$")
-
-
 def _prefer_item_matches_model(listed, item):
-    return model_matches(listed, item) or model_matches(item, listed)
+    return listed == item or ("*" in item and model_matches(item, listed))
 
 
 def check_prefer(items, where, seats, models):
@@ -166,14 +167,11 @@ def check_prefer(items, where, seats, models):
     if not isinstance(items, list) or not all(isinstance(item, str) and item.strip() for item in items):
         raise SystemExit(f"swarm config: {where} must be a list of seat or model names, got {items!r}")
     model_names = [m["model"] for m in models if isinstance(m, dict) and isinstance(m.get("model"), str)]
-    cleaned = []
-    for item in items:
-        item = item.strip()
+    stripped = [item.strip() for item in items]
+    for item in stripped:
         if item not in seats and not any(_prefer_item_matches_model(listed, item) for listed in model_names):
             raise SystemExit(f"swarm config: {where} entry {item!r} does not match any configured seat or model")
-        if item not in cleaned:
-            cleaned.append(item)
-    return cleaned
+    return list(dict.fromkeys(stripped))
 
 
 def check_roles(roles, seats, models):
@@ -189,7 +187,7 @@ def parse_lenses(raw, seats, models):
         raise SystemExit(f"swarm config: lenses must be a mapping, got {raw!r}")
     out = {}
     for name, entry in raw.items():
-        if not isinstance(name, str) or not LENS_KEY_RE.fullmatch(name):
+        if not isinstance(name, str) or not lenses.VALID_NAME_RE.fullmatch(name):
             raise SystemExit(f"swarm config: lenses key {name!r} must be a valid lens name")
         if entry is None:
             entry = {}
@@ -596,22 +594,16 @@ def role_allowed(entry, role):
 
 def prefer_for(cfg, role=None, lens=None):
     """Ordered seat/model preferences for `(role, lens)`: lens-specific entries first, then role entries."""
-    out = []
+    lens_items = ()
     if lens:
         lenses_cfg = (cfg or {}).get("lenses") or {}
         lens_entry = lenses_cfg.get(lens)
         if lens_entry is None and ":" in lens:
             lens_entry = lenses_cfg.get(lens.split(":", 1)[1])
-        for item in (lens_entry or {}).get("prefer") or ():
-            if item not in out:
-                out.append(item)
-    if role:
-        band = ((cfg or {}).get("roles") or {}).get(role)
-        if isinstance(band, dict):
-            for item in band.get("prefer") or ():
-                if item not in out:
-                    out.append(item)
-    return out
+        lens_items = (lens_entry or {}).get("prefer") or ()
+    band = ((cfg or {}).get("roles") or {}).get(role) if role else None
+    role_items = (band.get("prefer") or ()) if isinstance(band, dict) else ()
+    return list(dict.fromkeys((*lens_items, *role_items)))
 
 
 def prefer_rank(prefer, seat_name, model_name):
@@ -632,8 +624,8 @@ def prefer_matches_explicit_model(cfg, prefer, model_name):
     return any(item not in seats and _prefer_item_matches_model(model_name, item) for item in prefer)
 
 
-def prefer_local_seats(cfg, prefer):
-    """Configured local seat names matched by `prefer` (by seat name or served model)."""
+def prefer_local_seats(cfg, prefer, role=None):
+    """Configured local seat names matched by `prefer` (by seat name or role-allowed served model)."""
     if not prefer:
         return set()
     seats = (cfg or {}).get("seats") or {}
@@ -641,7 +633,9 @@ def prefer_local_seats(cfg, prefer):
     for entry in (cfg or {}).get("models") or ():
         if not isinstance(entry, dict) or not isinstance(entry.get("model"), str):
             continue
-        if any(item not in seats and _prefer_item_matches_model(entry["model"], item) for item in prefer):
+        if not role_allowed(entry, role):
+            continue
+        if prefer_matches_explicit_model(cfg, prefer, entry["model"]):
             for name in entry.get("seats") or ():
                 if name in seats and is_local(seats[name]):
                     matched.add(name)
@@ -705,10 +699,11 @@ def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None
     """
     load = load or {}
     marked = blocks_for(cfg) if marked is None else marked
+    effective_prefer = None if model_override else prefer
     out = []
     for model in cfg["models"]:
         in_band = band["min"] <= model["index"] <= band["max"]
-        if not in_band and not prefer_matches_explicit_model(cfg, prefer, model["model"]):
+        if not in_band and not prefer_matches_explicit_model(cfg, effective_prefer, model["model"]):
             continue
         if not model_override and not role_allowed(model, role):
             continue
@@ -728,13 +723,15 @@ def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None
     return out
 
 
-def local_candidates(cfg, band, local_scores, model=None, *, role=None, needs_tools=False, prefer=None):
+def local_candidates(cfg, band, local_scores, model=None, *, role=None, needs_tools=False, prefer=None, prefer_only_seats=None):
     """Like `candidates` for local seats: the band minimum is waived and a seat's own free-slot score is used.
 
-    `local_scores` holds a score per local seat that is up and has a free slot; others are not candidates."""
+    `local_scores` holds a score per local seat that is up and has a free slot; others are not candidates.
+    Seats in `prefer_only_seats` (admitted solely via `prefer`) only expose models matched by `prefer`."""
+    effective_prefer = None if model else prefer
     out = []
     for entry in cfg["models"]:
-        over_max = entry["index"] > band["max"] and not prefer_matches_explicit_model(cfg, prefer, entry["model"])
+        over_max = entry["index"] > band["max"] and not prefer_matches_explicit_model(cfg, effective_prefer, entry["model"])
         if over_max or (model and not model_matches(entry["model"], model)):
             continue
         if not model and not role_allowed(entry, role):
@@ -744,6 +741,9 @@ def local_candidates(cfg, band, local_scores, model=None, *, role=None, needs_to
             score = local_scores.get(name)
             if not seat_cfg or not is_local(seat_cfg) or score is None:
                 continue
+            if prefer_only_seats and name in prefer_only_seats:
+                if not effective_prefer or prefer_rank(effective_prefer, name, entry["model"]) >= len(effective_prefer):
+                    continue
             if band.get("writes", True) and not writes(seat_cfg):
                 continue
             if needs_tools and not has_tools(seat_cfg):
@@ -828,7 +828,7 @@ def best(found, prefer=None):
 
 def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None, *,
            model_override=None, vendor_load=None, track_vendors=None, panel_vendors=None, needs_tools=False,
-           prefer=None):
+           prefer=None, prefer_only_local=None):
     """Pick by tier, optional `prefer` order, and headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
 
     Cloud candidates are docked for cost. Local seats join undocked when `local_scores` is given, and with `local_below`
@@ -836,9 +836,10 @@ def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, lo
     Vendor diversity docks apply to scores only and never move a candidate across tiers."""
     band = role_band(cfg, role)
     marked = blocks_for(cfg)
+    effective_prefer = None if model_override else prefer
     found = candidates(
         cfg, band, scores, load, marked=marked, model_override=model_override,
-        role=role, needs_tools=needs_tools, prefer=prefer,
+        role=role, needs_tools=needs_tools, prefer=effective_prefer,
     )
     viable = [candidate for candidate in found if candidate[4] != OVERDUE_THROTTLED]
     if not viable and len({candidate[2] for candidate in found}) == 1:
@@ -848,14 +849,17 @@ def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, lo
         below_ok = local_below is None or max((c[0] for c in viable if c[4] == METERED), default=local_below) <= local_below
         if below_ok:
             admitted_local = local_scores
+            only_seats = prefer_only_local
         else:
-            pref_locals = prefer_local_seats(cfg, prefer)
+            pref_locals = prefer_local_seats(cfg, effective_prefer, role=role)
             admitted_local = {k: v for k, v in local_scores.items() if k in pref_locals}
+            only_seats = set(admitted_local.keys())
         if admitted_local:
             docked += [
                 (*c, 0.0)
                 for c in local_candidates(
-                    cfg, band, admitted_local, local_model, role=role, needs_tools=needs_tools, prefer=prefer,
+                    cfg, band, admitted_local, local_model, role=role,
+                    needs_tools=needs_tools, prefer=effective_prefer, prefer_only_seats=only_seats,
                 )
             ]
     if vendor_load or track_vendors or panel_vendors:
@@ -878,7 +882,7 @@ def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, lo
             names = ", ".join(f"{key.description}: {mark.reason}" for key, mark in blocked.items())
             message += f". Blocked: {names}"
         raise SystemExit(message)
-    return best(docked, prefer=prefer)
+    return best(docked, prefer=effective_prefer)
 
 
 def choose_local(cfg, role, local_scores, model=None, *, needs_tools=False, prefer=None):
