@@ -1,5 +1,6 @@
 """Seat choice by intelligence band and quota headroom, seat JSON output parsing, and agy workspace snapshots."""
 import contextlib
+import datetime
 import functools
 import io
 import json
@@ -1039,6 +1040,334 @@ class SnapshotTest(unittest.TestCase):
     def test_snapshot_says_when_it_is_truncated(self):
         text = worker.truncate("z" * (worker.SNAPSHOT_LIMIT + 10))
         self.assertIn("snapshot truncated: 10 more bytes", text)
+
+
+class PreferRoutingTest(unittest.TestCase):
+    def _load(self, text):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write(text)
+            path = f.name
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        return swarm_config.load(path)
+
+    def test_lenses_and_roles_prefer_validation(self):
+        cfg = self._load(
+            "seats:\n"
+            "  claude: {kind: claude}\n"
+            "  codex: {kind: codex}\n"
+            "  omp-studio: {kind: omp, local: true, profile: studio, capacity: 4, probe_timeout: 5}\n"
+            "models:\n"
+            "  - {model: claude-fable-5-2, index: 62, seats: [claude]}\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: studio/ds41, index: 29, seats: [omp-studio]}\n"
+            "roles:\n"
+            "  verifier: {min: 56, max: 62, writes: false, prefer: [claude-fable-5-2]}\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [omp-studio, gpt-6.2-sol]\n"
+        )
+        self.assertEqual(swarm_config.prefer_for(cfg, "verifier-lite", "deslop"), ["omp-studio", "gpt-6.2-sol"])
+        self.assertEqual(swarm_config.prefer_for(cfg, "verifier", "chaos"), ["claude-fable-5-2"])
+        self.assertEqual(swarm_config.prefer_for(cfg, "verifier", "user:deslop"), ["omp-studio", "gpt-6.2-sol", "claude-fable-5-2"])
+        self.assertEqual(swarm_config.prefer_local_seats(cfg, ["omp-studio"]), {"omp-studio"})
+        self.assertEqual(swarm_config.prefer_local_seats(cfg, ["studio/ds41"]), {"omp-studio"})
+
+    def test_unknown_prefer_entry_or_lens_key_fails_fast(self):
+        base = (
+            "seats:\n  claude: {kind: claude}\n"
+            "models:\n  - {model: claude-sonnet-5-5, index: 50, seats: [claude]}\n"
+            "roles:\n  verifier-lite: {min: 48, max: 55, writes: false}\n"
+        )
+        with self.assertRaises(SystemExit) as cm:
+            self._load(base + "lenses:\n  'bad key':\n    prefer: [claude]\n")
+        self.assertIn("valid lens name", str(cm.exception))
+        with self.assertRaises(SystemExit) as cm:
+            self._load(base + "lenses:\n  deslop:\n    prefer: [no-such-seat]\n")
+        self.assertIn("lenses.deslop.prefer", str(cm.exception))
+        with self.assertRaises(SystemExit) as cm:
+            self._load(base + "lenses:\n  deslop:\n    bogus: 1\n")
+        self.assertIn("unknown key", str(cm.exception))
+        with self.assertRaises(SystemExit) as cm:
+            self._load(
+                "seats:\n  claude: {kind: claude}\n"
+                "models:\n  - {model: claude-sonnet-5-5, index: 50, seats: [claude]}\n"
+                "roles:\n  verifier-lite: {min: 48, max: 55, writes: false, prefer: [missing]}\n"
+            )
+        self.assertIn("roles.verifier-lite.prefer", str(cm.exception))
+        # A concrete model name must not match a wildcard entry (avoids silently launching a newer catalog slug).
+        with self.assertRaises(SystemExit):
+            self._load(
+                "seats:\n  codex: {kind: codex}\n"
+                "models:\n  - {model: 'gpt-*-sol', index: 52, seats: [codex]}\n"
+                "roles:\n  verifier-lite: {min: 48, max: 55, writes: false}\n"
+                "lenses:\n  deslop:\n    prefer: [gpt-6.1-sol]\n"
+            )
+
+    def test_choose_prefers_listed_seat_and_falls_back_when_unavailable(self):
+        cfg = self._load(
+            "seats:\n"
+            "  claude: {kind: claude}\n"
+            "  claude-b: {kind: claude}\n"
+            "  codex: {kind: codex}\n"
+            "  omp-studio: {kind: omp, local: true, profile: studio, capacity: 4}\n"
+            "models:\n"
+            "  - {model: claude-sonnet-5-5, index: 52, seats: [claude, claude-b]}\n"
+            "  - {model: gpt-6.2-sol, index: 55, seats: [codex]}\n"
+            "  - {model: studio/ds41, index: 29, seats: [omp-studio]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [omp-studio, claude-sonnet-5-5]\n"
+        )
+        pref = swarm_config.prefer_for(cfg, "verifier-lite", "deslop")
+        scores = {"claude": 5.0, "claude-b": 15.0, "codex": 80.0}
+        picked = swarm_config.choose(cfg, "verifier-lite", scores, local_scores={"omp-studio": 100.0}, prefer=pref)
+        self.assertEqual(picked["harness"], "omp-studio")
+        self.assertEqual(picked["model"], "studio/ds41")
+        picked = swarm_config.choose(cfg, "verifier-lite", scores, local_scores={}, prefer=pref)
+        self.assertEqual(picked["harness"], "claude-b")
+        self.assertEqual(picked["model"], "claude-sonnet-5-5")
+        picked = swarm_config.choose(
+            cfg, "verifier-lite", {"claude": "throttled", "claude-b": "throttled", "codex": 20.0},
+            local_scores={}, prefer=pref,
+        )
+        self.assertEqual(picked["harness"], "codex")
+        # A FAILED preferred seat never beats a METERED un-preferred seat.
+        picked = swarm_config.choose(
+            cfg, "verifier-lite", {"claude": "failed", "claude-b": "failed", "codex": 20.0},
+            local_scores={}, prefer=pref,
+        )
+        self.assertEqual(picked["harness"], "codex")
+
+    def test_explicit_preferred_model_waives_band_while_seat_and_model_override_keep_band(self):
+        cfg = self._load(
+            "seats:\n"
+            "  claude: {kind: claude}\n"
+            "  codex: {kind: codex}\n"
+            "  gpu: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: claude-haiku-5-5, index: 25, seats: [claude]}\n"
+            "  - {model: claude-fable-5-2, index: 62, seats: [claude]}\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: gpu-huge, index: 60, seats: [gpu]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [claude-haiku-5-5]\n"
+        )
+        scores = {"claude": 10.0, "codex": 50.0}
+        pref = swarm_config.prefer_for(cfg, "verifier-lite", "deslop")
+        picked = swarm_config.choose(cfg, "verifier-lite", scores, prefer=pref)
+        self.assertEqual(picked["model"], "claude-haiku-5-5")
+        # Naming seat `claude` without a model in [48, 55] does not waive band max/min.
+        picked_by_seat = swarm_config.choose(cfg, "verifier-lite", scores, prefer=["claude"])
+        self.assertEqual(picked_by_seat["harness"], "codex")
+        # Explicit --model override ignores `prefer` so out-of-band preferred seats are not picked.
+        picked_override = swarm_config.choose(
+            cfg, "verifier-lite", scores, model_override="gpt-6.2-sol", prefer=pref,
+        )
+        self.assertEqual(picked_override["harness"], "codex")
+        # Explicitly preferred local model above band max is admitted.
+        picked_local_max = swarm_config.choose(
+            cfg, "verifier-lite", scores, local_scores={"gpu": 100.0}, prefer=["gpu-huge"],
+        )
+        self.assertEqual(picked_local_max["harness"], "gpu")
+        self.assertEqual(picked_local_max["model"], "gpu-huge")
+
+    def test_pick_auto_admits_preferred_local_seat_only_for_that_lens(self):
+        cfg = self._load(
+            "seats:\n"
+            "  codex: {kind: codex}\n"
+            "  omp-studio: {kind: omp, local: true, profile: studio, capacity: 4}\n"
+            "  omp-other: {kind: omp, local: true, profile: other, capacity: 4}\n"
+            "models:\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: studio/ds41, index: 29, seats: [omp-studio]}\n"
+            "  - {model: studio/tiny, index: 20, seats: [omp-studio]}\n"
+            "  - {model: other/m, index: 35, seats: [omp-other]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [omp-studio]\n"
+        )
+        r = fakeredis.FakeRedis(decode_responses=True)
+        now = datetime.datetime(2026, 12, 10, 12, 0)
+        rows = [
+            {"seat": "omp-studio", "score": 100.0, "reason": "", "models": ["studio/ds41", "studio/tiny"]},
+            {"seat": "omp-other", "score": 100.0, "reason": "", "models": ["other/m"]},
+        ]
+        deslop_args = types.SimpleNamespace(
+            room="r", agent="v1", harness=None, model=None, effort=None,
+            role="verifier-lite", track="t", lens_label="deslop", lens_needs_tools=True,
+        )
+        exec_args = types.SimpleNamespace(
+            room="r", agent="v2", harness=None, model=None, effort=None,
+            role="verifier-lite", track="t", lens_label="executor", lens_needs_tools=True,
+        )
+        with mock.patch("swarm.local.status", return_value=rows):
+            picked_deslop = spawn.pick_auto(cfg, deslop_args, r, now, None, {"codex": 50.0})
+            picked_exec = spawn.pick_auto(cfg, exec_args, r, now, None, {"codex": 50.0})
+        self.assertEqual(picked_deslop["harness"], "omp-studio")
+        self.assertEqual(picked_exec["harness"], "codex")
+        # If omp-studio is down, deslop falls back to codex (never picks un-preferred omp-other).
+        down_rows = [
+            {"seat": "omp-studio", "score": None, "reason": "down", "models": ["studio/ds41"]},
+            {"seat": "omp-other", "score": 100.0, "reason": "", "models": ["other/m"]},
+        ]
+        with mock.patch("swarm.local.status", return_value=down_rows):
+            picked_fallback = spawn.pick_auto(cfg, deslop_args, r, now, None, {"codex": 50.0})
+        self.assertEqual(picked_fallback["harness"], "codex")
+
+    def test_model_specific_prefer_blocks_unpreferred_sibling_and_respects_local_below(self):
+        cfg = self._load(
+            "seats:\n"
+            "  codex: {kind: codex}\n"
+            "  gpu: {kind: cmd, local: true, capacity: 2}\n"
+            "  other-gpu: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: studio/big, index: 50, seats: [gpu], roles: [simple]}\n"
+            "  - {model: studio/tiny, index: 20, seats: [gpu]}\n"
+            "  - {model: other/m, index: 35, seats: [other-gpu]}\n"
+            "roles:\n"
+            "  simple: {min: 24, max: 40}\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [studio/big]\n"
+        )
+        pref = swarm_config.prefer_for(cfg, "verifier-lite", "deslop")
+        # studio/big is restricted to roles: [simple], so gpu must NOT be admitted for verifier-lite via studio/tiny.
+        self.assertEqual(swarm_config.prefer_local_seats(cfg, pref, role="verifier-lite"), set())
+        r = fakeredis.FakeRedis(decode_responses=True)
+        now = datetime.datetime(2026, 12, 10, 12, 0)
+        rows = [
+            {"seat": "gpu", "score": 100.0, "reason": "", "models": ["studio/big", "studio/tiny"]},
+            {"seat": "other-gpu", "score": 100.0, "reason": "", "models": ["other/m"]},
+        ]
+        args = types.SimpleNamespace(
+            room="r", agent="v1", harness=None, model=None, effort=None,
+            role="verifier-lite", track="t", lens_label="deslop", lens_needs_tools=True,
+        )
+        with mock.patch("swarm.local.status", return_value=rows):
+            picked = spawn.pick_auto(cfg, args, r, now, None, {"codex": 50.0})
+        self.assertEqual(picked["harness"], "codex")
+        # Above local.below, choose admits preferred local seat only and blocks un-preferred other-gpu.
+        picked_below_pref = swarm_config.choose(
+            cfg, "verifier-lite", {"codex": 50.0},
+            local_scores={"gpu": 100.0, "other-gpu": 100.0}, local_below=20.0, prefer=["studio/tiny"],
+        )
+        self.assertEqual(picked_below_pref["harness"], "gpu")
+        self.assertEqual(picked_below_pref["model"], "studio/tiny")
+        picked_below_unpref = swarm_config.choose(
+            cfg, "verifier-lite", {"codex": 50.0},
+            local_scores={"gpu": 100.0, "other-gpu": 100.0}, local_below=20.0, prefer=[],
+        )
+        self.assertEqual(picked_below_unpref["harness"], "codex")
+        # Explicit --model suppresses prefer in choose_local too, and a seat name does not match a local model with the same name.
+        shared_cfg = self._load(
+            "seats:\n"
+            "  a: {kind: cmd, local: true, capacity: 2}\n"
+            "  b: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: shared, index: 30, seats: [a, b]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+        )
+        picked_local_override = swarm_config.choose_local(
+            shared_cfg, "verifier-lite", {"a": 10.0, "b": 100.0},
+            model="shared", prefer=["a"],
+        )
+        self.assertEqual(picked_local_override["harness"], "b")
+        same_name_cfg = self._load(
+            "seats:\n"
+            "  x: {kind: codex}\n"
+            "  gpu: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [x]}\n"
+            "  - {model: x, index: 30, seats: [gpu]}\n"
+            "  - {model: gpu-explicit, index: 35, seats: [gpu]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [x, gpu-explicit]\n"
+        )
+        picked_same_name = swarm_config.choose(
+            same_name_cfg, "verifier-lite", {"x": "throttled"},
+            local_scores={"gpu": 100.0}, prefer=["x", "gpu-explicit"], prefer_only_seats={"gpu"},
+        )
+        self.assertEqual(picked_same_name["model"], "gpu-explicit")
+
+    def test_headroom_seats_in_band_prefetch_and_pick_forward_lens_prefer(self):
+        from swarm import headroom as swarm_headroom
+        cfg = self._load(
+            "seats:\n"
+            "  claude: {kind: claude}\n"
+            "  codex: {kind: codex}\n"
+            "  gpu: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: claude-haiku-5-5, index: 25, seats: [claude]}\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: local-m, index: 29, seats: [gpu]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [gpu]\n"
+            "  simplifier:\n"
+            "    prefer: [claude-haiku-5-5]\n"
+            "headroom: {}\n"
+        )
+        # Out-of-band preferred cloud model is included in seats_in_band and prefetch_scores reads its meter.
+        self.assertEqual(
+            swarm_headroom.seats_in_band(cfg, "verifier-lite", prefer=["claude-haiku-5-5"]),
+            {"claude", "codex"},
+        )
+        self.assertEqual(swarm_headroom.seats_in_band(cfg, "verifier-lite"), {"codex"})
+        seen_seats = []
+
+        def fake_scores(_cfg, seats=None):
+            seen_seats.append(set(seats or ()))
+            return {"claude": "throttled", "codex": 40.0}
+
+        r = fakeredis.FakeRedis(decode_responses=True)
+        pref_args = types.SimpleNamespace(
+            room="r", harness=None, model=None, role="verifier-lite",
+            lens_label="simplifier", lens_needs_tools=False,
+        )
+        with mock.patch("swarm.headroom.scores", side_effect=fake_scores):
+            scores = spawn.prefetch_scores(cfg, pref_args, r)
+        self.assertEqual(seen_seats, [{"claude", "codex"}])
+        self.assertEqual(scores["claude"], "throttled")
+        # headroom.pick honors --lens both with and without a room.
+        rows = [{"seat": "gpu", "score": 100.0, "reason": "", "models": ["local-m"]}]
+        with mock.patch("swarm.headroom.scores", return_value={"codex": 50.0}), \
+             mock.patch("swarm.local.status", return_value=rows):
+            no_room_deslop = swarm_headroom.pick(cfg, "verifier-lite", r, lens="deslop")
+            no_room_exec = swarm_headroom.pick(cfg, "verifier-lite", r, lens="executor")
+            with_room_deslop = swarm_headroom.pick(cfg, "verifier-lite", r, room="r", lens="deslop")
+        self.assertEqual(no_room_deslop["harness"], "gpu")
+        self.assertEqual(no_room_exec["harness"], "codex")
+        self.assertEqual(with_room_deslop["harness"], "gpu")
+        # CLI `swarm headroom --pick verifier-lite --lens deslop` forwards lens to pick().
+        buf = io.StringIO()
+        cli_args = types.SimpleNamespace(
+            action=None, pick="verifier-lite", lens="deslop", room=None, room_given=False,
+            track=None, url="redis://localhost:6379/0", json=False, scores=False,
+        )
+        with mock.patch("swarm.config.load", return_value=cfg), \
+             mock.patch("swarm.headroom.connect_if_local", return_value=r), \
+             mock.patch("swarm.headroom.scores", return_value={"codex": 50.0}), \
+             mock.patch("swarm.local.status", return_value=rows), \
+             contextlib.redirect_stdout(buf):
+            rc = swarm_headroom.run(cli_args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["harness"], "gpu")
 
 
 if __name__ == "__main__":

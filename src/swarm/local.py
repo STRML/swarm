@@ -83,45 +83,53 @@ def default_offer(cfg, role, now):
 
 # ---- probe, slots and scores ---------------------------------------------------------------------
 
-def failure_reason(exc):
+def probe_timeout(cfg, name):
+    value = cfg["seats"][name].get("probe_timeout")
+    return float(PROBE_TIMEOUT if value is None else value)
+
+
+def failure_reason(exc, timeout=PROBE_TIMEOUT):
     cause = getattr(exc, "reason", exc)
     if isinstance(cause, TimeoutError):
-        return f"timed out after {PROBE_TIMEOUT}s"
+        return f"timed out after {timeout:g}s"
     if isinstance(cause, ConnectionRefusedError):
         return "connection refused"
     return str(cause) or type(cause).__name__
 
 
-def probe_once(url):
+def probe_once(url, timeout=PROBE_TIMEOUT):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(url, timeout=PROBE_TIMEOUT - 0.2):
+        with opener.open(url, timeout=timeout):
             return True, ""
     except urllib.error.HTTPError as exc:
         return False, f"HTTP {exc.code}"
     except (OSError, http.client.HTTPException, ValueError) as exc:
-        return False, failure_reason(exc)
+        return False, failure_reason(exc, timeout=timeout)
 
 
-def probe(url):
-    """(up, why not): up when the URL answers 2xx within PROBE_TIMEOUT seconds, name lookup included.
+def probe(url, timeout=PROBE_TIMEOUT):
+    """(up, why not): up when the URL answers 2xx within `timeout` seconds, name lookup included.
 
     The lookup has no timeout of its own, so the request runs in a thread that is given up on at the deadline.
     Proxy settings are ignored."""
     answer = []
-    thread = threading.Thread(target=lambda: answer.append(probe_once(url)), daemon=True)
+    thread = threading.Thread(target=lambda: answer.append(probe_once(url, timeout=timeout)), daemon=True)
     thread.start()
-    thread.join(PROBE_TIMEOUT)
-    return answer[0] if answer else (False, f"timed out after {PROBE_TIMEOUT}s")
+    thread.join(timeout)
+    return answer[0] if answer else (False, f"timed out after {timeout:g}s")
 
 
 def probe_all(cfg):
-    """{seat: (up, why not)}, asking each distinct URL once, together. A seat without a probe counts as up."""
-    urls = {name: cfg["seats"][name].get("probe") for name in seat_names(cfg)}
-    distinct = sorted({url for url in urls.values() if url})
+    """{seat: (up, why not)}, asking each distinct (URL, timeout) once, together. A seat without a probe counts as up."""
+    specs = {
+        name: (cfg["seats"][name].get("probe"), probe_timeout(cfg, name))
+        for name in seat_names(cfg)
+    }
+    distinct = sorted({spec for spec in specs.values() if spec[0]})
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(distinct))) as executor:
-        answers = dict(zip(distinct, executor.map(probe, distinct)))
-    return {name: answers[url] if url else (True, "") for name, url in urls.items()}
+        answers = dict(zip(distinct, executor.map(lambda spec: probe(spec[0], timeout=spec[1]), distinct)))
+    return {name: answers[spec] if spec[0] else (True, "") for name, spec in specs.items()}
 
 
 def pool_usage(r, cfg, skip=None):
@@ -217,12 +225,29 @@ def pick_only(cfg, args, rows, *, needs_tools=False):
     allowed = sorted({model for row in rows for model in row["models"]})
     if args.model and not any(swarm_config.model_matches(m, args.model) for m in allowed):
         raise Refused(f"room {args.room} is local-only and no local seat lists model {args.model}; allowed: {', '.join(allowed)}")
-    seat = swarm_config.choose_local(cfg, args.role, scores_of(rows), args.model, needs_tools=needs_tools)
+    prefer = swarm_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
+    seat = swarm_config.choose_local(cfg, args.role, scores_of(rows), args.model, needs_tools=needs_tools, prefer=prefer)
     if not seat:
-        if needs_tools and swarm_config.choose_local(cfg, args.role, scores_of(rows), args.model):
+        if needs_tools and swarm_config.choose_local(cfg, args.role, scores_of(rows), args.model, prefer=prefer):
             raise Refused(f"room {args.room} is local-only and no available local seat has tools")
         raise Refused(f"room {args.room} is local-only and no local seat is available ({unavailable(rows)})")
     return {**seat, "model": args.model or seat["model"], "effort": args.effort or seat["effort"]}
+
+
+def offer_scores(cfg, role, now, prefer, r, *, skip=None, model_override=None):
+    """`(local_scores, local_below, prefer_only_seats)` offered in unset room mode."""
+    allowed, below = default_offer(cfg, role, now)
+    if r is None:
+        return None, below, None
+    if allowed:
+        return scores_of(status(r, cfg, skip)), below, None
+    effective_prefer = None if model_override else prefer
+    pref_locals = swarm_config.prefer_local_seats(cfg, effective_prefer, role=role)
+    if not pref_locals:
+        return None, below, None
+    all_local = scores_of(status(r, cfg, skip))
+    offered = {k: v for k, v in all_local.items() if k in pref_locals}
+    return offered, None, pref_locals
 
 
 def may_pick(cfg, args, mode, now):
@@ -233,6 +258,10 @@ def may_pick(cfg, args, mode, now):
         return True
     if args.harness:
         return swarm_config.is_local(cfg["seats"].get(args.harness) or {})
+    if not getattr(args, "model", None):
+        prefer = swarm_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
+        if swarm_config.prefer_local_seats(cfg, prefer, role=args.role):
+            return True
     return default_offer(cfg, args.role, now)[0]
 
 

@@ -894,14 +894,16 @@ def readings(cfg, r=None):
     return out
 
 
-def seats_in_band(cfg, role, *, model_override=None, needs_tools=False):
-    """The seats a pick for the role can choose from: cloud seats that serve a model in its band and may take its work, or
-    None when the role has no usable band (read every seat)."""
+def seats_in_band(cfg, role, *, model_override=None, needs_tools=False, prefer=None):
+    """The seats a pick for the role can choose from: cloud seats that serve a model in its band (or explicitly preferred)
+    and may take its work, or None when the role has no usable band (read every seat)."""
     band = cfg["roles"].get(role)
     if not band or not all(isinstance(band.get(key), (int, float)) for key in ("min", "max")):
         return None
+    effective_prefer = None if model_override else prefer
     return {seat for model in cfg["models"]
-            if band["min"] <= model["index"] <= band["max"]
+            if (band["min"] <= model["index"] <= band["max"]
+                or swarm_config.prefer_matches_explicit_model(cfg, effective_prefer, model["model"]))
             and (model_override or swarm_config.role_allowed(model, role))
             for seat in model["seats"] if swarm_config.eligible(cfg, band, seat, needs_tools=needs_tools)}
 
@@ -1111,27 +1113,27 @@ def run_refresh(args):
     return 0
 
 
-def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False):
+def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False, lens=None):
     """The seat a spawn would choose for `role` now, from the same scores, and from `room`'s load, mode and track when given."""
     from swarm import spawn
     now = datetime.datetime.now()
+    prefer = swarm_config.prefer_for(cfg, role, lens)
     if room is not None and r is not None:
         mode = local.get_mode(r, room)
         pick_args = types.SimpleNamespace(
             harness=None, model=None, effort=None, role=role, room=room,
-            agent=None, track=track, lens_needs_tools=needs_tools,
+            agent=None, track=track, lens_needs_tools=needs_tools, lens_label=lens or "",
         )
         if mode == "only":
             return local.pick_only(cfg, pick_args, local.status(r, cfg), needs_tools=needs_tools)
         return spawn.pick_auto(
             cfg, pick_args, r, now, mode,
-            spawn.headroom(cfg, role, needs_tools=needs_tools),
+            spawn.headroom(cfg, role, needs_tools=needs_tools, prefer=prefer),
         )
-    allowed, below = local.default_offer(cfg, role, now)
-    offered = local.scores_of(local.status(r, cfg)) if allowed and r is not None else None
+    offered, below, prefer_only_seats = local.offer_scores(cfg, role, now, prefer, r)
     return swarm_config.choose(
-        cfg, role, spawn.headroom(cfg, role, needs_tools=needs_tools),
-        None, offered, below, needs_tools=needs_tools,
+        cfg, role, spawn.headroom(cfg, role, needs_tools=needs_tools, prefer=prefer),
+        None, offered, below, needs_tools=needs_tools, prefer=prefer, prefer_only_seats=prefer_only_seats,
     )
 
 
@@ -1158,6 +1160,7 @@ def run(args):
         role = args.pick
         needs_tools = False
         lens_spec = getattr(args, "lens", None)
+        lens_label = None
         if lens_spec:
             from swarm import lenses
             try:
@@ -1184,6 +1187,7 @@ def run(args):
                     "promoted from 'verifier-lite'\n"
                 )
             needs_tools = resolved_lens.needs_tools
+            lens_label = resolved_lens.label
 
         explicit_room = bool(getattr(args, "room_given", False) or getattr(args, "track", None))
         env_room = os.environ.get("SWARM_ROOM") or None
@@ -1213,6 +1217,7 @@ def run(args):
                 room=room,
                 track=getattr(args, "track", None),
                 needs_tools=needs_tools,
+                lens=lens_label,
             )
         except local.Refused as exc:
             sys.stderr.write(f"swarm headroom: {exc}\n")

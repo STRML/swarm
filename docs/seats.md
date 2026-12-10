@@ -46,8 +46,12 @@ under `roles:`. A role with no band cannot pick a seat.
 
 When `swarm spawn` runs without `--harness`:
 
-1. **Role band filter & capability check:** `roles.<role>: {min, max, writes}` selects models whose numeric `index` lies inside `[min, max]`.
+1. **Role band filter, capability check & explicit preferences:** `roles.<role>: {min, max, writes, prefer}` selects models whose numeric `index` lies inside `[min, max]`.
    Roles with `writes: true` (the default) skip read-only seats (`writes: false`). Even without `config.yaml`, `verifier` and `verifier-lite` are always treated as read-only (`is_readonly_role`). A model entry may also list `roles: [verifier, ...]` to restrict automatic picks to those roles; unknown role names are a config error, and explicit `--harness` or `--model` ignores it.
+   Optional `prefer: [seat_or_model, ...]` on `roles.<role>` or on a top-level `lenses.<lens>` entry (e.g. `lenses: {deslop: {prefer: [omp-studio]}}`) prioritizes matching seats or models before normal headroom ranking (explicit `--harness` or `--model` ignores `prefer`):
+   - **Priority order & fallback:** lens entries take precedence over role entries. Within healthy (`METERED`) candidates, earlier `prefer` matches win — including over `verifier_vendor_penalty` and `panel_vendor_penalty` — and fall back automatically when down, full, throttled, blocked or `FAILED`.
+   - **Local admission:** naming a local seat (or a role-allowed model it serves) in `prefer` admits only that local seat/model for that lens or role even outside `local.roles` / `local.below`, falling back to cloud when down or full.
+   - **Band waiver:** naming a specific model in `prefer` waives the role's `[min, max]` band for that model (still honoring `writes`, `tools`, `roles`, blocks and throttling); naming a seat keeps its normal band.
    Seats also carry a `tools: true|false` capability (optional boolean override on the seat config; defaults to `False` for read-only `agy` with `writes: false`, `True` otherwise). When `--lens` requires `needs_tools`, tool-less seats are excluded across cloud, local, and `headroom` selection (and explicit `--harness` on a tool-less seat exits `2`).
 2. **Quota headroom:** If `picker` is configured, `swarm spawn` runs it (20s timeout) and reads the last JSON line. With no
    `picker` and a `headroom:` section, swarm computes the scores itself (see [Built-in headroom](#built-in-headroom)). The
@@ -418,7 +422,8 @@ inside it, so keep it from calling the cloud. A cloud seat's `launcher` is uncha
 |---|---|
 | `pool` | Seats that share one machine name the same pool. Defaults to the seat name |
 | `capacity` | Live workers the pool allows across all rooms. Default `1`. Seats in one pool must agree |
-| `probe` | An http or https URL. A 2xx answer within 2 seconds means up. Without one the seat counts as up |
+| `probe` | An http or https URL. A 2xx answer within `probe_timeout` seconds (default `2`) means up. Without one the seat counts as up |
+| `probe_timeout` | Optional finite number of seconds above `0` and at most `30` before `probe` times out (default `2`; useful over Tailscale or slower links, bounded well below spawn lock TTL). Local seats only |
 
 A local seat scores `100 * free / capacity`. A seat that is full or whose probe fails is excluded. Swarm computes this
 itself, so a `picker` does not need to know local seats, and `spread_penalty` does not apply to them. Presence counts:

@@ -63,7 +63,7 @@ def picker_scores(cfg):
     return scores
 
 
-def headroom(cfg, role=None, *, model_override=None, needs_tools=False):
+def headroom(cfg, role=None, *, model_override=None, needs_tools=False, prefer=None):
     """Every score that reaches a pick, from the picker or the built-in meters, checked by one validator."""
     if cfg["picker"]:
         scores = picker_scores(cfg)
@@ -72,7 +72,9 @@ def headroom(cfg, role=None, *, model_override=None, needs_tools=False):
     else:
         scores = swarm_headroom.scores(
             cfg,
-            swarm_headroom.seats_in_band(cfg, role, model_override=model_override, needs_tools=needs_tools),
+            swarm_headroom.seats_in_band(
+                cfg, role, model_override=model_override, needs_tools=needs_tools, prefer=prefer,
+            ),
         )
     return swarm_config.clean_scores(scores, sys.stderr.write)
 
@@ -133,35 +135,41 @@ def prefetch_scores(cfg, args, r):
     if args.harness or local.get_mode(r, args.room) == "only":
         return None
     needs_tools = bool(getattr(args, "lens_needs_tools", False))
-    return headroom(cfg, args.role, model_override=args.model, needs_tools=needs_tools)
+    prefer = swarm_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
+    return headroom(cfg, args.role, model_override=args.model, needs_tools=needs_tools, prefer=prefer)
 
 
 def pick_auto(cfg, args, r, now, mode, scores):
-    """The role band and headroom pick. Local seats join it as the room's mode and the config's hours allow."""
+    """The role band and headroom pick. Local seats join it as the room's mode, config's hours and preferences allow."""
     skip = (args.room, args.agent)
     load = room_load(r, cfg, args.room, args.agent, track=getattr(args, "track", None))
     vendor_load = getattr(load, "vendors", None)
     track_vendors = getattr(load, "track_vendors", None)
     panel_vendors = getattr(load, "panel_vendors", None)
     needs_tools = bool(getattr(args, "lens_needs_tools", False))
+    prefer = swarm_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
     if mode == "prefer":
         rows = local.status(r, cfg, skip)
-        chosen = swarm_config.choose_local(cfg, args.role, local.scores_of(rows), args.model, needs_tools=needs_tools)
+        chosen = swarm_config.choose_local(
+            cfg, args.role, local.scores_of(rows), args.model, needs_tools=needs_tools, prefer=prefer,
+        )
         if chosen:
             return chosen
         chosen = swarm_config.choose(
             cfg, args.role, scores, load, model_override=args.model,
             vendor_load=vendor_load, track_vendors=track_vendors,
-            panel_vendors=panel_vendors, needs_tools=needs_tools,
+            panel_vendors=panel_vendors, needs_tools=needs_tools, prefer=prefer,
         )
         sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
         return chosen
-    allowed, below = local.default_offer(cfg, args.role, now)
-    offered = local.scores_of(local.status(r, cfg, skip)) if allowed else None
+    offered, below, prefer_only_seats = local.offer_scores(
+        cfg, args.role, now, prefer, r, skip=skip, model_override=args.model,
+    )
     return swarm_config.choose(
         cfg, args.role, scores, load, offered, below, args.model, model_override=args.model,
         vendor_load=vendor_load, track_vendors=track_vendors,
         panel_vendors=panel_vendors, needs_tools=needs_tools,
+        prefer=prefer, prefer_only_seats=prefer_only_seats,
     )
 
 

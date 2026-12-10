@@ -18,7 +18,7 @@ Sources: `src/swarm/spawn.py`, `src/swarm/config.py`, `src/swarm/headroom.py`, `
 ## Seat Selection & Vendor Diversity (`src/swarm/config.py`)
 
 - `config.py::load`: reads `$SWARM_CONFIG` or `~/.config/swarm/config.yaml` (seats, models, roles, bands, penalties, local hours, headroom).
-- `config.py::choose` / `choose_local`: filters seats by role band, `needs_tools` (`has_tools`), and blocks; ranks by `seat_rank` (headroom score, spread penalty, `vendor_dock` for cross-vendor diversity across `track_vendors`, `panel_vendors`, and `vendor_load`).
+- `config.py::choose` / `choose_local`: filters seats by role band, `needs_tools` (`has_tools`), and blocks; honors ordered `lenses.<lens>.prefer` / `roles.<role>.prefer` seat/model priority lists (admitting preferred local seats even outside `local.roles`); ranks by `seat_rank` (headroom score, spread penalty, `vendor_dock` for cross-vendor diversity across `track_vendors`, `panel_vendors`, and `vendor_load`).
 - `config.py::is_readonly_role` / `is_writer_member`: distinguishes verifiers (`writes: false`) from builders; `resolve_model` expands codex `*` wildcards.
 
 ## Headroom & Local Inference
@@ -27,7 +27,7 @@ Sources: `src/swarm/spawn.py`, `src/swarm/config.py`, `src/swarm/headroom.py`, `
 |---|---|---|
 | `src/swarm/headroom.py` | `scores`, `readings`, `read_claude`, `read_codex`, `read_agy`, `refresh_clouds`, `run_tee`, `detect` | Computes projected unused % at reset per seat pool; caches Claude status-line JSON (`tee`), Codex rollout logs, and `agy -p /quota` |
 | `src/swarm/usage_live.py` | Live usage probes | Invokes Claude `/usage` and Codex app-server when cached readings are stale |
-| `src/swarm/local.py` | `status`, `pool_usage`, `get_mode`, `only_violation`, `pick_only`, `cmd_local` | Probes local OpenAI-compatible servers, tracks shared pool slots across rooms, enforces room modes (`prefer`/`only`/`off`) |
+| `src/swarm/local.py` | `status`, `pool_usage`, `get_mode`, `only_violation`, `pick_only`, `cmd_local` | Probes local OpenAI-compatible servers (with per-seat `probe_timeout`, default 2s), tracks shared pool slots across rooms, enforces room modes (`prefer`/`only`/`off`) |
 | `src/swarm/rates.py`, `ratings.py`, `ratings_fetch.py` | `rates`, ratings loader/fetcher | Token pricing & Artificial Analysis quality index for band ranking |
 
 ## Verifier Lenses & Deterministic Preflight

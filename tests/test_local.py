@@ -340,6 +340,61 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(local.probe_all(cfg), {"a": (True, ""), "b": (True, ""), "c": (True, "")})
         self.assertEqual(self.server.hits, 1)
 
+    def test_per_seat_probe_timeout_is_honored_and_validated(self):
+        self.server.delay = 0.2
+        cfg = load(
+            f"seats:\n"
+            f"  fast: {{kind: cmd, local: true, probe: '{self.server.url}', probe_timeout: 0.1}}\n"
+            f"  short_ok: {{kind: cmd, local: true, probe: '{self.server.url}', probe_timeout: 0.35}}\n"
+            f"  patient: {{kind: cmd, local: true, probe: '{self.server.url}', probe_timeout: 5}}\n"
+        )
+        answers = local.probe_all(cfg)
+        self.assertFalse(answers["fast"][0])
+        self.assertIn("0.1s", answers["fast"][1])
+        self.assertEqual(answers["short_ok"], (True, ""))
+        self.assertEqual(answers["patient"], (True, ""))
+        self.assertEqual(local.probe_timeout(cfg, "patient"), 5.0)
+        self.assertEqual(local.probe_timeout({"seats": {"g": {}}}, "g"), float(local.PROBE_TIMEOUT))
+        for bad in (
+            "seats:\n  cloud: {kind: claude, probe_timeout: 5}\n",
+            "seats:\n  cloud: {kind: claude, probe_timeout: null}\n",
+            "seats:\n  gpu: {kind: cmd, local: true, probe_timeout: null}\n",
+            "seats:\n  gpu: {kind: cmd, local: true, probe_timeout: 0}\n",
+            "seats:\n  gpu: {kind: cmd, local: true, probe_timeout: -1}\n",
+            "seats:\n  gpu: {kind: cmd, local: true, probe_timeout: 31}\n",
+            "seats:\n  gpu: {kind: cmd, local: true, probe_timeout: 1.0e+20}\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                load(bad)
+
+    def test_may_pick_and_pick_only_honor_lens_prefer(self):
+        cfg = load(
+            "seats:\n"
+            "  codex: {kind: codex}\n"
+            "  gpu-a: {kind: cmd, local: true, capacity: 2}\n"
+            "  gpu-b: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: local-a, index: 30, seats: [gpu-a]}\n"
+            "  - {model: local-b, index: 35, seats: [gpu-b]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [gpu-a]\n"
+        )
+        now = datetime(2026, 12, 10, 12, 0)
+        deslop_args = types.SimpleNamespace(room="r", harness=None, model=None, effort=None, role="verifier-lite", lens_label="deslop")
+        other_args = types.SimpleNamespace(room="r", harness=None, model=None, effort=None, role="verifier-lite", lens_label="executor")
+        self.assertTrue(local.may_pick(cfg, deslop_args, None, now))
+        self.assertFalse(local.may_pick(cfg, other_args, None, now))
+        rows = [
+            {"seat": "gpu-a", "score": 50.0, "reason": "", "models": ["local-a"]},
+            {"seat": "gpu-b", "score": 100.0, "reason": "", "models": ["local-b"]},
+        ]
+        self.assertEqual(local.pick_only(cfg, deslop_args, rows)["harness"], "gpu-a")
+        self.assertEqual(local.pick_only(cfg, other_args, rows)["harness"], "gpu-b")
+
 
 class PickOnlyModelTest(unittest.TestCase):
     def test_an_explicit_model_that_matched_a_wildcard_entry_is_kept(self):

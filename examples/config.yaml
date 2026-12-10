@@ -42,6 +42,7 @@ seats:
   #   pool: gpu-box        # seats on one machine share a pool
   #   capacity: 16         # live workers the pool allows across all rooms
   #   probe: "http://gpu-box.local:8080/health"
+  #   probe_timeout: 5     # optional probe deadline in seconds (default 2)
   # claude-local:
   #   kind: claude
   #   local: true
@@ -77,6 +78,12 @@ roles:
   # Routine PR verification. A verifier-lite seat reads the diff and runs the tests; use `verifier` for money, security,
   # concurrency or a disputed finding. It admits sol and sonnet and keeps the deep models out.
   verifier-lite: {min: 48, max: 55, writes: false}
+
+# Optional per-lens (or per-role `prefer:` on a role entry) seat/model priority lists.
+# Matching healthy seats/models are tried in order before falling back to normal headroom routing.
+# lenses:
+#   deslop:
+#     prefer: [omp-local]
 
 # With a ratings file (`swarm ratings fetch`), a spawn docks a seat's headroom for being dearer per task than a model
 # that is about as capable. Both settings are optional; the values shown are the defaults.
