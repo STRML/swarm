@@ -1041,5 +1041,163 @@ class SnapshotTest(unittest.TestCase):
         self.assertIn("snapshot truncated: 10 more bytes", text)
 
 
+class PreferRoutingTest(unittest.TestCase):
+    def _load(self, text):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write(text)
+            path = f.name
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        return swarm_config.load(path)
+
+    def test_lenses_and_roles_prefer_validation(self):
+        cfg = self._load(
+            "seats:\n"
+            "  claude: {kind: claude}\n"
+            "  codex: {kind: codex}\n"
+            "  omp-studio: {kind: omp, local: true, profile: studio, capacity: 4, probe_timeout: 5}\n"
+            "models:\n"
+            "  - {model: claude-fable-5-2, index: 62, seats: [claude]}\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: studio/ds41, index: 29, seats: [omp-studio]}\n"
+            "roles:\n"
+            "  verifier: {min: 56, max: 62, writes: false, prefer: [claude-fable-5-2]}\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [omp-studio, gpt-6.2-sol]\n"
+        )
+        self.assertEqual(swarm_config.prefer_for(cfg, "verifier-lite", "deslop"), ["omp-studio", "gpt-6.2-sol"])
+        self.assertEqual(swarm_config.prefer_for(cfg, "verifier", "chaos"), ["claude-fable-5-2"])
+        self.assertEqual(swarm_config.prefer_for(cfg, "verifier", "user:deslop"), ["omp-studio", "gpt-6.2-sol", "claude-fable-5-2"])
+        self.assertEqual(swarm_config.prefer_local_seats(cfg, ["omp-studio"]), {"omp-studio"})
+        self.assertEqual(swarm_config.prefer_local_seats(cfg, ["studio/ds41"]), {"omp-studio"})
+
+    def test_unknown_prefer_entry_or_lens_key_fails_fast(self):
+        base = (
+            "seats:\n  claude: {kind: claude}\n"
+            "models:\n  - {model: claude-sonnet-5-5, index: 50, seats: [claude]}\n"
+            "roles:\n  verifier-lite: {min: 48, max: 55, writes: false}\n"
+        )
+        with self.assertRaises(SystemExit) as cm:
+            self._load(base + "lenses:\n  deslop:\n    prefer: [no-such-seat]\n")
+        self.assertIn("lenses.deslop.prefer", str(cm.exception))
+        with self.assertRaises(SystemExit) as cm:
+            self._load(base + "lenses:\n  deslop:\n    bogus: 1\n")
+        self.assertIn("unknown key", str(cm.exception))
+        with self.assertRaises(SystemExit) as cm:
+            self._load(
+                "seats:\n  claude: {kind: claude}\n"
+                "models:\n  - {model: claude-sonnet-5-5, index: 50, seats: [claude]}\n"
+                "roles:\n  verifier-lite: {min: 48, max: 55, writes: false, prefer: [missing]}\n"
+            )
+        self.assertIn("roles.verifier-lite.prefer", str(cm.exception))
+
+    def test_choose_prefers_listed_seat_and_falls_back_when_unavailable(self):
+        cfg = self._load(
+            "seats:\n"
+            "  claude: {kind: claude}\n"
+            "  claude-b: {kind: claude}\n"
+            "  codex: {kind: codex}\n"
+            "  omp-studio: {kind: omp, local: true, profile: studio, capacity: 4}\n"
+            "models:\n"
+            "  - {model: claude-sonnet-5-5, index: 52, seats: [claude, claude-b]}\n"
+            "  - {model: gpt-6.2-sol, index: 55, seats: [codex]}\n"
+            "  - {model: studio/ds41, index: 29, seats: [omp-studio]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [omp-studio, claude-sonnet-5-5]\n"
+        )
+        pref = swarm_config.prefer_for(cfg, "verifier-lite", "deslop")
+        scores = {"claude": 5.0, "claude-b": 15.0, "codex": 80.0}
+        # Local preferred seat wins when up/free even though codex has 80 headroom.
+        picked = swarm_config.choose(cfg, "verifier-lite", scores, local_scores={"omp-studio": 100.0}, prefer=pref)
+        self.assertEqual(picked["harness"], "omp-studio")
+        self.assertEqual(picked["model"], "studio/ds41")
+        # When local is down (no local_scores), falls back to prefer[1] (claude-sonnet-5-5) and picks claude-b (higher headroom than claude).
+        picked = swarm_config.choose(cfg, "verifier-lite", scores, local_scores={}, prefer=pref)
+        self.assertEqual(picked["harness"], "claude-b")
+        self.assertEqual(picked["model"], "claude-sonnet-5-5")
+        # When both claude seats are throttled, falls back to codex.
+        picked = swarm_config.choose(
+            cfg, "verifier-lite", {"claude": "throttled", "claude-b": "throttled", "codex": 20.0},
+            local_scores={}, prefer=pref,
+        )
+        self.assertEqual(picked["harness"], "codex")
+        # A FAILED preferred seat never beats a METERED un-preferred seat.
+        picked = swarm_config.choose(
+            cfg, "verifier-lite", {"claude": "failed", "claude-b": "failed", "codex": 20.0},
+            local_scores={}, prefer=pref,
+        )
+        self.assertEqual(picked["harness"], "codex")
+
+    def test_explicit_preferred_model_waives_band_while_seat_keeps_band(self):
+        cfg = self._load(
+            "seats:\n"
+            "  claude: {kind: claude}\n"
+            "  codex: {kind: codex}\n"
+            "models:\n"
+            "  - {model: claude-haiku-5-5, index: 25, seats: [claude]}\n"
+            "  - {model: claude-fable-5-2, index: 62, seats: [claude]}\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [claude-haiku-5-5]\n"
+        )
+        scores = {"claude": 10.0, "codex": 50.0}
+        picked = swarm_config.choose(cfg, "verifier-lite", scores, prefer=swarm_config.prefer_for(cfg, "verifier-lite", "deslop"))
+        self.assertEqual(picked["model"], "claude-haiku-5-5")
+        # Naming seat `claude` without a model in [48, 55] does not waive band max/min.
+        picked_by_seat = swarm_config.choose(cfg, "verifier-lite", scores, prefer=["claude"])
+        self.assertEqual(picked_by_seat["harness"], "codex")
+
+    def test_pick_auto_admits_preferred_local_seat_only_for_that_lens(self):
+        cfg = self._load(
+            "seats:\n"
+            "  codex: {kind: codex}\n"
+            "  omp-studio: {kind: omp, local: true, profile: studio, capacity: 4}\n"
+            "  omp-other: {kind: omp, local: true, profile: other, capacity: 4}\n"
+            "models:\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: studio/ds41, index: 29, seats: [omp-studio]}\n"
+            "  - {model: other/m, index: 35, seats: [omp-other]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [omp-studio]\n"
+        )
+        r = fakeredis.FakeRedis(decode_responses=True)
+        now = __import__("datetime").datetime(2026, 12, 10, 12, 0)
+        rows = [
+            {"seat": "omp-studio", "score": 100.0, "reason": "", "models": ["studio/ds41"]},
+            {"seat": "omp-other", "score": 100.0, "reason": "", "models": ["other/m"]},
+        ]
+        deslop_args = types.SimpleNamespace(
+            room="r", agent="v1", harness=None, model=None, effort=None,
+            role="verifier-lite", track="t", lens_label="deslop", lens_needs_tools=True,
+        )
+        exec_args = types.SimpleNamespace(
+            room="r", agent="v2", harness=None, model=None, effort=None,
+            role="verifier-lite", track="t", lens_label="executor", lens_needs_tools=True,
+        )
+        with mock.patch("swarm.local.status", return_value=rows):
+            picked_deslop = spawn.pick_auto(cfg, deslop_args, r, now, None, {"codex": 50.0})
+            picked_exec = spawn.pick_auto(cfg, exec_args, r, now, None, {"codex": 50.0})
+        self.assertEqual(picked_deslop["harness"], "omp-studio")
+        self.assertEqual(picked_exec["harness"], "codex")
+        # If omp-studio is down, deslop falls back to codex (never picks un-preferred omp-other).
+        down_rows = [
+            {"seat": "omp-studio", "score": None, "reason": "down", "models": ["studio/ds41"]},
+            {"seat": "omp-other", "score": 100.0, "reason": "", "models": ["other/m"]},
+        ]
+        with mock.patch("swarm.local.status", return_value=down_rows):
+            picked_fallback = spawn.pick_auto(cfg, deslop_args, r, now, None, {"codex": 50.0})
+        self.assertEqual(picked_fallback["harness"], "codex")
+
+
 if __name__ == "__main__":
     unittest.main()

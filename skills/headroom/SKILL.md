@@ -77,7 +77,7 @@ Ask whether the user runs models on their own hardware. If yes, ask these, one a
 
 1. Which machine, and what do you want to call its pool? Seats on one machine share a pool.
 2. Which server runs there (mlx-serve, mtplx, oMLX, llama.cpp, LM Studio, Ollama)? Offer what `detect` found.
-3. What is the endpoint, and does it have a health URL that answers 2xx? That URL becomes `probe`.
+3. What is the endpoint, and does it have a health URL that answers 2xx? That URL becomes `probe` (set `probe_timeout: 5` if it crosses Tailscale or a slower link; default is `2` seconds).
 4. Which model, and how good is it compared with the cloud models? That is its `index`.
 5. How many workers can it serve at once? That is `capacity`.
 6. Which harness reaches it? A `claude` or `codex` seat declares `endpoint: <the URL>`, and swarm points the harness there itself,
@@ -95,6 +95,7 @@ Then ask when they like to use it, and write the matching config:
 | Answer | Config |
 |---|---|
 | Always for some roles | `local: {roles: [simple]}` |
+| For specific verifier lenses (e.g. `deslop`) | `lenses: {deslop: {prefer: [<local-seat>]}}` (admits that local seat for that lens, falls back to cloud if down/full) |
 | At set hours or days | add `hours: ["18:00-09:00"]` and `days: [sat, sun]` to `local` |
 | Only when cloud runs low | `local: {roles: [simple], below: 20}` with no hours or days, and a `headroom:` section so cloud seats have scores |
 | Only on request | no `local` section. The user runs `/swarm local` or `swarm --room R local prefer` |

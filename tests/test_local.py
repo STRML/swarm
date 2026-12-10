@@ -340,6 +340,42 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(local.probe_all(cfg), {"a": (True, ""), "b": (True, ""), "c": (True, "")})
         self.assertEqual(self.server.hits, 1)
 
+    def test_per_seat_probe_timeout_is_honored_and_validated(self):
+        self.server.delay = 0.35
+        cfg = load(
+            f"seats:\n"
+            f"  fast: {{kind: cmd, local: true, probe: '{self.server.url}', probe_timeout: 0.15}}\n"
+            f"  patient: {{kind: cmd, local: true, probe: '{self.server.url}', probe_timeout: 2}}\n"
+        )
+        answers = local.probe_all(cfg)
+        self.assertFalse(answers["fast"][0])
+        self.assertIn("0.15s", answers["fast"][1])
+        self.assertEqual(answers["patient"], (True, ""))
+        with self.assertRaises(SystemExit):
+            load("seats:\n  cloud: {kind: claude, probe_timeout: 5}\n")
+        with self.assertRaises(SystemExit):
+            load("seats:\n  gpu: {kind: cmd, local: true, probe_timeout: 0}\n")
+
+    def test_may_pick_returns_true_when_lens_prefers_local_seat(self):
+        cfg = load(
+            "seats:\n"
+            "  codex: {kind: codex}\n"
+            "  gpu: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [codex]}\n"
+            "  - {model: local-m, index: 30, seats: [gpu]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [gpu]\n"
+        )
+        now = datetime(2026, 12, 10, 12, 0)
+        deslop_args = types.SimpleNamespace(harness=None, role="verifier-lite", lens_label="deslop")
+        other_args = types.SimpleNamespace(harness=None, role="verifier-lite", lens_label="executor")
+        self.assertTrue(local.may_pick(cfg, deslop_args, None, now))
+        self.assertFalse(local.may_pick(cfg, other_args, None, now))
+
 
 class PickOnlyModelTest(unittest.TestCase):
     def test_an_explicit_model_that_matched_a_wildcard_entry_is_kept(self):
