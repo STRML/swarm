@@ -353,12 +353,11 @@ class ProbeTest(unittest.TestCase):
         self.assertIn("0.1s", answers["fast"][1])
         self.assertEqual(answers["short_ok"], (True, ""))
         self.assertEqual(answers["patient"], (True, ""))
-        # Verify timeouts above PROBE_TIMEOUT (2s) are passed through unclamped.
         self.assertEqual(local.probe_timeout(cfg, "patient"), 5.0)
-        # Coalesces None defensively if a caller passes an unvalidated dict.
-        self.assertEqual(local.probe_timeout({"seats": {"g": {"probe_timeout": None}}}, "g"), float(local.PROBE_TIMEOUT))
+        self.assertEqual(local.probe_timeout({"seats": {"g": {}}}, "g"), float(local.PROBE_TIMEOUT))
         for bad in (
             "seats:\n  cloud: {kind: claude, probe_timeout: 5}\n",
+            "seats:\n  cloud: {kind: claude, probe_timeout: null}\n",
             "seats:\n  gpu: {kind: cmd, local: true, probe_timeout: null}\n",
             "seats:\n  gpu: {kind: cmd, local: true, probe_timeout: 0}\n",
             "seats:\n  gpu: {kind: cmd, local: true, probe_timeout: -1}\n",

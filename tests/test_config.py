@@ -1268,6 +1268,40 @@ class PreferRoutingTest(unittest.TestCase):
             local_scores={"gpu": 100.0, "other-gpu": 100.0}, local_below=20.0, prefer=[],
         )
         self.assertEqual(picked_below_unpref["harness"], "codex")
+        # Explicit --model suppresses prefer in choose_local too, and a seat name does not match a local model with the same name.
+        shared_cfg = self._load(
+            "seats:\n"
+            "  a: {kind: cmd, local: true, capacity: 2}\n"
+            "  b: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: shared, index: 30, seats: [a, b]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+        )
+        picked_local_override = swarm_config.choose_local(
+            shared_cfg, "verifier-lite", {"a": 10.0, "b": 100.0},
+            model="shared", prefer=["a"],
+        )
+        self.assertEqual(picked_local_override["harness"], "b")
+        same_name_cfg = self._load(
+            "seats:\n"
+            "  x: {kind: codex}\n"
+            "  gpu: {kind: cmd, local: true, capacity: 2}\n"
+            "models:\n"
+            "  - {model: gpt-6.2-sol, index: 52, seats: [x]}\n"
+            "  - {model: x, index: 30, seats: [gpu]}\n"
+            "  - {model: gpu-explicit, index: 35, seats: [gpu]}\n"
+            "roles:\n"
+            "  verifier-lite: {min: 48, max: 55, writes: false}\n"
+            "lenses:\n"
+            "  deslop:\n"
+            "    prefer: [x, gpu-explicit]\n"
+        )
+        picked_same_name = swarm_config.choose(
+            same_name_cfg, "verifier-lite", {"x": "throttled"},
+            local_scores={"gpu": 100.0}, prefer=["x", "gpu-explicit"], prefer_only_seats={"gpu"},
+        )
+        self.assertEqual(picked_same_name["model"], "gpu-explicit")
 
     def test_headroom_seats_in_band_prefetch_and_pick_forward_lens_prefer(self):
         from swarm import headroom as swarm_headroom

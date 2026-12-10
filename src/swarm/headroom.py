@@ -1130,10 +1130,10 @@ def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False, lens=No
             cfg, pick_args, r, now, mode,
             spawn.headroom(cfg, role, needs_tools=needs_tools, prefer=prefer),
         )
-    offered, below, prefer_only_local = local.offer_scores(cfg, role, now, prefer, r)
+    offered, below, prefer_only_seats = local.offer_scores(cfg, role, now, prefer, r)
     return swarm_config.choose(
         cfg, role, spawn.headroom(cfg, role, needs_tools=needs_tools, prefer=prefer),
-        None, offered, below, needs_tools=needs_tools, prefer=prefer, prefer_only_local=prefer_only_local,
+        None, offered, below, needs_tools=needs_tools, prefer=prefer, prefer_only_seats=prefer_only_seats,
     )
 
 

@@ -162,14 +162,14 @@ def pick_auto(cfg, args, r, now, mode, scores):
         )
         sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
         return chosen
-    offered, below, prefer_only_local = local.offer_scores(
+    offered, below, prefer_only_seats = local.offer_scores(
         cfg, args.role, now, prefer, r, skip=skip, model_override=args.model,
     )
     return swarm_config.choose(
         cfg, args.role, scores, load, offered, below, args.model, model_override=args.model,
         vendor_load=vendor_load, track_vendors=track_vendors,
         panel_vendors=panel_vendors, needs_tools=needs_tools,
-        prefer=prefer, prefer_only_local=prefer_only_local,
+        prefer=prefer, prefer_only_seats=prefer_only_seats,
     )
 
 
