@@ -2278,7 +2278,10 @@ def codex_seat(w, prompt, sid):
     has_compact = any("model_auto_compact_token_limit=" in a for a in head)
     compact = ["-c", f"model_auto_compact_token_limit={compact_tokens}"] if compact_tokens > 0 and not has_compact else []
     if sid:
-        return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, *compact, sid, "-"], prompt, env
+        # `codex exec resume` takes no -s and does not inherit the first turn's sandbox; without this a resumed
+        # turn runs read-only and the worker cannot edit its worktree.
+        sandbox = ["-c", 'sandbox_mode="workspace-write"']
+        return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *sandbox, *model, *effort, *compact, sid, "-"], prompt, env
     argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, *compact, "-"]
     return argv, w.system_prompt() + "\n\n" + prompt, env
 

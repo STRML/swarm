@@ -510,6 +510,12 @@ class SeatOutputTest(unittest.TestCase):
             )
             self.assertIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "")[0])
             self.assertIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "tid-1")[0])
+            # `codex exec resume` has no -s flag and does not inherit the first turn's sandbox,
+            # so a resumed turn must set it through -c or it runs read-only.
+            resumed = worker.codex_seat(codex_w, "hi", "tid-1")[0]
+            self.assertEqual(resumed[resumed.index('sandbox_mode="workspace-write"') - 1], "-c")
+            self.assertLess(resumed.index('sandbox_mode="workspace-write"'), resumed.index("tid-1"))
+            self.assertNotIn("-s", resumed)
             codex_w.seat = {"kind": "codex", "local": True, "endpoint": "http://127.0.0.1:8080"}
             codex_w.path = lambda name: os.path.join(tmp, f"w3.{name}")
             self.assertNotIn("model_auto_compact_token_limit=400000", worker.codex_seat(codex_w, "hi", "")[0])
@@ -832,6 +838,8 @@ class SeatOutputTest(unittest.TestCase):
                 "resume",
                 "--json",
                 "--skip-git-repo-check",
+                "-c",
+                'sandbox_mode="workspace-write"',
                 "-m",
                 "gpt-6.2-astra",
                 "-c",
