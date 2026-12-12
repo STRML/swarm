@@ -121,12 +121,12 @@ section makes swarm read each seat's quota itself ([Built-in headroom](seats.md#
 
 ## 3. Install the bundled skills
 
-The repo ships three agent skills:
+The repo ships four agent skills:
 
 - `skills/rooms` (`swarm-rooms`) - peer-to-peer room coordination and message etiquette
 - `skills/swarm` (`swarm`) - coordinator workflow for planning, worktrees, spawning, watching, and retiring
 - `skills/headroom` (`swarm-headroom`) - walks you through model preferences, local inference and quota meters
-
+- `skills/queens` (`swarm-queens`) - coordinator-to-coordinator mesh over a hosted Queens hub (`swarm queens`)
 Link or copy them into your harness skills directories:
 
 ```bash
@@ -135,12 +135,14 @@ mkdir -p ~/.claude/skills
 ln -sfn "$PWD/skills/swarm" ~/.claude/skills/swarm
 ln -sfn "$PWD/skills/rooms" ~/.claude/skills/swarm-rooms
 ln -sfn "$PWD/skills/headroom" ~/.claude/skills/swarm-headroom
+ln -sfn "$PWD/skills/queens" ~/.claude/skills/swarm-queens
 
 # Gemini / Antigravity
 mkdir -p ~/.gemini/skills
 ln -sfn "$PWD/skills/swarm" ~/.gemini/skills/swarm
 ln -sfn "$PWD/skills/rooms" ~/.gemini/skills/swarm-rooms
 ln -sfn "$PWD/skills/headroom" ~/.gemini/skills/swarm-headroom
+ln -sfn "$PWD/skills/queens" ~/.gemini/skills/swarm-queens
 ```
 
 ## 4. Add repo-room rules to each harness

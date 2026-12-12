@@ -1551,6 +1551,10 @@ def build_parser():
     options = command("panel", "preflight, spawn, reverify or clean a verifier panel")
     panel_cmd.add_arguments(options)
 
+    from swarm import queens
+    options = command("queens", "coordinate across engineers via a hosted Queens mesh hub (no Redis needed)")
+    queens.add_arguments(options)
+
     options = command("mutate", "run diff-scoped guard mutations in isolated scratch copies (no Redis needed)")
     options.add_argument("--workspace", default=".", help="git repository root to mutate (default: .)")
     options.add_argument("--base", help="base git ref for merge-base diff (default: main or master)")
@@ -1655,7 +1659,7 @@ split_tee_command = split_tail_command
 def _uses_room(args):
     if args.cmd in (
         "doctor", "init", "selfupdate", "self-update", "rates", "ratings",
-        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate",
+        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate", "queens",
     ):
         return False
     if args.cmd == "panel" and getattr(args, "panel_action", None) == "check":
@@ -1717,6 +1721,9 @@ def main(argv=None):
     if args.cmd == "panel":
         from swarm import panel_cmd
         return panel_cmd.cmd_panel(args)
+    if args.cmd == "queens":
+        from swarm import queens
+        return queens.cmd_queens(args)
     if args.cmd == "mutate":
         from swarm import mutate
         return mutate.cmd_mutate(args)

@@ -380,6 +380,7 @@ def load(path=None):
         "lenses": lenses_cfg,
         "local": parse_local(raw.get("local")),
         "headroom": parse_headroom({} if "headroom" in raw and raw["headroom"] is None else raw.get("headroom")),
+        "queens": parse_queens(raw.get("queens")),
         "rates": rates.parse(raw.get("rates") or {}),
         "ratings_key_command": key_command(raw.get("ratings_key_command")),
         "unknown_score": setting(raw, "unknown_score", 0),
@@ -453,6 +454,36 @@ def key_command(value):
         raise SystemExit("swarm config: ratings_key_command must be a list of words, such as [my-secret-tool, get, some-key]")
     return value
 
+QUEENS_KEYS = frozenset({"url", "id", "cert", "key", "ca", "state", "token_command"})
+
+
+def parse_queens(raw):
+    """Optional `queens:` coordinator-mesh client settings."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SystemExit(f"swarm config: queens must be a mapping, got {raw!r}")
+    unknown = sorted(set(raw) - QUEENS_KEYS)
+    if unknown:
+        raise SystemExit(f"swarm config: queens has unknown key(s): {', '.join(unknown)}")
+    out = {}
+    url = raw.get("url")
+    if url is not None:
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise SystemExit(f"swarm config: queens.url must be an http:// or https:// URL, got {url!r}")
+        out["url"] = url
+    for key in ("id", "cert", "key", "ca", "state"):
+        value = raw.get(key)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise SystemExit(f"swarm config: queens.{key} must be a non-empty string, got {value!r}")
+            out[key] = value
+    if "token_command" in raw and raw["token_command"] is not None:
+        cmd = raw["token_command"]
+        if not (isinstance(cmd, list) and cmd and all(isinstance(word, str) for word in cmd)):
+            raise SystemExit("swarm config: queens.token_command must be a non-empty list of command arguments")
+        out["token_command"] = cmd
+    return out
 
 def writes(seat_cfg):
     return seat_cfg.get("writes", seat_cfg["kind"] != "agy")
