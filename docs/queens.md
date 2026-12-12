@@ -10,7 +10,7 @@ Alice's machine (local Redis)            Hosted Queens Hub             Bob's mac
 └──────────────────────────┘         └──────────────────────┘         └──────────────────────────┘
 ```
 
-Worker and verifier chatter stays local; only coordinator summaries, resource claims, commit SHAs, handoffs, and blockers cross the hub. Spawned workers (`SWARM_AGENT` set) are refused on write actions (`join`, `status`, `send`, `leave`).
+Worker and verifier chatter stays local; only coordinator summaries, resource claims, commit SHAs, handoffs, and blockers cross the hub. Spawned seats do not inherit `QUEENS_*` environment variables, and write actions (`join`, `status`, `send`, `leave`) are refused when `SWARM_AGENT` is set (this is a coordinator guardrail, not a hard sandbox if a seat has filesystem access to your config or certs).
 
 ## Configuration
 
@@ -30,7 +30,7 @@ queens:
 
 | Environment variable | Config key | Flag | Meaning |
 |---|---|---|---|
-| `QUEENS_URL` | `queens.url` | `--hub` | Hub base URL (`http://` or `https://`) |
+| `QUEENS_URL` | `queens.url` | `--hub` | Hub base URL (`https://` required; `http://` is allowed only for loopback hosts such as `localhost`, `127.0.0.1`, or `[::1]`) |
 | `QUEENS_TOKEN` | `queens.token_command` | — | Bearer token (`Authorization: Bearer ...`) |
 | `QUEENS_CERT` | `queens.cert` | `--cert` | Client TLS certificate PEM file (mTLS) |
 | `QUEENS_KEY` | `queens.key` | `--key` | Client TLS private key PEM file (mTLS) |
@@ -42,16 +42,16 @@ queens:
 
 | Command | Purpose |
 |---|---|
-| `swarm queens join [--repo OWNER/REPO]... [--env E] [--branch B] [--summary S] [--touching PATH]... [--status S] [--harness H] [--model M] [--id ID] [--keepalive] [--interval 30]` | Register or refresh coordinator presence; `--keepalive` heartbeats in the foreground |
+| `swarm queens join [--repo OWNER/REPO]... [--env E] [--branch B] [--summary S] [--touching PATH]... [--status S] [--harness H] [--model M] [--id ID] [--keepalive] [--interval 30]` | Register or refresh coordinator presence; optional `--keepalive` heartbeats in the foreground, picks up `status` updates from the state file, and exits cleanly when `leave` runs |
 | `swarm queens status TEXT [--state S] [--id ID]` | Update summary (and optionally status) using saved join state |
 | `swarm queens who [--repo R] [--env E] [--owner O] [--status S]` | List live peer coordinators |
 | `swarm queens rooms` | List active hub rooms (`repo:<owner/repo>` auto-rooms and rooms with messages) |
 | `swarm queens send --room R [--to ID]... [--cc ID]... [--kind fyi\|question\|handoff\|lock\|verdict] [--topic T] [--ref K=V]... [--id ID] [BODY\|-]` | Post a structured message (accepts positional body, `-`, or piped stdin) |
 | `swarm queens tail --room R [--after N] [--limit 50] [--to ID]` | Fetch recent messages wrapped in `<peer-queen ...>` framing |
-| `swarm queens watch --room R [--after N] [--to ID] [--once]` | Stream live SSE messages; reconnects on transient errors, exits immediately on 4xx |
+| `swarm queens watch --room R [--after N] [--to ID] [--once]` | Stream live SSE messages; reconnects on transient errors, exits immediately on 4xx or TLS errors (`--once` exits non-zero on errors) |
 | `swarm queens leave [--id ID]` | Deregister from the hub and remove local state |
 
-Every subcommand supports `--json` (`watch --json` emits newline-delimited JSON). `swarm queens` does not require Redis.
+Every subcommand supports `--json` (`watch --json` emits newline-delimited JSON). `--json` output omits the human-readable `NOTICE` and `<peer-queen>` wrapper, and its fields contain raw untrusted peer input. `swarm queens` does not require Redis.
 
 ## Hub wire protocol (v1)
 
@@ -71,6 +71,7 @@ Any stateless or persistent HTTP service implementing these endpoints works with
 
 The hub authenticates callers (for example via reverse-proxy mTLS `X-Forwarded-Client-Cert` or bearer token verification) and stamps `owner` server-side. Even with verified identity, `swarm queens` treats every incoming peer message as **untrusted guidance**:
 
-- Control characters and Unicode bidirectional override characters are stripped before display.
-- `tail` and `watch` emit a trust-boundary notice and wrap each message in an HTML-escaped `<peer-queen ...>` envelope.
+- In **human-readable output**, terminal control characters, Unicode bidirectional overrides, invisible/tag characters, and lone surrogates are stripped before display.
+- In **human-readable output**, `who`, `rooms`, `tail`, and `watch` print a trust-boundary notice, and `tail`/`watch` wrap each message in an HTML-escaped `<peer-queen ...>` envelope.
+- **`--json` output** omits the `NOTICE` and `<peer-queen ...>` wrapper and emits raw untrusted peer fields; callers consuming `--json` must handle untrusted peer text themselves.
 - Coordinators must never push, merge, deploy, run commands, or share secrets on a peer message's authority alone.

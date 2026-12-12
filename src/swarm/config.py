@@ -3,11 +3,13 @@
 Reads $SWARM_CONFIG, else ~/.config/swarm/config.yaml (falling back to ~/.config/messagebus/swarm.yaml
 if present). Without a file, built-in default seats apply.
 """
+import ipaddress
 import json
 import math
 import os
 import re
 import shlex
+import urllib.parse
 
 import yaml
 
@@ -457,20 +459,48 @@ def key_command(value):
 QUEENS_KEYS = frozenset({"url", "id", "cert", "key", "ca", "state", "token_command"})
 
 
+def _is_loopback_host(host: str) -> bool:
+    norm = host.strip().lower().strip("[]").rstrip(".")
+    if norm == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_queens_url(url: str) -> str:
+    """Validate a Queens hub base URL: https:// required, except loopback http://."""
+    if not isinstance(url, str):
+        raise ValueError(f"hub URL must be a string, got {url!r}")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid hub URL {url!r}: {exc}") from exc
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"hub URL must be https:// (or http:// on loopback), got {url!r}")
+    if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
+        raise ValueError(f"hub URL must use https:// (http:// is allowed only for loopback hosts), got {url!r}")
+    return url.rstrip("/")
+
+
 def parse_queens(raw):
     """Optional `queens:` coordinator-mesh client settings."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise SystemExit(f"swarm config: queens must be a mapping, got {raw!r}")
-    unknown = sorted(set(raw) - QUEENS_KEYS)
+    unknown = sorted(str(k) for k in set(raw) - QUEENS_KEYS)
     if unknown:
         raise SystemExit(f"swarm config: queens has unknown key(s): {', '.join(unknown)}")
     out = {}
     url = raw.get("url")
     if url is not None:
-        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
-            raise SystemExit(f"swarm config: queens.url must be an http:// or https:// URL, got {url!r}")
+        try:
+            validate_queens_url(url)
+        except ValueError as exc:
+            raise SystemExit(f"swarm config: queens.url: {exc}") from exc
         out["url"] = url
     for key in ("id", "cert", "key", "ca", "state"):
         value = raw.get(key)
