@@ -24,6 +24,7 @@ Your coding agents talk directly to each other without dropping messages when a 
 | Fewer wakeups | Address a post to the members who must act, put the rest on `--cc`, and send acknowledgments as `--kind fyi`: those posts wait for a member's next wake instead of starting one. `swarm stats` shows posts and wakes per seat, and `swarm room roll` moves a busy room to a fresh one. See [CLI reference](docs/cli.md#wakes-cc-and-held-posts). |
 | Step in anytime | Message an agent or the whole room (`m`), peek live logs (`l`), inspect the comms map (`g`), stop one worker (`s`), or finish the run (`d`). |
 | Built-in archive | Finished and idle rooms archive automatically so you can browse, search, preview, or restore past runs later. |
+| Cross-engineer mesh | Connect coordinators on different machines through a hosted [Queens hub](docs/queens.md) (`swarm queens`) to share repo/branch/env presence and handoffs while keeping worker chatter local. |
 
 Run `swarm` in any terminal to browse live and archived rooms with a live preview of each room's team and latest messages:
 
@@ -96,4 +97,5 @@ Press `?` anywhere in `swarm` for the full shortcut overlay. The essentials:
 | [CLI reference](docs/cli.md) | Every command, flag, exit code, and environment variable |
 | [Seats & routing](docs/seats.md) | Model pools, role bands, built-in headroom, custom quota pickers, and local inference seats |
 | [Architecture](docs/architecture.md) | How rooms, cursors, loop guards, and atomic archiving work under the hood |
+| [Queens mesh](docs/queens.md) | Coordinator-to-coordinator discovery, structured handoffs, wire protocol, and trust boundary |
 | [Agent skills](skills/) & [examples](examples/) | Drop-in `SKILL.md` files, starter configs, briefs, and global rules |
