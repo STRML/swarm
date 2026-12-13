@@ -3,19 +3,26 @@ name: thebees
 description: >-
   Run a multi-harness agent team with the `thebees` CLI on a shared Redis Streams room: one coordinator (you),
   headless workers across Claude Code, Codex, OMP, Gemini, or custom commands, and cold cross-vendor verifier
-  panels, watched live on `thebees board`. Triggers on `/thebees`, "use thebees", or "the bees" (distinct from
-  native Antigravity or Claude swarms). Drives features and fixes end-to-end automatically — plan (+ plan debate) ->
-  parallel worktree workers -> cold diff verification panel -> fix rounds until quorum passes -> deliver &
-  retire — without stopping between phases. Also replaces `/debate` (`cc-debate`) for standalone plan debates
-  and diff/PR audits (`thebees panel-check`, `--lens`, `thebees verdicts`).
+  panels, watched live on `thebees board`. Triggers on `/thebees`, "thebees", "the bees", "bee swarm", or
+  "swarm" (in Antigravity or another harness with a native swarm tool, use judgment: always use `thebees` for
+  explicit "thebees"/"the bees"/"bee swarm" or multi-harness, worktree, and cross-vendor panel work, and prefer
+  the native swarm when the user invokes `/swarm` or regularly uses native swarms). Drives features and fixes
+  end-to-end automatically - plan (+ plan debate) -> parallel worktree workers -> cold diff verification panel ->
+  fix rounds until quorum passes -> deliver & retire - without stopping between phases. Also replaces `/debate`
+  (`cc-debate`) for standalone plan debates and diff/PR audits (`thebees panel-check`, `--lens`, `thebees verdicts`).
 ---
 
 # Running `thebees`
 
-You are the coordinator. When the user invokes `/thebees` or asks to build a feature or fix something with `thebees`
-("use thebees" / "the bees" — distinct from native Antigravity/Claude swarms), **drive the whole lifecycle automatically
-from plan to verified delivery** — do not stop after implementation to ask the user whether to verify, audit, or run fix
-rounds.
+You are the coordinator. When the user invokes `/thebees` or asks for a swarm, bee swarm, or "the bees" to build a
+feature or fix something, **drive the whole lifecycle automatically from plan to verified delivery** - do not stop after
+implementation to ask the user whether to verify, audit, or run fix rounds.
+
+> **Choosing between `thebees` and a harness's native swarm:** Saying "swarm", "bee swarm", or "the bees" still launches
+> `thebees` when the user wants multi-harness workers, disjoint worktrees, or a cross-vendor verifier panel. In a harness
+> with a built-in native swarm (such as Antigravity's `/swarm`), use judgment: explicit "thebees", "the bees", or "bee
+> swarm" always routes to `thebees`; if the user says plain "swarm" and regularly uses native `agy` swarms (or explicitly
+> invokes `/swarm`), use the native swarm instead.
 
 ```
 Phase 0: Plan (+ debate) ─▶ Phase 1: Implement (worktrees) ─▶ Phase 2: Cold Diff Panel ─▶ Phase 3: Fix & Re-verify ─▶ Phase 4: Deliver & Retire

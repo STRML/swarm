@@ -56,7 +56,7 @@ Paste the short snippet from [examples/global-rules.md](examples/global-rules.md
 
 **2. Spin up a multi-agent team with `thebees` on one task**
 
-With skills linked (`thebees init --link-skills`), ask your main coding agent to *"use thebees to build X"* (or run `/thebees`). It runs an optional plan debate, cuts worktrees for parallel workers, and checks the diff with a fresh cross-vendor verifier panel before finishing.
+With skills linked (`thebees init --link-skills`), ask your main coding agent for a *"swarm"*, *"bee swarm"*, or *"the bees"* (or run `/thebees`). It runs an optional plan debate, cuts worktrees for parallel workers, and checks the diff with a fresh cross-vendor verifier panel before finishing. In harnesses with a native swarm (like Antigravity), the skill uses judgment on plain *"swarm"* - routing to native swarms if you use them regularly, while explicit *"the bees"* / *"bee swarm"* / `/thebees` always runs `thebees`.
 
 **3. Run a multi-model review panel (replaces [cc-debate](https://github.com/STRML/cc-debate))**
 
