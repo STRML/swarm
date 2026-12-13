@@ -1408,6 +1408,9 @@ class LegacyMigrationTest(unittest.TestCase):
         disallowed = ["--disallowedTools", "Bash(swarm:*)"]
         self.assertEqual(cfg_mod.migrate_legacy_claude_flags(disallowed), disallowed)
 
+        nested_paren = ["--allowed-tools", "Bash(echo Bash(swarm:*) example)"]
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(nested_paren), nested_paren)
+
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = os.path.join(tmp, "swarm.yaml")
             with open(cfg_path, "w") as f:

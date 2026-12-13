@@ -148,14 +148,13 @@ def run(cfg):
     }
     try:
         if source_path != target_path:
-            try:
-                save(target_path, data, exclusive=True)
-            except FileExistsError:
-                ratings.load(target_path)  # refuse to clobber a broken concurrently-created primary
-                data["models"] = {**kept_models(source_path, models), **kept_models(target_path, models), **models}
-                save(target_path, data)
+            save(target_path, data, exclusive=True)
         else:
             save(target_path, data)
+    except FileExistsError:
+        raise SystemExit(
+            f"thebees ratings: {target_path} appeared during fetch; re-run to update it without overwriting concurrent edits"
+        )
     except OSError as exc:
         raise SystemExit(f"thebees ratings: cannot write {target_path}: {exc.strerror}")
     print(f"wrote {sum(map(len, models.values()))} ratings of {len(models)} models to {target_path}")

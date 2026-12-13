@@ -200,12 +200,13 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(written["models"]["manual-legacy"], {"low": {"index": 7}})
         self.assertIn("big-1-2", written["models"])
 
-    def test_legacy_fallback_fetch_preserves_concurrently_created_primary(self):
+    def test_legacy_fallback_fetch_aborts_if_primary_appears_concurrently(self):
         home = os.path.join(self.folder, "home-race")
         legacy = os.path.join(home, ".config", "swarm", "ratings.json")
         primary = os.path.join(home, ".config", "thebees", "ratings.json")
         os.makedirs(os.path.dirname(legacy), exist_ok=True)
         legacy_raw = '{"models": {"manual-legacy": {"low": {"index": 7}}}}\n'
+        primary_raw = '{"models": {"manual-new": {"high": {"index": "oops"}}}}\n'
         with open(legacy, "w", encoding="utf-8") as f:
             f.write(legacy_raw)
 
@@ -213,7 +214,7 @@ class FetchTests(unittest.TestCase):
             if "page=1" in handler.path and not os.path.exists(primary):
                 os.makedirs(os.path.dirname(primary), exist_ok=True)
                 with open(primary, "w", encoding="utf-8") as f:
-                    json.dump({"models": {"manual-new": {"high": {"index": 42}}}}, f)
+                    f.write(primary_raw)
             return normal_answer(handler)
 
         self.server.answer = answer_and_race
@@ -222,15 +223,13 @@ class FetchTests(unittest.TestCase):
         env["HOME"] = home
         with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             os.environ.pop("THEBEES_RATINGS", None)
-            self.assertEqual(cli.main(["ratings", "fetch"]), 0)
+            with self.assertRaisesRegex(SystemExit, "appeared during fetch"):
+                cli.main(["ratings", "fetch"])
 
         with open(legacy, encoding="utf-8") as f:
             self.assertEqual(f.read(), legacy_raw)
         with open(primary, encoding="utf-8") as f:
-            written = json.load(f)
-        self.assertEqual(written["models"]["manual-new"], {"high": {"index": 42}})
-        self.assertEqual(written["models"]["manual-legacy"], {"low": {"index": 7}})
-        self.assertIn("big-1-2", written["models"])
+            self.assertEqual(f.read(), primary_raw)
 
 
 if __name__ == "__main__":
