@@ -1,5 +1,6 @@
 """Unit and Redis E2E tests for `thebees restart <seat>` (#58)."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -14,7 +15,7 @@ from unittest import mock
 
 import fakeredis
 
-from thebees import cli, spawn, store, worker
+from thebees import board, cli, spawn, store, worker
 
 try:
     from tests.test_worker_e2e import URL, ThebeesE2E, pid_alive, redis_up
@@ -71,7 +72,7 @@ class RestartUnitTests(unittest.TestCase):
 
 
 class RestartNamespaceTests(unittest.TestCase):
-    """Per-prefix state roots, legacy stop sentinels, the worker lock, and restart-worker.sh."""
+    """Per-prefix state roots, legacy stop sentinels, the worker lock, spawn refusal, and restart-worker.sh."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -115,10 +116,27 @@ class RestartNamespaceTests(unittest.TestCase):
         os.chmod(path, 0o755)
         return directory
 
+    def _fake_redis_cli(self):
+        return self._fake_bin(
+            "redis-cli",
+            'for arg in "$@"; do case $arg in state) echo waiting; exit 0 ;; esac; done\nexit 0\n',
+        )
+
     def _script_env(self, **extra):
         env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_STATE_DIR", "THEBEES_KEY_PREFIX")}
         env.update(XDG_STATE_HOME=self.tmp, **extra)
         return env
+
+    def _custom_root(self, prefix):
+        digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:12]
+        return os.path.join(self.tmp, "thebees-prefixes", f"{prefix.lower()}-{digest}")
+
+    def _run_script(self, room, seat, env):
+        return subprocess.run(
+            ["bash", RESTART_SCRIPT, room, seat, "--", "--harness", "cmd", "--role", "worker",
+             "--model", "fake-1", "--workspace", self.tmp],
+            capture_output=True, text=True, env=env,
+        )
 
     def _stop(self, r, prefix):
         args = SimpleNamespace(room="r", agent="w", frm="coordinator", reason="", json=False)
@@ -129,39 +147,81 @@ class RestartNamespaceTests(unittest.TestCase):
 
     def test_stop_never_touches_a_legacy_sentinel_for_another_prefix_worker(self):
         legacy = os.path.join(self.tmp, "swarm")
-        stub = self._stub(
-            None, "-m", "swarm", "--room", "r", "worker", "w", "cmd",
+        stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",
             env=dict(os.environ, SWARM_KEY_PREFIX="swarm", THEBEES_KEY_PREFIX="team"),
         )
         self._pid_file(legacy, "r", "w", stub.pid)
         self._stop(fakeredis.FakeRedis(decode_responses=True), "team")
-        self.assertTrue(os.path.exists(os.path.join(self.tmp, "thebees", "prefixes", "team", "r", "stop-w")))
+        self.assertTrue(os.path.exists(os.path.join(self._custom_root("team"), "r", "stop-w")))
         self.assertFalse(os.path.exists(os.path.join(legacy, "r", "stop-w")))
 
-    def test_stop_writes_a_legacy_sentinel_for_a_matching_legacy_worker(self):
+    def test_stop_writes_a_legacy_sentinel_for_a_matching_worker(self):
         legacy = os.path.join(self.tmp, "swarm")
-        for target in ("thebees", "team"):
-            with self.subTest(target=target):
-                stub = self._stub(
-                    None, "-m", "swarm", "--room", "r", "worker", "w", "cmd",
-                    env=dict(os.environ, SWARM_KEY_PREFIX=target),
-                )
+        for program, target in (
+            ("swarm", "thebees"), ("swarm", "team"), ("thebees", "thebees"), ("thebees", "team"),
+        ):
+            with self.subTest(program=program, target=target):
+                if program == "swarm":
+                    stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",
+                        env=dict(os.environ, SWARM_KEY_PREFIX=target),
+                    )
+                else:
+                    stub = self._stub(
+                        "thebees", "--room", "r", "worker", "w", "cmd",
+                        env=dict(os.environ, THEBEES_KEY_PREFIX=target),
+                    )
                 self._pid_file(legacy, "r", "w", stub.pid)
                 self._stop(fakeredis.FakeRedis(decode_responses=True), target)
                 self.assertTrue(os.path.exists(os.path.join(legacy, "r", "stop-w")))
-                stop = os.path.join(
-                    self.tmp, "thebees" if target == "thebees" else "thebees/prefixes/team", "r", "stop-w",
-                )
-                self.assertTrue(os.path.exists(stop))
+                primary = os.path.join(self.tmp, "thebees") if target == "thebees" else self._custom_root(target)
+                self.assertTrue(os.path.exists(os.path.join(primary, "r", "stop-w")))
                 os.remove(os.path.join(legacy, "r", "stop-w"))
                 stub.kill()
                 stub.wait(timeout=5)
                 self.stubs.remove(stub)
 
+    def test_stop_keeps_the_shared_swarm_sentinel_for_another_prefix_worker(self):
+        shared = os.path.join(self.tmp, "swarm")
+        for owner, expected in (("team", False), ("swarm", True)):
+            with self.subTest(owner=owner):
+                stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",
+                    env=dict(os.environ, SWARM_KEY_PREFIX=owner),
+                )
+                self._pid_file(shared, "r", "w", stub.pid)
+                self._stop(fakeredis.FakeRedis(decode_responses=True), "swarm")
+                self.assertEqual(os.path.exists(os.path.join(shared, "r", "stop-w")), expected)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(os.path.join(shared, "r", "stop-w"))
+                stub.kill()
+                stub.wait(timeout=5)
+                self.stubs.remove(stub)
+
+    def test_board_writes_the_legacy_sentinel_for_a_matching_worker(self):
+        legacy = os.path.join(self.tmp, "swarm")
+        stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",
+            env=dict(os.environ, SWARM_KEY_PREFIX="thebees"),
+        )
+        self._pid_file(legacy, "r", "w", stub.pid)
+        with mock.patch.dict(os.environ, self._script_env(), clear=True):
+            board.write_stop_file("r", "w", "bye")
+        self.assertTrue(os.path.exists(os.path.join(legacy, "r", "stop-w")))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "thebees", "r", "stop-w")))
+
+    def test_spawn_refuses_a_live_legacy_worker(self):
+        legacy = os.path.join(self.tmp, "swarm")
+        stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",
+            env=dict(os.environ, SWARM_KEY_PREFIX="thebees"),
+        )
+        self._pid_file(legacy, "r", "w", stub.pid)
+        with mock.patch.dict(os.environ, self._script_env(), clear=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                spawn.refuse_if_running("r", "w")
+        self.assertEqual(ctx.exception.code, 3)
+
     def test_worker_lock_refuses_a_live_legacy_worker(self):
         legacy = os.path.join(self.tmp, "swarm")
-        stub = self._stub(
-            None, "-m", "swarm", "--room", "r", "worker", "w", "cmd",
+        stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",
             env=dict(os.environ, SWARM_KEY_PREFIX="thebees"),
         )
         self._pid_file(legacy, "r", "w", stub.pid)
@@ -177,58 +237,128 @@ class RestartNamespaceTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 3)
         self.assertFalse(os.path.exists(os.path.join(locked.state_dir, "w.pid")))
 
-    def test_restart_worker_script_syntax(self):
-        res = subprocess.run(["bash", "-n", RESTART_SCRIPT], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0, res.stderr)
+    def test_run_restart_falls_back_to_the_legacy_pid(self):
+        for program, prefix_var in (("swarm", "SWARM_KEY_PREFIX"), ("thebees", "THEBEES_KEY_PREFIX")):
+            with self.subTest(program=program):
+                legacy_pid = os.path.join(self.tmp, "swarm", "r", "w.pid")
+                os.makedirs(os.path.dirname(legacy_pid), exist_ok=True)
+                stub = self._stub(
+                    program, "--room", "r", "worker", "w", "cmd",
+                    env=dict(os.environ, **{prefix_var: "thebees"}),
+                )
+                with open(legacy_pid, "w") as handle:
+                    handle.write(str(stub.pid))
+                args = SimpleNamespace(
+                    url="redis://127.0.0.1:6379/0", room="r", agent="w", force=False,
+                    timeout=1.0, confirm_timeout=1.0, json=False,
+                )
+                r = mock.Mock()
+                r.hgetall.return_value = {"state": "waiting", "harness": "cmd", "model": "fake-1"}
+                r.hget.return_value = "waiting"
+                r.smembers.return_value = set()
+                proc = mock.Mock(pid=5252)
+                with mock.patch.dict(os.environ, self._script_env(THEBEES_KEY_PREFIX="thebees"), clear=True), \
+                        mock.patch.object(spawn, "refuse_if_worker", return_value=None), \
+                        mock.patch.object(spawn, "refuse_if_sandboxed"), \
+                        mock.patch.object(store, "connect", return_value=r), \
+                        mock.patch.object(store, "moved_to", return_value="r"), \
+                        mock.patch.object(spawn, "_read_pid_file", return_value=(None, os.path.join(self.tmp, "w.pid"), "no pid file")), \
+                        mock.patch.object(spawn, "_verify_worker_pid", return_value=(True, {}, None)) as verify, \
+                        mock.patch.object(spawn.thebees_config, "load", return_value={}), \
+                        mock.patch.object(spawn.thebees_config, "seat", return_value={"harness": "cmd"}), \
+                        mock.patch.object(spawn.local, "get_mode", return_value="all"), \
+                        mock.patch.object(spawn, "join_or_rejoin"), \
+                        mock.patch.object(spawn, "launch_worker", return_value=(proc, "log")), \
+                        mock.patch.object(spawn, "_wait_for_restart_confirm", return_value=(True, "waiting", None)), \
+                        mock.patch.object(spawn, "state_dir", return_value=self.tmp), \
+                        mock.patch.object(spawn.os, "kill") as kill, \
+                        mock.patch.object(spawn, "_wait_for_exit", return_value=True), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(spawn.run_restart(args), 0)
+                verify.assert_called_once_with(r, stub.pid, "r", "w")
+                self.assertIn(mock.call(stub.pid, signal.SIGTERM), kill.call_args_list)
+                self.assertFalse(os.path.exists(legacy_pid))
+                stub.kill()
+                stub.wait(timeout=5)
+                self.stubs.remove(stub)
 
     def test_restart_worker_script_accepts_an_interpreter_prefixed_legacy_worker(self):
-        fakebin = self._fake_bin(
-            "redis-cli",
-            'for arg in "$@"; do case $arg in state) echo waiting; exit 0 ;; esac; done\nexit 0\n',
-        )
+        fakebin = self._fake_redis_cli()
         stub = self._stub(
             "swarm", "--room", "r", "worker", "w", "cmd",
             env=dict(os.environ, SWARM_KEY_PREFIX="thebees"),
         )
         self._pid_file(os.path.join(self.tmp, "thebees"), "r", "w", stub.pid)
         env = self._script_env(THEBEES_KEY_PREFIX="thebees", PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
-        res = subprocess.run(
-            ["bash", RESTART_SCRIPT, "r", "w", "--", "--harness", "cmd", "--role", "worker",
-             "--model", "fake-1", "--workspace", self.tmp],
-            capture_output=True, text=True, env=env,
+        res = self._run_script("r", "w", env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("respawn:", res.stdout)
+
+    def test_restart_worker_script_falls_back_to_the_legacy_root_for_a_thebees_worker(self):
+        fakebin = self._fake_redis_cli()
+        stub = self._stub(
+            "thebees", "--room", "r", "worker", "w", "cmd",
+            env=dict(os.environ, THEBEES_KEY_PREFIX="thebees"),
         )
+        self._pid_file(os.path.join(self.tmp, "swarm"), "r", "w", stub.pid)
+        env = self._script_env(THEBEES_KEY_PREFIX="thebees", PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
+        res = self._run_script("r", "w", env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("respawn:", res.stdout)
+
+    def test_restart_worker_script_accepts_a_room_named_worker(self):
+        fakebin = self._fake_redis_cli()
+        stub = self._stub(
+            "thebees", "--room", "worker", "worker", "alice", "claude",
+            env=dict(os.environ, THEBEES_KEY_PREFIX="thebees"),
+        )
+        self._pid_file(os.path.join(self.tmp, "thebees"), "worker", "alice", stub.pid)
+        env = self._script_env(THEBEES_KEY_PREFIX="thebees", PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
+        res = self._run_script("worker", "alice", env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("respawn:", res.stdout)
 
     def test_restart_worker_script_refuses_a_legacy_worker_on_another_prefix(self):
-        stub = self._stub(
-            None, "-m", "swarm", "--room", "r", "worker", "w", "cmd",
+        stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",
             env=dict(os.environ, SWARM_KEY_PREFIX="swarm", THEBEES_KEY_PREFIX="bus"),
         )
-        self._pid_file(os.path.join(self.tmp, "thebees", "prefixes", "bus"), "r", "w", stub.pid)
+        self._pid_file(self._custom_root("bus"), "r", "w", stub.pid)
         env = self._script_env(THEBEES_KEY_PREFIX="bus")
-        res = subprocess.run(
-            ["bash", RESTART_SCRIPT, "r", "w", "--", "--harness", "cmd", "--role", "worker",
-             "--model", "fake-1", "--workspace", self.tmp],
-            capture_output=True, text=True, env=env,
-        )
+        res = self._run_script("r", "w", env)
         self.assertEqual(res.returncode, 1)
         self.assertIn("belongs to key prefix 'swarm', not 'bus'", res.stderr)
 
+    def test_restart_worker_script_rejects_unrelated_tools(self):
+        stub = self._stub(None)
+        self._pid_file(os.path.join(self.tmp, "thebees"), "r", "w", stub.pid)
+        for reported in (
+            "mytool --dir /work/swarm --room r worker w cmd",
+            "python3 -m other /work/swarm --room r worker w cmd",
+        ):
+            with self.subTest(command=reported):
+                fakebin = self._fake_bin("ps", f'echo "{reported}"\n')
+                env = self._script_env(PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
+                res = self._run_script("r", "w", env)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("not a thebees/swarm worker", res.stderr)
+
     @unittest.skipIf(os.path.exists("/proc/self/environ"), "needs an OS without readable /proc/<pid>/environ")
     def test_restart_worker_script_refuses_unreadable_env_without_a_recorded_pid(self):
-        fakebin = self._fake_bin("ps", 'echo "/opt/bin/thebees --room r worker w cmd"\n')
-        self._fake_bin("redis-cli", "exit 0\n")
         stub = self._stub(None)
-        self._pid_file(os.path.join(self.tmp, "thebees", "prefixes", "bus"), "r", "w", stub.pid)
-        env = self._script_env(THEBEES_KEY_PREFIX="bus", PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
-        res = subprocess.run(
-            ["bash", RESTART_SCRIPT, "r", "w", "--", "--harness", "cmd", "--role", "worker",
-             "--model", "fake-1", "--workspace", self.tmp],
-            capture_output=True, text=True, env=env,
-        )
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("cannot confirm worker pid", res.stderr)
+        self._pid_file(self._custom_root("bus"), "r", "w", stub.pid)
+        self._fake_bin("redis-cli", "exit 0\n")
+        command = "/opt/bin/thebees --room r worker w cmd"
+        for body in (
+            f'echo "{command}"\n',
+            'case " $* " in *" -Eww "*) '
+            f'echo "{command} redis://h/0?db=0" ;; *) echo "{command}" ;; esac\n',
+        ):
+            with self.subTest(body=body):
+                fakebin = self._fake_bin("ps", body)
+                env = self._script_env(THEBEES_KEY_PREFIX="bus", PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
+                res = self._run_script("r", "w", env)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("cannot confirm worker pid", res.stderr)
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
@@ -339,12 +469,11 @@ class ThebeesRestartE2E(ThebeesE2E):
 
     def test_restart_reports_timeout_when_worker_ignores_sigterm_and_spawns_no_duplicate(self):
         # Launch a stub process whose command line identifies it as this room's worker and ignores SIGTERM.
+        stub_script = os.path.join(self.tmp, "thebees")
+        with open(stub_script, "w", encoding="utf-8") as handle:
+            handle.write("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)\n")
         stub = subprocess.Popen(
-            [
-                sys.executable, "-c",
-                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
-                "-m", "thebees", "--room", self.room, "worker", "w-ign", "cmd",
-            ],
+            [sys.executable, stub_script, "--room", self.room, "worker", "w-ign", "cmd"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=self.env,

@@ -197,19 +197,6 @@ def cmd_done(r, args):
     return 0
 
 
-def _write_stop_file(room, agent, reason):
-    from thebees import spawn
-
-    paths = [store.room_file(room, f"stop-{agent}")]
-    legacy_path, legacy_pid = spawn.find_legacy_worker_pid(room, agent, store.key_prefix())
-    if legacy_pid is not None:
-        paths.append(os.path.join(os.path.dirname(legacy_path), f"stop-{agent}"))
-    for path in paths:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as sentinel:
-            sentinel.write(f"{reason}\n" if reason else "")
-
-
 def cmd_stop(r, args):
     room, agent = args.room, args.agent
     if agent == "all":
@@ -219,8 +206,9 @@ def cmd_stop(r, args):
         print(f"thebees stop: warning: no agent '{agent}' in room={room}", file=sys.stderr)
     room, receipt = _post(r, room, args.frm, agent, store.SHUTDOWN)
     args.room = room
+    from thebees import spawn
     try:
-        _write_stop_file(room, agent, args.reason)
+        spawn.write_stop_sentinels(room, agent, args.reason, r=r)
     except OSError as exc:
         print(f"thebees stop: the shutdown was sent ({receipt}) but the stop file failed: {exc}", file=sys.stderr)
         return 1

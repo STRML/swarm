@@ -5,6 +5,7 @@ them, decides who receives a post, and manages the roster and the room's lifecyc
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -117,9 +118,10 @@ def account_state_roots():
 def state_root():
     """Worker state directory: one isolated root per Redis prefix.
 
-    `thebees` keeps `$XDG_STATE_HOME/thebees` and `swarm` keeps its pre-migration `$XDG_STATE_HOME/swarm`; every
-    other prefix gets its own `$XDG_STATE_HOME/thebees/prefixes/<prefix>` so two namespaces never share pid locks
-    or stop sentinels. `THEBEES_STATE_DIR` overrides all of them."""
+    `thebees` keeps `$XDG_STATE_HOME/thebees` and `swarm` keeps its pre-migration `$XDG_STATE_HOME/swarm`. Every
+    other prefix gets `<xdg>/thebees-prefixes/<lowercased-prefix>-<sha256[:12]>`: a sibling of `thebees` (so a
+    default-prefix room named `prefixes` cannot collide with it) whose hash keeps `team` and `Team` apart on a
+    case-insensitive filesystem. `THEBEES_STATE_DIR` overrides all of them."""
     if os.environ.get("THEBEES_STATE_DIR"):
         return os.path.abspath(os.environ["THEBEES_STATE_DIR"])
     xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
@@ -130,7 +132,8 @@ def state_root():
         return os.path.join(xdg, "swarm")
     if prefix in (".", ".."):
         raise SystemExit(f"thebees: THEBEES_KEY_PREFIX={prefix!r} cannot be a state directory name")
-    return os.path.join(xdg, "thebees", "prefixes", prefix)
+    digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(xdg, "thebees-prefixes", f"{prefix.lower()}-{digest}")
 
 
 def legacy_state_root():

@@ -48,7 +48,11 @@ else
   case $prefix in
     thebees) state_root=$xdg/thebees ;;
     swarm) state_root=$xdg/swarm ;;
-    *) state_root=$xdg/thebees/prefixes/$prefix ;;
+    *)
+      lower=$(printf '%s' "$prefix" | tr '[:upper:]' '[:lower:]')
+      hash=$(printf '%s' "$prefix" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-12)
+      state_root=$xdg/thebees-prefixes/$lower-$hash
+      ;;
   esac
   if [ "$state_root" = "$xdg/swarm" ]; then legacy_root=""; else legacy_root=$xdg/swarm; fi
 fi
@@ -80,52 +84,85 @@ for candidate in "$primary_pidfile" "$legacy_pidfile"; do
   fi
 done
 [ -n "$pidfile" ] || die "no live pid file: $primary_pidfile${legacy_pidfile:+ (also checked $legacy_pidfile)}"
-cmd=$(ps -p "$old" -o command=) || die "pid $old is not running (stale pid file)"
+cmd=$(ps -ww -p "$old" -o command=) || die "pid $old is not running (stale pid file)"
 # spawn starts workers as: python -m thebees (or legacy swarm) --url U --room R worker SEAT HARNESS ...
-# or via the executable directly (/path/to/thebees or /path/to/swarm), or an interpreter running that script.
+# or via the executable directly (/path/to/thebees or /path/to/swarm), or a Python interpreter running that script.
 read -r -a toks <<< "$cmd"
-w_idx=-1
-for i in "${!toks[@]}"; do
-  if [ "${toks[$i]}" = worker ]; then w_idx=$i; break; fi
-done
-[ "$w_idx" -ge 0 ] || die "pid $old is not a thebees/swarm worker: $cmd"
-program=""
-case ${toks[0]##*/} in
-  thebees) program=thebees ;;
-  swarm) program=swarm ;;
-esac
-saw_script=0
-i=1
-while [ "$i" -lt "$w_idx" ] && [ -z "$program" ]; do
-  tok=${toks[$i]}
-  case $tok in
-    --url|--room|--model|--effort|--workspace|-c|-X|-W|-Q) i=$((i + 2)); continue ;;
-    --url=*|--room=*|--model=*|--effort=*|--workspace=*|-X*|-W*|-Q*) i=$((i + 1)); continue ;;
-    -m)
-      if [ $((i + 1)) -lt "$w_idx" ]; then
-        case ${toks[$((i + 1))]} in
-          thebees|swarm) program=${toks[$((i + 1))]} ;;
-        esac
-      fi
-      i=$((i + 2)); continue ;;
-    -*) i=$((i + 1)); continue ;;
+[ "${#toks[@]}" -ge 1 ] || die "pid $old is not a thebees/swarm worker: $cmd"
+is_python() {
+  case ${1##*/} in
+    python|python[0-9]*|pypy[0-9]*) return 0 ;;
+    *) return 1 ;;
   esac
-  if [ "$saw_script" = 0 ]; then
-    case ${tok##*/} in
-      thebees|swarm) program=${tok##*/} ;;
-      *) saw_script=1 ;;
-    esac
-  fi
-  i=$((i + 1))
-done
-[ -n "$program" ] || die "pid $old is not a thebees/swarm worker: $cmd"
+}
+program=""
+start=1
+case ${toks[0]##*/} in
+  thebees|swarm) program=${toks[0]##*/} ;;
+  *)
+    is_python "${toks[0]}" || die "pid $old is not a thebees/swarm worker: $cmd"
+    i=1
+    while [ "$i" -lt "${#toks[@]}" ]; do
+      tok=${toks[$i]}
+      case $tok in
+        -c) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+        -m)
+          [ $((i + 1)) -lt "${#toks[@]}" ] || die "pid $old is not a thebees/swarm worker: $cmd"
+          case ${toks[$((i + 1))]} in
+            thebees|swarm) program=${toks[$((i + 1))]}; start=$((i + 2)) ;;
+            *) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+          esac
+          break ;;
+        -m*)
+          case ${tok#-m} in
+            thebees|swarm) program=${tok#-m}; start=$((i + 1)) ;;
+            *) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+          esac
+          break ;;
+        -X|-W|-Q) i=$((i + 2)); continue ;;
+        -X*|-W*|-Q*) i=$((i + 1)); continue ;;
+        -) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+        -*) i=$((i + 1)); continue ;;
+      esac
+      case ${tok##*/} in
+        thebees|swarm) program=${tok##*/}; start=$((i + 1)) ;;
+        *) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+      esac
+      break
+    done
+    [ -n "$program" ] || die "pid $old is not a thebees/swarm worker: $cmd"
+    ;;
+esac
 is_legacy=0
 [ "$program" = swarm ] && is_legacy=1
-if [ -n "$legacy_pidfile" ] && [ "$pidfile" = "$legacy_pidfile" ] && [ "$is_legacy" != 1 ]; then
-  die "pid $old in $pidfile is not a legacy swarm worker: $cmd"
-fi
-case " $cmd " in *" --room $room "*|*" --room=$room "*) ;; *) die "pid $old is not in room $room (moved or reused pid): $cmd" ;; esac
-case " $cmd " in *" worker $seat "*) ;; *) die "pid $old is not seat $seat: $cmd" ;; esac
+w_idx=-1
+i=$start
+while [ "$i" -lt "${#toks[@]}" ]; do
+  tok=${toks[$i]}
+  case $tok in
+    --url|--room|--model|--effort|--workspace) i=$((i + 2)); continue ;;
+    --*=*) i=$((i + 1)); continue ;;
+    -*) i=$((i + 1)); continue ;;
+  esac
+  if [ "$tok" = worker ]; then w_idx=$i; fi
+  break
+done
+[ "$w_idx" -ge 0 ] || die "pid $old is not a thebees/swarm worker: $cmd"
+[ $((w_idx + 1)) -lt "${#toks[@]}" ] || die "pid $old is not a thebees/swarm worker: $cmd"
+worker_agent=${toks[$((w_idx + 1))]}
+room_opt=""
+i=0
+while [ "$i" -lt "${#toks[@]}" ]; do
+  case ${toks[$i]} in
+    --room)
+      [ $((i + 1)) -lt "${#toks[@]}" ] && room_opt=${toks[$((i + 1))]}
+      i=$((i + 2)) ;;
+    --room=*) room_opt=${toks[$i]#--room=}; i=$((i + 1)) ;;
+    *) i=$((i + 1)) ;;
+  esac
+done
+[ -z "$room_opt" ] || [ "$room_opt" = "$room" ] || die "pid $old is not in room $room (moved or reused pid): $cmd"
+[ "$worker_agent" = "$seat" ] || die "pid $old is not seat $seat: $cmd"
 worker_url=$(printf '%s\n' "$cmd" | sed -n 's/.* --url \([^ ]*\).*/\1/p')
 [ -n "$worker_url" ] && url=$worker_url
 
@@ -134,37 +171,52 @@ recorded_pid=$(rcli hget "$key" worker_pid 2>/dev/null || true)
 if [ -n "$recorded_pid" ] && [ "$recorded_pid" != "$old" ]; then
   die "pid $old does not match recorded worker pid $recorded_pid for prefix $target_prefix"
 fi
+take_prefix_kv() {
+  case $1 in
+    SWARM_KEY_PREFIX=?*)
+      if [ "$is_legacy" = 1 ]; then proc_prefix=${1#SWARM_KEY_PREFIX=}; fi ;;
+    THEBEES_KEY_PREFIX=?*)
+      if [ "$is_legacy" = 0 ]; then proc_prefix=${1#THEBEES_KEY_PREFIX=}; fi ;;
+  esac
+}
 known=0
 proc_prefix=""
 if [ -r "/proc/$old/environ" ]; then
   known=1
   while IFS= read -r -d '' kv || [ -n "$kv" ]; do
-    case $kv in
-      SWARM_KEY_PREFIX=?*)
-        if [ "$is_legacy" = 1 ]; then proc_prefix=${kv#SWARM_KEY_PREFIX=}; fi ;;
-      THEBEES_KEY_PREFIX=?*)
-        if [ "$is_legacy" = 0 ]; then proc_prefix=${kv#THEBEES_KEY_PREFIX=}; fi ;;
-    esac
+    take_prefix_kv "$kv"
   done < "/proc/$old/environ"
 else
   case $(uname -s) in
     Darwin) proc_env=$(ps -Eww -p "$old" -o command= 2>/dev/null || true) ;;
     *) proc_env=$(ps eww -p "$old" -o command= 2>/dev/null || true) ;;
   esac
+  env_tail=""
   if [ -n "$proc_env" ]; then
-    for tok in $proc_env; do
-      case $tok in [A-Za-z_]*=*) known=1; break ;; esac
+    case $proc_env in
+      "$cmd"*) env_tail=${proc_env#"$cmd"} ;;
+    esac
+    while :; do
+      case $env_tail in
+        " "*) env_tail=${env_tail# } ;;
+        *) break ;;
+      esac
     done
-    if [ "$known" = 1 ]; then
-      for tok in $proc_env; do
-        case $tok in
-          SWARM_KEY_PREFIX=?*)
-            if [ "$is_legacy" = 1 ]; then proc_prefix=${tok#SWARM_KEY_PREFIX=}; fi ;;
-          THEBEES_KEY_PREFIX=?*)
-            if [ "$is_legacy" = 0 ]; then proc_prefix=${tok#THEBEES_KEY_PREFIX=}; fi ;;
-        esac
-      done
-    fi
+  fi
+  if [ -n "$env_tail" ]; then
+    set -f
+    for tok in $env_tail; do
+      case $tok in
+        *=*)
+          name=${tok%%=*}
+          case $name in
+            ''|*[!A-Za-z0-9_]*|[0-9]*) ;;
+            *) known=1; take_prefix_kv "$tok" ;;
+          esac
+          ;;
+      esac
+    done
+    set +f
   fi
 fi
 if [ "$known" = 1 ]; then

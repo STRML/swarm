@@ -283,14 +283,19 @@ def refuse_if_worker(cmd_name):
     return 2
 
 
-def refuse_if_running(room, agent):
+def refuse_if_running(room, agent, *, r=None):
     try:
         pid = int(open(os.path.join(state_dir(room), f"{agent}.pid")).read().strip())
         os.kill(pid, 0)
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
-        return
-    sys.stderr.write(f"thebees spawn: {agent} is already running in room={room} (pid {pid})\n")
-    sys.exit(3)
+        pid = None
+    if pid is not None:
+        sys.stderr.write(f"thebees spawn: {agent} is already running in room={room} (pid {pid})\n")
+        sys.exit(3)
+    _legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, store.key_prefix(), r=r)
+    if legacy_pid is not None:
+        sys.stderr.write(f"thebees spawn: {agent} is already running in room={room} (pid {legacy_pid})\n")
+        sys.exit(3)
 
 
 def clear_stop_sentinel(room, agent):
@@ -580,9 +585,9 @@ def run_spawn(args):
         sys.stderr.write("thebees spawn: --room is required (joining replays the room's broadcasts)\n")
         return 2
     refuse_if_sandboxed()
-    refuse_if_running(args.room, args.agent)
-    cfg = thebees_config.load()
     r = store.connect(args.url)
+    refuse_if_running(args.room, args.agent, r=r)
+    cfg = thebees_config.load()
     if err := _resolve_spawn_options(cfg, args, r):
         sys.stderr.write(f"thebees spawn: {err}\n")
         return 2
@@ -662,60 +667,85 @@ def _process_command(pid):
     return cmd or None
 
 
-_PY_VALUE_FLAGS = ("-c", "-X", "-W", "-Q")
-_CLI_VALUE_FLAGS = ("--url", "--room", "--model", "--effort", "--workspace")
+_VALUE_FLAGS = ("--url", "--room", "--model", "--effort", "--workspace")
+_PY_VALUE_FLAGS = ("-X", "-W", "-Q")
+_PY_INTERP_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?|pypy\d*(?:\.\d+)*", re.I)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
-def _worker_cmd_program(tokens, w_idx):
-    """Return `'thebees'` or `'swarm'` when `tokens[:w_idx]` invokes that CLI, else None.
+def _program_and_start(tokens):
+    """`(program, index)` when `tokens` invokes thebees/swarm and `tokens[index:]` follows the CLI, else `(None, 0)`.
 
-    Accepts a direct executable, `-m thebees`/`-m swarm`, and an interpreter followed by the script
-    (`python3 -u /opt/bin/thebees ...`). Option values such as `--workspace /work/swarm` are skipped, and an
-    unrelated script (`python runner.py --workspace /work/swarm ...`) is never mistaken for the CLI."""
+    Accepts a direct executable, a Python interpreter running `-m thebees`/`-m swarm`, and a Python interpreter
+    running a script named `thebees`/`swarm`. `-c`, `-m <other>` and any unrelated script or tool are rejected."""
     exe_base = os.path.basename(tokens[0])
     if exe_base in ("thebees", "swarm"):
-        return exe_base
-    saw_script = False
+        return exe_base, 1
+    if not _PY_INTERP_RE.fullmatch(exe_base):
+        return None, 0
     i = 1
-    while i < w_idx:
+    while i < len(tokens):
         tok = tokens[i]
-        if tok in _PY_VALUE_FLAGS or tok in _CLI_VALUE_FLAGS:
+        if tok == "-c":
+            return None, 0
+        if tok == "-m" or tok.startswith("-m"):
+            module = tokens[i + 1] if tok == "-m" and i + 1 < len(tokens) else tok[2:]
+            if module in ("thebees", "swarm"):
+                return module, i + (2 if tok == "-m" else 1)
+            return None, 0
+        if tok in _PY_VALUE_FLAGS:
             i += 2
-            continue
-        if tok.startswith(("--url=", "--room=", "--model=", "--effort=", "--workspace=")):
-            i += 1
             continue
         if tok.startswith(("-X", "-W", "-Q")):
             i += 1
             continue
-        if tok == "-m":
-            if i + 1 < w_idx and tokens[i + 1] in ("thebees", "swarm"):
-                return tokens[i + 1]
+        if tok.startswith("-"):
+            if tok == "-":
+                return None, 0
+            i += 1
+            continue
+        script_base = os.path.basename(tok)
+        if script_base in ("thebees", "swarm"):
+            return script_base, i + 1
+        return None, 0
+    return None, 0
+
+
+def _worker_index(tokens, start):
+    """Index of the `worker` subcommand after the CLI's global options, or -1 when the first positional is not it."""
+    i = start
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _VALUE_FLAGS:
             i += 2
             continue
-        if not tok.startswith("-") and not saw_script:
-            script_base = os.path.basename(tok)
-            if script_base in ("thebees", "swarm"):
-                return script_base
-            saw_script = True
-        i += 1
-    return None
+        if tok.startswith("--") and "=" in tok:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return i if tok == "worker" else -1
+    return -1
 
 
-def _parse_worker_cmd(cmd):
-    """Parse a running `thebees worker` (or legacy `swarm worker`) command line; returns a dict or None."""
+def _parse_worker_cmd_full(cmd):
+    """Parse a running worker command line; returns `(info, program)` or `(None, None)`.
+
+    `info` carries the six spawn fields (`agent`, `harness`, `room`, `model`, `effort`, `workspace`) and `program`
+    is `'thebees'` or legacy `'swarm'`."""
     try:
         tokens = shlex.split(cmd)
     except ValueError:
         tokens = cmd.split()
-    if not tokens or "worker" not in tokens:
-        return None
-    w_idx = tokens.index("worker")
-    if w_idx + 1 >= len(tokens):
-        return None
-    if not _worker_cmd_program(tokens, w_idx):
-        return None
+    if not tokens:
+        return None, None
+    program, start = _program_and_start(tokens)
+    if program is None:
+        return None, None
+    w_idx = _worker_index(tokens, start)
+    if w_idx < 0 or w_idx + 1 >= len(tokens):
+        return None, None
     info = {
         "agent": tokens[w_idx + 1],
         "harness": None,
@@ -738,6 +768,12 @@ def _parse_worker_cmd(cmd):
                 info[key] = tok.split("=", 1)[1]
                 break
         i += 1
+    return info, program
+
+
+def _parse_worker_cmd(cmd):
+    """Parse a running `thebees worker` (or legacy `swarm worker`) command line; returns a dict or None."""
+    info, _program = _parse_worker_cmd_full(cmd)
     return info
 
 
@@ -755,6 +791,9 @@ def _process_env(pid):
                 key, value = item.split(b"=", 1)
                 env[key.decode("utf-8", "ignore")] = value.decode("utf-8", "ignore")
         return env
+    cmd = _process_command(pid)
+    if cmd is None:
+        return None
     flags = ["-Eww"] if sys.platform == "darwin" else ["eww"]
     try:
         res = subprocess.run(["ps", *flags, "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=2)
@@ -762,8 +801,14 @@ def _process_env(pid):
         return None
     if res.returncode != 0 or not res.stdout.strip():
         return None
+    out = res.stdout.strip()
+    if not out.startswith(cmd):
+        return None
+    tail = out[len(cmd):].strip()
+    if not tail:
+        return None
     env = {}
-    for token in res.stdout.split():
+    for token in tail.split():
         if _ENV_ASSIGN_RE.match(token):
             key, value = token.split("=", 1)
             env[key] = value
@@ -783,38 +828,80 @@ def _process_effective_prefix(pid, *, is_legacy):
     return True, env.get("THEBEES_KEY_PREFIX") or "thebees"
 
 
-def find_legacy_worker_pid(room, agent, target_prefix):
-    """`(pid_path, pid)` for a live legacy `swarm` worker on `target_prefix` under `<xdg>/swarm`, else `(None, None)`."""
-    legacy_root = store.legacy_state_root()
-    if legacy_root is None:
-        return None, None
-    pid_path = os.path.join(legacy_root, room, f"{agent}.pid")
+def _worker_at(pid_path, room, agent, *, r=None):
+    """`(pid, program, known, prefix)` for a live worker recorded at `pid_path`, or None."""
     try:
         with open(pid_path, encoding="utf-8") as handle:
             pid = int(handle.read().strip())
     except (FileNotFoundError, OSError, ValueError):
-        return None, None
+        return None
     if pid <= 1 or not _pid_alive(pid):
-        return None, None
+        return None
     cmd = _process_command(pid)
     if cmd is None:
-        return None, None
-    info = _parse_worker_cmd(cmd)
+        return None
+    info, program = _parse_worker_cmd_full(cmd)
     if info is None or info["agent"] != agent:
-        return None, None
+        return None
     cmd_room = info.get("room")
-    if cmd_room and cmd_room != room:
+    if cmd_room and cmd_room != room and (r is None or store.moved_to(r, cmd_room) != room):
+        return None
+    known, proc_prefix = _process_effective_prefix(pid, is_legacy=(program == "swarm"))
+    return pid, program, known, proc_prefix
+
+
+def _legacy_worker(room, agent, *, r=None):
+    """Live worker recorded at `<xdg>/swarm/<room>/<agent>.pid`, or None.
+
+    Both legacy `swarm` workers and pre-fix `thebees` workers wrote pid files there; the program decides which
+    key-prefix variable is authoritative."""
+    legacy_root = store.legacy_state_root()
+    if legacy_root is None:
+        return None
+    pid_path = os.path.join(legacy_root, room, f"{agent}.pid")
+    found = _worker_at(pid_path, room, agent, r=r)
+    if found is None:
+        return None
+    return (pid_path, *found)
+
+
+def find_legacy_worker_pid(room, agent, target_prefix, *, r=None):
+    """`(pid_path, pid)` for a live worker on `target_prefix` under `<xdg>/swarm`, else `(None, None)`.
+
+    Accepts a legacy `swarm` worker (verified through `SWARM_KEY_PREFIX`) or a pre-fix `thebees` worker
+    (verified through `THEBEES_KEY_PREFIX`) and follows a rolled room when `r` is given."""
+    worker = _legacy_worker(room, agent, r=r)
+    if worker is None:
         return None, None
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError:
-        tokens = cmd.split()
-    if _worker_cmd_program(tokens, tokens.index("worker")) != "swarm":
-        return None, None
-    known, proc_prefix = _process_effective_prefix(pid, is_legacy=True)
+    pid_path, pid, _program, known, proc_prefix = worker
     if not known or proc_prefix != target_prefix:
         return None, None
     return pid_path, pid
+
+
+def write_stop_sentinels(room, agent, reason, *, r=None):
+    """Write the stop sentinel(s) that reach a worker for `(room, agent)` in the current Redis namespace.
+
+    When the primary root is the shared `<xdg>/swarm` (the `swarm` prefix), a live worker there that verifiably
+    belongs to another prefix keeps the file: writing it would stop that worker instead. Otherwise the primary
+    file is always written, and the shared `<xdg>/swarm` file too when a matching legacy worker owns it."""
+    target_prefix = store.key_prefix()
+    primary = store.room_file(room, f"stop-{agent}")
+    paths = []
+    if store.legacy_state_root() is None and not os.environ.get("THEBEES_STATE_DIR"):
+        shared_pid = os.path.join(os.path.dirname(primary), f"{agent}.pid")
+        worker = _worker_at(shared_pid, room, agent, r=r)
+        if worker is None or not worker[2] or worker[3] == target_prefix:
+            paths.append(primary)
+    else:
+        paths.append(primary)
+        legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, target_prefix, r=r)
+        if legacy_pid is not None:
+            paths.append(os.path.join(os.path.dirname(legacy_path), f"stop-{agent}"))
+    for path in paths:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"{reason}\n" if reason else "")
 
 
 def _verify_worker_pid(r, pid, room, agent):
@@ -822,7 +909,7 @@ def _verify_worker_pid(r, pid, room, agent):
     cmd = _process_command(pid)
     if cmd is None:
         return False, {}, f"pid {pid} is not running"
-    info = _parse_worker_cmd(cmd)
+    info, program = _parse_worker_cmd_full(cmd)
     if info is None:
         return False, {}, f"pid {pid} is not a thebees worker: {cmd}"
     if info["agent"] != agent:
@@ -834,12 +921,7 @@ def _verify_worker_pid(r, pid, room, agent):
     recorded_pid = r.hget(store.k_member(room, agent), "worker_pid")
     if recorded_pid and recorded_pid != str(pid):
         return False, {}, f"pid {pid} does not match recorded worker pid {recorded_pid} for prefix {target_prefix!r}"
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError:
-        tokens = cmd.split()
-    is_legacy = _worker_cmd_program(tokens, tokens.index("worker")) == "swarm"
-    known, proc_prefix = _process_effective_prefix(pid, is_legacy=is_legacy)
+    known, proc_prefix = _process_effective_prefix(pid, is_legacy=(program == "swarm"))
     if known and proc_prefix != target_prefix:
         return False, {}, f"pid {pid} belongs to key prefix {proc_prefix!r}, not {target_prefix!r}"
     if not known and recorded_pid != str(pid):
@@ -904,7 +986,7 @@ def run_restart(args, *, before_launch=None):
 
     old_pid, pid_path, pid_err = _read_pid_file(room, agent)
     if pid_err or not _pid_alive(old_pid):
-        legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, store.key_prefix())
+        legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, store.key_prefix(), r=r)
         if legacy_pid is not None:
             old_pid, pid_path, pid_err = legacy_pid, legacy_path, None
     if pid_err:
