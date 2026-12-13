@@ -19,8 +19,8 @@ from unittest import mock
 import fakeredis
 import redis
 
-from swarm import config as swarm_config
-from swarm import spawn, store, worker
+from thebees import config as thebees_config
+from thebees import spawn, store, worker
 
 CFG = {
     "seats": {
@@ -45,64 +45,64 @@ NO_MODE = types.SimpleNamespace(hget=lambda *_: None)
 
 class ChooseTest(unittest.TestCase):
     def test_most_headroom_wins_inside_the_band(self):
-        seat = swarm_config.choose(CFG, "worker", {"claude": -10, "claude-b": 16, "codex": 3})
+        seat = thebees_config.choose(CFG, "worker", {"claude": -10, "claude-b": 16, "codex": 3})
         self.assertEqual(seat, {"harness": "claude-b", "model": "sonnet", "effort": None})
 
     def test_band_excludes_models_outside_it(self):
-        seat = swarm_config.choose(CFG, "worker", {"claude": 50, "claude-b": -50, "codex": -50})
+        seat = thebees_config.choose(CFG, "worker", {"claude": 50, "claude-b": -50, "codex": -50})
         self.assertEqual(seat["model"], "sonnet")
 
     def test_throttled_seat_is_skipped(self):
-        seat = swarm_config.choose(CFG, "worker", {"claude": "throttled", "claude-b": "throttled", "codex": -20})
+        seat = thebees_config.choose(CFG, "worker", {"claude": "throttled", "claude-b": "throttled", "codex": -20})
         self.assertEqual(seat, {"harness": "codex", "model": "sol", "effort": "high"})
 
     def test_read_only_seat_never_takes_a_writing_role(self):
-        seat = swarm_config.choose(CFG, "worker", {"agy": 99, "claude": -1, "claude-b": -2, "codex": -3})
+        seat = thebees_config.choose(CFG, "worker", {"agy": 99, "claude": -1, "claude-b": -2, "codex": -3})
         self.assertNotEqual(seat["harness"], "agy")
 
     def test_read_only_role_may_use_agy_with_unknown_quota(self):
-        seat = swarm_config.choose(CFG, "verifier", {"claude": -5, "claude-b": -5, "codex": -5, "agy": None})
+        seat = thebees_config.choose(CFG, "verifier", {"claude": -5, "claude-b": -5, "codex": -5, "agy": None})
         self.assertEqual(seat, {"harness": "agy", "model": "neon", "effort": None})
 
     def test_a_seat_with_no_score_competes_at_unknown_score(self):
         scores = {"claude": -5, "claude-b": -5, "codex": -5, "agy": None}
-        self.assertEqual(swarm_config.choose(dict(CFG, unknown_score=-20), "verifier", scores)["harness"], "claude")
+        self.assertEqual(thebees_config.choose(dict(CFG, unknown_score=-20), "verifier", scores)["harness"], "claude")
         scores["claude"] = 7
-        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "claude")
-        self.assertEqual(swarm_config.choose(dict(CFG, unknown_score=500.0), "verifier", scores)["harness"], "agy")
+        self.assertEqual(thebees_config.choose(CFG, "verifier", scores)["harness"], "claude")
+        self.assertEqual(thebees_config.choose(dict(CFG, unknown_score=500.0), "verifier", scores)["harness"], "agy")
 
     def test_a_failed_meter_is_the_only_tier_below_a_scored_seat_and_never_a_number(self):
         scores = {"claude": -50, "claude-b": "throttled", "codex": "failed", "agy": None}
-        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "agy")
+        self.assertEqual(thebees_config.choose(CFG, "verifier", scores)["harness"], "agy")
         scores["agy"] = "throttled"
-        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "claude")
+        self.assertEqual(thebees_config.choose(CFG, "verifier", scores)["harness"], "claude")
         scores["claude"] = "throttled"
-        self.assertEqual(swarm_config.choose(CFG, "verifier", scores)["harness"], "codex")
+        self.assertEqual(thebees_config.choose(CFG, "verifier", scores)["harness"], "codex")
         cfg = dict(CFG, unknown_score=500.0)
-        self.assertEqual(swarm_config.choose(cfg, "verifier", {"claude": "throttled", "claude-b": "throttled", "codex": "failed", "agy": -90})["harness"], "agy")
+        self.assertEqual(thebees_config.choose(cfg, "verifier", {"claude": "throttled", "claude-b": "throttled", "codex": "failed", "agy": -90})["harness"], "agy")
 
     def test_the_spread_penalty_cannot_lift_a_failed_seat_over_a_seat_with_a_score(self):
         cfg = dict(CFG, spread_penalty=10)
         scores = {"claude": 5, "claude-b": "throttled", "codex": "failed"}
         load = {"claude": 50}
-        self.assertEqual(swarm_config.choose(cfg, "worker", scores, load)["harness"], "claude")
+        self.assertEqual(thebees_config.choose(cfg, "worker", scores, load)["harness"], "claude")
 
     def test_a_failed_seat_is_still_eligible_when_it_is_the_only_one(self):
         scores = {"claude": "throttled", "claude-b": "throttled", "codex": "failed"}
-        self.assertEqual(swarm_config.choose(CFG, "worker", scores)["harness"], "codex")
+        self.assertEqual(thebees_config.choose(CFG, "worker", scores)["harness"], "codex")
 
     def test_tie_goes_to_the_smarter_model(self):
-        seat = swarm_config.choose(CFG, "verifier", {"claude": 0, "claude-b": -9, "codex": 0, "agy": "throttled"})
+        seat = thebees_config.choose(CFG, "verifier", {"claude": 0, "claude-b": -9, "codex": 0, "agy": "throttled"})
         self.assertEqual(seat["model"], "opus")
 
     def test_no_candidate_is_a_clear_error(self):
         with self.assertRaises(SystemExit) as caught:
-            swarm_config.choose(CFG, "worker", {k: "throttled" for k in ("claude", "claude-b", "codex")})
+            thebees_config.choose(CFG, "worker", {k: "throttled" for k in ("claude", "claude-b", "codex")})
         self.assertIn("54-58", str(caught.exception))
 
     def test_unknown_role_is_a_clear_error(self):
         with self.assertRaises(SystemExit) as caught:
-            swarm_config.choose(CFG, "monitor", {})
+            thebees_config.choose(CFG, "monitor", {})
         self.assertIn("roles.monitor", str(caught.exception))
 
 
@@ -112,20 +112,20 @@ class ScoreValidatorTest(unittest.TestCase):
     def test_a_score_is_a_finite_number_throttled_failed_or_null_and_never_a_boolean(self):
         for value in (0, -5, 3.5, 1e300, None, "throttled", "failed"):
             with self.subTest(value=value):
-                self.assertTrue(swarm_config.valid_score(value))
+                self.assertTrue(thebees_config.valid_score(value))
         for value in self.BAD:
             with self.subTest(value=value):
-                self.assertFalse(swarm_config.valid_score(value))
+                self.assertFalse(thebees_config.valid_score(value))
 
     def test_an_invalid_score_ranks_as_a_failed_meter_and_never_raises(self):
         for value in self.BAD:
             with self.subTest(value=value):
-                self.assertEqual(swarm_config.seat_rank(CFG, {"claude": value}, "claude")[0], swarm_config.FAILED)
+                self.assertEqual(thebees_config.seat_rank(CFG, {"claude": value}, "claude")[0], thebees_config.FAILED)
 
     def test_clean_scores_turns_each_invalid_score_into_failed_with_one_stderr_line_naming_the_seat(self):
         scores = {"claude": float("nan"), "codex": 50.0, "agy": True, "claude-b": "throttled", "x": None}
         lines = []
-        cleaned = swarm_config.clean_scores(scores, lines.append)
+        cleaned = thebees_config.clean_scores(scores, lines.append)
         self.assertEqual(cleaned, {"claude": "failed", "codex": 50.0, "agy": "failed", "claude-b": "throttled", "x": None})
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].count("claude") >= 1 and "agy" in lines[1])
@@ -133,8 +133,8 @@ class ScoreValidatorTest(unittest.TestCase):
     def test_a_nan_or_infinite_score_cannot_win_a_pick(self):
         for value in (float("nan"), float("inf")):
             with self.subTest(value=value):
-                scores = swarm_config.clean_scores({"claude": value, "claude-b": "throttled", "codex": 50.0}, lambda _: None)
-                self.assertEqual(swarm_config.choose(CFG, "worker", scores)["harness"], "codex")
+                scores = thebees_config.clean_scores({"claude": value, "claude-b": "throttled", "codex": 50.0}, lambda _: None)
+                self.assertEqual(thebees_config.choose(CFG, "worker", scores)["harness"], "codex")
 
 
 class PickerOutputTest(unittest.TestCase):
@@ -194,7 +194,7 @@ class NewestModelTest(unittest.TestCase):
             json.dump({"models": self.CATALOG}, f)
 
     def resolve(self, model, seat="codex"):
-        return swarm_config.resolve_model(CFG, seat, model)
+        return thebees_config.resolve_model(CFG, seat, model)
 
     def test_star_takes_the_highest_visible_version_numerically(self):
         self.assertEqual(self.resolve("gpt-*-sol"), "gpt-6.10-sol")
@@ -245,8 +245,8 @@ class ExampleConfigTest(unittest.TestCase):
     PATH = os.path.join(os.path.dirname(__file__), os.pardir, "examples", "config.yaml")
 
     def setUp(self):
-        self.cfg = swarm_config.load(self.PATH)
-        patch = mock.patch.dict(os.environ, {"SWARM_RATINGS": os.path.join(tempfile.gettempdir(), "swarm-no-ratings.json")})
+        self.cfg = thebees_config.load(self.PATH)
+        patch = mock.patch.dict(os.environ, {"THEBEES_RATINGS": os.path.join(tempfile.gettempdir(), "thebees-no-ratings.json")})
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -258,15 +258,15 @@ class ExampleConfigTest(unittest.TestCase):
         })
 
     def test_verifier_lite_admits_sol_and_sonnet_and_keeps_the_deep_models_out(self):
-        band = swarm_config.role_band(self.cfg, "verifier-lite")
+        band = thebees_config.role_band(self.cfg, "verifier-lite")
         scores = {"claude": 10, "codex": 10, "agy": 10}
-        names = {c[3]["model"] for c in swarm_config.candidates(self.cfg, band, scores)}
+        names = {c[3]["model"] for c in thebees_config.candidates(self.cfg, band, scores)}
         self.assertEqual(names, {"gpt-*-sol", "claude-sonnet-5-5"})
 
     def test_a_spawn_for_verifier_lite_picks_a_lite_model_when_every_seat_has_room(self):
         for scores in ({"claude": 10, "codex": 10, "agy": 10}, {"claude": 90, "codex": 0, "agy": 50}, {}):
             with self.subTest(scores=scores):
-                picked = swarm_config.choose(self.cfg, "verifier-lite", scores)
+                picked = thebees_config.choose(self.cfg, "verifier-lite", scores)
                 self.assertIn(picked["model"], ("gpt-*-sol", "claude-sonnet-5-5"))
 
     def test_it_lists_the_default_models_at_their_api_default_effort(self):
@@ -287,10 +287,10 @@ class ExampleConfigTest(unittest.TestCase):
     def test_every_role_has_a_seat_to_fill_it(self):
         for role in self.cfg["roles"]:
             with self.subTest(role=role):
-                self.assertTrue(swarm_config.choose(self.cfg, role, {}))
+                self.assertTrue(thebees_config.choose(self.cfg, role, {}))
 
     def test_simple_work_stays_off_read_only_seats(self):
-        self.assertNotIn(swarm_config.choose(self.cfg, "simple", {})["harness"], ("agy",))
+        self.assertNotIn(thebees_config.choose(self.cfg, "simple", {})["harness"], ("agy",))
 
     def test_the_pareto_settings_are_shown_as_comments(self):
         with open(self.PATH) as f:
@@ -305,7 +305,7 @@ class ParetoSettingsTest(unittest.TestCase):
             path = os.path.join(folder, "config.yaml")
             with open(path, "w") as f:
                 f.write(f"seats:\n  a: {{kind: cmd}}\n{line}\n")
-            return swarm_config.load(path)
+            return thebees_config.load(path)
 
     def test_a_good_value_is_kept_as_a_float(self):
         for key in ("pareto_weight", "pareto_margin"):
@@ -331,7 +331,7 @@ class ScoreSettingsTest(unittest.TestCase):
             path = os.path.join(folder, "config.yaml")
             with open(path, "w") as f:
                 f.write(f"seats:\n  a: {{kind: cmd}}\n{line}\n")
-            return swarm_config.load(path)
+            return thebees_config.load(path)
 
     def test_good_values_are_kept_as_floats_and_unknown_score_may_be_negative(self):
         self.assertEqual(self.load("unknown_score: -5")["unknown_score"], -5.0)
@@ -379,10 +379,10 @@ class SpreadTest(unittest.TestCase):
 
     def test_members_already_on_a_seat_push_the_next_spawn_elsewhere(self):
         scores = {"claude": 9, "claude-b": 16, "codex": 3}
-        self.assertEqual(swarm_config.choose(self.cfg(), "worker", scores)["harness"], "claude-b")
-        self.assertEqual(swarm_config.choose(self.cfg(), "worker", scores, {"claude-b": 1})["harness"], "claude")
+        self.assertEqual(thebees_config.choose(self.cfg(), "worker", scores)["harness"], "claude-b")
+        self.assertEqual(thebees_config.choose(self.cfg(), "worker", scores, {"claude-b": 1})["harness"], "claude")
         self.assertEqual(
-            swarm_config.choose(self.cfg(), "worker", scores, {"claude-b": 2, "claude": 1})["harness"],
+            thebees_config.choose(self.cfg(), "worker", scores, {"claude-b": 2, "claude": 1})["harness"],
             "codex",
         )
 
@@ -390,20 +390,20 @@ class SpreadTest(unittest.TestCase):
         cfg = self.cfg(omp={"kind": "omp", "pool": "claude-b"})
         cfg["models"] = CFG["models"] + [{"model": "omp-sonnet", "index": 55, "seats": ["omp"]}]
         scores = {"claude": -50, "claude-b": 16, "codex": 0, "omp": 16}
-        chosen = swarm_config.choose(cfg, "worker", scores, {"claude-b": 2})
+        chosen = thebees_config.choose(cfg, "worker", scores, {"claude-b": 2})
         self.assertNotIn(chosen["harness"], ("claude-b", "omp"))
 
     def test_pool_of_a_seat_defaults_to_its_name(self):
-        self.assertEqual(swarm_config.pool(self.cfg(), "codex"), "codex")
+        self.assertEqual(thebees_config.pool(self.cfg(), "codex"), "codex")
         cfg = self.cfg(omp={"kind": "omp", "pool": "claude-b"})
-        self.assertEqual(swarm_config.pool(cfg, "omp"), "claude-b")
+        self.assertEqual(thebees_config.pool(cfg, "omp"), "claude-b")
 
 
 class BandValidationTest(unittest.TestCase):
     def test_band_without_min_is_a_config_error(self):
         cfg = dict(CFG, roles={"worker": {"max": 58}})
         with self.assertRaises(SystemExit) as caught:
-            swarm_config.choose(cfg, "worker", {})
+            thebees_config.choose(cfg, "worker", {})
         self.assertIn("numeric min and max", str(caught.exception))
 
 
@@ -450,10 +450,10 @@ class SeatOutputTest(unittest.TestCase):
 
     def test_env_seconds_falls_back_on_values_that_are_not_finite_durations(self):
         for raw, expected in (("0", 0.0), ("2.5", 2.5), ("nan", 3.0), ("inf", 3.0), ("-1", 3.0), ("soon", 3.0)):
-            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"SWARM_COALESCE_SECS": raw}):
-                self.assertEqual(worker.env_seconds("SWARM_COALESCE_SECS", 3), expected)
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"THEBEES_COALESCE_SECS": raw}):
+                self.assertEqual(worker.env_seconds("THEBEES_COALESCE_SECS", 3), expected)
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(worker.env_seconds("SWARM_COALESCE_SECS", 0.6), 0.6)
+            self.assertEqual(worker.env_seconds("THEBEES_COALESCE_SECS", 0.6), 0.6)
 
     def test_compact_tokens_and_idle_compact_apply_across_cloud_harnesses_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -469,7 +469,7 @@ class SeatOutputTest(unittest.TestCase):
             for needle in ("enabled: true", "thresholdTokens: 400000", "modelThresholdsEnabled: false",
                            "idleEnabled: false"):
                 self.assertIn(needle, text)
-            # omp's own idle timer would fire mid-turn in a headless run; swarm compacts after a real idle instead
+            # omp's own idle timer would fire mid-turn in a headless run; thebees compacts after a real idle instead
             self.assertNotIn("idleTimeoutSeconds", text)
 
             # Without a threshold a cloud seat still gets the overlay while idle compaction is configured
@@ -997,13 +997,13 @@ class SeatOutputTest(unittest.TestCase):
             worker.Worker.invoke(w, "prompt", "sid")
         return mock.call(4242, signal.SIGTERM) in killed.call_args_list
 
-    def test_prompts_use_plain_swarm_matching_claude_allowlist(self):
+    def test_prompts_use_plain_thebees_matching_claude_allowlist(self):
         w = worker.Worker.__new__(worker.Worker)
         w.agent, w.room, w.coordinator, w.seat = "w1", "r", "coordinator", {"kind": "claude"}
         w.r = mock.Mock(hget=mock.Mock(return_value="worker"))
-        self.assertIn("Reply on the board: swarm send --room r --from w1 --to <who> -", w.render([]))
+        self.assertIn("Reply on the board: thebees send --room r --from w1 --to <who> -", w.render([]))
         self.assertIn("Pass the body on stdin", w.system_prompt())
-        self.assertIn("Bash(swarm:*)", swarm_config.DEFAULT_CLAUDE_FLAGS)
+        self.assertIn("Bash(thebees:*)", thebees_config.DEFAULT_CLAUDE_FLAGS)
 
 
 class SnapshotTest(unittest.TestCase):
@@ -1056,7 +1056,7 @@ class PreferRoutingTest(unittest.TestCase):
             f.write(text)
             path = f.name
         self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
-        return swarm_config.load(path)
+        return thebees_config.load(path)
 
     def test_lenses_and_roles_prefer_validation(self):
         cfg = self._load(
@@ -1075,11 +1075,11 @@ class PreferRoutingTest(unittest.TestCase):
             "  deslop:\n"
             "    prefer: [omp-studio, gpt-6.2-sol]\n"
         )
-        self.assertEqual(swarm_config.prefer_for(cfg, "verifier-lite", "deslop"), ["omp-studio", "gpt-6.2-sol"])
-        self.assertEqual(swarm_config.prefer_for(cfg, "verifier", "chaos"), ["claude-fable-5-2"])
-        self.assertEqual(swarm_config.prefer_for(cfg, "verifier", "user:deslop"), ["omp-studio", "gpt-6.2-sol", "claude-fable-5-2"])
-        self.assertEqual(swarm_config.prefer_local_seats(cfg, ["omp-studio"]), {"omp-studio"})
-        self.assertEqual(swarm_config.prefer_local_seats(cfg, ["studio/ds41"]), {"omp-studio"})
+        self.assertEqual(thebees_config.prefer_for(cfg, "verifier-lite", "deslop"), ["omp-studio", "gpt-6.2-sol"])
+        self.assertEqual(thebees_config.prefer_for(cfg, "verifier", "chaos"), ["claude-fable-5-2"])
+        self.assertEqual(thebees_config.prefer_for(cfg, "verifier", "user:deslop"), ["omp-studio", "gpt-6.2-sol", "claude-fable-5-2"])
+        self.assertEqual(thebees_config.prefer_local_seats(cfg, ["omp-studio"]), {"omp-studio"})
+        self.assertEqual(thebees_config.prefer_local_seats(cfg, ["studio/ds41"]), {"omp-studio"})
 
     def test_unknown_prefer_entry_or_lens_key_fails_fast(self):
         base = (
@@ -1129,21 +1129,21 @@ class PreferRoutingTest(unittest.TestCase):
             "  deslop:\n"
             "    prefer: [omp-studio, claude-sonnet-5-5]\n"
         )
-        pref = swarm_config.prefer_for(cfg, "verifier-lite", "deslop")
+        pref = thebees_config.prefer_for(cfg, "verifier-lite", "deslop")
         scores = {"claude": 5.0, "claude-b": 15.0, "codex": 80.0}
-        picked = swarm_config.choose(cfg, "verifier-lite", scores, local_scores={"omp-studio": 100.0}, prefer=pref)
+        picked = thebees_config.choose(cfg, "verifier-lite", scores, local_scores={"omp-studio": 100.0}, prefer=pref)
         self.assertEqual(picked["harness"], "omp-studio")
         self.assertEqual(picked["model"], "studio/ds41")
-        picked = swarm_config.choose(cfg, "verifier-lite", scores, local_scores={}, prefer=pref)
+        picked = thebees_config.choose(cfg, "verifier-lite", scores, local_scores={}, prefer=pref)
         self.assertEqual(picked["harness"], "claude-b")
         self.assertEqual(picked["model"], "claude-sonnet-5-5")
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             cfg, "verifier-lite", {"claude": "throttled", "claude-b": "throttled", "codex": 20.0},
             local_scores={}, prefer=pref,
         )
         self.assertEqual(picked["harness"], "codex")
         # A FAILED preferred seat never beats a METERED un-preferred seat.
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             cfg, "verifier-lite", {"claude": "failed", "claude-b": "failed", "codex": 20.0},
             local_scores={}, prefer=pref,
         )
@@ -1167,19 +1167,19 @@ class PreferRoutingTest(unittest.TestCase):
             "    prefer: [claude-haiku-5-5]\n"
         )
         scores = {"claude": 10.0, "codex": 50.0}
-        pref = swarm_config.prefer_for(cfg, "verifier-lite", "deslop")
-        picked = swarm_config.choose(cfg, "verifier-lite", scores, prefer=pref)
+        pref = thebees_config.prefer_for(cfg, "verifier-lite", "deslop")
+        picked = thebees_config.choose(cfg, "verifier-lite", scores, prefer=pref)
         self.assertEqual(picked["model"], "claude-haiku-5-5")
         # Naming seat `claude` without a model in [48, 55] does not waive band max/min.
-        picked_by_seat = swarm_config.choose(cfg, "verifier-lite", scores, prefer=["claude"])
+        picked_by_seat = thebees_config.choose(cfg, "verifier-lite", scores, prefer=["claude"])
         self.assertEqual(picked_by_seat["harness"], "codex")
         # Explicit --model override ignores `prefer` so out-of-band preferred seats are not picked.
-        picked_override = swarm_config.choose(
+        picked_override = thebees_config.choose(
             cfg, "verifier-lite", scores, model_override="gpt-6.2-sol", prefer=pref,
         )
         self.assertEqual(picked_override["harness"], "codex")
         # Explicitly preferred local model above band max is admitted.
-        picked_local_max = swarm_config.choose(
+        picked_local_max = thebees_config.choose(
             cfg, "verifier-lite", scores, local_scores={"gpu": 100.0}, prefer=["gpu-huge"],
         )
         self.assertEqual(picked_local_max["harness"], "gpu")
@@ -1216,7 +1216,7 @@ class PreferRoutingTest(unittest.TestCase):
             room="r", agent="v2", harness=None, model=None, effort=None,
             role="verifier-lite", track="t", lens_label="executor", lens_needs_tools=True,
         )
-        with mock.patch("swarm.local.status", return_value=rows):
+        with mock.patch("thebees.local.status", return_value=rows):
             picked_deslop = spawn.pick_auto(cfg, deslop_args, r, now, None, {"codex": 50.0})
             picked_exec = spawn.pick_auto(cfg, exec_args, r, now, None, {"codex": 50.0})
         self.assertEqual(picked_deslop["harness"], "omp-studio")
@@ -1226,7 +1226,7 @@ class PreferRoutingTest(unittest.TestCase):
             {"seat": "omp-studio", "score": None, "reason": "down", "models": ["studio/ds41"]},
             {"seat": "omp-other", "score": 100.0, "reason": "", "models": ["other/m"]},
         ]
-        with mock.patch("swarm.local.status", return_value=down_rows):
+        with mock.patch("thebees.local.status", return_value=down_rows):
             picked_fallback = spawn.pick_auto(cfg, deslop_args, r, now, None, {"codex": 50.0})
         self.assertEqual(picked_fallback["harness"], "codex")
 
@@ -1248,9 +1248,9 @@ class PreferRoutingTest(unittest.TestCase):
             "  deslop:\n"
             "    prefer: [studio/big]\n"
         )
-        pref = swarm_config.prefer_for(cfg, "verifier-lite", "deslop")
+        pref = thebees_config.prefer_for(cfg, "verifier-lite", "deslop")
         # studio/big is restricted to roles: [simple], so gpu must NOT be admitted for verifier-lite via studio/tiny.
-        self.assertEqual(swarm_config.prefer_local_seats(cfg, pref, role="verifier-lite"), set())
+        self.assertEqual(thebees_config.prefer_local_seats(cfg, pref, role="verifier-lite"), set())
         r = fakeredis.FakeRedis(decode_responses=True)
         now = datetime.datetime(2026, 12, 10, 12, 0)
         rows = [
@@ -1261,17 +1261,17 @@ class PreferRoutingTest(unittest.TestCase):
             room="r", agent="v1", harness=None, model=None, effort=None,
             role="verifier-lite", track="t", lens_label="deslop", lens_needs_tools=True,
         )
-        with mock.patch("swarm.local.status", return_value=rows):
+        with mock.patch("thebees.local.status", return_value=rows):
             picked = spawn.pick_auto(cfg, args, r, now, None, {"codex": 50.0})
         self.assertEqual(picked["harness"], "codex")
         # Above local.below, choose admits preferred local seat only and blocks un-preferred other-gpu.
-        picked_below_pref = swarm_config.choose(
+        picked_below_pref = thebees_config.choose(
             cfg, "verifier-lite", {"codex": 50.0},
             local_scores={"gpu": 100.0, "other-gpu": 100.0}, local_below=20.0, prefer=["studio/tiny"],
         )
         self.assertEqual(picked_below_pref["harness"], "gpu")
         self.assertEqual(picked_below_pref["model"], "studio/tiny")
-        picked_below_unpref = swarm_config.choose(
+        picked_below_unpref = thebees_config.choose(
             cfg, "verifier-lite", {"codex": 50.0},
             local_scores={"gpu": 100.0, "other-gpu": 100.0}, local_below=20.0, prefer=[],
         )
@@ -1286,7 +1286,7 @@ class PreferRoutingTest(unittest.TestCase):
             "roles:\n"
             "  verifier-lite: {min: 48, max: 55, writes: false}\n"
         )
-        picked_local_override = swarm_config.choose_local(
+        picked_local_override = thebees_config.choose_local(
             shared_cfg, "verifier-lite", {"a": 10.0, "b": 100.0},
             model="shared", prefer=["a"],
         )
@@ -1305,14 +1305,14 @@ class PreferRoutingTest(unittest.TestCase):
             "  deslop:\n"
             "    prefer: [x, gpu-explicit]\n"
         )
-        picked_same_name = swarm_config.choose(
+        picked_same_name = thebees_config.choose(
             same_name_cfg, "verifier-lite", {"x": "throttled"},
             local_scores={"gpu": 100.0}, prefer=["x", "gpu-explicit"], prefer_only_seats={"gpu"},
         )
         self.assertEqual(picked_same_name["model"], "gpu-explicit")
 
     def test_headroom_seats_in_band_prefetch_and_pick_forward_lens_prefer(self):
-        from swarm import headroom as swarm_headroom
+        from thebees import headroom as thebees_headroom
         cfg = self._load(
             "seats:\n"
             "  claude: {kind: claude}\n"
@@ -1333,10 +1333,10 @@ class PreferRoutingTest(unittest.TestCase):
         )
         # Out-of-band preferred cloud model is included in seats_in_band and prefetch_scores reads its meter.
         self.assertEqual(
-            swarm_headroom.seats_in_band(cfg, "verifier-lite", prefer=["claude-haiku-5-5"]),
+            thebees_headroom.seats_in_band(cfg, "verifier-lite", prefer=["claude-haiku-5-5"]),
             {"claude", "codex"},
         )
-        self.assertEqual(swarm_headroom.seats_in_band(cfg, "verifier-lite"), {"codex"})
+        self.assertEqual(thebees_headroom.seats_in_band(cfg, "verifier-lite"), {"codex"})
         seen_seats = []
 
         def fake_scores(_cfg, seats=None):
@@ -1348,32 +1348,32 @@ class PreferRoutingTest(unittest.TestCase):
             room="r", harness=None, model=None, role="verifier-lite",
             lens_label="simplifier", lens_needs_tools=False,
         )
-        with mock.patch("swarm.headroom.scores", side_effect=fake_scores):
+        with mock.patch("thebees.headroom.scores", side_effect=fake_scores):
             scores = spawn.prefetch_scores(cfg, pref_args, r)
         self.assertEqual(seen_seats, [{"claude", "codex"}])
         self.assertEqual(scores["claude"], "throttled")
         # headroom.pick honors --lens both with and without a room.
         rows = [{"seat": "gpu", "score": 100.0, "reason": "", "models": ["local-m"]}]
-        with mock.patch("swarm.headroom.scores", return_value={"codex": 50.0}), \
-             mock.patch("swarm.local.status", return_value=rows):
-            no_room_deslop = swarm_headroom.pick(cfg, "verifier-lite", r, lens="deslop")
-            no_room_exec = swarm_headroom.pick(cfg, "verifier-lite", r, lens="executor")
-            with_room_deslop = swarm_headroom.pick(cfg, "verifier-lite", r, room="r", lens="deslop")
+        with mock.patch("thebees.headroom.scores", return_value={"codex": 50.0}), \
+             mock.patch("thebees.local.status", return_value=rows):
+            no_room_deslop = thebees_headroom.pick(cfg, "verifier-lite", r, lens="deslop")
+            no_room_exec = thebees_headroom.pick(cfg, "verifier-lite", r, lens="executor")
+            with_room_deslop = thebees_headroom.pick(cfg, "verifier-lite", r, room="r", lens="deslop")
         self.assertEqual(no_room_deslop["harness"], "gpu")
         self.assertEqual(no_room_exec["harness"], "codex")
         self.assertEqual(with_room_deslop["harness"], "gpu")
-        # CLI `swarm headroom --pick verifier-lite --lens deslop` forwards lens to pick().
+        # CLI `thebees headroom --pick verifier-lite --lens deslop` forwards lens to pick().
         buf = io.StringIO()
         cli_args = types.SimpleNamespace(
             action=None, pick="verifier-lite", lens="deslop", room=None, room_given=False,
             track=None, url="redis://localhost:6379/0", json=False, scores=False,
         )
-        with mock.patch("swarm.config.load", return_value=cfg), \
-             mock.patch("swarm.headroom.connect_if_local", return_value=r), \
-             mock.patch("swarm.headroom.scores", return_value={"codex": 50.0}), \
-             mock.patch("swarm.local.status", return_value=rows), \
+        with mock.patch("thebees.config.load", return_value=cfg), \
+             mock.patch("thebees.headroom.connect_if_local", return_value=r), \
+             mock.patch("thebees.headroom.scores", return_value={"codex": 50.0}), \
+             mock.patch("thebees.local.status", return_value=rows), \
              contextlib.redirect_stdout(buf):
-            rc = swarm_headroom.run(cli_args)
+            rc = thebees_headroom.run(cli_args)
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(buf.getvalue())["harness"], "gpu")
 

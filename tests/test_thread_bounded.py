@@ -1,10 +1,10 @@
-"""`swarm thread` reads only from the thread's root forward; a differential check against the whole-stream oracle."""
+"""`thebees thread` reads only from the thread's root forward; a differential check against the whole-stream oracle."""
 import json
 import random
 import unittest
 from unittest import mock
 
-from swarm import store
+from thebees import store
 try:
     from tests.test_cli_e2e import URL, CliE2E, redis_up
 except ImportError:
@@ -50,7 +50,7 @@ class BoundedThreadE2E(CliE2E):
     def test_thread_never_reads_posts_older_than_its_root(self):
         ids = self.seed_forest(50, seed=3)
         root = self.send("root")
-        reply = self.run_swarm("--json", "send", "--from", "b", "--reply-to", root, "reply")
+        reply = self.run_thebees("--json", "send", "--from", "b", "--reply-to", root, "reply")
         reply_id = json.loads(reply.stdout)["id"]
         calls = []
         real = self.r.xrange
@@ -69,7 +69,7 @@ class BoundedThreadE2E(CliE2E):
     def test_the_requested_post_is_printed_even_when_the_scan_cap_is_hit(self):
         root = self.send("root")
         self.seed_forest(10, seed=2)
-        leaf = json.loads(self.run_swarm("--json", "send", "--from", "b", "--reply-to", root, "leaf").stdout)["id"]
+        leaf = json.loads(self.run_thebees("--json", "send", "--from", "b", "--reply-to", root, "leaf").stdout)["id"]
         with mock.patch.object(store, "THREAD_SCAN_CAP", 5):
             thread, capped = store.read_thread(self.r, store.k_stream(self.room), leaf)
         self.assertTrue(capped)

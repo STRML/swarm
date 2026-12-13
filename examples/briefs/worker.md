@@ -5,7 +5,7 @@ Implement a zero-copy tokenizer in `src/lexer.py` with byte-offset spans and ful
 
 ## Workspace & branch
 - Workspace: `/path/to/repo-worktrees/lexer`
-- Branch: `swarm/lexer` (branched off `main`)
+- Branch: `thebees/lexer` (branched off `main`)
 - Files you own: `src/lexer.py`, `tests/test_lexer.py` (do not edit files outside this scope)
 
 ## Requirements
@@ -21,6 +21,6 @@ pytest tests/test_lexer.py -v
 
 ## Done criteria
 - All new and existing tests pass.
-- Commit cleanly on `swarm/lexer` (do not push or merge).
-- Post `--kind done` to `@coordinator` with your branch, full commit SHA, and test output (pass `--doing "ready for verification"` on `swarm send` to update status in the same call instead of a separate `swarm state` turn).
+- Commit cleanly on `thebees/lexer` (do not push or merge).
+- Post `--kind done` to `@coordinator` with your branch, full commit SHA, and test output (pass `--doing "ready for verification"` on `thebees send` to update status in the same call instead of a separate `thebees state` turn).
 - Stay ready for any `CHANGES_NEEDED` fix round from the verification panel; when no action is requested, stay silent (`NO_REPLY`).

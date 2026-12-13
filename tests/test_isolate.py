@@ -7,8 +7,8 @@ import types
 import unittest
 from unittest import mock
 
-from swarm import config as swarm_config
-from swarm import isolate, worker
+from thebees import config as thebees_config
+from thebees import isolate, worker
 
 ENDPOINT = "http://gpu-box.local:8080"
 
@@ -22,7 +22,7 @@ def load(text):
         path = os.path.join(folder, "config.yaml")
         with open(path, "w") as f:
             f.write(text)
-        return swarm_config.load(path)
+        return thebees_config.load(path)
 
 
 def seat_worker(kind, tmp, **seat):
@@ -77,7 +77,7 @@ class ClaudeSettingsTest(unittest.TestCase):
         for quiet in ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DISABLE_AUTOUPDATER", "DISABLE_ERROR_REPORTING"):
             self.assertEqual(env[quiet], "1", quiet)
 
-    def test_swarms_settings_are_merged_over_the_users_not_dropped(self):
+    def test_thebees_settings_are_merged_over_the_users_not_dropped(self):
         flags = ["--permission-mode", "acceptEdits", "--settings", '{"advisorModel": "", "env": {"KEEP": "1", "ANTHROPIC_BASE_URL": "http://other"}}']
         rest, user = isolate.split_settings(flags)
         self.assertEqual(rest, ["--permission-mode", "acceptEdits"])
@@ -132,14 +132,14 @@ class ClaudeSeatTest(unittest.TestCase):
             self.assertNotIn(name, env)
         self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
         self.assertTrue(env["CLAUDE_CONFIG_DIR"].startswith(self.tmp.name))
-        self.assertEqual(env["SWARM_AGENT"], "w1")
+        self.assertEqual(env["THEBEES_AGENT"], "w1")
 
     def test_the_seat_runs_in_a_private_config_directory_that_exists(self):
         _, _, env = self.run_seat()
         self.assertTrue(os.path.isdir(env["CLAUDE_CONFIG_DIR"]))
         self.assertEqual(os.listdir(env["CLAUDE_CONFIG_DIR"]), [])
 
-    def test_swarms_flags_come_after_the_users_and_settings_come_last(self):
+    def test_thebees_flags_come_after_the_users_and_settings_come_last(self):
         argv, _, _ = self.run_seat(flags=["--model", "someone-elses-model", "--effort", "low", "--permission-mode", "acceptEdits"])
         self.assertEqual(last_value(argv, "--model"), "m")
         self.assertEqual(last_value(argv, "--effort"), "high")
@@ -167,7 +167,7 @@ class ClaudeSeatTest(unittest.TestCase):
         self.assertNotIn("--settings", argv)
         self.assertEqual(argv[:3], ["env", "CLAUDE_CONFIG_DIR=/x/.claude-work", "claude"])
 
-    def test_swarms_flags_follow_the_users_on_a_cloud_seat_too(self):
+    def test_thebees_flags_follow_the_users_on_a_cloud_seat_too(self):
         w = seat_worker("claude", self.tmp.name)
         w.seat = {"kind": "claude"}
         w.claude_flags = ["--model", "other"]
@@ -176,22 +176,22 @@ class ClaudeSeatTest(unittest.TestCase):
 
     def test_the_environment_override_of_the_flags_is_ordered_the_same_way(self):
         w = seat_worker("claude", self.tmp.name)
-        with mock.patch.dict(os.environ, {"SWARM_CLAUDE_FLAGS": "--model other --effort low"}):
+        with mock.patch.dict(os.environ, {"THEBEES_CLAUDE_FLAGS": "--model other --effort low"}):
             argv, _, _ = worker.claude_seat(w, "hi", "")
         self.assertEqual(last_value(argv, "--model"), "m")
         self.assertEqual(last_value(argv, "--effort"), "high")
 
-    def test_local_claude_seat_stamps_swarm_custom_headers(self):
+    def test_local_claude_seat_stamps_thebees_custom_headers(self):
         w = seat_worker("claude", self.tmp.name)
         w.room, w.agent = "heeler-2", "sushi-3"
         w.seat = {"kind": "claude", "local": True, "endpoint": "http://127.0.0.1:11234"}
         argv, _, env = worker.claude_seat(w, "hi", "sess-42")
-        expected = "X-Swarm-Room: heeler-2\nX-Swarm-Member: sushi-3\nX-Session-Id: sess-42"
+        expected = "X-Thebees-Room: heeler-2\nX-Thebees-Member: sushi-3\nX-Session-Id: sess-42"
         self.assertEqual(env["ANTHROPIC_CUSTOM_HEADERS"], expected)
         settings = json.loads(last_value(argv, "--settings"))
         self.assertEqual(settings["env"]["ANTHROPIC_CUSTOM_HEADERS"], expected)
 
-        # Cloud claude seat must not receive swarm custom headers
+        # Cloud claude seat must not receive thebees custom headers
         w_cloud = seat_worker("claude", self.tmp.name)
         w_cloud.seat = {"kind": "claude"}
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -248,13 +248,13 @@ class CodexSeatTest(unittest.TestCase):
         self.assertEqual(env["CODEX_HOME"], "/home/u/.codex")
         self.assertEqual(argv[:2], ["codex", "exec"])
 
-    def test_a_launchers_flags_come_before_swarms_so_swarms_model_wins(self):
+    def test_a_launchers_flags_come_before_thebees_so_thebees_model_wins(self):
         w = seat_worker("codex", self.tmp.name)
         w.seat = {"kind": "codex", "launcher": ["codex", "-m", "other-model"]}
         argv, _, _ = worker.codex_seat(w, "hi", "")
         self.assertEqual(last_value(argv, "-m"), "m")
 
-    def test_omp_flags_from_a_launcher_come_before_swarms(self):
+    def test_omp_flags_from_a_launcher_come_before_thebees(self):
         w = seat_worker("omp", self.tmp.name)
         w.seat = {"kind": "omp", "launcher": ["omp", "--model", "other"]}
         argv, _, _ = worker.omp_seat(w, "hi", "")
@@ -297,7 +297,7 @@ class CatchUpTest(unittest.TestCase):
         [(prompt, sid)] = self.wake("", "3")
         self.assertEqual(sid, "")
         self.assertTrue(prompt.startswith("Your earlier session is not available."))
-        self.assertIn("swarm tail --room r -n 20", prompt)
+        self.assertIn("thebees tail --room r -n 20", prompt)
         self.assertTrue(prompt.endswith("the posts"))
 
     def test_a_new_member_and_a_resumed_one_get_the_posts_as_they_are(self):

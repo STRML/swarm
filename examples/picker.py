@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Example quota picker for `swarm spawn`.
+"""Example quota picker for `thebees spawn`.
 
-`swarm spawn` runs the `picker:` command from ~/.config/swarm/config.yaml and parses the last
+`thebees spawn` runs the `picker:` command from ~/.config/thebees/config.yaml and parses the last
 line of stdout as a JSON object mapping seat names to headroom scores:
 
   - float / int: higher score wins inside the role's intelligence band

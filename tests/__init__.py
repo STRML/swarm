@@ -1,1 +1,1 @@
-"""Unit & E2E test package for swarm."""
+"""Unit & E2E test package for thebees."""

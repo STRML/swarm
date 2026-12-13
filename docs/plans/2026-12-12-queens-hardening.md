@@ -2,7 +2,7 @@
 
 ## Problem & Root Cause
 
-PR #76 introduces `swarm queens` (a new feature not yet on `main`). Review rounds 1–5 surfaced two core invariants that must hold cleanly without ad-hoc workarounds:
+PR #76 introduces `thebees queens` (a new feature not yet on `main`). Review rounds 1–5 surfaced two core invariants that must hold cleanly without ad-hoc workarounds:
 
 1. **Multi-coordinator local state without identity or lock collisions:**
    - Default path is `<state_dir>/queens.json` (overridable by `QUEENS_STATE` / `queens.state`).

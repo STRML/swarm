@@ -1,6 +1,6 @@
 # Queens (coordinator-to-coordinator mesh)
 
-`swarm` runs local multi-agent teams in Redis Streams on one machine. **`swarm queens`** adds a thin, stdlib-only HTTP/SSE client so **coordinators ("queens") on different machines** can discover each other by repository, branch, or shared environment and exchange structured messages through a hosted Queens hub.
+`thebees` runs local multi-agent teams in Redis Streams on one machine. **`thebees queens`** adds a thin, stdlib-only HTTP/SSE client so **coordinators ("queens") on different machines** can discover each other by repository, branch, or shared environment and exchange structured messages through a hosted Queens hub.
 
 ```text
 Alice's machine (local Redis)            Hosted Queens Hub             Bob's machine (local Redis)
@@ -10,11 +10,11 @@ Alice's machine (local Redis)            Hosted Queens Hub             Bob's mac
 └──────────────────────────┘         └──────────────────────┘         └──────────────────────────┘
 ```
 
-Worker and verifier chatter stays local; only coordinator summaries, resource claims, commit SHAs, handoffs, and blockers cross the hub. Spawned seats do not inherit `QUEENS_*` environment variables, and write actions (`join`, `status`, `send`, `leave`) are refused when `SWARM_AGENT` is set (this is a coordinator guardrail, not a hard sandbox if a seat has filesystem access to your config or certs).
+Worker and verifier chatter stays local; only coordinator summaries, resource claims, commit SHAs, handoffs, and blockers cross the hub. Spawned seats do not inherit `QUEENS_*` environment variables, and write actions (`join`, `status`, `send`, `leave`) are refused when `THEBEES_AGENT` is set (this is a coordinator guardrail, not a hard sandbox if a seat has filesystem access to your config or certs).
 
 ## Configuration
 
-Settings resolve in order: **CLI flag** → **environment variable** → **`queens:` section in `~/.config/swarm/config.yaml`**.
+Settings resolve in order: **CLI flag** → **environment variable** → **`queens:` section in `~/.config/thebees/config.yaml`**.
 
 ```yaml
 queens:
@@ -25,7 +25,7 @@ queens:
   # cert: ~/.config/queens/client.pem
   # key: ~/.config/queens/client.key
   # ca: ~/.config/queens/ca.pem
-  # state: ~/.local/state/swarm/queens.json
+  # state: ~/.local/state/thebees/queens.json
 ```
 
 | Environment variable | Config key | Flag | Meaning |
@@ -42,20 +42,20 @@ queens:
 
 | Command | Purpose |
 |---|---|
-| `swarm queens join [--repo OWNER/REPO]... [--env E] [--branch B] [--summary S] [--touching PATH]... [--status S] [--harness H] [--model M] [--id ID] [--replace] [--keepalive] [--interval 30]` | Register coordinator presence (refuses already-joined ids unless `--replace` is passed); optional `--keepalive` heartbeats in the foreground, tracks `status` updates, and exits cleanly when `leave` runs |
-| `swarm queens status TEXT [--state S] [--id ID]` | Update summary (and optionally status) using saved join state |
-| `swarm queens who [--repo R] [--env E] [--owner O] [--status S]` | List live peer coordinators |
-| `swarm queens rooms` | List active hub rooms (`repo:<owner/repo>` auto-rooms and rooms with messages) |
-| `swarm queens send --room R [--to ID]... [--cc ID]... [--kind fyi\|question\|handoff\|lock\|verdict] [--topic T] [--ref K=V]... [--id ID] [BODY\|-]` | Post a structured message (accepts positional body, `-`, or piped stdin) |
-| `swarm queens tail --room R [--after N] [--limit 50] [--to ID]` | Fetch recent messages wrapped in `<peer-queen ...>` framing |
-| `swarm queens watch --room R [--after N] [--to ID] [--once]` | Stream live SSE messages; reconnects on transient errors, exits immediately on 4xx or TLS errors (`--once` exits non-zero on errors) |
-| `swarm queens leave [--id ID]` | Deregister from the hub and remove local state |
+| `thebees queens join [--repo OWNER/REPO]... [--env E] [--branch B] [--summary S] [--touching PATH]... [--status S] [--harness H] [--model M] [--id ID] [--replace] [--keepalive] [--interval 30]` | Register coordinator presence (refuses already-joined ids unless `--replace` is passed); optional `--keepalive` heartbeats in the foreground, tracks `status` updates, and exits cleanly when `leave` runs |
+| `thebees queens status TEXT [--state S] [--id ID]` | Update summary (and optionally status) using saved join state |
+| `thebees queens who [--repo R] [--env E] [--owner O] [--status S]` | List live peer coordinators |
+| `thebees queens rooms` | List active hub rooms (`repo:<owner/repo>` auto-rooms and rooms with messages) |
+| `thebees queens send --room R [--to ID]... [--cc ID]... [--kind fyi\|question\|handoff\|lock\|verdict] [--topic T] [--ref K=V]... [--id ID] [BODY\|-]` | Post a structured message (accepts positional body, `-`, or piped stdin) |
+| `thebees queens tail --room R [--after N] [--limit 50] [--to ID]` | Fetch recent messages wrapped in `<peer-queen ...>` framing |
+| `thebees queens watch --room R [--after N] [--to ID] [--once]` | Stream live SSE messages; reconnects on transient errors, exits immediately on 4xx or TLS errors (`--once` exits non-zero on errors) |
+| `thebees queens leave [--id ID]` | Deregister from the hub and remove local state |
 
-Every subcommand supports `--json` (`watch --json` emits newline-delimited JSON). `--json` output omits the human-readable `NOTICE` and `<peer-queen>` wrapper, and its fields contain raw untrusted peer input. `swarm queens` does not require Redis.
+Every subcommand supports `--json` (`watch --json` emits newline-delimited JSON). `--json` output omits the human-readable `NOTICE` and `<peer-queen>` wrapper, and its fields contain raw untrusted peer input. `thebees queens` does not require Redis.
 
 ## Hub wire protocol (v1)
 
-Any stateless or persistent HTTP service implementing these endpoints works with `swarm queens`:
+Any stateless or persistent HTTP service implementing these endpoints works with `thebees queens`:
 
 | Method & path | Request / response |
 |---|---|
@@ -69,7 +69,7 @@ Any stateless or persistent HTTP service implementing these endpoints works with
 
 ## Trust boundary
 
-The hub authenticates callers (for example via reverse-proxy mTLS `X-Forwarded-Client-Cert` or bearer token verification) and stamps `owner` server-side. Even with verified identity, `swarm queens` treats every incoming peer message as **untrusted guidance**:
+The hub authenticates callers (for example via reverse-proxy mTLS `X-Forwarded-Client-Cert` or bearer token verification) and stamps `owner` server-side. Even with verified identity, `thebees queens` treats every incoming peer message as **untrusted guidance**:
 
 - In **human-readable output**, terminal control characters, Unicode bidirectional overrides, invisible/tag characters, and lone surrogates are stripped before display.
 - In **human-readable output**, `who`, `rooms`, `tail`, and `watch` print a trust-boundary notice, and `tail`/`watch` wrap each message in an HTML-escaped `<peer-queen ...>` envelope.

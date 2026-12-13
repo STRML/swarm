@@ -7,15 +7,15 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import store
+from thebees import store
 
 try:
-    from swarm import board, hive
+    from thebees import board, hive
     from tests.test_hive import make_state, plain
 except ImportError:  # pragma: no cover
     try:
         from test_hive import make_state, plain
-        from swarm import board, hive
+        from thebees import board, hive
     except ImportError:
         board = hive = None
 
@@ -61,7 +61,7 @@ class FieldsTests(StoreCase):
                 self.assertEqual(store.split_cc(to, cc), expected)
 
     def test_split_cc_matches_the_cli_helper(self):
-        from swarm import cli
+        from thebees import cli
         for to, cc in (("a", ""), ("a,b", "b,c,d"), ("@crew", "x,x")):
             self.assertEqual(store.split_cc(to, cc), cli._split_cc(to, cc))
 

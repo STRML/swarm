@@ -1,4 +1,4 @@
-"""`swarm ratings fetch` against a local server that answers in the API's shape. Models and numbers are invented."""
+"""`thebees ratings fetch` against a local server that answers in the API's shape. Models and numbers are invented."""
 import contextlib
 import http.server
 import io
@@ -10,7 +10,7 @@ import threading
 import unittest
 from unittest import mock
 
-from swarm import cli, ratings
+from thebees import cli, ratings
 
 
 def row(slug, name, index, cost=None):
@@ -60,8 +60,8 @@ class FetchTests(unittest.TestCase):
         self.config = os.path.join(folder.name, "config.yaml")
         self.configure("")
         self.env = {
-            "SWARM_RATINGS": self.path, "SWARM_CONFIG": self.config, "AA_API_KEY": "k-secret",
-            "SWARM_RATINGS_URL": f"http://127.0.0.1:{self.server.server_port}/models",
+            "THEBEES_RATINGS": self.path, "THEBEES_CONFIG": self.config, "AA_API_KEY": "k-secret",
+            "THEBEES_RATINGS_URL": f"http://127.0.0.1:{self.server.server_port}/models",
         }
 
     def configure(self, text):
@@ -84,7 +84,7 @@ class FetchTests(unittest.TestCase):
             return json.load(f)
 
     def test_every_page_is_read_and_each_effort_becomes_one_rating(self):
-        text = self.fetch(SWARM_AGENT="worker", SWARM_ROOM="")
+        text = self.fetch(THEBEES_AGENT="worker", THEBEES_ROOM="")
         self.assertEqual([path for path, _ in self.server.seen], ["/models?page=1", "/models?page=2"])
         self.assertEqual({key for _, key in self.server.seen}, {"k-secret"})
         self.assertEqual(self.saved()["models"], {

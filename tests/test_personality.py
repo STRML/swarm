@@ -15,12 +15,12 @@ except ImportError:  # pragma: no cover
 
 from rich.cells import cell_len
 
-from swarm import board, hive, personality
+from thebees import board, hive, personality
 try:
-    from tests.test_board import SIZE, BoardCase
+    from tests.test_board import ROOM, SIZE, BoardCase
     from tests.test_hive import make_state, widths
 except ModuleNotFoundError:
-    from test_board import SIZE, BoardCase
+    from test_board import ROOM, SIZE, BoardCase
     from test_hive import make_state, widths
 
 NAMES = [f"member-{i}" for i in range(60)]
@@ -58,7 +58,7 @@ def contrast(color):
 class TraitTests(unittest.TestCase):
     def test_traits_are_the_same_in_another_process_with_another_hash_seed(self):
         probe = (
-            "import json, sys; from swarm import personality as p; "
+            "import json, sys; from thebees import personality as p; "
             "print(json.dumps([p.person('r', n) for n in ('a', 'bee', 'zoë', '')]))"
         )
         src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -336,7 +336,7 @@ class QuietBoardTests(BoardCase):
     async def repaints(self, view, states, ticks=60):
         for name, state in states.items():
             self.member(name, role="worker", model="claude-sonnet-5-5", state=state)
-        app = board.SwarmBoard(self.r, "swarm-test", interval=0, settings=board.Settings(view=view))
+        app = board.ThebeesBoard(self.r, ROOM, interval=0, settings=board.Settings(view=view))
         async with app.run_test(size=SIZE) as pilot:
             await self.load(app, pilot)
             with mock.patch.object(app.board, "draw_roster") as draw:

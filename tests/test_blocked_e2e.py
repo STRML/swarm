@@ -12,21 +12,21 @@ import time
 import unittest
 from unittest import mock
 
-from swarm import blocks, store
+from thebees import blocks, store
 from tests.fake_blocked_seat import CREDITS, RESET, STALE
-from tests.test_worker_e2e import SwarmE2E, URL, redis_up
+from tests.test_worker_e2e import ThebeesE2E, URL, redis_up
 
 
-class BlockedRoom(SwarmE2E):
+class BlockedRoom(ThebeesE2E):
     def setUp(self):
         super().setUp()
         self.root = Path(self.tmp)
         self.worktree = self.root / "worktree"
         self.worktree.mkdir()
-        self.marks = Path(self.env["SWARM_STATE_DIR"]) / "blocked"
-        self.env.pop("SWARM_BLOCK_PROBE_SECS", None)
+        self.marks = Path(self.env["THEBEES_STATE_DIR"]) / "blocked"
+        self.env.pop("THEBEES_BLOCK_PROBE_SECS", None)
         # Blocked turns must not sit through the default 3s quiet window.
-        self.env.update(SWARM_COORDINATOR="coord", SWARM_WAIT_SECS="0.25", SWARM_COALESCE_SECS="0")
+        self.env.update(THEBEES_COORDINATOR="coord", THEBEES_WAIT_SECS="0.25", THEBEES_COALESCE_SECS="0")
         self.mode("clean")
         launcher = [sys.executable, str(Path(__file__).with_name("fake_blocked_seat.py")), self.tmp]
         for kind in ("codex", "omp"):
@@ -37,7 +37,7 @@ class BlockedRoom(SwarmE2E):
             )
             shim.chmod(0o700)
         self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
-        self.env["SWARM_BIN"] = str(self.root / "swarm")
+        self.env["THEBEES_BIN"] = str(self.root / "thebees")
         self.cfg = {
             "coalesce_seconds": 0,
             "seats": {
@@ -60,13 +60,13 @@ class BlockedRoom(SwarmE2E):
         self.run_cli("join", "--as", "coord", "--role", "coordinator")
 
     def write_config(self):
-        Path(self.env["SWARM_CONFIG"]).write_text(json.dumps(self.cfg))
+        Path(self.env["THEBEES_CONFIG"]).write_text(json.dumps(self.cfg))
 
     def mode(self, mode, agent=None):
         (self.root / (f"{agent}.mode" if agent else "mode")).write_text(mode)
 
     def cli(self, *args, room=True, url=URL):
-        command = [sys.executable, "-m", "swarm", "--url", url]
+        command = [sys.executable, "-m", "thebees", "--url", url]
         return command + (["--room", self.room] if room else []) + list(args)
 
     def run_cli(self, *args, room=True, check=True, stdin=None):
@@ -80,7 +80,7 @@ class BlockedRoom(SwarmE2E):
             self.run_cli("join", "--as", agent, "--role", "worker", "--harness", seat, "--model", model)
         command = self.cli("worker", agent, seat, "--model", model, "--workspace", str(self.worktree), url=url)
         if clock_step or worker_patch:
-            entry = ["from swarm import cli, worker"]
+            entry = ["from thebees import cli, worker"]
             if clock_step:
                 entry.extend((
                     "from pathlib import Path",
@@ -175,7 +175,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_local_codex_credit_errors_are_ordinary_crashes_without_account_checks(self):
         self.add_local_codex()
-        _, post = self.start_failure(seat="on-box", SWARM_BLOCK_PROBE_SECS="0.5")
+        _, post = self.start_failure(seat="on-box", THEBEES_BLOCK_PROBE_SECS="0.5")
         self.assertEqual(post["kind"], "system", post["body"])
         self.assertIn(CREDITS, post["body"])
         self.mode("success", "w1")
@@ -188,7 +188,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_blocked_cloud_worker_retires_when_room_switches_to_local_only(self):
         self.add_local_codex()
-        proc, _ = self.blocked(SWARM_BLOCK_PROBE_SECS="30")
+        proc, _ = self.blocked(THEBEES_BLOCK_PROBE_SECS="30")
         self.run_cli("local", "only")
         self.assertEqual(proc.wait(timeout=5), 5)
         self.assertEqual(self.member()["state"], "retired")
@@ -253,7 +253,7 @@ class BillingWorkerE2E(BlockedRoom):
                 # Only the idle-timeout case needs a short fuse. The others must not be mistaken for a
                 # silent seat when a loaded machine is slow to exec the launcher.
                 seat_timeout = "0.3" if mode == "timeout" else "5"
-                _, post = self.start_failure(mode, agent, seat, SWARM_SEAT_TIMEOUT=seat_timeout)
+                _, post = self.start_failure(mode, agent, seat, THEBEES_SEAT_TIMEOUT=seat_timeout)
                 self.refresh_cycle(agent)
                 self.assertEqual(post["kind"], "system")
                 self.assertIn(f"exited {expected}", post["body"])
@@ -297,7 +297,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertEqual(len(self.own_posts(kind="blocked")), 1)
 
     def test_blocked_member_is_visible_in_doctor_rooms_picker_and_hive(self):
-        from swarm import board, hive
+        from thebees import board, hive
 
         self.blocked()
         doctor = json.loads(self.run_cli("--json", "doctor").stdout)
@@ -563,7 +563,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.blocked()
         error = self.assert_spawn_refused("pinned", "--harness", "billing-a")
         self.assertIn(CREDITS, error)
-        self.assertIn("swarm unblock billing-a", error)
+        self.assertIn("thebees unblock billing-a", error)
 
     def account_mode(self, mode, agent="w1"):
         (self.root / f"{agent}.account").write_text(mode)
@@ -574,7 +574,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_nested_app_server_event_does_not_abort_the_probe(self):
         self.account_mode("deep")
-        self.blocked(SWARM_BLOCK_PROBE_SECS="2")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="2")
         path, = self.mark_files()
         before = json.loads(path.read_text())
         self.wait_for(lambda: json.loads(path.read_text())["next_probe_at"] > before["next_probe_at"])
@@ -585,7 +585,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_unexpected_account_check_failure_uses_the_queued_turn(self):
         patch = "worker.read_codex_usage = lambda *args: (_ for _ in ()).throw(RuntimeError('account check exploded'))"
-        self.blocked(SWARM_BLOCK_PROBE_SECS="1", worker_patch=patch)
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="1", worker_patch=patch)
         self.mode("success", "w1")
         self.wait_for(lambda: self.own_posts(kind="auto"))
         self.assertEqual(self.mark_files(), [])
@@ -594,10 +594,10 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_codex_billing_probe_clears_only_when_ordinary_usage_is_allowed(self):
         seat = self.cfg["seats"]["billing-a"]
-        seat["launcher"] = ["env", "SWARM_FAKE_PROFILE=account-a", *seat["launcher"]]
+        seat["launcher"] = ["env", "THEBEES_FAKE_PROFILE=account-a", *seat["launcher"]]
         self.write_config()
         self.account_mode("depleted")
-        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
         path, = self.mark_files()
         self.wait_for(lambda: json.loads(path.read_text())["delay"] == 2)
         self.assertEqual(len(self.seat_calls()), 1)
@@ -621,7 +621,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_ambiguous_codex_account_status_uses_the_queued_turn(self):
         self.account_mode("malformed")
-        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
         self.mode("success", "w1")
         self.resumed()
         self.wait_for(lambda: self.own_posts(kind="auto"))
@@ -637,7 +637,7 @@ class BillingWorkerE2E(BlockedRoom):
         seat = self.cfg["seats"]["claude-code"]
         seat["launcher"] = ["env", "ANTHROPIC_API_KEY=fake", *seat["launcher"]]
         self.write_config()
-        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="1")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="1")
         self.mode("success", "w1")
         self.wait_for(lambda: self.own_posts(kind="auto"))
         self.assertEqual(self.account_checks(), [])
@@ -650,7 +650,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_only_one_worker_retries_pending_work_until_the_pool_recovers(self):
         # The test controls exactly when the one shared-pool retry is due.
-        self.env["SWARM_BLOCK_PROBE_SECS"] = "30"
+        self.env["THEBEES_BLOCK_PROBE_SECS"] = "30"
         self.blocked()
         self.launch("w2", "billing-b")
         self.send("w2's pending work", "w2")
@@ -678,7 +678,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertTrue(all(call["cwd"] == str(self.worktree.resolve()) for call in self.seat_calls()))
 
     def test_nonfatal_retry_clears_mark_and_commits_queued_posts(self):
-        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
         self.mode("runtime", "w1")
         queued = self.send("process this once")
         self.wait_for(lambda: self.cursor() == queued or (
@@ -689,7 +689,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertIn("process this once", self.seat_calls()[-1]["prompt"])
 
     def test_fatal_retries_double_delay_up_to_the_cap(self):
-        self.env["SWARM_BLOCK_PROBE_SECS"] = "1"
+        self.env["THEBEES_BLOCK_PROBE_SECS"] = "1"
         proc, body = self.blocked()
         failure_id = self.member()["failure_id"]
         self.assertRegex(body.lower(), r"(?:next )?retry.*(?:\d|utc)")
@@ -722,7 +722,7 @@ class BillingWorkerE2E(BlockedRoom):
     def test_unsaved_mark_retries_queued_work(self):
         self.marks.parent.mkdir()
         self.marks.write_text("block mark directory is unwritable")
-        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
         self.mode("success", "w1")
         self.resumed()
         self.wait_for(lambda: self.own_posts(kind="auto"))
@@ -767,7 +767,7 @@ class BillingWorkerE2E(BlockedRoom):
     def test_unsaved_mark_uses_monotonic_retry_time(self):
         self.marks.parent.mkdir()
         self.marks.write_text("block mark directory is unwritable")
-        self.blocked(SWARM_BLOCK_PROBE_SECS="1", clock_step=True)
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="1", clock_step=True)
         (self.root / "clock-step").touch()
         self.account_mode("ready")
         self.mode("success", "w1")
@@ -781,7 +781,7 @@ class BillingWorkerE2E(BlockedRoom):
         ]
         self.write_config()
         # Keep the probe far enough away that setting up the included model cannot race an automatic retry.
-        self.blocked("claude-plan", seat="claude-code", SWARM_BLOCK_PROBE_SECS="60")
+        self.blocked("claude-plan", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="60")
         self.mode("success", "w2")
         self.launch("w2", "claude-code", model="cheap")
         self.send("use an included model", "w2")
@@ -805,7 +805,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertIn("finish the assigned work", turns[-1]["prompt"])
 
     def test_retry_that_finds_a_different_fatal_error_waits_for_its_due_time(self):
-        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="4")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="4")
         first = self.member()["failure_id"]
         self.run_cli("poll", "--as", "coord")
         self.mode("claude-billing", "w1")
@@ -819,7 +819,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_first_fatal_creates_no_session_and_nonfatal_retry_commits(self):
         self.blocked("claude-auth", seat="claude-code")
-        self.assertFalse((Path(self.env["SWARM_STATE_DIR"]) / self.room / "w1.claude-code.session").exists())
+        self.assertFalse((Path(self.env["THEBEES_STATE_DIR"]) / self.room / "w1.claude-code.session").exists())
         self.assertEqual(int(self.member().get("turns", "0")), 0)
         first = self.r.xrange(store.k_stream(self.room))[0][0]
         self.assertTrue(self.cursor() is None or store.id_key(self.cursor()) < store.id_key(first))
@@ -863,7 +863,7 @@ worker.Worker.set_state = guarded
     def test_an_unsaved_block_stays_stalled_until_a_nonfatal_turn(self):
         self.marks.parent.mkdir()
         self.marks.write_text("block mark directory is unwritable")
-        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
         self.wait_for(lambda: len(self.seat_calls()) == 2)
         self.refresh_cycle()
         self.assertFalse(any(post["topic"] == store.SEAT_RECOVERY_TOPIC for post in self.own_posts()))
@@ -891,7 +891,7 @@ worker.Worker.set_state = guarded
             self.marks.chmod(0o700)
 
     def test_cannot_unlink_an_active_mark_does_not_reblock_a_recovered_worker(self):
-        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="4")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="4")
         path, = self.mark_files()
         path.with_suffix(".retry.lock").touch()
         self.marks.chmod(0o500)
@@ -906,7 +906,7 @@ worker.Worker.set_state = guarded
             self.marks.chmod(0o700)
 
     def test_overlapping_marks_wait_together_and_renew_the_fatal_scope(self):
-        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="10")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="10")
         auth_path, = self.mark_files()
         now = time.time()
         auth = json.loads(auth_path.read_text())
@@ -940,7 +940,7 @@ def earlier(self):
     return original(self)
 worker.Worker.has_earlier_turns = earlier
 """
-        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
         first = self.r.xrange(store.k_stream(self.room))[0][0]
         fault.touch()
         self.wait_for(attempted.exists)
@@ -964,7 +964,7 @@ def guarded(self, state, doing=None):
     return original(self, state, doing)
 worker.Worker.set_state = guarded
 """
-        self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
         first = self.r.xrange(store.k_stream(self.room))[0][0]
         def errors():
             return [p for p in self.own_posts(kind="system") if "injected retry preflight error" in p["body"]]
@@ -988,7 +988,7 @@ def guarded(self, state, doing=None):
     return original(self, state, doing)
 worker.Worker.set_state = guarded
 """
-        proc, _ = self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="3", worker_patch=f"exec({patch!r})")
+        proc, _ = self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="3", worker_patch=f"exec({patch!r})")
         first = self.r.xrange(store.k_stream(self.room))[0][0]
         fault.touch()
         self.wait_for(attempted.exists)
@@ -1026,7 +1026,7 @@ worker.Worker.wake = wake
 worker.Worker.stream_head = head
 worker.Worker.report_wake_error = report
 """
-        proc, _ = self.blocked("claude-auth", seat="claude-code", SWARM_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
+        proc, _ = self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
         self.mode("success", "w1")
         self.wait_for(attempted.exists)
         self.wait_for(lambda: proc.poll() is not None or self.own_posts(kind="auto"))
@@ -1040,7 +1040,7 @@ worker.Worker.report_wake_error = report
             for model, score in (("cheap", 55), ("expensive", 56))
         ]
         self.write_config()
-        self.blocked("claude-billing", seat="claude-code", SWARM_BLOCK_PROBE_SECS="1")
+        self.blocked("claude-billing", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="1")
         self.mode("success", "w1")
         self.wait_for(lambda: self.own_posts(kind="auto"))
         self.assertEqual(len(self.seat_calls()), 2)
@@ -1050,7 +1050,7 @@ worker.Worker.report_wake_error = report
         self.assertEqual(attempt["cwd"], str(self.worktree.resolve()))
 
     def test_unsearchable_mark_directory_does_not_crash_worker(self):
-        self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
         self.marks.chmod(0o500)
         try:
             self.mode("runtime", "w1")
@@ -1078,7 +1078,7 @@ worker.Worker.report_wake_error = report
             "command": [*self.cfg["seats"]["billing-a"]["launcher"][:-1], "agy"],
         }
         self.write_config()
-        proc, _ = self.blocked(SWARM_BLOCK_PROBE_SECS="1")
+        proc, _ = self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
         proc.kill()
         proc.wait(timeout=4)
         self.mode("success", "w2")
@@ -1210,7 +1210,7 @@ worker.Worker.report_wake_error = report
         for agent, seat, account in (("w1", "billing-a", "ready"), ("w2", "billing-b", "error")):
             with self.subTest(account=account):
                 depleted(time.time() - 30)
-                self.blocked(agent=agent, seat=seat, SWARM_BLOCK_PROBE_SECS="2")
+                self.blocked(agent=agent, seat=seat, THEBEES_BLOCK_PROBE_SECS="2")
                 reading = meter(seat)
                 self.assertEqual(reading["score"], "throttled")
                 self.assertIn(f"blocked: {CREDITS}", reading["note"])
@@ -1306,7 +1306,7 @@ worker.Worker.report_wake_error = report
 class StalledRoomE2E(BlockedRoom):
     ALERT = (
         "import json, os, sys; "
-        "open(sys.argv[1], 'a').write(json.dumps([sys.stdin.read(), os.environ['SWARM_ALERT_TEXT']]) + '\\n')"
+        "open(sys.argv[1], 'a').write(json.dumps([sys.stdin.read(), os.environ['THEBEES_ALERT_TEXT']]) + '\\n')"
     )
 
     def setUp(self):
@@ -1321,7 +1321,7 @@ class StalledRoomE2E(BlockedRoom):
         reason = "Workspace is out of credits"
         self.cfg["seats"]["billing-b"]["pool"] = "w2-credit"
         self.write_config()
-        with mock.patch.dict(os.environ, SWARM_STATE_DIR=self.env["SWARM_STATE_DIR"]):
+        with mock.patch.dict(os.environ, THEBEES_STATE_DIR=self.env["THEBEES_STATE_DIR"]):
             blocks.record(blocks.Key("pool", "w2-credit"), blocks.Mark.new(blocks.Fatal("billing", reason)))
         stream = store.k_stream(self.room)
         seconds, micros = self.r.time()
@@ -1366,7 +1366,7 @@ class StalledRoomE2E(BlockedRoom):
         self.assertIn(self.room, stdin)
         row = self.room_row()
         self.assertTrue(row["stalled"])
-        from swarm import board
+        from thebees import board
         state = board.BoardState(self.room)
         state.ingest(board.fetch(self.r, self.room, "-", 0))
         self.assertIn("stalled", board.header_text(state).plain)
@@ -1403,7 +1403,7 @@ class StalledRoomE2E(BlockedRoom):
         self.wait_for(self.alerts)
 
     def test_old_failure_survives_5000_posts_and_polls_never_range_the_stream(self):
-        from swarm import board
+        from thebees import board
 
         newest = self.seed_episode()
         stream = store.k_stream(self.room)
@@ -1428,15 +1428,15 @@ class StalledRoomE2E(BlockedRoom):
         self.assertEqual(len(self.alerts()), 1)
 
     def test_display_surfaces_fall_back_to_default_for_broken_config(self):
-        from swarm import board
+        from thebees import board
 
         self.seed_episode()
         for config in ("seats: [", "stall_minutes: bad", "[invalid, root]"):
             with self.subTest(config=config):
-                Path(self.env["SWARM_CONFIG"]).write_text(config)
+                Path(self.env["THEBEES_CONFIG"]).write_text(config)
                 self.assertIn("stalled", self.run_cli("roster").stdout.lower())
                 self.assertTrue(self.room_row()["stalled"])
-                with mock.patch.dict(os.environ, SWARM_CONFIG=self.env["SWARM_CONFIG"]):
+                with mock.patch.dict(os.environ, THEBEES_CONFIG=self.env["THEBEES_CONFIG"]):
                     self.assertEqual(board.BoardScreen(self.r, self.room).stall_minutes, store.DEFAULT_STALL_MINUTES)
                     self.assertEqual(board.PickerScreen(self.r).stall_minutes, store.DEFAULT_STALL_MINUTES)
 

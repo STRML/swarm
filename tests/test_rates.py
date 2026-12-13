@@ -1,4 +1,4 @@
-"""Model prices: lookup, config overrides and the `swarm rates` table."""
+"""Model prices: lookup, config overrides and the `thebees rates` table."""
 import contextlib
 import io
 import json
@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from swarm import cli, rates
-from swarm import config as swarm_config
+from thebees import cli, rates
+from thebees import config as thebees_config
 
 CONFIG = """
 seats:
@@ -63,7 +63,7 @@ class RatesCommandTests(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(config)
             out = io.StringIO()
-            with mock.patch.dict(os.environ, {"SWARM_CONFIG": path, "SWARM_RATINGS": os.path.join(folder, "none.json")}), contextlib.redirect_stdout(out):
+            with mock.patch.dict(os.environ, {"THEBEES_CONFIG": path, "THEBEES_RATINGS": os.path.join(folder, "none.json")}), contextlib.redirect_stdout(out):
                 self.assertEqual(cli.main([*argv]), 0)
         return out.getvalue()
 
@@ -109,7 +109,7 @@ roles: {worker: {min: 1}, open: {min: 0, max: 99}}
             self.run_rates("rates", "--role", "nope")
 
     def test_config_without_rates_loads(self):
-        self.assertEqual(swarm_config.load("/nonexistent.yaml")["rates"], {})
+        self.assertEqual(thebees_config.load("/nonexistent.yaml")["rates"], {})
 
 
 if __name__ == "__main__":

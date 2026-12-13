@@ -2,9 +2,9 @@
 
 > Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
 
-Source: `src/swarm/store.py` (with `src/swarm/wakeups.py` for wake modeling).
+Source: `src/thebees/store.py` (with `src/thebees/wakeups.py` for wake modeling).
 
-## Key Schema (`prefix = SWARM_KEY_PREFIX or "swarm"`)
+## Key Schema (`prefix = THEBEES_KEY_PREFIX or "thebees"`)
 
 | Builder | Redis Type | Purpose |
 |---|---|---|
@@ -27,9 +27,9 @@ Source: `src/swarm/store.py` (with `src/swarm/wakeups.py` for wake modeling).
 
 ## Core Operations
 
-| Area | Symbols (`src/swarm/store.py`) | Contract |
+| Area | Symbols (`src/thebees/store.py`) | Contract |
 |---|---|---|
-| Config & IDs | `default_url`, `env_room`, `resolve_room`, `sanitize_room`, `state_root`, `room_file`, `ident`, `archive_id` | `REPO_ROOM = "."` resolves to git common dir basename; state lives in `$SWARM_STATE_DIR` or `$XDG_STATE_HOME/swarm` |
+| Config & IDs | `default_url`, `env_room`, `resolve_room`, `sanitize_room`, `state_root`, `room_file`, `ident`, `archive_id` | `REPO_ROOM = "."` resolves to git common dir basename; state lives in `$THEBEES_STATE_DIR` or `$XDG_STATE_HOME/thebees` |
 | Delivery | `addressed_to`, `split_cc`, `wakes`, `deliverable`, `read_cursor_batch`, `read_from_cursor`, `commit_cursor` | `cc` recipients stay in `to` for delivery but do not trigger wakes; `commit_cursor` returns `False` if room rolled |
 | Verdicts | `supersede_verdicts`, `_verdict_order`, `_scan_verdicts`, `collect_verdicts`, `latest_verdict_by_verifier`, `parse_panel_states` | Bidirectional SHA prefix match (exact for `plan-*`); fail-closed quorum over all non-retired read-only verifiers + declared `panel_state:*` expected lenses (`<missing:lens>` / `<corrupt:panel_state>` `PENDING`; declared `head_sha` enforced when `sha is None`) |
 | Membership | `join_member`, `touch_presence`, `shown_state`, `roster_entry`, `list_roster`, `list_archived_roster` | `replay=True` with `backlog=SPAWN_BACKLOG` (20) sets `backlog_floor` so broadcasts are capped while direct `@agent` posts replay |

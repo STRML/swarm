@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Replay a room's history through the wake rules: as sent, then rewritten the way the new flags would send it.
 
-    swarm --room R history --json -n 100000 > history.ndjson
-    swarm --room R roster --json > roster.json
+    thebees --room R history --json -n 100000 > history.ndjson
+    thebees --room R roster --json > roster.json
     python scripts/replay_wakeups.py history.ndjson roster.json [--json] [--min-cut 0.5]
 
 The rewrite: a bare acknowledgment becomes --kind fyi; a question, verdict, done or system post keeps waking every
@@ -17,7 +17,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "src"))
 
-from swarm import store, wakeups  # noqa: E402
+from thebees import store, wakeups  # noqa: E402
 
 VERDICT_RE = re.compile(r"^(static |scoped static |kcheck |kcheck rerun )?(pass|changes_needed)\b|^compile-check \S+: (pass|fail)",
                         re.IGNORECASE)
@@ -96,8 +96,8 @@ def print_table(result):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("history", help="NDJSON from swarm history --json")
-    parser.add_argument("roster", help="JSON from swarm roster --json")
+    parser.add_argument("history", help="NDJSON from thebees history --json")
+    parser.add_argument("roster", help="JSON from thebees roster --json")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--min-cut", type=float, default=0.5)
     args = parser.parse_args(argv)

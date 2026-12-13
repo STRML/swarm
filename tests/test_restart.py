@@ -1,4 +1,4 @@
-"""Unit and Redis E2E tests for `swarm restart <seat>` (#58)."""
+"""Unit and Redis E2E tests for `thebees restart <seat>` (#58)."""
 import json
 import os
 import signal
@@ -8,18 +8,18 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from swarm import spawn, store
+from thebees import spawn, store
 
 try:
-    from tests.test_worker_e2e import URL, SwarmE2E, pid_alive, redis_up
+    from tests.test_worker_e2e import URL, ThebeesE2E, pid_alive, redis_up
 except ModuleNotFoundError:
-    from test_worker_e2e import URL, SwarmE2E, pid_alive, redis_up
+    from test_worker_e2e import URL, ThebeesE2E, pid_alive, redis_up
 
 
 class RestartUnitTests(unittest.TestCase):
     def test_parse_worker_cmd_recognizes_module_and_script_invocations(self):
         cmd = (
-            "/usr/bin/python3 -m swarm --url redis://127.0.0.1:6379/0 --room demo "
+            "/usr/bin/python3 -m thebees --url redis://127.0.0.1:6379/0 --room demo "
             "worker auth-db codex --model gpt-5 --effort high --workspace '/tmp/my repo'"
         )
         info = spawn._parse_worker_cmd(cmd)
@@ -34,7 +34,7 @@ class RestartUnitTests(unittest.TestCase):
                 "workspace": "/tmp/my repo",
             },
         )
-        script_info = spawn._parse_worker_cmd("/opt/bin/swarm --room=r2 worker v1 claude --effort=low")
+        script_info = spawn._parse_worker_cmd("/opt/bin/thebees --room=r2 worker v1 claude --effort=low")
         self.assertEqual(script_info["room"], "r2")
         self.assertEqual(script_info["agent"], "v1")
         self.assertEqual(script_info["harness"], "claude")
@@ -58,7 +58,7 @@ class RestartUnitTests(unittest.TestCase):
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class SwarmRestartE2E(SwarmE2E):
+class ThebeesRestartE2E(ThebeesE2E):
     def setUp(self):
         super().setUp()
         self.pids = []
@@ -78,7 +78,7 @@ class SwarmRestartE2E(SwarmE2E):
 
     def _run_cli(self, *args, timeout=30):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, *args],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
             capture_output=True,
             text=True,
             env=self.env,
@@ -169,7 +169,7 @@ class SwarmRestartE2E(SwarmE2E):
             [
                 sys.executable, "-c",
                 "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
-                "-m", "swarm", "--room", self.room, "worker", "w-ign", "cmd",
+                "-m", "thebees", "--room", self.room, "worker", "w-ign", "cmd",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -201,7 +201,7 @@ class SwarmRestartE2E(SwarmE2E):
 
         res = self._run_cli("restart", "w-decoy")
         self.assertEqual(res.returncode, 1)
-        self.assertIn("not a swarm worker", res.stderr)
+        self.assertIn("not a thebees worker", res.stderr)
         self.assertTrue(pid_alive(decoy.pid))
 
     def test_restart_recovers_effort_from_cmdline_when_missing_in_redis(self):
@@ -218,7 +218,7 @@ class SwarmRestartE2E(SwarmE2E):
         self.assertEqual(self.member("w1").get("effort"), "medium")
 
     def _pid_path(self, agent):
-        return os.path.join(self.env["SWARM_STATE_DIR"], self.room, f"{agent}.pid")
+        return os.path.join(self.env["THEBEES_STATE_DIR"], self.room, f"{agent}.pid")
 
     def _pid_on_disk(self, agent):
         path = self._pid_path(agent)

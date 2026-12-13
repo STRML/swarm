@@ -24,9 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import fakeredis  # noqa: E402
-from swarm import board, store  # noqa: E402
+from thebees import board, store  # noqa: E402
 
-ROOM = "swarm-parser"
+ROOM = "thebees-parser"
 NOW = time.time()
 NOW_MS = int(NOW * 1000)
 PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
@@ -143,8 +143,8 @@ def seed_picker():
     r.xadd(store.k_stream("docs-site"), {"from": "writer", "to": "all", "body": "Drafted v2 upgrade guide.", "kind": "msg"}, id=f"{NOW_MS - 900_000}-0")
 
     for name, title, age_h, msgs in (
-        ("swarm-ergonomics", "CLI ergonomics & TUI polish", 8, 16),
-        ("swarm-cleanroom", "Clean-room store & CLI rewrite", 14, 9),
+        ("thebees-ergonomics", "CLI ergonomics & TUI polish", 8, 16),
+        ("thebees-cleanroom", "Clean-room store & CLI rewrite", 14, 9),
     ):
         stamp = NOW_MS - age_h * 3_600_000
         aid = f"{name}:{stamp}"
@@ -219,13 +219,13 @@ async def capture_picker(chrome: str, out_dir: Path, tmp_dir: Path) -> None:
     r = seed_picker()
     app = board.RoomPicker(r, idle_hours=0, interval=0)
     async with app.run_test(size=(120, 28)) as pilot:
-        app.picker.seen_counts["swarm-parser"] = 4
+        app.picker.seen_counts["thebees-parser"] = 4
         app.apply(store.list_rooms(r), archived=store.list_archived(r), working=store.working_counts(r))
         await pilot.pause(0.25)
         app.picker._preview_key = ("live", ROOM)
         app.picker._apply_preview(("live", ROOM), board.fetch_preview(r, ROOM))
         await pilot.pause(0.1)
-        svg = app.export_screenshot(title="swarm")
+        svg = app.export_screenshot(title="thebees")
         out = out_dir / "picker.png"
         render_svg_with_chrome(chrome, svg, out, tmp_dir, scale=2)
         print(f"Rendered picker -> {out} ({out.stat().st_size / 1024:.1f} KB)")
@@ -233,7 +233,7 @@ async def capture_picker(chrome: str, out_dir: Path, tmp_dir: Path) -> None:
 
 async def capture_board(chrome: str, out_dir: Path, tmp_dir: Path) -> None:
     r = seed_board()
-    app = board.SwarmBoard(r, ROOM, interval=0)
+    app = board.ThebeesBoard(r, ROOM, interval=0)
     idx = 0
 
     def reload_state():
@@ -250,7 +250,7 @@ async def capture_board(chrome: str, out_dir: Path, tmp_dir: Path) -> None:
                 app.state.finished_at = time.time() - (k / max(count, 1)) * (board.SHIMMER_SECONDS * 0.9)
             app.render_all()
             await pilot.pause()
-            svg = app.export_screenshot(title="swarm --room swarm-parser")
+            svg = app.export_screenshot(title="thebees --room thebees-parser")
             png = tmp_dir / f"f_{idx:02d}.png"
             render_svg_with_chrome(chrome, svg, png, tmp_dir, scale=2)
             idx += 1
@@ -326,7 +326,7 @@ async def capture_board(chrome: str, out_dir: Path, tmp_dir: Path) -> None:
                 "doing": "Parser rewrite landed: lexer (a8f12c9) + AST lowering (9d3a041), both verified.",
             })
         r.hset(store.k_member(ROOM, "coordinator"), mapping={
-            "state": "waiting", "state_at": iso_ago(0), "doing": "swarm complete",
+            "state": "waiting", "state_at": iso_ago(0), "doing": "hive complete",
             "tokens_in": 54_100, "tokens_out": 7_100, "turns": 6, "cost_usd": 0.48,
         })
         r.xadd(
@@ -380,7 +380,7 @@ async def capture_board(chrome: str, out_dir: Path, tmp_dir: Path) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Render Swarm README screenshots from a seeded fakeredis board.")
+    ap = argparse.ArgumentParser(description="Render thebees README screenshots from a seeded fakeredis board.")
     ap.add_argument("--out-dir", type=Path, default=REPO_ROOT / "docs" / "assets", help="Output directory")
     ap.add_argument("--picker-only", action="store_true", help="Render only picker.png")
     ap.add_argument("--board-only", action="store_true", help="Render only board.gif")
@@ -391,7 +391,7 @@ async def run() -> None:
     args = parse_args()
     chrome = find_chrome()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="swarm-shots-") as td:
+    with tempfile.TemporaryDirectory(prefix="thebees-shots-") as td:
         tmp_dir = Path(td)
         if not args.board_only:
             await capture_picker(chrome, args.out_dir, tmp_dir)

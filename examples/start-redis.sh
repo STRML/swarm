@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Ensure a local loopback-only Redis instance is running at SWARM_REDIS_URL.
+# Ensure a local loopback-only Redis instance is running at THEBEES_REDIS_URL.
 set -euo pipefail
 
-redis_url="${SWARM_REDIS_URL:-redis://127.0.0.1:6379/0}"
+redis_url="${THEBEES_REDIS_URL:-redis://127.0.0.1:6379/0}"
 host_port="$(python3 -c 'import sys, urllib.parse as u; p = u.urlparse(sys.argv[1]); print(f"{p.hostname or \"127.0.0.1\"} {p.port or 6379}")' "$redis_url")"
 read -r host port <<< "$host_port"
 

@@ -1,4 +1,4 @@
-"""`swarm panel` orchestration, the quorum it declares in store.py, the worker's stale-review guard, the worker guard.
+"""`thebees panel` orchestration, the quorum it declares in store.py, the worker's stale-review guard, the worker guard.
 
 Unit classes run on fakeredis with real git repositories and a faked seat launch. `PanelRetargetE2E` runs real
 worker processes on a local Redis to show a verifier never signs a commit from another commit's checkout.
@@ -24,12 +24,12 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import cli, lenses, panel, panel_cmd, spawn, store, worker
+from thebees import cli, lenses, panel, panel_cmd, spawn, store, worker
 
 try:
-    from tests.test_worker_e2e import SwarmE2E, pid_alive, redis_up
+    from tests.test_worker_e2e import ThebeesE2E, pid_alive, redis_up
 except ModuleNotFoundError:
-    from test_worker_e2e import SwarmE2E, pid_alive, redis_up
+    from test_worker_e2e import ThebeesE2E, pid_alive, redis_up
 
 ROOM = "panel-room"
 HARDENED = [
@@ -90,7 +90,7 @@ def panel_parser():
 
 
 def run_panel(*argv):
-    """(exit code, parsed JSON or None, stdout, stderr) of `swarm panel <argv>` run in this process."""
+    """(exit code, parsed JSON or None, stdout, stderr) of `thebees panel <argv>` run in this process."""
     args = panel_parser().parse_args(["--json", "panel", *argv])
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -102,8 +102,8 @@ def run_panel(*argv):
 
 def coordinator_env(state_dir, **extra):
     """os.environ as a coordinator has it: no worker identity, state and config inside the test's directory."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SWARM_")}
-    env.update(SWARM_STATE_DIR=state_dir, SWARM_CONFIG=os.path.join(state_dir, "no-config.yaml"), **extra)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("THEBEES_")}
+    env.update(THEBEES_STATE_DIR=state_dir, THEBEES_CONFIG=os.path.join(state_dir, "no-config.yaml"), **extra)
     return mock.patch.dict(os.environ, env, clear=True)
 
 
@@ -708,7 +708,7 @@ class PanelBriefTests(PanelCase):
         with open(panel_cmd.__file__, encoding="utf-8") as handle:
             source = handle.read()
         self.assertNotIn("import mutate", source)
-        self.assertNotIn("swarm.mutate", source)
+        self.assertNotIn("thebees.mutate", source)
 
 
 class PanelRetargetTests(PanelCase):
@@ -1067,7 +1067,7 @@ class PanelCleanTests(PanelCase):
         self.assertTrue(os.path.exists(os.path.join(unlisted, "keep.txt")), "no rmtree fallback for an unlisted directory")
         self.assertTrue(os.path.exists(os.path.join(self.repo, "src", "app.py")))
         self.assertTrue(os.path.islink(linked))
-        self.assertEqual(err.count("is outside the swarm state directory"), 3)
+        self.assertEqual(err.count("is outside the thebees state directory"), 3)
         self.assertIn("is not named like a panel worktree", err)
         self.assertIn("is not a worktree of this repository", err)
         self.assertIn("is not a path", err)
@@ -1430,38 +1430,38 @@ class StaleReviewFilterTests(unittest.TestCase):
             room=ROOM, to="v1", body="review", body_file=None, topic=f"panel-review:{self.A}",
             reply_to="", kind="msg", sha="", status="", cc="", auto=False, json=False,
         )
-        # Non-coordinator role rejected even without SWARM_AGENT.
+        # Non-coordinator role rejected even without THEBEES_AGENT.
         with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stderr(io.StringIO()) as err:
-            os.environ.pop("SWARM_AGENT", None)
+            os.environ.pop("THEBEES_AGENT", None)
             rc = cli.cmd_send(r, SimpleNamespace(frm="b-worker", **base_args))
         self.assertEqual(rc, 2)
         self.assertIn("reserved for the coordinator", err.getvalue())
 
         # Worker env rejected even when claiming --from coord.
-        with mock.patch.dict(os.environ, {"SWARM_AGENT": "b-worker"}), contextlib.redirect_stderr(io.StringIO()) as err:
+        with mock.patch.dict(os.environ, {"THEBEES_AGENT": "b-worker"}), contextlib.redirect_stderr(io.StringIO()) as err:
             rc = cli.cmd_send(r, SimpleNamespace(frm="coord", **base_args))
         self.assertEqual(rc, 2)
         self.assertIn("reserved for the coordinator", err.getvalue())
 
-        # Real coordinator without SWARM_AGENT succeeds.
+        # Real coordinator without THEBEES_AGENT succeeds.
         with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(io.StringIO()):
-            os.environ.pop("SWARM_AGENT", None)
+            os.environ.pop("THEBEES_AGENT", None)
             rc = cli.cmd_send(r, SimpleNamespace(frm="coord", **base_args))
         self.assertEqual(rc, 0)
 
 
 class WorkerGuardTests(unittest.TestCase):
     def as_worker(self):
-        return mock.patch.dict(os.environ, {"SWARM_AGENT": "v-executor"})
+        return mock.patch.dict(os.environ, {"THEBEES_AGENT": "v-executor"})
 
     def test_refuse_if_worker_only_refuses_inside_a_seat(self):
         err = io.StringIO()
         with self.as_worker(), contextlib.redirect_stderr(err):
             self.assertEqual(spawn.refuse_if_worker("panel spawn"), 2)
-        self.assertIn("swarm panel spawn: refused for worker v-executor", err.getvalue())
+        self.assertIn("thebees panel spawn: refused for worker v-executor", err.getvalue())
         with coordinator_env("/tmp/unused"):
             self.assertIsNone(spawn.refuse_if_worker("spawn"))
-        with mock.patch.dict(os.environ, {"SWARM_AGENT": ""}):
+        with mock.patch.dict(os.environ, {"THEBEES_AGENT": ""}):
             self.assertIsNone(spawn.refuse_if_worker("spawn"))
 
     def test_spawn_restart_and_panel_actions_refuse_a_worker_before_touching_redis_or_processes(self):
@@ -1529,7 +1529,7 @@ SIGNING_SEAT = textwrap.dedent("""\
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class PanelRetargetE2E(SwarmE2E):
+class PanelRetargetE2E(ThebeesE2E):
     """Real worker processes whose seat signs whichever commit a review request names.
 
     The seat would happily pass commit A while standing in B's checkout, so the test passes only if the worker
@@ -1543,10 +1543,10 @@ class PanelRetargetE2E(SwarmE2E):
         with open(seat, "w") as handle:
             handle.write(SIGNING_SEAT)
         self.env.update(
-            SWARM_STATE_DIR=os.path.join(self.tmp, "state"), SWARM_SEAT_CMD=f"{sys.executable} {seat}",
-            SWARM_COALESCE_MAX_SECS="0.2", FAKE_LOG=self.log,
+            THEBEES_STATE_DIR=os.path.join(self.tmp, "state"), THEBEES_SEAT_CMD=f"{sys.executable} {seat}",
+            THEBEES_COALESCE_MAX_SECS="0.2", FAKE_LOG=self.log,
         )
-        self.env = {k: v for k, v in self.env.items() if k not in ("SWARM_BASE", "SWARM_COORDINATOR", "SWARM_SESSION")}
+        self.env = {k: v for k, v in self.env.items() if k not in ("THEBEES_BASE", "THEBEES_COORDINATOR", "THEBEES_SESSION")}
         self.repo = os.path.join(self.tmp, "repo")
         self.base = init_repo(self.repo)
         cmd_seat = {"harness": "cmd", "model": None, "effort": None}
@@ -1578,7 +1578,7 @@ class PanelRetargetE2E(SwarmE2E):
         return self.launched.get(pid) if pid_alive(pid) else None
 
     def tearDown(self):
-        state_dir = os.path.join(self.env["SWARM_STATE_DIR"], self.room)
+        state_dir = os.path.join(self.env["THEBEES_STATE_DIR"], self.room)
         for name in os.listdir(state_dir) if os.path.isdir(state_dir) else ():
             if name.endswith(".pid"):
                 with contextlib.suppress(OSError, ValueError), open(os.path.join(state_dir, name)) as handle:
@@ -1586,7 +1586,7 @@ class PanelRetargetE2E(SwarmE2E):
         super().tearDown()
 
     def panel(self, *argv):
-        args = panel_parser().parse_args(["--url", self.env["SWARM_REDIS_URL"], "--json", "panel", *argv])
+        args = panel_parser().parse_args(["--url", self.env["THEBEES_REDIS_URL"], "--json", "panel", *argv])
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = panel_cmd.cmd_panel(args)
@@ -1602,10 +1602,10 @@ class PanelRetargetE2E(SwarmE2E):
         return result["exit_code"] == 0 and at_head and all(row["status"] == "PASS" for row in at_head)
 
     def wt(self, sha):
-        return os.path.join(self.env["SWARM_STATE_DIR"], self.room, f"panel-wt-main-{sha[:12]}")
+        return os.path.join(self.env["THEBEES_STATE_DIR"], self.room, f"panel-wt-main-{sha[:12]}")
 
     def worker_pid(self):
-        with open(os.path.join(self.env["SWARM_STATE_DIR"], self.room, "v-executor.pid")) as handle:
+        with open(os.path.join(self.env["THEBEES_STATE_DIR"], self.room, "v-executor.pid")) as handle:
             return int(handle.read().strip())
 
     def caught_up(self):
@@ -1659,7 +1659,7 @@ class PanelRetargetE2E(SwarmE2E):
         lone_id = self.r.xadd(store.k_stream(self.room), lone)
         self.wait_for(lambda: store.id_key(self.r.get(store.k_cursor(self.room, "v-executor"))) >= store.id_key(lone_id))
         self.assertEqual(len(self.seat_calls()), calls_before, "the seat was not run for the stale request")
-        self.swarm("send", "--from", "coord", "--to", "v-executor", "still there?")
+        self.thebees("send", "--from", "coord", "--to", "v-executor", "still there?")
         self.wait_for(lambda: len(self.seat_calls()) == calls_before + 1)
 
         calls = self.seat_calls()

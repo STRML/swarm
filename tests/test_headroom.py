@@ -14,8 +14,8 @@ import time
 import unittest
 from unittest import mock
 
-from swarm import config as swarm_config
-from swarm import headroom
+from thebees import config as thebees_config
+from thebees import headroom
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
@@ -135,7 +135,7 @@ class WindowTest(unittest.TestCase):
 
 
 class CliCase(unittest.TestCase):
-    """`swarm headroom` in a subprocess with a private config, state dir, home and CODEX_HOME."""
+    """`thebees headroom` in a subprocess with a private config, state dir, home and CODEX_HOME."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -148,13 +148,13 @@ class CliCase(unittest.TestCase):
             HOME=self.home,
             PATH="/usr/bin:/bin",
             PYTHONPATH=os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p),
-            SWARM_KEY_PREFIX=self.prefix,
-            SWARM_STATE_DIR=self.state, SWARM_HOME=self.home, CODEX_HOME=self.codex, SWARM_REDIS_URL=URL,
-            SWARM_CONFIG=os.path.join(self.tmp, "swarm.yaml"),
+            THEBEES_KEY_PREFIX=self.prefix,
+            THEBEES_STATE_DIR=self.state, THEBEES_HOME=self.home, CODEX_HOME=self.codex, THEBEES_REDIS_URL=URL,
+            THEBEES_CONFIG=os.path.join(self.tmp, "thebees.yaml"),
         )
 
     def use(self, text):
-        with open(self.env["SWARM_CONFIG"], "w") as f:
+        with open(self.env["THEBEES_CONFIG"], "w") as f:
             f.write(text)
 
     def script(self, name, body, executable=True):
@@ -164,25 +164,25 @@ class CliCase(unittest.TestCase):
         os.chmod(path, os.stat(path).st_mode | (stat.S_IXUSR if executable else 0))
         return path
 
-    def swarm(self, *args, stdin=None, env=None):
+    def thebees(self, *args, stdin=None, env=None):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", *args], input=stdin, capture_output=True, text=True,
+            [sys.executable, "-m", "thebees", *args], input=stdin, capture_output=True, text=True,
             env={**self.env, **(env or {})}, timeout=60,
         )
 
     def seats(self):
-        res = self.swarm("--json", "headroom")
+        res = self.thebees("--json", "headroom")
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)["seats"]
 
     def cfg(self):
-        return swarm_config.load(self.env["SWARM_CONFIG"])
+        return thebees_config.load(self.env["THEBEES_CONFIG"])
 
     def inproc(self, **patches):
-        """Environment and module settings for calling swarm.headroom in this process against the test's dirs."""
+        """Environment and module settings for calling thebees.headroom in this process against the test's dirs."""
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(mock.patch.dict(os.environ, {"SWARM_STATE_DIR": self.state, "CODEX_HOME": self.codex}))
+        stack.enter_context(mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": self.state, "CODEX_HOME": self.codex}))
         for name, value in patches.items():
             stack.enter_context(mock.patch.object(headroom, name, value))
 
@@ -241,7 +241,7 @@ class ClaudeMeterTest(CliCase):
         seat = self.seats()["claude"]
         self.assertAlmostEqual(seat["score"], 18, delta=0.5)
         self.assertAlmostEqual(seat["age_s"], 3 * 3600, delta=120)
-        self.assertIn("3h", self.swarm("headroom").stdout)
+        self.assertIn("3h", self.thebees("headroom").stdout)
 
     def test_a_passed_reset_reads_as_a_fresh_window_marked_rolled(self):
         self.use(CLAUDE + SECTION)
@@ -251,7 +251,7 @@ class ClaudeMeterTest(CliCase):
         seat = self.seats()["claude"]
         self.assertTrue(seat["rolled"])
         self.assertGreater(seat["score"], 0)
-        self.assertIn("rolled", self.swarm("headroom").stdout)
+        self.assertIn("rolled", self.thebees("headroom").stdout)
 
     def test_each_config_dir_has_its_own_cache(self):
         self.use(
@@ -268,7 +268,7 @@ class ClaudeMeterTest(CliCase):
         self.put_claude("claude", self.limits())
         self.assertIsNotNone(self.seats()["claude"]["score"])
         self.put_claude("claude-other", self.limits())
-        other = self.swarm("--json", "headroom", env={"CLAUDE_CONFIG_DIR": "/x/.claude-other"})
+        other = self.thebees("--json", "headroom", env={"CLAUDE_CONFIG_DIR": "/x/.claude-other"})
         self.assertIsNotNone(json.loads(other.stdout)["seats"]["claude"]["score"])
 
     def test_an_account_key_names_the_cache_for_seats_that_are_not_claude(self):
@@ -526,7 +526,7 @@ class AgyMeterTest(CliCase):
 
     def agy_cache(self, command=None):
         command = command or [self.cfg()["seats"]["agy"]["command"][0]]
-        with mock.patch.dict(os.environ, {"SWARM_STATE_DIR": self.state}):
+        with mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": self.state}):
             return headroom.agy_cache_paths(command)[0]
 
     def calls(self):
@@ -637,7 +637,7 @@ class AgyMeterTest(CliCase):
         self.assertEqual(result["agy"]["score"], FAILED)
         self.assert_left_nothing(pids, cwds)
 
-    def test_a_reset_or_percent_agy_prints_but_swarm_cannot_read_is_a_failed_meter(self):
+    def test_a_reset_or_percent_agy_prints_but_thebees_cannot_read_is_a_failed_meter(self):
         week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
         for percent, reset in (("100%", "soon"), ("100%", "invalid"), ("100%", "N/A"), ("100%", "2026-12-04T00:00:00.000Z"),
                                ("100%", ""), ("lots", week), ("%", week), ("-5%", week), ("1e2%", week)):
@@ -680,7 +680,7 @@ class SeatsInBandTest(unittest.TestCase):
     EXAMPLE = os.path.join(os.path.dirname(__file__), os.pardir, "examples", "config.yaml")
 
     def cfg(self):
-        return swarm_config.load(self.EXAMPLE)
+        return thebees_config.load(self.EXAMPLE)
 
     def test_a_writing_role_does_not_read_the_meter_of_a_read_only_seat(self):
         cfg = self.cfg()
@@ -696,11 +696,11 @@ class SeatsInBandTest(unittest.TestCase):
         everyone = {name: 1.0 for name in cfg["seats"]}
         for role, band in cfg["roles"].items():
             with self.subTest(role=role):
-                candidates = {c[2] for c in swarm_config.candidates(cfg, band, everyone)}
+                candidates = {c[2] for c in thebees_config.candidates(cfg, band, everyone)}
                 self.assertEqual(headroom.seats_in_band(cfg, role), candidates)
 
     def test_local_seats_and_unknown_seat_names_are_not_read(self):
-        cfg = swarm_config.load(self.EXAMPLE)
+        cfg = thebees_config.load(self.EXAMPLE)
         cfg["models"] = [{"model": "m", "index": 50, "seats": ["gpu", "nobody", "claude"]}]
         cfg["seats"]["gpu"] = {"kind": "cmd", "local": True}
         self.assertEqual(headroom.seats_in_band(cfg, "worker"), {"claude"})
@@ -780,10 +780,10 @@ class CommandMeterTest(CliCase):
         self.assertIsNone(self.seats()["quiet"]["score"])
         self.assertEqual(len(read(counter)), 2)
 
-    def test_a_meter_never_reads_swarms_stdin(self):
+    def test_a_meter_never_reads_thebees_stdin(self):
         self.use("seats:\n" + self.seat("reader", "import sys; sys.stdin.read(); print(5)") + SECTION)
         proc = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--json", "headroom"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [sys.executable, "-m", "thebees", "--json", "headroom"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, env=self.env,
         )
         self.addCleanup(proc.kill)
@@ -831,7 +831,7 @@ class CommandMeterTest(CliCase):
             + "models:\n  - {model: m, index: 55, seats: [low, high]}\nroles:\n  worker: {min: 50, max: 60}\n"
             + f"picker: ['{sys.executable}', '{picker}']\n" + SECTION
         )
-        res = self.swarm("headroom", "--pick", "worker")
+        res = self.thebees("headroom", "--pick", "worker")
         self.assertEqual(json.loads(res.stdout)["harness"], "low")
 
     def test_a_seat_without_a_meter_has_no_score(self):
@@ -845,7 +845,7 @@ class CommandMeterTest(CliCase):
             f"  b: {{kind: cmd, weight: 2, {self.meter('b.py', 'print(10)')}}}\n"
             "  c: {kind: omp}\n" + SECTION
         )
-        res = self.swarm("headroom", "--scores")
+        res = self.thebees("headroom", "--scores")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout.strip().splitlines()[-1]), {"a": 4.0, "b": 20.0, "c": None, "cmd": None})
 
@@ -856,19 +856,19 @@ class CommandMeterTest(CliCase):
             f"  high: {{kind: cmd, {self.meter('b.py', 'print(10)')}}}\n"
             "models:\n  - {model: m, index: 55, seats: [low, high]}\nroles:\n  worker: {min: 50, max: 60}\n" + SECTION
         )
-        res = self.swarm("headroom", "--pick", "worker")
+        res = self.thebees("headroom", "--pick", "worker")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout), {"harness": "high", "model": "m", "effort": None})
 
     def test_pick_without_a_band_names_the_role(self):
         self.use("seats:\n  a: {kind: cmd}\n" + SECTION)
-        res = self.swarm("headroom", "--pick", "nobody")
+        res = self.thebees("headroom", "--pick", "nobody")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("nobody", res.stderr)
 
     def test_the_table_lists_every_seat_with_its_score_and_note(self):
         self.use("seats:\n" + self.seat("good", "print(7)") + self.seat("junk", 'print("lots")') + SECTION)
-        text = self.swarm("headroom").stdout
+        text = self.thebees("headroom").stdout
         self.assertRegex(text, r"good\s+cmd\s+command\s+7")
         self.assertRegex(text, r"junk\s+cmd\s+command\s+failed")
 
@@ -876,7 +876,7 @@ class CommandMeterTest(CliCase):
 class ConfigTest(CliCase):
     def refuses(self, text, key):
         self.use(text)
-        res = self.swarm("headroom")
+        res = self.thebees("headroom")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn(key, res.stderr + res.stdout)
 
@@ -906,7 +906,7 @@ class ConfigTest(CliCase):
 
     def test_without_a_headroom_section_the_command_still_reads_the_meters(self):
         self.use("seats:\n  claude: {kind: claude}\n")
-        res = self.swarm("--json", "headroom")
+        res = self.thebees("--json", "headroom")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout)["daily_pct"], 14)
 
@@ -921,34 +921,34 @@ class TeeTest(CliCase):
         return [sys.executable, self.script("line.py", body, executable=False)]
 
     def test_it_saves_the_json_and_passes_stdin_and_output_through(self):
-        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD)
+        res = self.thebees("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout, "LINE:" + self.PAYLOAD)
         self.assertEqual(json.loads(read(self.cache())), {"rate_limits": json.loads(self.PAYLOAD)["rate_limits"]})
         self.assertEqual(stat.S_IMODE(os.stat(self.cache()).st_mode), 0o600)
 
     def test_the_account_is_named_or_taken_from_the_config_dir(self):
-        self.swarm("headroom", "tee", "--account", "claude-work", "--", *self.printer(), stdin=self.PAYLOAD)
+        self.thebees("headroom", "tee", "--account", "claude-work", "--", *self.printer(), stdin=self.PAYLOAD)
         self.assertTrue(os.path.exists(self.cache("claude-work")))
-        self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"CLAUDE_CONFIG_DIR": "/x/.claude-other"})
+        self.thebees("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"CLAUDE_CONFIG_DIR": "/x/.claude-other"})
         self.assertTrue(os.path.exists(self.cache("claude-other")))
 
     def test_a_payload_without_rate_limits_leaves_the_last_good_cache(self):
-        self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD)
+        self.thebees("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD)
         saved = read(self.cache())
-        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=json.dumps({"model": "x"}))
+        res = self.thebees("headroom", "tee", "--", *self.printer(), stdin=json.dumps({"model": "x"}))
         self.assertEqual(res.stdout, 'LINE:{"model": "x"}')
         self.assertEqual(read(self.cache()), saved)
 
     def test_only_the_rate_limits_are_kept_never_the_rest_of_the_status_line_json(self):
         payload = json.dumps({"session_id": "s-1", "cwd": "/somewhere/private", "rate_limits": {"seven_day": {"used_percentage": 1}}})
-        self.swarm("headroom", "tee", "--", *self.printer(), stdin=payload)
+        self.thebees("headroom", "tee", "--", *self.printer(), stdin=payload)
         saved = read(self.cache())
         self.assertNotIn("private", saved)
         self.assertNotIn("session_id", saved)
 
     def test_an_account_named_with_its_leading_dot_is_saved_under_the_name_readers_use(self):
-        self.swarm("headroom", "tee", "--account", ".claude-work", "--", *self.printer(), stdin=self.PAYLOAD)
+        self.thebees("headroom", "tee", "--account", ".claude-work", "--", *self.printer(), stdin=self.PAYLOAD)
         self.assertTrue(os.path.exists(self.cache("claude-work")))
 
     def test_stop_signals_reach_the_wrapped_command(self):
@@ -964,7 +964,7 @@ class TeeTest(CliCase):
                 if os.path.exists(marker):
                     os.remove(marker)
                 proc = subprocess.Popen(
-                    [sys.executable, "-m", "swarm", "headroom", "tee", "--", *self.printer(body)],
+                    [sys.executable, "-m", "thebees", "headroom", "tee", "--", *self.printer(body)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=self.env,
                 )
                 self.addCleanup(proc.kill)
@@ -976,18 +976,18 @@ class TeeTest(CliCase):
                 self.assertEqual(read(marker), str(int(sig)))
 
     def test_input_that_is_not_json_still_reaches_the_command_and_is_not_saved(self):
-        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin="plain text")
+        res = self.thebees("headroom", "tee", "--", *self.printer(), stdin="plain text")
         self.assertEqual((res.returncode, res.stdout), (0, "LINE:plain text"))
         self.assertFalse(os.path.exists(self.cache()))
 
     def test_a_failing_command_keeps_its_output_and_exit_code(self):
         failing = self.printer("import sys; sys.stdout.write('partial'); sys.exit(7)")
-        res = self.swarm("headroom", "tee", "--", *failing, stdin=self.PAYLOAD)
+        res = self.thebees("headroom", "tee", "--", *failing, stdin=self.PAYLOAD)
         self.assertEqual((res.returncode, res.stdout), (7, "partial"))
         self.assertTrue(os.path.exists(self.cache()))
 
     def test_a_missing_command_still_saves_and_exits_127_with_no_output(self):
-        res = self.swarm("headroom", "tee", "--", os.path.join(self.tmp, "no-such-statusline"), stdin=self.PAYLOAD)
+        res = self.thebees("headroom", "tee", "--", os.path.join(self.tmp, "no-such-statusline"), stdin=self.PAYLOAD)
         self.assertEqual((res.returncode, res.stdout), (127, ""))
         self.assertIn("no-such-statusline", res.stderr)
         self.assertTrue(os.path.exists(self.cache()))
@@ -995,16 +995,16 @@ class TeeTest(CliCase):
     def test_an_unwritable_cache_never_costs_the_status_line(self):
         blocker = os.path.join(self.tmp, "blocker")
         open(blocker, "w").close()
-        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"SWARM_STATE_DIR": blocker})
+        res = self.thebees("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"THEBEES_STATE_DIR": blocker})
         self.assertEqual((res.returncode, res.stdout), (0, "LINE:" + self.PAYLOAD))
 
-    def test_a_bad_swarm_room_cannot_stop_the_status_line(self):
-        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"SWARM_ROOM": "feature/auth"})
+    def test_a_bad_thebees_room_cannot_stop_the_status_line(self):
+        res = self.thebees("headroom", "tee", "--", *self.printer(), stdin=self.PAYLOAD, env={"THEBEES_ROOM": "feature/auth"})
         self.assertEqual((res.returncode, res.stdout), (0, "LINE:" + self.PAYLOAD))
 
     def test_nesting_deep_enough_to_overflow_the_json_parser_still_runs_the_command(self):
         deep = "[" * 6000 + "]" * 6000
-        res = self.swarm("headroom", "tee", "--", *self.printer(), stdin=deep)
+        res = self.thebees("headroom", "tee", "--", *self.printer(), stdin=deep)
         self.assertEqual((res.returncode, res.stdout), (0, "LINE:" + deep))
 
     def test_a_shell_status_line_works_wrapped_as_sh_c(self):
@@ -1017,17 +1017,17 @@ class TeeTest(CliCase):
         }
         for name, (command, expected) in shapes.items():
             with self.subTest(shape=name):
-                res = self.swarm("headroom", "tee", "--", "sh", "-c", command, stdin=self.PAYLOAD)
+                res = self.thebees("headroom", "tee", "--", "sh", "-c", command, stdin=self.PAYLOAD)
                 self.assertEqual((res.returncode, res.stdout), (0, expected))
         self.assertTrue(os.path.exists(self.cache()))
 
     def test_it_asks_for_a_command_to_wrap(self):
-        res = self.swarm("headroom", "tee", stdin=self.PAYLOAD)
+        res = self.thebees("headroom", "tee", stdin=self.PAYLOAD)
         self.assertEqual(res.returncode, 2)
         self.assertIn("--", res.stderr)
 
     def test_the_command_may_take_flags_of_its_own(self):
-        res = self.swarm("headroom", "tee", "--account", "a", "--", *self.printer("import sys; print(sys.argv[1:])"), "--json", "-x", stdin=self.PAYLOAD)
+        res = self.thebees("headroom", "tee", "--account", "a", "--", *self.printer("import sys; print(sys.argv[1:])"), "--json", "-x", stdin=self.PAYLOAD)
         self.assertEqual(res.stdout.strip(), "['--json', '-x']")
 
 
@@ -1126,15 +1126,15 @@ class DetectTest(CliCase):
             self.assertEqual(headroom.detect(home=self.home, servers=[])["codex"], {"home": False, "catalog": False})
 
     def test_the_command_prints_the_report_as_json_without_touching_the_config(self):
-        res = self.swarm("headroom", "detect", "--json")
+        res = self.thebees("headroom", "detect", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)
         report = json.loads(res.stdout)
         self.assertEqual(set(report), {"harnesses", "claude_config_dirs", "codex", "local_servers"})
         self.assertEqual(len(report["local_servers"]), len(headroom.LOCAL_SERVERS))
-        self.assertFalse(os.path.exists(self.env["SWARM_CONFIG"]))
+        self.assertFalse(os.path.exists(self.env["THEBEES_CONFIG"]))
 
     def test_the_text_report_is_readable(self):
-        res = self.swarm("headroom", "detect")
+        res = self.thebees("headroom", "detect")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("harnesses", res.stdout)
 

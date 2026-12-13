@@ -20,8 +20,8 @@ try:
 except ImportError:  # pragma: no cover
     redis = None
 
-from swarm import config as swarm_config
-from swarm import headroom, store, worker
+from thebees import config as thebees_config
+from thebees import headroom, store, worker
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
@@ -30,7 +30,7 @@ except ModuleNotFoundError:
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 SRC = os.path.join(ROOT, "src")
-URL = os.environ.get("SWARM_TEST_URL", "redis://127.0.0.1:6379/15")
+URL = os.environ.get("THEBEES_TEST_URL", "redis://127.0.0.1:6379/15")
 DAY = 86400
 ZONE = zoneinfo.ZoneInfo("America/New_York")
 
@@ -40,8 +40,8 @@ def redis_up():
         up = redis is not None and redis.Redis.from_url(URL).ping()
     except redis.RedisError:
         up = False
-    if not up and os.environ.get("SWARM_TEST_REQUIRE_REDIS"):
-        raise RuntimeError(f"SWARM_TEST_REQUIRE_REDIS is set but Redis is not reachable at {URL}")
+    if not up and os.environ.get("THEBEES_TEST_REQUIRE_REDIS"):
+        raise RuntimeError(f"THEBEES_TEST_REQUIRE_REDIS is set but Redis is not reachable at {URL}")
     return up
 
 
@@ -128,7 +128,7 @@ class WaitUntilIdleBoundaryTest(unittest.TestCase):
                         mock.patch.object(worker, "signal_group", side_effect=lambda p, s: killed_groups.append(s)):
                     res = w.run_watched(["seat"], "", {}, self.tmp)
                 self.assertEqual(res.returncode, 0)
-                self.assertNotIn("SWARM_SEAT_TIMEOUT", res.stderr)
+                self.assertNotIn("THEBEES_SEAT_TIMEOUT", res.stderr)
                 self.assertEqual(killed_groups, [])
 
     def test_run_watched_still_reports_124_when_seat_stays_hung(self):
@@ -156,7 +156,7 @@ class WaitUntilIdleBoundaryTest(unittest.TestCase):
                 mock.patch.object(worker, "signal_group", side_effect=lambda p, s: killed_groups.append(s)):
             res = w.run_watched(["seat"], "", {}, self.tmp)
         self.assertEqual(res.returncode, 124)
-        self.assertIn("SWARM_SEAT_TIMEOUT", res.stderr)
+        self.assertIn("THEBEES_SEAT_TIMEOUT", res.stderr)
         self.assertEqual(killed_groups, [signal.SIGKILL])
 
 
@@ -190,7 +190,7 @@ class RunSeatIdleKillRetryTest(unittest.TestCase):
                     calls.append((prompt, sid))
                     return subprocess.CompletedProcess(
                         ["claude"], 124, "",
-                        f"seat printed nothing for 5s (SWARM_SEAT_TIMEOUT)\nwarning: {phrase}\n",
+                        f"seat printed nothing for 5s (THEBEES_SEAT_TIMEOUT)\nwarning: {phrase}\n",
                     )
 
                 w.invoke = fake_invoke
@@ -243,7 +243,7 @@ LOOP_SEAT = textwrap.dedent("""\
     prompt = sys.stdin.read()
     log = os.environ["FAKE_LOG"]
     with open(log, "a") as f:
-        f.write(json.dumps({"session": os.environ.get("SWARM_SESSION", ""), "prompt": prompt, "pid": os.getpid()}) + "\\n")
+        f.write(json.dumps({"session": os.environ.get("THEBEES_SESSION", ""), "prompt": prompt, "pid": os.getpid()}) + "\\n")
     if "NO_SESSION_HANG" in prompt:
         sys.stderr.write("debug: no session cached yet\\n")
         sys.stderr.flush()
@@ -257,8 +257,8 @@ LOOP_SEAT = textwrap.dedent("""\
             time.sleep(0.01)
     elif "SLEEP_LONG" in prompt:
         time.sleep(30)
-    subprocess.run([sys.executable, "-m", "swarm", "--url", os.environ["SWARM_REDIS_URL"],
-                    "--room", os.environ["SWARM_ROOM"], "send", "--from", os.environ["SWARM_AGENT"],
+    subprocess.run([sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
+                    "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
                     "--to", "coord", "ack"], check=True, capture_output=True, timeout=10)
     print(json.dumps({"type": "result", "session_id": "sess-1",
                       "usage": {"input_tokens": 10, "output_tokens": 5}}))
@@ -267,7 +267,7 @@ LOOP_SEAT = textwrap.dedent("""\
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class WorkerLoopE2E(unittest.TestCase):
-    """Items 1 & 3 E2E with fully isolated scratch HOME/CODEX_HOME/CLAUDE_CONFIG_DIR/SWARM_STATE_DIR."""
+    """Items 1 & 3 E2E with fully isolated scratch HOME/CODEX_HOME/CLAUDE_CONFIG_DIR/THEBEES_STATE_DIR."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -286,22 +286,22 @@ class WorkerLoopE2E(unittest.TestCase):
         with open(self.seat_path, "w", encoding="utf-8") as f:
             f.write(LOOP_SEAT)
         pypath = os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p)
-        self.cfg_path = os.path.join(self.tmp, "swarm.yaml")
+        self.cfg_path = os.path.join(self.tmp, "thebees.yaml")
         self.env = {
-            "SWARM_KEY_PREFIX": self.prefix,
+            "THEBEES_KEY_PREFIX": self.prefix,
             "HOME": self.home,
-            "SWARM_HOME": self.home,
-            "SWARM_STATE_DIR": self.state,
+            "THEBEES_HOME": self.home,
+            "THEBEES_STATE_DIR": self.state,
             "CODEX_HOME": self.codex,
             "CLAUDE_CONFIG_DIR": self.claude_dir,
-            "SWARM_CONFIG": self.cfg_path,
-            "SWARM_REDIS_URL": URL,
-            "SWARM_ROOM": self.room,
-            "SWARM_COORDINATOR": "coord",
-            "SWARM_WAIT_SECS": "0.1",
-            "SWARM_HEARTBEAT_SECS": "0.2",
-            "SWARM_COALESCE_SECS": "0",
-            "SWARM_SEAT_CMD": f"{sys.executable} {self.seat_path}",
+            "THEBEES_CONFIG": self.cfg_path,
+            "THEBEES_REDIS_URL": URL,
+            "THEBEES_ROOM": self.room,
+            "THEBEES_COORDINATOR": "coord",
+            "THEBEES_WAIT_SECS": "0.1",
+            "THEBEES_HEARTBEAT_SECS": "0.2",
+            "THEBEES_COALESCE_SECS": "0",
+            "THEBEES_SEAT_CMD": f"{sys.executable} {self.seat_path}",
             "FAKE_LOG": self.log,
             "PATH": f"{self.bindir}:/usr/bin:/bin",
             "PYTHONPATH": pypath,
@@ -384,17 +384,17 @@ class WorkerLoopE2E(unittest.TestCase):
     def calls(self, path):
         return read_text(path).splitlines() if os.path.exists(path) else []
 
-    def swarm(self, *args, timeout=20):
+    def thebees(self, *args, timeout=20):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, *args],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
             capture_output=True, text=True, env=self.env, timeout=timeout,
         )
 
     def start_worker(self, agent="w1", harness="cmd", **extra_env):
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", agent, "--replay", "--role", "worker", "--harness", harness)
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", agent, "--replay", "--role", "worker", "--harness", harness)
         p = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", agent, harness],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "worker", agent, harness],
             env=dict(self.env, **extra_env),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -429,9 +429,9 @@ class WorkerLoopE2E(unittest.TestCase):
         os.makedirs(room_dir, exist_ok=True)
         with open(os.path.join(room_dir, "w1.cmd.session"), "w", encoding="utf-8") as f:
             f.write("sess-1")
-        self.start_worker(SWARM_SEAT_TIMEOUT="1")
+        self.start_worker(THEBEES_SEAT_TIMEOUT="1")
         t0 = time.monotonic()
-        self.swarm("send", "--from", "coord", "--to", "w1", "NO_SESSION_HANG")
+        self.thebees("send", "--from", "coord", "--to", "w1", "NO_SESSION_HANG")
         post = self.wait_for(lambda: next((p for p in self.posts() if p.get("kind") == "system"), None), timeout=10)
         elapsed = time.monotonic() - t0
         self.assertIn("exited 124", post["body"])
@@ -453,7 +453,7 @@ class WorkerLoopE2E(unittest.TestCase):
         )
         gate = os.path.join(self.tmp, "release-quota")
         self.start_worker(FAKE_GATE=gate)
-        self.swarm("send", "--from", "coord", "--to", "w1", "GATED_SLEEP")
+        self.thebees("send", "--from", "coord", "--to", "w1", "GATED_SLEEP")
         self.wait_for(lambda: len(self.calls(c_calls)) >= 2 and len(self.calls(x_calls)) >= 2, timeout=15)
         open(gate, "w").close()
         self.wait_for(lambda: self.member().get("turns") == "1", timeout=15)
@@ -493,7 +493,7 @@ class WorkerLoopE2E(unittest.TestCase):
         self.start_worker()
         self.wait_for(lambda: self.member().get("state") == "waiting", timeout=10)
         t0 = time.monotonic()
-        self.swarm("send", "--from", "coord", "--to", "w1", "fast turn")
+        self.thebees("send", "--from", "coord", "--to", "w1", "fast turn")
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting", timeout=10)
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 2.5, f"slow refresh delayed turn: {elapsed:.2f}s")
@@ -516,8 +516,8 @@ class WorkerLoopE2E(unittest.TestCase):
             "  c: {kind: claude, launcher: [claude-hang]}\n"
             "  cmd: {kind: cmd}\n"
         )
-        p = self.start_worker(SWARM_SEAT_TIMEOUT="0")
-        self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP_LONG")
+        p = self.start_worker(THEBEES_SEAT_TIMEOUT="0")
+        self.thebees("send", "--from", "coord", "--to", "w1", "SLEEP_LONG")
         self.wait_for(lambda: os.path.exists(child_file) and os.path.getsize(child_file) > 0, timeout=10)
         meter_pid = int(read_text(pid_file).strip())
         child_pid = int(read_text(child_file).strip())
@@ -538,7 +538,7 @@ class WorkerLoopE2E(unittest.TestCase):
             "  gpu: {kind: cmd, local: true}\n"
         )
         self.start_worker(harness="gpu", FAKE_SLEEP="1.5")
-        self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
+        self.thebees("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
         self.wait_for(lambda: self.member().get("turns") == "1", timeout=15)
         self.assertEqual(self.calls(c_calls), [])
 
@@ -552,9 +552,9 @@ class WorkerLoopE2E(unittest.TestCase):
         )
         self.start_worker(harness="cmd", FAKE_SLEEP="1.5")
         self.wait_for(lambda: self.member().get("state") == "waiting", timeout=10)
-        res = self.swarm("local", "only")
+        res = self.thebees("local", "only")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
+        self.thebees("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
         self.wait_for(lambda: self.member().get("turns") == "1", timeout=15)
         self.assertEqual(self.calls(c_calls), [])
 
@@ -567,7 +567,7 @@ class WorkerLoopE2E(unittest.TestCase):
             "  cmd: {kind: cmd}\n"
         )
         self.start_worker(FAKE_SLEEP="1.2")
-        self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
+        self.thebees("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
         self.wait_for(lambda: self.member().get("turns") == "1", timeout=15)
         self.assertEqual(self.calls(c_calls), [])
 
@@ -581,7 +581,7 @@ class WorkerLoopE2E(unittest.TestCase):
             "  cmd: {kind: cmd}\n"
         )
         self.start_worker(FAKE_SLEEP="1.2")
-        self.swarm("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
+        self.thebees("send", "--from", "coord", "--to", "w1", "SLEEP_SHORT")
         self.wait_for(lambda: self.member().get("turns") == "1", timeout=15)
         self.assertEqual(self.calls(c_calls), [])
 
@@ -622,7 +622,7 @@ class WorkerLoopE2E(unittest.TestCase):
             self.start_worker(agent=agent, FAKE_SLEEP="3.0")
         for agent in agents:
             self.wait_for(lambda a=agent: self.member(a).get("state") == "waiting", timeout=10)
-        self.swarm("send", "--from", "coord", "--to", "all", "SLEEP_SHORT")
+        self.thebees("send", "--from", "coord", "--to", "all", "SLEEP_SHORT")
         for agent in agents:
             self.wait_for(lambda a=agent: self.member(a).get("turns") == "1", timeout=15)
         # Workers finish their turns at different times; wait for the one shared live read per account.

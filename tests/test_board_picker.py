@@ -1,4 +1,4 @@
-"""Pilot tests for `swarm board` room picker and its hand-off with SwarmBoard."""
+"""Pilot tests for `thebees board` room picker and its hand-off with ThebeesBoard."""
 import time
 import unittest
 import uuid
@@ -12,7 +12,7 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import board, store
+from thebees import board, store
 try:
     from tests.e2e_isolation import isolate_redis_keys
     from tests.test_board import ROOM, SIZE
@@ -53,11 +53,11 @@ async def settle(pilot, predicate, timeout=5):
 class HiddenPickerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.r = fakeredis.FakeStrictRedis(decode_responses=True)
-        seed(self.r, "swarm-new", age_ms=60_000, count=3, title="Epic 62", present=1)
-        self.r.hset(store.k_member("swarm-new", "w0"), mapping={"role": "worker", "state": "working"})
+        seed(self.r, "thebees-new", age_ms=60_000, count=3, title="Epic 62", present=1)
+        self.r.hset(store.k_member("thebees-new", "w0"), mapping={"role": "worker", "state": "working"})
 
     async def test_picker_under_a_board_does_no_work_and_wakes_on_return(self):
-        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0.05, board_interval=0)
+        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0.05, board_interval=0)
         with mock.patch.object(store, "list_rooms", wraps=store.list_rooms) as listed:
             async with app.run_test(size=SIZE) as pilot:
                 await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
@@ -72,7 +72,7 @@ class HiddenPickerTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_picker_that_never_loaded_fills_as_soon_as_it_shows(self):
-        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=60, board_interval=0)
+        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=60, board_interval=0)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
             await pilot.pause(0.3)
@@ -84,8 +84,8 @@ class HiddenPickerTests(unittest.IsolatedAsyncioTestCase):
 class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.r = fakeredis.FakeStrictRedis(decode_responses=True)
-        seed(self.r, "swarm-old", age_ms=30 * HOUR_MS, count=5, title="Epic 61")
-        seed(self.r, "swarm-new", age_ms=60_000, count=3, title="Epic 62", present=2)
+        seed(self.r, "thebees-old", age_ms=30 * HOUR_MS, count=5, title="Epic 61")
+        seed(self.r, "thebees-new", age_ms=60_000, count=3, title="Epic 62", present=2)
 
     def make_app(self):
         return board.RoomPicker(self.r, idle_hours=0, interval=0)
@@ -100,12 +100,12 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await self.load(app, pilot)
             self.assertEqual(
                 cell_text(app),
-                [["swarm-new", "Epic 62", "3", "1m ago", "2"], ["swarm-old", "Epic 61", "5", "1d ago", "0"]],
+                [["thebees-new", "Epic 62", "3", "1m ago", "2"], ["thebees-old", "Epic 61", "5", "1d ago", "0"]],
             )
 
     async def test_a_refresh_keeps_the_hovered_row_and_the_scroll_position(self):
         for i in range(80):
-            seed(self.r, f"swarm-{i:02}", age_ms=(i + 2) * HOUR_MS)
+            seed(self.r, f"thebees-{i:02}", age_ms=(i + 2) * HOUR_MS)
         app = self.make_app()
         async with app.run_test(size=(100, 30)) as pilot:
             await self.load(app, pilot)
@@ -124,13 +124,13 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(table._show_hover_cursor)
 
             rows = cell_text(app)
-            self.r.set(store.k_presence("swarm-new", "late"), "now", ex=90)
+            self.r.set(store.k_presence("thebees-new", "late"), "now", ex=90)
             await self.load(app, pilot)
             self.assertEqual(cell_text(app), [[*rows[0][:4], "3"], *rows[1:]])
             self.assertEqual((table.hover_row, table.scroll_y), (hovered, scroll))
-            await refresh(("swarm-40", {"age_ms": 0}))
-            self.assertEqual(cell_text(app)[0][0], "swarm-40")
-            await refresh(("swarm-brand-new", {"age_ms": 0}))
+            await refresh(("thebees-40", {"age_ms": 0}))
+            self.assertEqual(cell_text(app)[0][0], "thebees-40")
+            await refresh(("thebees-brand-new", {"age_ms": 0}))
             self.assertEqual(table.row_count, 83)
 
     async def test_enter_opens_selected_room(self):
@@ -138,7 +138,7 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=SIZE) as pilot:
             await self.load(app, pilot)
             await pilot.press("down", "enter")
-        self.assertEqual(app.return_value, "swarm-old")
+        self.assertEqual(app.return_value, "thebees-old")
 
     async def test_x_confirm_prompt_cancels_on_other_keys(self):
         app = self.make_app()
@@ -153,22 +153,22 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
         clear.assert_not_called()
 
     async def test_board_b_goes_back_to_picker(self):
-        app = board.SwarmBoard(self.r, ROOM, interval=0)
+        app = board.ThebeesBoard(self.r, ROOM, interval=0)
         async with app.run_test(size=SIZE) as pilot:
             await pilot.press("r", "left_square_bracket", "right_square_bracket")
             self.assertIs(app.screen, app.board)
             await pilot.press("b")
         self.assertEqual(app.return_value, board.PICKER)
 
-    async def test_swarm_app_navigates_picker_and_board_without_restarting_app(self):
+    async def test_thebees_app_navigates_picker_and_board_without_restarting_app(self):
         aid = self.seed_archived()
-        app = board.SwarmApp(self.r, picker_interval=0, board_interval=0)
+        app = board.ThebeesApp(self.r, picker_interval=0, board_interval=0)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, lambda: isinstance(app.screen, board.PickerScreen) and len(app.screen.rooms) == 2)
             picker = app.screen
             await pilot.press("enter")
             await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and len(app.screen.state.posts) == 3)
-            self.assertEqual(app.screen.state.room, "swarm-new")
+            self.assertEqual(app.screen.state.room, "thebees-new")
             await pilot.press("escape")
             await pilot.pause()
             self.assertIs(app.screen, picker)
@@ -184,7 +184,7 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_tab_title_follows_the_room_on_screen(self):
         aid = self.seed_archived()
-        app = board.SwarmApp(self.r, picker_interval=0, board_interval=0)
+        app = board.ThebeesApp(self.r, picker_interval=0, board_interval=0)
         with mock.patch.object(app, "write_terminal") as written:
             async with app.run_test(size=SIZE) as pilot:
                 await settle(pilot, lambda: isinstance(app.screen, board.PickerScreen) and len(app.screen.rooms) == 2)
@@ -197,11 +197,11 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [call.args[0] for call in written.call_args_list],
             [f"\x1b]2;🐝 {name}\x07" for name in
-             ("swarm", "swarm-new", "swarm", f"{store.archive_room_name(aid)} (archived)")],
+             ("thebees", "thebees-new", "thebees", f"{store.archive_room_name(aid)} (archived)")],
         )
 
-    async def test_swarm_app_started_on_room_switches_to_picker_on_escape(self):
-        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0, board_interval=0)
+    async def test_thebees_app_started_on_room_switches_to_picker_on_escape(self):
+        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0, board_interval=0)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and len(app.screen.state.posts) == 3)
             await pilot.press("escape")
@@ -210,7 +210,7 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_room_keys_keep_board_view_and_switch_to_filtered_live_rooms(self):
         aid = self.seed_archived()
-        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0, board_interval=0)
+        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0, board_interval=0)
         with mock.patch.object(app, "set_tab_title") as title:
             async with app.run_test(size=SIZE) as pilot:
                 await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.loaded)
@@ -220,29 +220,29 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("v", "1", "z")
                 self.assertTrue(app.screen.state.hive_full)
                 await pilot.press("right_square_bracket")
-                await settle(pilot, lambda: app.screen.state.room == "swarm-old" and app.screen.state.loaded)
-                self.assertIn("swarm-old", app.screen.query_one("#header").content.plain)
+                await settle(pilot, lambda: app.screen.state.room == "thebees-old" and app.screen.state.loaded)
+                self.assertIn("thebees-old", app.screen.query_one("#header").content.plain)
                 self.assertEqual((app.screen.state.view, app.screen.state.hive_full, app.screen.state.focus),
                                  ("hive", True, "roster"))
                 self.assertEqual(len(app.screen_stack), 2)
-                title.assert_called_with("swarm-old")
+                title.assert_called_with("thebees-old")
                 await pilot.press("left_square_bracket")
-                await settle(pilot, lambda: app.screen.state.room == "swarm-new" and app.screen.state.loaded)
+                await settle(pilot, lambda: app.screen.state.room == "thebees-new" and app.screen.state.loaded)
                 await pilot.press("v", "tab", "k", "z")
                 self.assertTrue(app.screen.state.zoom)
                 self.assertFalse(app.screen.state.follow)
-                self.r.xadd(store.k_stream("swarm-old"), {"from": "a", "to": "all", "body": "new unread"})
+                self.r.xadd(store.k_stream("thebees-old"), {"from": "a", "to": "all", "body": "new unread"})
                 await pilot.press("r")
                 table = app.screen.query_one("#switch-rooms")
                 await settle(pilot, lambda: table.row_count == 2)
                 cells = [[cell.plain for cell in table.get_row_at(i)] for i in range(table.row_count)]
-                self.assertIn("swarm-new", next(row[0] for row in cells if row[0].startswith("●")))
-                self.assertIn("+1", next(row[2] for row in cells if "swarm-old" in row[0]))
+                self.assertIn("thebees-new", next(row[0] for row in cells if row[0].startswith("●")))
+                self.assertIn("+1", next(row[2] for row in cells if "thebees-old" in row[0]))
                 await pilot.press("6", "1")
                 self.assertEqual(table.row_count, 1)
                 await pilot.press("enter")
                 await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen)
-                             and app.screen.state.room == "swarm-old" and app.screen.state.loaded)
+                             and app.screen.state.room == "thebees-old" and app.screen.state.loaded)
                 self.assertFalse(app.screen.state.zoom)
                 self.assertTrue(app.screen.state.follow)
                 self.assertEqual(app.screen.state.selected_post().body, "new unread")
@@ -258,12 +258,12 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("r")
                 await settle(pilot, lambda: app.screen.query_one("#switch-rooms").row_count == 2)
                 await pilot.press("down", "enter")
-                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.room == "swarm-new")
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.room == "thebees-new")
 
     async def test_switching_through_fifty_rooms_only_polls_the_current_board(self):
         for index in range(48):
             seed(self.r, f"room-{index}", age_ms=(index + 1) * 61_000, count=1)
-        app = board.SwarmApp(self.r, room="swarm-new", picker_interval=0, board_interval=0.05)
+        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0, board_interval=0.05)
         order = [row["room"] for row in store.list_rooms(self.r)]
         with mock.patch.object(board, "fetch", wraps=board.fetch) as fetch:
             async with app.run_test(size=(80, 28)) as pilot:
@@ -277,19 +277,19 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 await settle(pilot, lambda: fetch.call_count >= start + 4)
                 self.assertEqual({call.args[1] for call in fetch.call_args_list[start:]}, {order[-1]})
 
-    async def test_force_hint_uses_swarm_cli(self):
+    async def test_force_hint_uses_thebees_cli(self):
         app = board.RoomPicker(self.r, idle_hours=0, interval=0, url="redis://h:6379/3")
         async with app.run_test(size=SIZE) as pilot:
             await self.load(app, pilot)
-            app.finish("swarm-new", {"status": "present", "present": 2}, "clear")
-            self.assertIn("swarm --url redis://h:6379/3 clear --room swarm-new --force",
+            app.finish("thebees-new", {"status": "present", "present": 2}, "clear")
+            self.assertIn("thebees --url redis://h:6379/3 clear --room thebees-new --force",
                           app.query_one("#status").content.plain)
 
     async def test_a_twice_force_archives_when_members_present(self):
         app = self.make_app()
         responses = [
             {"status": "present", "present": 2},
-            {"status": "ok", "archive_id": "swarm-new:123", "keys": 3, "room": "swarm-new"},
+            {"status": "ok", "archive_id": "thebees-new:123", "keys": 3, "room": "thebees-new"},
         ]
         with mock.patch.object(store, "archive_room", side_effect=responses) as arch:
             async with app.run_test(size=SIZE) as pilot:
@@ -298,25 +298,25 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(arch.call_count, 1)
                 self.assertFalse(arch.call_args.kwargs.get("force", False))
-                self.assertEqual(app.pending_archive, "swarm-new")
+                self.assertEqual(app.pending_archive, "thebees-new")
                 self.assertIsNone(app.pending)
                 self.assertEqual(
                     app.query_one("#status").content.plain,
-                    'Force archive "swarm-new" (2 members present)? press a again to confirm, esc cancels',
+                    'Force archive "thebees-new" (2 members present)? press a again to confirm, esc cancels',
                 )
-                # Prompt survives background refreshes and row reordering while swarm-new stays selected.
+                # Prompt survives background refreshes and row reordering while thebees-new stays selected.
                 await self.load(app, pilot)
-                self.assertEqual(app.pending_archive, "swarm-new")
-                seed(self.r, "swarm-old", age_ms=0, count=1)
+                self.assertEqual(app.pending_archive, "thebees-new")
+                seed(self.r, "thebees-old", age_ms=0, count=1)
                 await self.load(app, pilot)
-                self.assertEqual(app.selected_name(), "swarm-new")
-                self.assertEqual(app.pending_archive, "swarm-new")
+                self.assertEqual(app.selected_name(), "thebees-new")
+                self.assertEqual(app.pending_archive, "thebees-new")
                 await pilot.press("a")
                 await pilot.pause()
                 self.assertEqual(arch.call_count, 2)
                 self.assertTrue(arch.call_args.kwargs.get("force"))
                 self.assertIsNone(app.pending_archive)
-                self.assertIn("archived swarm-new", app.query_one("#status").content.plain)
+                self.assertIn("archived thebees-new", app.query_one("#status").content.plain)
 
     async def test_force_archive_prompt_cancels_on_other_keys_and_cursor_move(self):
         app = self.make_app()
@@ -339,26 +339,26 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 # Arrow keys at list boundaries still cancel pending_archive; pressing a again starts unforced.
                 await pilot.press("a")
                 await pilot.pause()
-                self.assertEqual(app.pending_archive, "swarm-new")
+                self.assertEqual(app.pending_archive, "thebees-new")
                 await pilot.press("up")
                 await pilot.pause()
                 self.assertIsNone(app.pending_archive)
-                self.assertEqual(app.selected_name(), "swarm-new")
+                self.assertEqual(app.selected_name(), "thebees-new")
                 self.assertEqual(app.query_one("#status").content.plain, "cancelled")
                 await pilot.press("a")
                 await pilot.pause()
-                self.assertEqual(arch.call_args.args[1], "swarm-new")
+                self.assertEqual(arch.call_args.args[1], "thebees-new")
                 self.assertFalse(arch.call_args.kwargs.get("force", False))
 
                 # Moving cursor to another room cancels pending_archive; pressing a there starts unforced.
                 await pilot.press("down")
                 await pilot.pause()
                 self.assertIsNone(app.pending_archive)
-                self.assertEqual(app.selected_name(), "swarm-old")
+                self.assertEqual(app.selected_name(), "thebees-old")
                 self.assertEqual(app.query_one("#status").content.plain, "cancelled")
                 await pilot.press("a")
                 await pilot.pause()
-                self.assertEqual(arch.call_args.args[1], "swarm-old")
+                self.assertEqual(arch.call_args.args[1], "thebees-old")
                 self.assertFalse(arch.call_args.kwargs.get("force", False))
 
                 # Down arrow at the bottom boundary also cancels pending_archive and clear prompts.
@@ -380,7 +380,7 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.query_one("#status").content.plain, "cancelled")
                 self.assertEqual(arch.call_count, before_calls)
 
-    def seed_archived(self, room="swarm-past", title="Past run", messages=4):
+    def seed_archived(self, room="thebees-past", title="Past run", messages=4):
         stamp = int(time.time() * 1000) - 3600_000
         aid = f"{room}:{stamp}"
         for i in range(messages):
@@ -415,7 +415,7 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("u restore", app.query_one("#hints").content.plain)
             rows = cell_text(app)
             self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0][:3], ["swarm-past", "Past run", "4"])
+            self.assertEqual(rows[0][:3], ["thebees-past", "Past run", "4"])
             await pilot.press("1")
             await pilot.pause()
             self.assertFalse(app.show_archived)
@@ -437,7 +437,7 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("?")
             await pilot.pause()
             self.assertIsInstance(app.screen, board.HelpModal)
-            self.assertIn("Swarm rooms · help", app.screen.query_one("#help-box").content.plain)
+            self.assertIn("thebees rooms · help", app.screen.query_one("#help-box").content.plain)
             # Background poll arriving while HelpModal is open must not raise NoMatches
             app.apply(store.list_rooms(self.r), archived=[])
             await pilot.press("escape")
@@ -463,18 +463,18 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.selected_name(), aid)
 
     async def test_picker_preview_slash_filter_unread_and_working_pill(self):
-        self.r.hset(store.k_member("swarm-new", "w0"), mapping={"role": "worker", "state": "working"})
+        self.r.hset(store.k_member("thebees-new", "w0"), mapping={"role": "worker", "state": "working"})
         app = self.make_app()
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, lambda: len(app.rooms) == 2)
             # Active working pill in Present column
             self.assertIn("● 1/2", cell_text(app)[0][4])
             # Preview pane shows selected room's messages and sits above the footer on screen
-            await settle(pilot, lambda: "swarm-new" in app.query_one("#preview").content.plain)
+            await settle(pilot, lambda: "thebees-new" in app.query_one("#preview").content.plain)
             self.assertIn("m0", app.query_one("#preview").content.plain)
             self.assertLessEqual(app.query_one("#preview-sec").region.bottom, app.query_one("#bottom").region.y)
             # Incoming post shows unread +1 badge
-            self.r.xadd(store.k_stream("swarm-new"), {"from": "w0", "to": "all", "body": "fresh", "kind": "msg"})
+            self.r.xadd(store.k_stream("thebees-new"), {"from": "w0", "to": "all", "body": "fresh", "kind": "msg"})
             app.apply(store.list_rooms(self.r), archived=[], working=store.working_counts(self.r))
             await pilot.pause()
             self.assertIn("+1", cell_text(app)[0][2])
@@ -483,17 +483,17 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             await pilot.press("6", "1")
             await pilot.pause()
-            self.assertEqual([row[0] for row in cell_text(app)], ["swarm-old"])
+            self.assertEqual([row[0] for row in cell_text(app)], ["thebees-old"])
             await pilot.press("enter")
             await pilot.pause()
             self.assertFalse(app.query_one("#picker-search").display)
-            self.assertEqual([row[0] for row in cell_text(app)], ["swarm-old"])
+            self.assertEqual([row[0] for row in cell_text(app)], ["thebees-old"])
             await pilot.press("escape")
             await pilot.pause()
             self.assertEqual(len(cell_text(app)), 2)
 
     async def test_preview_grows_and_tails_wrapped_posts_with_a_compact_roster(self):
-        room = "swarm-new"
+        room = "thebees-new"
         for name, state, present in (("lead", "working", True), ("worker", "waiting", True),
                                      ("gone", "working", False), ("retired", "retired", False)):
             self.r.hset(store.k_member(room, name), mapping={"state": state})

@@ -1,4 +1,4 @@
-"""Tests for interactive coordinator/session model tracking and `swarm state --model`."""
+"""Tests for interactive coordinator/session model tracking and `thebees state --model`."""
 import json
 import os
 import shutil
@@ -7,11 +7,11 @@ import threading
 import unittest
 from unittest import mock
 
-from swarm import board, session_model, spawn, store
+from thebees import board, session_model, spawn, store
 try:
-    from tests.test_worker_e2e import SwarmE2E, redis_up
+    from tests.test_worker_e2e import ThebeesE2E, redis_up
 except ModuleNotFoundError:
-    from test_worker_e2e import SwarmE2E, redis_up
+    from test_worker_e2e import ThebeesE2E, redis_up
 
 
 class SessionModelUnitTest(unittest.TestCase):
@@ -188,7 +188,7 @@ class SessionModelUnitTest(unittest.TestCase):
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class CoordinatorModelSyncE2E(SwarmE2E):
+class CoordinatorModelSyncE2E(ThebeesE2E):
     def _setup_claude_session(self, sid="sess-coord-1", model="claude-sonnet-5-5", pid=None):
         claude_dir = self.env["CLAUDE_CONFIG_DIR"]
         sessions_dir = os.path.join(claude_dir, "sessions")
@@ -211,7 +211,7 @@ class CoordinatorModelSyncE2E(SwarmE2E):
         import subprocess
         import sys
         res = subprocess.run(
-            [sys.executable, "-m", "swarm", *args],
+            [sys.executable, "-m", "thebees", *args],
             env=self.env if env is None else env,
             text=True, capture_output=True, timeout=20,
         )
@@ -233,7 +233,7 @@ class CoordinatorModelSyncE2E(SwarmE2E):
         for priv in ("session_kind", "session_dir", "session_file", "session_pid", "session_model"):
             self.assertNotIn(priv, coord)
 
-        # User runs `/model` -> Opus 5.5 in Claude Code WITHOUT running any further swarm CLI command.
+        # User runs `/model` -> Opus 5.5 in Claude Code WITHOUT running any further thebees CLI command.
         with open(transcript, "a", encoding="utf-8") as f:
             f.write(json.dumps({
                 "type": "user",
@@ -242,12 +242,12 @@ class CoordinatorModelSyncE2E(SwarmE2E):
                 },
             }) + "\n")
 
-        # `swarm board` live fetch immediately picks up the new model and updates Redis.
+        # `thebees board` live fetch immediately picks up the new model and updates Redis.
         snap = board.fetch(self.r, self.room, "-", 0)
         self.assertEqual(snap.members["coordinator"]["model"], "claude-opus-5-5")
         self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "model"), "claude-opus-5-5")
 
-        # Next assistant turn confirms the canonical API model id on `swarm send`.
+        # Next assistant turn confirms the canonical API model id on `thebees send`.
         with open(transcript, "a", encoding="utf-8") as f:
             f.write(json.dumps({"type": "assistant", "message": {"model": "claude-fable-5-2"}}) + "\n")
         self._run("send", "--from", "coordinator", "--to", "all", "switching to fable", env=cenv)
@@ -289,7 +289,7 @@ class CoordinatorModelSyncE2E(SwarmE2E):
         self._run("join", "--as", "coordinator", "--role", "coordinator", "--harness", "claude", env=cenv)
         self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "model"), "claude-sonnet-5-5")
 
-        # Explicit `swarm state --as coordinator --model ...` works without requiring a positional state.
+        # Explicit `thebees state --as coordinator --model ...` works without requiring a positional state.
         self._run("state", "--as", "coordinator", "working", "--doing", "triaging")
         self._run("state", "--as", "coordinator", "--model", "custom-model-v1")
         self.assertEqual(self.r.hget(store.k_member(self.room, "coordinator"), "state"), "working")
@@ -311,7 +311,7 @@ class CoordinatorModelSyncE2E(SwarmE2E):
         snap = board.fetch(self.r, self.room, "-", 0)
         self.assertEqual(snap.members["coordinator"]["model"], "claude-opus-5-5")
 
-        # Validation: `swarm state --as coordinator` with nothing fails with exit 2, as does blank --model.
+        # Validation: `thebees state --as coordinator` with nothing fails with exit 2, as does blank --model.
         self._run("state", "--as", "coordinator", rc=2)
         self._run("state", "--as", "coordinator", "--model", "   ", rc=2)
 
@@ -353,9 +353,9 @@ class CoordinatorModelSyncE2E(SwarmE2E):
         snap = board.fetch(self.r, self.room, "-", 0)
         self.assertEqual(snap.members["coordinator"]["model"], "gpt-6.2-astra")
 
-    def test_worker_shell_with_swarm_agent_skips_interactive_session_binding(self):
+    def test_worker_shell_with_thebees_agent_skips_interactive_session_binding(self):
         self._setup_claude_session(sid="sess-505", model="claude-opus-5-5")
-        worker_env = {**self._claude_env(), "SWARM_AGENT": "w1"}
+        worker_env = {**self._claude_env(), "THEBEES_AGENT": "w1"}
         self._run("join", "--as", "w1", "--role", "worker", "--harness", "claude", "--model", "claude-sonnet-5-5", env=worker_env)
         self.assertEqual(self.r.hget(store.k_member(self.room, "w1"), "model"), "claude-sonnet-5-5")
         self.assertIsNone(self.r.hget(store.k_member(self.room, "w1"), "conversation"))

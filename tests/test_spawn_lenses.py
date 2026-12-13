@@ -17,8 +17,8 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import cli, headroom, local, spawn, store
-from swarm import config as swarm_config
+from thebees import cli, headroom, local, spawn, store
+from thebees import config as thebees_config
 
 SHA_1 = "a" * 40
 SHA_2 = "b" * 40
@@ -82,9 +82,9 @@ class SpawnLensesTest(unittest.TestCase):
         self.room = "lens-room"
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
-        prev_agent = os.environ.pop("SWARM_AGENT", None)
+        prev_agent = os.environ.pop("THEBEES_AGENT", None)
         if prev_agent is not None:
-            self.addCleanup(os.environ.__setitem__, "SWARM_AGENT", prev_agent)
+            self.addCleanup(os.environ.__setitem__, "THEBEES_AGENT", prev_agent)
 
     def _run_cli(self, argv, cfg=None):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -97,7 +97,7 @@ class SpawnLensesTest(unittest.TestCase):
             contextlib.redirect_stderr(stderr),
         ]
         if cfg is not None:
-            patches.append(mock.patch.object(swarm_config, "load", return_value=cfg))
+            patches.append(mock.patch.object(thebees_config, "load", return_value=cfg))
         with contextlib.ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
@@ -335,7 +335,7 @@ class SpawnLensesTest(unittest.TestCase):
             lens=None, lens_label="user:custom", lens_needs_tools=True, no_snapshot=True,
         )
         with mock.patch.object(spawn, "headroom", return_value={"agy": 99.0, "codex": 60.0, "claude-a": 10.0}):
-            with mock.patch("swarm.lenses.resolve_lens", side_effect=AssertionError("must not resolve display labels")):
+            with mock.patch("thebees.lenses.resolve_lens", side_effect=AssertionError("must not resolve display labels")):
                 new_seat, _ = spawn.failover_pick_and_join(cfg, fo_args, self.r, datetime.datetime.now(), "claude-a")
         self.assertIsNotNone(new_seat)
         self.assertEqual(new_seat["harness"], "codex")
@@ -350,9 +350,9 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
     def setUp(self):
         self.r = fakeredis.FakeStrictRedis(decode_responses=True)
         self.room = "v-room"
-        prev_agent = os.environ.pop("SWARM_AGENT", None)
+        prev_agent = os.environ.pop("THEBEES_AGENT", None)
         if prev_agent is not None:
-            self.addCleanup(os.environ.__setitem__, "SWARM_AGENT", prev_agent)
+            self.addCleanup(os.environ.__setitem__, "THEBEES_AGENT", prev_agent)
 
     def _run_cli(self, argv, *, cfg=None, env=None):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -362,7 +362,7 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
             contextlib.redirect_stderr(stderr),
         ]
         if cfg is not None:
-            patches.append(mock.patch.object(swarm_config, "load", return_value=cfg))
+            patches.append(mock.patch.object(thebees_config, "load", return_value=cfg))
         if env is not None:
             patches.append(mock.patch.dict(os.environ, env, clear=False))
         with contextlib.ExitStack() as stack:
@@ -460,7 +460,7 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             plan_path = os.path.join(tmpdir, "plan.md")
             with open(plan_path, "w", encoding="utf-8") as handle:
-                handle.write("# Plan\nUpdate `src/swarm/cli.py`.\n")
+                handle.write("# Plan\nUpdate `src/thebees/cli.py`.\n")
             with mock.patch.object(store, "connect", side_effect=AssertionError("must not connect to Redis")):
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -478,12 +478,12 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
     def test_headroom_pick_lens_with_and_without_redis(self):
         cfg = _base_cfg(with_agy=True)
 
-        # Offline with implicit $SWARM_ROOM degraded gracefully
+        # Offline with implicit $THEBEES_ROOM degraded gracefully
         stdout, stderr = io.StringIO(), io.StringIO()
-        with mock.patch.object(swarm_config, "load", return_value=cfg), \
+        with mock.patch.object(thebees_config, "load", return_value=cfg), \
              mock.patch.object(store, "connect", side_effect=ConnectionError("redis down")), \
              mock.patch.object(spawn, "headroom", return_value={"agy": 99.0, "codex": 50.0, "claude-a": 40.0}), \
-             mock.patch.dict(os.environ, {"SWARM_ROOM": "implicit-room"}, clear=False), \
+             mock.patch.dict(os.environ, {"THEBEES_ROOM": "implicit-room"}, clear=False), \
              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = cli.main(["headroom", "--pick", "verifier-lite", "--lens", "pentester"])
         self.assertEqual(code, 0, stderr.getvalue())
@@ -492,7 +492,7 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
 
         # Explicit --room with unreachable Redis exits 3
         stderr_explicit = io.StringIO()
-        with mock.patch.object(swarm_config, "load", return_value=cfg), \
+        with mock.patch.object(thebees_config, "load", return_value=cfg), \
              mock.patch.object(store, "connect", side_effect=ConnectionError("redis down")), \
              contextlib.redirect_stderr(stderr_explicit):
             code = cli.main(["--room", self.room, "headroom", "--pick", "verifier", "--lens", "simplifier"])
@@ -500,7 +500,7 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
 
         # Writing role with --lens exits 2
         stderr_writer = io.StringIO()
-        with mock.patch.object(swarm_config, "load", return_value=cfg), \
+        with mock.patch.object(thebees_config, "load", return_value=cfg), \
              contextlib.redirect_stderr(stderr_writer):
             code = cli.main(["headroom", "--pick", "worker", "--lens", "grounder"])
         self.assertEqual(code, 2)
@@ -530,7 +530,7 @@ class VerdictsAndHeadroomCliTest(unittest.TestCase):
 
         # headroom --pick verifier-lite --lens pentester must also reject writing 'verifier'
         stderr = io.StringIO()
-        with mock.patch.object(swarm_config, "load", return_value=cfg), \
+        with mock.patch.object(thebees_config, "load", return_value=cfg), \
              contextlib.redirect_stderr(stderr):
             hcode = cli.main(["headroom", "--pick", "verifier-lite", "--lens", "pentester"])
         self.assertEqual(hcode, 2)

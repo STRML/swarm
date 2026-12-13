@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from swarm import isolate, omp_providers, worker
+from thebees import isolate, omp_providers, worker
 
 try:
     from tests.test_isolate import ENDPOINT, load, seat_worker
@@ -38,10 +38,10 @@ class TerminatorTest(unittest.TestCase):
 
     def test_the_environment_override_is_refused_at_run(self):
         w = seat_worker("claude", self.tmp.name)
-        with mock.patch.dict(os.environ, {"SWARM_CLAUDE_FLAGS": "--allowedTools Edit --"}):
+        with mock.patch.dict(os.environ, {"THEBEES_CLAUDE_FLAGS": "--allowedTools Edit --"}):
             with self.assertRaises(SystemExit) as caught:
                 worker.claude_seat(w, "hi", "")
-        self.assertIn("SWARM_CLAUDE_FLAGS", str(caught.exception))
+        self.assertIn("THEBEES_CLAUDE_FLAGS", str(caught.exception))
 
     def test_a_launcher_with_a_double_dash_is_refused_at_run_for_every_harness(self):
         for kind, seat in (("claude", worker.claude_seat), ("codex", worker.codex_seat), ("omp", worker.omp_seat)):

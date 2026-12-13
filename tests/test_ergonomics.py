@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from swarm import config as swarm_config
-from swarm import codex_rule, store
+from thebees import config as thebees_config
+from thebees import codex_rule, store
 try:
     from tests.test_cli_e2e import DEAD_URL, DEADLINE, CliE2E, LineStream
     from tests.test_worker_e2e import ROOT, SRC, URL, redis_up
@@ -27,7 +27,7 @@ class RoomDotE2E(CliE2E):
         super().setUp()
         self.env = {k: v for k, v in self.env.items() if not k.startswith("GIT_")}
         self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=self.tmp)
-        self.env.pop("SWARM_ROOM")
+        self.env.pop("THEBEES_ROOM")
 
     def git(self, cwd, *args):
         identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
@@ -46,10 +46,10 @@ class RoomDotE2E(CliE2E):
 
     def at(self, cwd, *argv, rc=0, **env):
         res = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, *argv],
+            [sys.executable, "-m", "thebees", "--url", URL, *argv],
             cwd=cwd, input="", capture_output=True, text=True, env={**self.env, **env}, timeout=DEADLINE,
         )
-        self.assertEqual(res.returncode, rc, f"swarm {' '.join(argv)}\n{res.stdout}{res.stderr}")
+        self.assertEqual(res.returncode, rc, f"thebees {' '.join(argv)}\n{res.stdout}{res.stderr}")
         return res
 
     def sent_room(self, cwd, *flags, **env):
@@ -57,7 +57,7 @@ class RoomDotE2E(CliE2E):
         return json.loads(res.stdout)["room"]
 
     def test_explicit_room_works_without_room_env(self):
-        result = self.at(self.tmp, "send", "--room", self.room, "--from", "w1", "--json", "hi", SWARM_AGENT="w1")
+        result = self.at(self.tmp, "send", "--room", self.room, "--from", "w1", "--json", "hi", THEBEES_AGENT="w1")
         self.assertEqual(json.loads(result.stdout)["room"], self.room)
 
     def test_repo_and_its_subdirectory_resolve_to_the_repo_basename(self):
@@ -88,12 +88,12 @@ class RoomDotE2E(CliE2E):
             with self.subTest(name=name):
                 self.assertEqual(store.sanitize_room(name), "main")
 
-    def test_swarm_room_environment_dot_resolves_too(self):
+    def test_thebees_room_environment_dot_resolves_too(self):
         repo = self.repo(self.room)
-        result = self.at(repo, "send", "--from", "w1", "--json", "hi", SWARM_ROOM=".", SWARM_AGENT="w1")
+        result = self.at(repo, "send", "--from", "w1", "--json", "hi", THEBEES_ROOM=".", THEBEES_AGENT="w1")
         self.assertEqual(json.loads(result.stdout)["room"], self.room)
 
-    def test_unsafe_swarm_room_environment_exits_2_and_touches_no_file_or_stream(self):
+    def test_unsafe_thebees_room_environment_exits_2_and_touches_no_file_or_stream(self):
         state = os.path.join(self.tmp, "outer", "state")
         outside = self.directory("outside")
         with open(os.path.join(outside, "w1.log"), "w") as f:
@@ -101,8 +101,8 @@ class RoomDotE2E(CliE2E):
         for value in ("..", "../../outside", outside, "a/b", "a b", "a:b", "..\n", "a\n"):
             for argv in (("stop", "w1"), ("logs", "w1"), ("send", "--from", "a", "x")):
                 with self.subTest(value=value, argv=argv):
-                    res = self.at(self.tmp, *argv, rc=2, SWARM_ROOM=value, SWARM_STATE_DIR=state)
-                    self.assertIn("SWARM_ROOM", res.stderr)
+                    res = self.at(self.tmp, *argv, rc=2, THEBEES_ROOM=value, THEBEES_STATE_DIR=state)
+                    self.assertIn("THEBEES_ROOM", res.stderr)
                     self.assertEqual(res.stdout, "")
                     self.assertFalse(self.r.exists(store.k_stream(value)))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "outer")))
@@ -116,11 +116,11 @@ class RoomDotE2E(CliE2E):
         ):
             with self.subTest(argv=argv):
                 self.at(self.tmp, *argv, rc=2)
-        self.at(self.tmp, "--room", self.room, "tail", rc=2, SWARM_KEY_PREFIX="swarm\n")
+        self.at(self.tmp, "--room", self.room, "tail", rc=2, THEBEES_KEY_PREFIX="thebees\n")
         self.assertEqual(list(self.r.scan_iter(match=f"*{self.room}*")), [])
 
-    def test_explicit_room_ignores_an_unsafe_swarm_room_environment(self):
-        self.assertEqual(self.sent_room(self.tmp, "--room", self.room, SWARM_ROOM=".."), self.room)
+    def test_explicit_room_ignores_an_unsafe_thebees_room_environment(self):
+        self.assertEqual(self.sent_room(self.tmp, "--room", self.room, THEBEES_ROOM=".."), self.room)
 
     def test_dot_counts_as_an_explicit_room_for_guarded_commands(self):
         repo = self.repo(self.room)
@@ -145,7 +145,7 @@ class RoomDotE2E(CliE2E):
 
 class WorkerRoomE2E(CliE2E):
     def sentinel(self, agent):
-        return os.path.join(self.env["SWARM_STATE_DIR"], self.room, f"stop-{agent}")
+        return os.path.join(self.env["THEBEES_STATE_DIR"], self.room, f"stop-{agent}")
 
     def retired(self, proc, agent):
         self.assertEqual(proc.wait(timeout=DEADLINE), 0)
@@ -162,9 +162,9 @@ class DoneE2E(WorkerRoomE2E):
 
     def test_default_summary_goes_to_all_as_kind_done(self):
         self.lead()
-        res = self.run_swarm("done")
+        res = self.run_thebees("done")
         [(msg_id, fields)] = self.r.xrange(store.k_stream(self.room))
-        self.assertEqual(fields, store.make_fields("coordinator", "all", "Swarm finished.", kind="done"))
+        self.assertEqual(fields, store.make_fields("coordinator", "all", "thebees finished.", kind="done"))
         self.assertEqual(res.stdout, f"sent {msg_id} to room={self.room} to=all (done)\n")
         self.assertEqual(res.stderr, "")
 
@@ -176,26 +176,26 @@ class DoneE2E(WorkerRoomE2E):
             self.skipTest(f"no pty available: {exc}")
         try:
             res = subprocess.run(
-                [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "done"],
+                [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "done"],
                 stdin=follower, capture_output=True, text=True, env=self.env, timeout=DEADLINE,
             )
         finally:
             os.close(leader)
             os.close(follower)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual([m["body"] for m in self.stored()], ["Swarm finished."])
+        self.assertEqual([m["body"] for m in self.stored()], ["thebees finished."])
 
     def test_body_comes_from_argument_dash_or_pipe(self):
         self.lead()
-        self.run_swarm("done", "shipped it", stdin="ignored")
-        self.run_swarm("done", "-", stdin="\ndash body\n")
-        self.run_swarm("done", stdin="piped body\n")
+        self.run_thebees("done", "shipped it", stdin="ignored")
+        self.run_thebees("done", "-", stdin="\ndash body\n")
+        self.run_thebees("done", stdin="piped body\n")
         self.assertEqual([m["body"] for m in self.stored()], ["shipped it", "dash body", "piped body"])
 
     def test_explicit_empty_body_exits_2_and_writes_nothing(self):
         for name, args, stdin in (("empty argument", ("",), ""), ("dash", ("-",), "  \n")):
             with self.subTest(name):
-                res = self.run_swarm("done", *args, stdin=stdin, rc=2)
+                res = self.run_thebees("done", *args, stdin=stdin, rc=2)
                 self.assertIn("empty body", res.stderr)
                 self.assertEqual(self.stored(), [])
 
@@ -204,14 +204,14 @@ class DoneE2E(WorkerRoomE2E):
         flags = ("--room", self.room, "--json")
         for argv in ((*flags, "done", "before"), ("done", "after", *flags)):
             with self.subTest(argv=argv):
-                res = self.cli("--url", URL, *argv, SWARM_REDIS_URL=DEAD_URL)
+                res = self.cli("--url", URL, *argv, THEBEES_REDIS_URL=DEAD_URL)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 last_id = self.r.xrevrange(store.k_stream(self.room), count=1)[0][0]
                 self.assertEqual(json.loads(res.stdout), {"id": last_id, "room": self.room, "kind": "done"})
 
-    def test_warns_when_the_sender_cannot_end_the_swarm(self):
+    def test_warns_when_the_sender_cannot_end_the_thebees(self):
         self.join("coord", "--role", "coordinator")
-        res = self.run_swarm("done")
+        res = self.run_thebees("done")
         self.assertIn("'coordinator' does not have the coordinator role", res.stderr)
         self.assertIn("--from", res.stderr)
         self.assertEqual(len(self.stored()), 1)
@@ -219,7 +219,7 @@ class DoneE2E(WorkerRoomE2E):
     def test_retires_a_real_worker(self):
         worker = self.start_worker()
         self.waiting("w1")
-        self.run_swarm("done", "--from", "coord", "all merged")
+        self.run_thebees("done", "--from", "coord", "all merged")
         self.retired(worker, "w1")
         self.assertEqual(self.member("w1")["doing"], "all merged")
 
@@ -228,7 +228,7 @@ class DoneE2E(WorkerRoomE2E):
 class StopE2E(WorkerRoomE2E):
     def test_posts_shutdown_to_one_agent_and_writes_its_sentinel(self):
         self.join("w1")
-        res = self.run_swarm("stop", "w1", "scope changed")
+        res = self.run_thebees("stop", "w1", "scope changed")
         [(msg_id, fields)] = self.r.xrange(store.k_stream(self.room))
         self.assertEqual(fields, store.make_fields("coordinator", "w1", store.SHUTDOWN))
         self.assertEqual(res.stdout, f"stopped w1 in room={self.room} (sent {msg_id})\n")
@@ -250,9 +250,9 @@ class StopE2E(WorkerRoomE2E):
         second = self.start_worker("w2")
         self.waiting("w1")
         self.waiting("w2")
-        self.run_swarm("stop", "w1")
+        self.run_thebees("stop", "w1")
         self.retired(first, "w1")
-        self.run_swarm("send", "--from", "coord", "--to", "w2", "still there?")
+        self.run_thebees("send", "--from", "coord", "--to", "w2", "still there?")
         self.wait_for(lambda: any(p["from"] == "w2" for p in self.posts()))
         self.assertIsNone(second.poll())
         self.assertFalse(os.path.exists(self.sentinel("w2")))
@@ -260,19 +260,19 @@ class StopE2E(WorkerRoomE2E):
         self.assertNotIn("done", [p["kind"] for p in self.posts()])
 
     def test_all_is_refused_because_it_would_retire_every_worker(self):
-        res = self.run_swarm("stop", "all", rc=2)
-        self.assertIn("swarm done", res.stderr)
+        res = self.run_thebees("stop", "all", rc=2)
+        self.assertIn("thebees done", res.stderr)
         self.assertEqual(self.stored(), [])
         self.assertFalse(os.path.exists(self.sentinel("all")))
 
     def test_malformed_agent_ids_exit_2(self):
         for agent in ("@api", "a/b", "w1,w2"):
             with self.subTest(agent):
-                self.run_swarm("stop", agent, rc=2)
+                self.run_thebees("stop", agent, rc=2)
         self.assertEqual(self.stored(), [])
 
     def test_unknown_agent_warns_and_still_stops(self):
-        res = self.run_swarm("stop", "ghost")
+        res = self.run_thebees("stop", "ghost")
         self.assertIn(f"warning: no agent 'ghost' in room={self.room}", res.stderr)
         self.assertTrue(os.path.exists(self.sentinel("ghost")))
 
@@ -280,7 +280,7 @@ class StopE2E(WorkerRoomE2E):
         self.join("w1")
         blocker = os.path.join(self.tmp, "blocker")
         open(blocker, "w").close()
-        res = self.cli("--url", URL, "--room", self.room, "stop", "w1", SWARM_STATE_DIR=blocker)
+        res = self.cli("--url", URL, "--room", self.room, "stop", "w1", THEBEES_STATE_DIR=blocker)
         self.assertEqual(res.returncode, 1, res.stderr)
         self.assertIn("shutdown was sent", res.stderr)
         self.assertNotIn("Traceback", res.stderr)
@@ -290,7 +290,7 @@ class StopE2E(WorkerRoomE2E):
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class LogsE2E(CliE2E):
     def write_log(self, data, agent="w1", mode="wb"):
-        directory = os.path.join(self.env["SWARM_STATE_DIR"], self.room)
+        directory = os.path.join(self.env["THEBEES_STATE_DIR"], self.room)
         os.makedirs(directory, exist_ok=True)
         with open(os.path.join(directory, f"{agent}.log"), mode) as f:
             f.write(data)
@@ -322,12 +322,12 @@ class LogsE2E(CliE2E):
         for flags in ((), ("-f",)):
             with self.subTest(flags=flags):
                 res = self.logs("nobody", *flags, rc=1)
-                self.assertIn(os.path.join(self.env["SWARM_STATE_DIR"], self.room, "nobody.log"), res.stderr)
+                self.assertIn(os.path.join(self.env["THEBEES_STATE_DIR"], self.room, "nobody.log"), res.stderr)
                 self.assertEqual(res.stdout, "")
-        self.assertFalse(os.path.exists(self.env["SWARM_STATE_DIR"]))
+        self.assertFalse(os.path.exists(self.env["THEBEES_STATE_DIR"]))
 
     def test_unreadable_log_exits_1_without_a_traceback(self):
-        os.makedirs(os.path.join(self.env["SWARM_STATE_DIR"], self.room, "w1.log"))
+        os.makedirs(os.path.join(self.env["THEBEES_STATE_DIR"], self.room, "w1.log"))
         res = self.logs("w1", rc=1)
         self.assertIn("cannot read", res.stderr)
         self.assertNotIn("Traceback", res.stderr)
@@ -335,7 +335,7 @@ class LogsE2E(CliE2E):
     def test_follow_streams_appended_lines_until_interrupted(self):
         self.write_log(self.numbered(1, 3).encode())
         proc = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--room", self.room, "logs", "w1", "-n", "1", "--follow"],
+            [sys.executable, "-m", "thebees", "--room", self.room, "logs", "w1", "-n", "1", "--follow"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
             env=self.env, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
@@ -360,8 +360,8 @@ class LogsE2E(CliE2E):
         res = self.logs()
         self.assertIn("w1", res.stdout)
         self.assertIn("verifier", res.stdout)
-        self.assertIn(f"swarm logs --room {self.room} <agent>", res.stdout)
-        self.assertIn(f"swarm tail --room {self.room}", res.stdout)
+        self.assertIn(f"thebees logs --room {self.room} <agent>", res.stdout)
+        self.assertIn(f"thebees tail --room {self.room}", res.stdout)
         items = json.loads(self.logs("--json").stdout)
         self.assertEqual({item["agent"] for item in items}, {"w1", "verifier"})
 
@@ -373,7 +373,7 @@ class LogsE2E(CliE2E):
         empty = self.cli("--url", DEAD_URL, "--room", f"{self.room}-empty", "logs")
         self.assertEqual(empty.returncode, 0, empty.stderr)
         self.assertIn("No worker logs", empty.stdout)
-        self.assertIn("swarm tail --room", empty.stdout)
+        self.assertIn("thebees tail --room", empty.stdout)
         self.assertIn(self.room, empty.stdout)
         self.assertIn("w1", empty.stdout)
 
@@ -381,13 +381,13 @@ class LogsE2E(CliE2E):
         self.write_log(b"hello\n", agent="w1")
         res = self.logs("-f", rc=2)
         self.assertIn("needs an agent id", res.stderr)
-        env = {k: v for k, v in self.env.items() if k != "SWARM_ROOM"}
+        env = {k: v for k, v in self.env.items() if k != "THEBEES_ROOM"}
         hint = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", DEAD_URL, "logs", self.room],
+            [sys.executable, "-m", "thebees", "--url", DEAD_URL, "logs", self.room],
             input="", capture_output=True, text=True, env=env, timeout=DEADLINE,
         )
         self.assertEqual(hint.returncode, 1)
-        self.assertIn(f"swarm logs --room {self.room} <agent>", hint.stderr)
+        self.assertIn(f"thebees logs --room {self.room} <agent>", hint.stderr)
         dotdot = self.logs("..", rc=2)
         self.assertIn("not a valid agent id", dotdot.stderr)
 
@@ -397,23 +397,23 @@ class ArchiveInspectE2E(CliE2E):
     def test_tail_history_and_roster_can_read_archived_rooms(self):
         self.join("coord", "--role", "coordinator", "--model", "claude-opus-5-5")
         self.join("w1", "--role", "worker", "--group", "dev")
-        self.run_swarm("send", "--from", "coord", "first")
-        self.run_swarm("send", "--from", "w1", "second")
+        self.run_thebees("send", "--from", "coord", "first")
+        self.run_thebees("send", "--from", "w1", "second")
         self.r.delete(store.k_presence(self.room, "coord"), store.k_presence(self.room, "w1"))
-        aid = json.loads(self.run_swarm("archive", "--json").stdout)["archive_id"]
+        aid = json.loads(self.run_thebees("archive", "--json").stdout)["archive_id"]
 
-        tail = self.run_swarm("tail", "--archive", aid, "-n", "1", "--json")
+        tail = self.run_thebees("tail", "--archive", aid, "-n", "1", "--json")
         self.assertEqual(json.loads(tail.stdout)["body"], "second")
 
-        hist = self.run_swarm("history", "--archive", aid, "--json")
+        hist = self.run_thebees("history", "--archive", aid, "--json")
         self.assertEqual([json.loads(line)["body"] for line in hist.stdout.splitlines()], ["first", "second"])
 
-        roster = json.loads(self.run_swarm("roster", "--archive", aid, "--json").stdout)
+        roster = json.loads(self.run_thebees("roster", "--archive", aid, "--json").stdout)
         self.assertEqual([m["agent"] for m in roster], ["coord", "w1"])
         self.assertTrue(all(not m["present"] for m in roster))
         self.assertEqual(roster[1]["groups"], ["dev"])
 
-        missing = self.run_swarm("tail", "--archive", f"{self.room}:99999", rc=1)
+        missing = self.run_thebees("tail", "--archive", f"{self.room}:99999", rc=1)
         self.assertIn("no archive", missing.stderr)
 
 
@@ -426,8 +426,8 @@ class InitE2E(CliE2E):
         os.makedirs(self.home)
         os.makedirs(self.bin)
         self.config = os.path.join(self.tmp, "nested", "dir", "config.yaml")
-        self.env.update(HOME=self.home, SWARM_CONFIG=self.config, PATH=self.bin)
-        self.env.pop("SWARM_HOME", None)
+        self.env.update(HOME=self.home, THEBEES_CONFIG=self.config, PATH=self.bin)
+        self.env.pop("THEBEES_HOME", None)
         self.rules = Path(self.env["CODEX_HOME"]) / "rules" / "default.rules"
 
     def write_codex_catalog(self):
@@ -463,18 +463,18 @@ class InitE2E(CliE2E):
     def test_writes_only_detected_seats_plus_cmd(self):
         self.install("claude", "codex")
         res = self.init()
-        cfg = swarm_config.load(self.config)
+        cfg = thebees_config.load(self.config)
         self.assertEqual(list(cfg["seats"]), ["claude", "codex", "cmd"])
         self.assertEqual({seat for model in cfg["models"] for seat in model["seats"]}, {"claude", "codex"})
-        self.assertEqual(cfg["claude_flags"], swarm_config.load(os.path.join(self.tmp, "none"))["claude_flags"])
+        self.assertEqual(cfg["claude_flags"], thebees_config.load(os.path.join(self.tmp, "none"))["claude_flags"])
         self.assertIn("\n# ", self.read(self.config))
         self.assertIn(self.config, res.stdout)
         self.assertIn("claude, codex, cmd", res.stdout)
         self.assertRegex(res.stdout, r"redis: +ok")
 
     def starter_pick(self, role):
-        with mock.patch.dict(os.environ, {"SWARM_RATINGS": os.path.join(self.tmp, "no-ratings.json")}):
-            return swarm_config.choose(swarm_config.load(self.config), role, {})
+        with mock.patch.dict(os.environ, {"THEBEES_RATINGS": os.path.join(self.tmp, "no-ratings.json")}):
+            return thebees_config.choose(thebees_config.load(self.config), role, {})
 
     def test_every_detected_writer_can_fill_the_worker_deep_and_verifier_bands(self):
         self.write_codex_catalog()
@@ -536,7 +536,7 @@ class InitE2E(CliE2E):
         self.write_codex_catalog()
         self.install("claude", "codex", "agy")
         self.init()
-        cfg = swarm_config.load(self.config)
+        cfg = thebees_config.load(self.config)
         self.assertEqual(cfg["roles"], {
             "simple": {"min": 24, "max": 40}, "worker": {"min": 41, "max": 55},
             "deep": {"min": 56, "max": 62}, "verifier": {"min": 56, "max": 62, "writes": False},
@@ -551,14 +551,14 @@ class InitE2E(CliE2E):
     def test_a_seat_without_a_starter_model_still_yields_a_loadable_config(self):
         self.install("omp")
         self.init()
-        cfg = swarm_config.load(self.config)
+        cfg = thebees_config.load(self.config)
         self.assertEqual(list(cfg["seats"]), ["omp", "cmd"])
         self.assertEqual(cfg["models"], [])
 
     def test_nothing_detected_writes_every_default_seat(self):
         report = self.report()
         self.assertEqual(report["detected"], [])
-        self.assertEqual(list(swarm_config.load(self.config)["seats"]), list(swarm_config.DEFAULT_SEATS))
+        self.assertEqual(list(thebees_config.load(self.config)["seats"]), list(thebees_config.DEFAULT_SEATS))
 
     def test_json_report(self):
         self.install("agy")
@@ -583,21 +583,21 @@ class InitE2E(CliE2E):
         self.assertEqual(self.read(self.config), "mine: true\n")
         self.assertEqual(os.listdir(self.home), [])
         self.init("--force")
-        self.assertIn("claude", swarm_config.load(self.config)["seats"])
+        self.assertIn("claude", thebees_config.load(self.config)["seats"])
 
     def test_codex_rule_is_opt_in_and_creates_missing_rules(self):
         self.install("codex")
-        self.assertIn("swarm init --codex-rule", self.init().stdout)
+        self.assertIn("thebees init --codex-rule", self.init().stdout)
         self.assertFalse(self.rules.parent.exists())
         res = self.init("--codex-rule")
         line, = (line for line in res.stdout.splitlines() if str(self.rules) in line)
         self.assertIn("without review", line)
         self.assertIn("every live and archived room", line)
         self.assertIn("every Codex session", line)
-        self.assertIn("without SWARM_AGENT", line)
+        self.assertIn("without THEBEES_AGENT", line)
         self.assertEqual(
             self.rules.read_text(),
-            'prefix_rule(pattern=["swarm", ["send", "poll", "state", "tail", "roster", "wait", "search", "notes"]], '
+            'prefix_rule(pattern=["thebees", ["send", "poll", "state", "tail", "roster", "wait", "search", "notes"]], '
             'decision="allow")\n',
         )
 
@@ -610,16 +610,16 @@ class InitE2E(CliE2E):
         target.write_bytes(rule)
         self.rules.parent.parent.mkdir()
         self.rules.parent.symlink_to(outside, target_is_directory=True)
-        self.assertIn("swarm init --codex-rule", self.init().stdout)
+        self.assertIn("thebees init --codex-rule", self.init().stdout)
         self.rules.parent.unlink()
         self.rules.parent.mkdir()
         self.rules.symlink_to(target)
-        self.assertIn("swarm init --codex-rule", self.init("--force").stdout)
+        self.assertIn("thebees init --codex-rule", self.init("--force").stdout)
         self.rules.unlink()
         with self.rules.open("wb") as output:
             output.write(rule)
             output.truncate(2 * 1024 * 1024)
-        self.assertIn("swarm init --codex-rule", self.init("--force").stdout)
+        self.assertIn("thebees init --codex-rule", self.init("--force").stdout)
         self.assertEqual(target.read_bytes(), rule)
 
     def test_concurrent_first_rule_installs_report_the_same_config(self):
@@ -627,7 +627,7 @@ class InitE2E(CliE2E):
         barrier.mkdir()
         script = """
 import pathlib, sys, time
-from swarm import cli, setup
+from thebees import cli, setup
 barrier = pathlib.Path(sys.argv[1])
 install = setup.codex_rule.install
 def synchronized_install():
@@ -700,15 +700,15 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.assertNotIn("Traceback", res.stderr)
 
     def test_default_path_is_the_primary_config_under_home(self):
-        self.env.pop("SWARM_CONFIG")
-        primary = os.path.join(self.home, ".config", "swarm", "config.yaml")
+        self.env.pop("THEBEES_CONFIG")
+        primary = os.path.join(self.home, ".config", "thebees", "config.yaml")
         self.assertEqual(self.report()["config"], primary)
         self.assertTrue(os.path.exists(primary))
 
     def test_force_never_overwrites_the_legacy_messagebus_config(self):
-        self.env.pop("SWARM_CONFIG")
+        self.env.pop("THEBEES_CONFIG")
         legacy = os.path.join(self.home, ".config", "messagebus", "swarm.yaml")
-        primary = os.path.join(self.home, ".config", "swarm", "config.yaml")
+        primary = os.path.join(self.home, ".config", "thebees", "config.yaml")
         self.write(legacy, "legacy: true\n")
         res = self.init(rc=1)
         self.assertIn(legacy, res.stderr)
@@ -722,7 +722,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         return os.path.join(home or self.home, harness, "skills", name)
 
     def assert_linked(self, harness, home=None):
-        for name, source in (("swarm", "swarm"), ("swarm-rooms", "rooms"), ("swarm-headroom", "headroom"), ("swarm-queens", "queens")):
+        for name, source in (("thebees", "thebees"), ("thebees-rooms", "rooms"), ("thebees-headroom", "headroom"), ("thebees-queens", "queens")):
             link = self.skill_link(harness, name, home)
             self.assertTrue(os.path.islink(link), link)
             self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(ROOT, "skills", source)))
@@ -743,7 +743,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.assertEqual({s["status"] for s in report["skills"]}, {"already linked"})
 
     def test_link_skills_never_deletes_a_real_directory(self):
-        keep = os.path.join(self.skill_link(".claude", "swarm"), "SKILL.md")
+        keep = os.path.join(self.skill_link(".claude", "thebees"), "SKILL.md")
         self.write(keep, "hand written\n")
         report = self.report("--link-skills", "--force")
         self.assertEqual(self.read(keep), "hand written\n")
@@ -752,7 +752,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
     def test_link_skills_replaces_a_foreign_symlink_only_with_force(self):
         other = os.path.join(self.tmp, "other-skill")
         os.makedirs(other)
-        link = self.skill_link(".claude", "swarm")
+        link = self.skill_link(".claude", "thebees")
         os.makedirs(os.path.dirname(link))
         os.symlink(other, link)
         kept = self.report("--link-skills")
@@ -763,9 +763,9 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.assert_linked(".claude")
         self.assertTrue(os.path.isdir(other))
 
-    def test_swarm_home_overrides_home_for_skill_links(self):
-        other = os.path.join(self.tmp, "swarm-home")
-        self.report("--link-skills", SWARM_HOME=other)
+    def test_thebees_home_overrides_home_for_skill_links(self):
+        other = os.path.join(self.tmp, "thebees-home")
+        self.report("--link-skills", THEBEES_HOME=other)
         self.assert_linked(".claude", home=other)
         self.assertEqual(os.listdir(self.home), [])
 
@@ -776,7 +776,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
 
     def test_install_without_bundled_skills_prints_a_note(self):
         lib = os.path.join(self.tmp, "wheel", "lib")
-        shutil.copytree(os.path.join(SRC, "swarm"), os.path.join(lib, "swarm"))
+        shutil.copytree(os.path.join(SRC, "thebees"), os.path.join(lib, "thebees"))
         report = self.report("--link-skills", PYTHONPATH=lib)
         self.assertEqual(report["skills"], [])
         self.assertIn("no bundled skills", " ".join(report["notes"]))

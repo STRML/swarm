@@ -1,7 +1,7 @@
-# Seat, model, and quota config for `swarm spawn` and `swarm worker`.
-# Copy to ~/.config/swarm/config.yaml (or point SWARM_CONFIG at it) and edit.
+# Seat, model, and quota config for `thebees spawn` and `thebees worker`.
+# Copy to ~/.config/thebees/config.yaml (or point THEBEES_CONFIG at it) and edit.
 #
-# Each seat's `kind` picks the adapter in swarm.worker:
+# Each seat's `kind` picks the adapter in thebees.worker:
 #   claude  `<launcher> -p --output-format stream-json --verbose`, one session resumed across wakes
 #   codex   `codex exec --json`, resumed with `codex exec resume <thread>`
 #   omp     `omp -p --mode json`, one --session-dir per worker
@@ -31,10 +31,10 @@ seats:
   #   command: [agy]
   #   meter: {agy: "Claude and GPT models"}
   # A seat on your own hardware: `local: true` on a claude, codex, omp or cmd seat. A local claude or codex seat
-  # declares `endpoint`, and swarm points the harness there itself. A local omp seat declares
-  # `profile` (an omp profile whose providers are all local), swarm adds --profile, and its models are named
+  # declares `endpoint`, and thebees points the harness there itself. A local omp seat declares
+  # `profile` (an omp profile whose providers are all local), thebees adds --profile, and its models are named
   # <provider>/<model>. `launcher` is optional there and must be one word, your own wrapper script.
-  # docs/seats.md describes local seats and the `swarm local` modes.
+  # docs/seats.md describes local seats and the `thebees local` modes.
   # omp-local:
   #   kind: omp
   #   local: true
@@ -48,7 +48,7 @@ seats:
   #   local: true
   #   endpoint: "http://gpu-box.local:8080"
 
-# Models the swarm may pick, with a numeric capability score (e.g. an eval index)
+# Models thebees may pick, with a numeric capability score (e.g. an eval index)
 # and the seats that can run each model. Each model is listed at its vendor's API-default effort,
 # which is also how ratings are read. `effort` is passed to codex, claude and omp seats; never use xhigh or max
 # unless you mean to pay for it. Keep each model's index inside the band of the role it should fill.
@@ -67,7 +67,7 @@ models:
   # - {model: gemini-4-neon-high, index: 58, seats: [agy], roles: [verifier]}
   # - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 
-# Each role gets an intelligence band so a swarm runs at a consistent level.
+# Each role gets an intelligence band so a run stays at a consistent level.
 # A role with `writes: false` may use read-only seats (like `agy`). Name every role you spawn, and
 # every role in `local.roles` below, here: a role with no band cannot pick a seat.
 roles:
@@ -85,12 +85,12 @@ roles:
 #   deslop:
 #     prefer: [omp-local]
 
-# With a ratings file (`swarm ratings fetch`), a spawn docks a seat's headroom for being dearer per task than a model
+# With a ratings file (`thebees ratings fetch`), a spawn docks a seat's headroom for being dearer per task than a model
 # that is about as capable. Both settings are optional; the values shown are the defaults.
 # pareto_weight: 30    # points of headroom lost per doubling of cost over the cheapest equal; 0 makes cost a tie-breaker only
 # pareto_margin: 5     # index points below which another model still counts as an equal
 
-# Local seats are headroom for simple tracks. In a room with no `swarm local` mode they compete
+# Local seats are headroom for simple tracks. In a room with no `thebees local` mode they compete
 # only for these roles, at these local times, or outside them when no cloud seat scores above `below`.
 # local:
 #   roles: [simple]
@@ -98,11 +98,11 @@ roles:
 #   days: [sat, sun]         # count all day, in addition to hours
 #   below: 20                # with no hours or days: local seats only when no cloud seat scores above this
 
-# Optional: let swarm score each seat's spare quota itself, with no picker script. A seat scores the
+# Optional: let thebees score each seat's spare quota itself, with no picker script. A seat scores the
 # share of its long window unused at reset at this pace; a window under floor_pct free throttles it.
 # Readings older than refresh_minutes (default 10; 0 disables live reads) refresh live at zero tokens:
 # claude (`claude -p /usage`), codex (`codex app-server`) or agy (`agy -p /quota`), shared via cache.
-# Add `meter:`, `weight:` or `account:` to a seat to customize, or call `swarm headroom refresh [--if-older M]`.
+# Add `meter:`, `weight:` or `account:` to a seat to customize, or call `thebees headroom refresh [--if-older M]`.
 # headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 10}
 # A meter can also be a command printing one JSON number, null or "throttled":
 #   meter: {command: [my-quota-script, --seat, omp]}
@@ -141,5 +141,5 @@ vendor_penalty: 5
 # Extra flags passed to every `claude` seat (headless runs cannot answer prompts).
 claude_flags: >-
   --permission-mode acceptEdits
-  --allowedTools Edit Write Read Glob Grep Bash(git:*) Bash(gh:*) Bash(swarm:*)
+  --allowedTools Edit Write Read Glob Grep Bash(git:*) Bash(gh:*) Bash(thebees:*)
   Bash(python:*) Bash(pytest:*) Bash(ls:*) Bash(cat:*) Bash(mkdir:*)

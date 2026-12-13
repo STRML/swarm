@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-from swarm.lenses import (
+from thebees.lenses import (
     BUILTIN_LENSES,
     MAX_LENS_BYTES,
     LensError,
@@ -63,8 +63,8 @@ class TestLenses(unittest.TestCase):
             self.assertEqual(lens.source, "builtin")
             self.assertNotIn("EVIL OVERRIDE", lens.body)
 
-            # Repo-local .swarm/lenses/custom.md is never auto-loaded by bare name
-            repo_lenses = os.path.join(tmp, "repo", ".swarm", "lenses")
+            # Repo-local .thebees/lenses/custom.md is never auto-loaded by bare name
+            repo_lenses = os.path.join(tmp, "repo", ".thebees", "lenses")
             os.makedirs(repo_lenses)
             with open(os.path.join(repo_lenses, "custom.md"), "w", encoding="utf-8") as f:
                 f.write("Repo custom lens")
@@ -75,7 +75,7 @@ class TestLenses(unittest.TestCase):
             with open(os.path.join(repo_lenses, "pentester.md"), "w", encoding="utf-8") as f:
                 f.write("Shadow attempt")
             with self.assertRaises(LensError):
-                resolve_lens(".swarm/lenses/pentester.md", cwd=os.path.join(tmp, "repo"))
+                resolve_lens(".thebees/lenses/pentester.md", cwd=os.path.join(tmp, "repo"))
             with self.assertRaises(LensError):
                 resolve_lens(os.path.join(repo_lenses, "pentester.md"))
 
@@ -100,7 +100,7 @@ class TestLenses(unittest.TestCase):
     def test_explicit_relative_and_absolute_paths_and_symlink_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = os.path.join(tmp, "ws")
-            lenses_sub = os.path.join(ws, ".swarm", "lenses")
+            lenses_sub = os.path.join(ws, ".thebees", "lenses")
             os.makedirs(lenses_sub)
             target = os.path.join(tmp, "secret.txt")
             with open(target, "w", encoding="utf-8") as f:
@@ -111,7 +111,7 @@ class TestLenses(unittest.TestCase):
                 f.write("Check migrations.")
 
             # Relative path works
-            rel_lens = resolve_lens("./.swarm/lenses/db.md", cwd=ws)
+            rel_lens = resolve_lens("./.thebees/lenses/db.md", cwd=ws)
             self.assertEqual(rel_lens.label, "path:db")
             self.assertTrue(rel_lens.needs_tools)
             self.assertEqual(rel_lens.min_role, "verifier-lite")
@@ -125,7 +125,7 @@ class TestLenses(unittest.TestCase):
             leak = os.path.join(lenses_sub, "leak.md")
             os.symlink(target, leak)
             with self.assertRaises(LensError):
-                resolve_lens(".swarm/lenses/leak.md", cwd=ws)
+                resolve_lens(".thebees/lenses/leak.md", cwd=ws)
             with self.assertRaises(LensError):
                 resolve_lens(leak)
 
@@ -140,15 +140,15 @@ class TestLenses(unittest.TestCase):
 
             # .. rejected in both relative and absolute
             with self.assertRaises(LensError):
-                resolve_lens("../ws/.swarm/lenses/db.md", cwd=ws)
+                resolve_lens("../ws/.thebees/lenses/db.md", cwd=ws)
             with self.assertRaises(LensError):
-                resolve_lens(f"{ws}/../ws/.swarm/lenses/db.md")
+                resolve_lens(f"{ws}/../ws/.thebees/lenses/db.md")
 
             # Hidden stem and non-.md rejected
             with self.assertRaises(LensError):
-                resolve_lens(".swarm/lenses/.hidden.md", cwd=ws)
+                resolve_lens(".thebees/lenses/.hidden.md", cwd=ws)
             with self.assertRaises(LensError):
-                resolve_lens(".swarm/lenses/db.txt", cwd=ws)
+                resolve_lens(".thebees/lenses/db.txt", cwd=ws)
 
     def test_file_content_limits_utf8_nul_and_frontmatter_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

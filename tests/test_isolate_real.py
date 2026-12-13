@@ -1,6 +1,6 @@
 """Opt-in: run the real claude, codex and omp binaries as local seats in a hostile environment and see who gets contacted.
 
-SWARM_REAL_BINARIES=1 python3 -m unittest tests.test_isolate_real -v
+THEBEES_REAL_BINARIES=1 python3 -m unittest tests.test_isolate_real -v
 
 Three logging servers stand in for the network. A is the seat's endpoint and answers a valid turn, so the harness
 finishes the way it does in a real run, first wake and resume. B is a decoy that every inherited variable, settings
@@ -18,15 +18,15 @@ import types
 import unittest
 from unittest import mock
 
-from swarm import isolate, omp_providers, worker
+from thebees import isolate, omp_providers, worker
 
-ENABLED = os.environ.get("SWARM_REAL_BINARIES") == "1"
+ENABLED = os.environ.get("THEBEES_REAL_BINARIES") == "1"
 
 
 def binary(name):
     """The harness binary itself. A launcher script on PATH may look for it under HOME, which these runs move, so
-    prefer the real file and let SWARM_REAL_CLAUDE or SWARM_REAL_CODEX name it when it lives somewhere unusual."""
-    candidates = [os.environ.get(f"SWARM_REAL_{name.upper()}"), os.path.expanduser(f"~/.local/share/{name}/stable/{name}"),
+    prefer the real file and let THEBEES_REAL_CLAUDE or THEBEES_REAL_CODEX name it when it lives somewhere unusual."""
+    candidates = [os.environ.get(f"THEBEES_REAL_{name.upper()}"), os.path.expanduser(f"~/.local/share/{name}/stable/{name}"),
                   os.path.expanduser(f"~/.local/bin/{name}")]
     found = next((os.path.realpath(path) for path in candidates if path and os.path.exists(path)), None)
     return found or shutil.which(name)
@@ -144,10 +144,10 @@ def session_of(stdout):
     return ""
 
 
-@unittest.skipUnless(ENABLED, "set SWARM_REAL_BINARIES=1 to run the real harnesses")
+@unittest.skipUnless(ENABLED, "set THEBEES_REAL_BINARIES=1 to run the real harnesses")
 class RealBinaryTest(unittest.TestCase):
     def setUp(self):
-        self.root = tempfile.mkdtemp(prefix="swarm-real-")
+        self.root = tempfile.mkdtemp(prefix="thebees-real-")
         self.addCleanup(shutil.rmtree, self.root, True)
         self.a, self.b, self.p = Logger(turns=True), Logger(), Logger()
         for logger in (self.a, self.b, self.p):
@@ -247,7 +247,7 @@ def omp_rules():
     return None
 
 
-@unittest.skipUnless(ENABLED, "set SWARM_REAL_BINARIES=1 to run the real harnesses")
+@unittest.skipUnless(ENABLED, "set THEBEES_REAL_BINARIES=1 to run the real harnesses")
 class OmpProviderListTest(unittest.TestCase):
     def test_the_list_names_every_provider_the_installed_omp_ships_except_the_ones_that_run_here(self):
         rules = omp_rules()
@@ -255,7 +255,7 @@ class OmpProviderListTest(unittest.TestCase):
             self.skipTest("omp or zstd is not installed, or its rules are not where they were in omp " + omp_providers.OMP_VERSION)
         shipped = {p["id"] for p in rules["auth"]["providers"]} | set(rules["providers"])
         missing = shipped - omp_providers.OMP_CLOUD_PROVIDERS - omp_providers.OMP_LOCAL_PROVIDERS
-        self.assertEqual(missing, set(), "this omp ships providers src/swarm/omp_providers.py does not name; regenerate it")
+        self.assertEqual(missing, set(), "this omp ships providers src/thebees/omp_providers.py does not name; regenerate it")
         names = set()
         for provider in rules["providers"].values():
             names.update(provider.get("envVars") or [])

@@ -1,4 +1,4 @@
-"""Pilot tests for `swarm board` (SwarmBoard) against an in-memory fakeredis."""
+"""Pilot tests for `thebees board` (ThebeesBoard) against an in-memory fakeredis."""
 import copy
 import os
 import random
@@ -15,17 +15,17 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import board, store
-from swarm.pixels import QUADRANTS
-from swarm.settings import Settings
+from thebees import board, store
+from thebees.pixels import QUADRANTS
+from thebees.settings import Settings
 
-ROOM = "swarm-test"
+ROOM = "thebees-test"
 SIZE = (120, 50)
 BASE_MS = int(time.time() * 1000) - 600_000
 
 POSTS = [
     ("coordinator", "all", "Plan for @w1 and @verifier\n- first step\n- second step"),
-    ("w1", "coordinator", "Working on `src/swarm/board.py` now, **bold** claim"),
+    ("w1", "coordinator", "Working on `src/thebees/board.py` now, **bold** claim"),
     ("verifier", "all", "Waiting for [bold red]markup[/] and \x1b[31mescapes"),
     ("w1", "all", "Done: " + "word " * 60),
 ]
@@ -73,7 +73,7 @@ class BoardCase(unittest.IsolatedAsyncioTestCase):
             app.board.tick_animation()
 
     def make_app(self, interval=0, opener=None):
-        return board.SwarmBoard(self.r, ROOM, interval=interval, opener=opener)
+        return board.ThebeesBoard(self.r, ROOM, interval=interval, opener=opener)
 
     async def load(self, app, pilot):
         app.apply(board.fetch(self.r, ROOM, app.state.last_id, len(app.state.posts)))
@@ -133,14 +133,14 @@ class BoardCase(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
-class SwarmBoardTests(BoardCase):
+class ThebeesBoardTests(BoardCase):
     async def test_header_roster_and_posts(self):
         app = self.make_app()
         async with app.run_test(size=SIZE) as pilot:
             await self.load(app, pilot)
             self.assertEqual(
                 text_of(app.query_one("#header")),
-                'Swarm board "swarm-test" · Epic 62 · 4 posts · 3 members',
+                'thebees board "thebees-test" · Epic 62 · 4 posts · 3 members',
             )
             self.assertEqual(text_of(app.query_one("#roster-label")), "Roster · 3 members, 2 waiting")
             roster = text_of(app.query_one("#roster"))
@@ -176,7 +176,7 @@ class SwarmBoardTests(BoardCase):
             await self.load(app, pilot)
             self.assertEqual(
                 text_of(app.query_one("#header")),
-                'Swarm board "swarm-test" · Epic 62 · 4 posts · 3 members · 1.4M tok · +9M cached · $1.92',
+                'thebees board "thebees-test" · Epic 62 · 4 posts · 3 members · 1.4M tok · +9M cached · $1.92',
             )
 
     async def test_retired_members_and_finished_header(self):
@@ -664,7 +664,7 @@ class ComposeTests(BoardCase):
 
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
 class FinishTests(BoardCase):
-    PROMPT = f'Finish swarm "{ROOM}" (swarm done)? press y to confirm, esc cancels'
+    PROMPT = f'Finish hive "{ROOM}" (thebees done)? press y to confirm, esc cancels'
 
     async def test_d_then_y_posts_done_from_coordinator(self):
         app = self.make_app()
@@ -755,7 +755,7 @@ class LogPeekTests(BoardCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
-        patch = mock.patch.dict(os.environ, {"SWARM_STATE_DIR": self.root})
+        patch = mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": self.root})
         patch.start()
         self.addCleanup(patch.stop)
         os.makedirs(os.path.join(self.root, ROOM))
@@ -934,11 +934,11 @@ class LogPeekTests(BoardCase):
         state_dir = os.path.join(self.root, "state")
         os.makedirs(os.path.join(state_dir, "a"))
         for room, outside in ((".", state_dir), ("..", self.root), ("a/..", state_dir)):
-            with self.subTest(room=room), mock.patch.dict(os.environ, {"SWARM_STATE_DIR": state_dir}):
+            with self.subTest(room=room), mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": state_dir}):
                 with open(os.path.join(outside, "w1.log"), "w", encoding="utf-8") as handle:
                     handle.write("TOPSECRET\n")
                 self.r.xadd(store.k_stream(room), store.make_fields("w1", "all", "hi"))
-                app = board.SwarmBoard(self.r, room, interval=0)
+                app = board.ThebeesBoard(self.r, room, interval=0)
                 async with app.run_test(size=SIZE) as pilot:
                     await settle(pilot, lambda: app.state.posts)
                     await pilot.press("l")
@@ -1083,7 +1083,7 @@ class MouseTests(BoardCase):
         self.add_workers(*(f"w{i}" for i in range(2, 9)))
         for view in ("cards", "hive"):
             for key in (None, "m", "l", "z"):
-                app = board.SwarmBoard(self.r, ROOM, interval=0, settings=Settings(view=view))
+                app = board.ThebeesBoard(self.r, ROOM, interval=0, settings=Settings(view=view))
                 async with app.run_test(size=SIZE) as pilot:
                     await self.load(app, pilot)
                     if key:
@@ -1106,7 +1106,7 @@ class MouseTests(BoardCase):
             self.add_workers(*(f"w{i}" for i in range(count)))
             for i in range(13 if count else 0):
                 self.post(i, f"w{i % count}", "all", "first line\n" + "漢字 wide " * (i + 1))
-            app = board.SwarmBoard(self.r, ROOM, interval=0, settings=Settings(view=rng.choice(("cards", "hive"))))
+            app = board.ThebeesBoard(self.r, ROOM, interval=0, settings=Settings(view=rng.choice(("cards", "hive"))))
             clock = mock.Mock(wraps=time)
             clock.time.return_value = now
             with mock.patch.object(board, "time", clock):
@@ -1411,7 +1411,7 @@ class MouseTests(BoardCase):
             self.assertEqual(st.focus, "posts")
 
     async def test_wheel_scrolls_the_log(self):
-        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"SWARM_STATE_DIR": root}):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": root}):
             os.makedirs(os.path.join(root, ROOM))
             with open(os.path.join(root, ROOM, "coordinator.log"), "w", encoding="utf-8") as handle:
                 handle.write("".join(f"l{i}\n" for i in range(100)))
@@ -1435,7 +1435,7 @@ class MouseTests(BoardCase):
 
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
 class HelpAndArchiveBoardTests(BoardCase):
-    def seed_archive(self, room="old-swarm", stamp=1_795_902_722_066):
+    def seed_archive(self, room="old-thebees", stamp=1_795_902_722_066):
         aid = f"{room}:{stamp}"
         self.r.hset(store.archive_meta(aid), "title", "Archived epic")
         self.r.hset(store.archive_member(aid, "coordinator"), mapping={"role": "coordinator", "state": "retired"})
@@ -1460,7 +1460,7 @@ class HelpAndArchiveBoardTests(BoardCase):
             await pilot.press("?")
             await pilot.pause()
             self.assertIsInstance(app.screen, board.HelpModal)
-            self.assertIn("Swarm board · help", text_of(app.screen.query_one("#help-box")))
+            self.assertIn("thebees board · help", text_of(app.screen.query_one("#help-box")))
             await pilot.press("?")
             await pilot.pause()
             self.assertNotIsInstance(app.screen, board.HelpModal)
@@ -1489,11 +1489,11 @@ class HelpAndArchiveBoardTests(BoardCase):
 
     async def test_archived_board_loads_read_only_and_blocks_writes(self):
         aid = self.seed_archive()
-        app = board.SwarmBoard(self.r, "old-swarm", interval=0, archive_id=aid)
+        app = board.ThebeesBoard(self.r, "old-thebees", interval=0, archive_id=aid)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, lambda: len(app.state.posts) == 2)
             header = text_of(app.query_one("#header"))
-            self.assertIn('Swarm archive "old-swarm" · Archived epic', header)
+            self.assertIn('thebees archive "old-thebees" · Archived epic', header)
             self.assertIn("2 posts", header)
             self.assertIn("✓ finished", header)
             self.assertIn("[read-only]", header)
@@ -1507,7 +1507,7 @@ class HelpAndArchiveBoardTests(BoardCase):
             self.assertIn("read-only", status_of(app))
             await pilot.press("?")
             await pilot.pause()
-            self.assertIn("Swarm archive · help", text_of(app.screen.query_one("#help-box")))
+            self.assertIn("thebees archive · help", text_of(app.screen.query_one("#help-box")))
             await pilot.press("escape")
             await pilot.press("escape")
         self.assertEqual(app.return_value, board.PICKER_ARCHIVED)
@@ -1520,7 +1520,7 @@ class HelpAndArchiveBoardTests(BoardCase):
                 {"from": "w1", "to": "all", "body": f"archive row {i}", "kind": "msg"},
                 id=f"{BASE_MS + i * 60_000}-0",
             )
-        app = board.SwarmBoard(self.r, "old-swarm", interval=0, archive_id=aid)
+        app = board.ThebeesBoard(self.r, "old-thebees", interval=0, archive_id=aid)
         async with app.run_test(size=(80, 24)) as pilot:
             await settle(pilot, lambda: app.state.loaded)
             await pilot.press("/")
@@ -1538,7 +1538,7 @@ class HelpAndArchiveBoardTests(BoardCase):
         aid = self.seed_archive()
         for i in range(2, 10):
             self.r.hset(store.archive_member(aid, f"w{i}"), mapping={"role": "worker", "state": "waiting"})
-        app = board.SwarmBoard(self.r, "old-swarm", interval=0, archive_id=aid)
+        app = board.ThebeesBoard(self.r, "old-thebees", interval=0, archive_id=aid)
         async with app.run_test(size=(80, 24)) as pilot:
             await settle(pilot, lambda: len(app.state.posts) == 2)
             await pilot.pause()
@@ -1562,7 +1562,7 @@ class HelpAndArchiveBoardTests(BoardCase):
 @unittest.skipIf(fakeredis is None, "fakeredis/textual not installed")
 class HudAndControlsTests(BoardCase):
     async def test_unit_hotkeys_1_to_9_select_member_and_switch_log(self):
-        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"SWARM_STATE_DIR": root}):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": root}):
             os.makedirs(os.path.join(root, ROOM))
             for name in ("coordinator", "verifier", "w1"):
                 with open(os.path.join(root, ROOM, f"{name}.log"), "w", encoding="utf-8") as handle:
@@ -1622,14 +1622,14 @@ class HudAndControlsTests(BoardCase):
 
     async def test_stop_worker_copy_thread_and_alert_bell(self):
         copied = []
-        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"SWARM_STATE_DIR": root}):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": root}):
             first_id = self.r.xrange(store.k_stream(ROOM))[0][0]
             self.r.xadd(
                 store.k_stream(ROOM),
                 {"from": "w1", "to": "coordinator", "body": "Replying to plan", "kind": "msg", "reply_to": first_id},
                 id=f"{BASE_MS + 300_000}-0",
             )
-            app = board.SwarmBoard(self.r, ROOM, interval=0, copier=lambda text: (copied.append(text), (True, None))[1])
+            app = board.ThebeesBoard(self.r, ROOM, interval=0, copier=lambda text: (copied.append(text), (True, None))[1])
             async with app.run_test(size=SIZE) as pilot:
                 await self.load(app, pilot)
                 # Copy post body

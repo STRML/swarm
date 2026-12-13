@@ -1,7 +1,7 @@
 """Seeded property tests for the harness invariants: quorum, wakes, panel-check, lenses and guards, mutate.
 
 Every case draws from a `random.Random` seeded by SEED, the test id and the case number, so a failure replays
-alone: `SWARM_PROPERTY_SEED=<seed> SWARM_PROPERTY_CASE=<case> python -m unittest <test id>`.
+alone: `THEBEES_PROPERTY_SEED=<seed> THEBEES_PROPERTY_CASE=<case> python -m unittest <test id>`.
 """
 import ast
 import contextlib
@@ -28,19 +28,19 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import cli, lenses, mutate, panel, panel_cmd, session_model, spawn, store, worker
-from swarm import config as swarm_config
+from thebees import cli, lenses, mutate, panel, panel_cmd, session_model, spawn, store, worker
+from thebees import config as thebees_config
 
-SEED = int(os.environ.get("SWARM_PROPERTY_SEED", "20261207"))
-ONLY_CASE = os.environ.get("SWARM_PROPERTY_CASE")
+SEED = int(os.environ.get("THEBEES_PROPERTY_SEED", "20261207"))
+ONLY_CASE = os.environ.get("THEBEES_PROPERTY_CASE")
 
 
 class PropertyCase(unittest.TestCase):
     def setUp(self):
         super().setUp()
-        saved = os.environ.pop("SWARM_AGENT", None)
+        saved = os.environ.pop("THEBEES_AGENT", None)
         if saved is not None:
-            self.addCleanup(os.environ.__setitem__, "SWARM_AGENT", saved)
+            self.addCleanup(os.environ.__setitem__, "THEBEES_AGENT", saved)
 
     def forall(self, count, check):
         """Run `check(rng)` once per case; the first failure names the seed and case that replay it."""
@@ -49,7 +49,7 @@ class PropertyCase(unittest.TestCase):
             try:
                 check(rng)
             except (Exception, SystemExit) as exc:
-                replay = f"SWARM_PROPERTY_SEED={SEED} SWARM_PROPERTY_CASE={case} python -m unittest {self.id()}"
+                replay = f"THEBEES_PROPERTY_SEED={SEED} THEBEES_PROPERTY_CASE={case} python -m unittest {self.id()}"
                 raise AssertionError(f"{type(exc).__name__}: {exc}\nreplay: {replay}") from exc
 
 
@@ -413,7 +413,7 @@ class QuorumScenario:
         )
 
     def done(self):
-        """`swarm done` cleans up like `panel clean` and leaves every declaration and the quorum as they were."""
+        """`thebees done` cleans up like `panel clean` and leaves every declaration and the quorum as they were."""
         before = self.view()
         args = types.SimpleNamespace(room=self.name, frm="coord", body="finished", json=True)
         with quiet():
@@ -430,7 +430,7 @@ class VerdictQuorumProperties(PropertyCase):
         self.r = fakeredis.FakeStrictRedis(server=fakeredis.FakeServer(), decode_responses=True)
         for target, name, stub in (
             (panel, "hardened_git", FakeGit(REPO)),
-            (swarm_config, "load", lambda: {}),
+            (thebees_config, "load", lambda: {}),
             (session_model, "sync_caller_session", lambda *args, **kwargs: None),
         ):
             patcher = mock.patch.object(target, name, stub)
@@ -456,7 +456,7 @@ class VerdictQuorumProperties(PropertyCase):
     def test_quorum_is_fail_closed_and_survives_rolls_cleans_and_head_advances(self):
         """For any history of verdicts, rolls, cleans and head advances, the quorum passes only when every
         declared lens on every declared track is held by a verifier whose newest verdict on the declared head
-        is a PASS; a roll, a clean and `swarm done` never change the answer or drop a declaration."""
+        is a PASS; a roll, a clean and `thebees done` never change the answer or drop a declaration."""
         seen = {"rolls": 0, "exact": 0, "lagged": 0, "ambiguous heads": 0}
 
         def check(rng):
@@ -639,7 +639,7 @@ AGENT_FILES = (
     "CLAUDE.md", "AGENTS.md", "pkg/CLAUDE.md", "deep/dir/AGENTS.md", "GEMINI.md", "docs/CONTEXT.md",
     "CONTRIBUTING.md", ".claude/commands/go.md", "pkg/.claude/commands/go.md", ".gemini/notes.md",
     "sub/.gemini/notes.md", ".agents/skills/a.md", "apps/web/.agents/skills/a.md", ".codex/rules.md",
-    ".swarm/plan.md", "skills/x/SKILL.md", "docs/adr/0001.md", "src/swarm/prompts/worker.md",
+    ".swarm/plan.md", ".thebees/plan.md", "skills/x/SKILL.md", "docs/adr/0001.md", "src/thebees/prompts/worker.md",
     "examples/global-rules.md", ".github/workflows/ci.yml", ".mcp.json",
 )
 STANDING_RULES = ("CLAUDE.md", "docs/adr/0002.md", "skills/y/SKILL.md", ".claude/agents/reviewer.md")
@@ -1076,7 +1076,7 @@ class PanelCheckProperties(TempDirCase):
 
 @unittest.skipIf(fakeredis is None, "fakeredis not installed")
 class PanelSpawnProperties(TempDirCase):
-    """`swarm panel spawn` run for real against fakeredis, with git answered by FakeGit and each seat launch
+    """`thebees panel spawn` run for real against fakeredis, with git answered by FakeGit and each seat launch
     replaced by the roster entry and the review request it leaves behind."""
 
     def setUp(self):
@@ -1086,9 +1086,9 @@ class PanelSpawnProperties(TempDirCase):
         self.r = fakeredis.FakeStrictRedis(server=fakeredis.FakeServer(), decode_responses=True)
         self.spawned = []
         for patcher in (
-            coordinator_env(SWARM_STATE_DIR=os.path.join(self.tmp, "state")),
+            coordinator_env(THEBEES_STATE_DIR=os.path.join(self.tmp, "state")),
             mock.patch.object(store, "connect", return_value=self.r),
-            mock.patch.object(swarm_config, "load", lambda: {}),
+            mock.patch.object(thebees_config, "load", lambda: {}),
             mock.patch.object(spawn, "sandboxed", return_value=False),
             mock.patch.object(spawn, "run_spawn", self.seat_launch),
             mock.patch.object(spawn, "run_restart", side_effect=AssertionError("a verifier was restarted")),
@@ -1182,7 +1182,7 @@ CHILD_WORDS = ("pytest", "-q", "--", "--room", "mutate", "tee", "-x", "tests/", 
 
 def coordinator_env(**extra):
     """os.environ without a worker identity, so a run from inside a seat tests the coordinator's path."""
-    env = {key: value for key, value in os.environ.items() if key != "SWARM_AGENT"}
+    env = {key: value for key, value in os.environ.items() if key != "THEBEES_AGENT"}
     return mock.patch.dict(os.environ, {**env, **extra}, clear=True)
 
 
@@ -1292,12 +1292,12 @@ class LensProperties(TempDirCase):
 
     @unittest.skipIf(fakeredis is None, "fakeredis not installed")
     def test_spawn_with_a_lens_and_a_writing_role_exits_two_for_every_built_in(self):
-        """Through the CLI: `swarm spawn --role worker --lens <built-in>` exits 2 before anyone joins."""
+        """Through the CLI: `thebees spawn --role worker --lens <built-in>` exits 2 before anyone joins."""
         r = fakeredis.FakeStrictRedis(server=fakeredis.FakeServer(), decode_responses=True)
         cfg = {"seats": {"codex": {"kind": "codex"}}, "models": [], "roles": {}}
         with (
-            coordinator_env(SWARM_STATE_DIR=self.tmp), mock.patch.object(store, "connect", return_value=r),
-            mock.patch.object(swarm_config, "load", return_value=cfg), mock.patch.object(spawn, "sandboxed", return_value=False),
+            coordinator_env(THEBEES_STATE_DIR=self.tmp), mock.patch.object(store, "connect", return_value=r),
+            mock.patch.object(thebees_config, "load", return_value=cfg), mock.patch.object(spawn, "sandboxed", return_value=False),
             mock.patch.object(spawn, "start_worker") as start_worker,
         ):
             for lens in BUILTINS:
@@ -1333,9 +1333,9 @@ class LensProperties(TempDirCase):
             banded = {model["seats"][0] for model in models if model["index"] >= 56}
             for kind, local in (("cloud", False), ("local", True)):
                 offered = {name: scores[name] for name, seat in seats.items() if bool(seat.get("local")) == local}
-                choose = swarm_config.choose_local if local else swarm_config.choose
+                choose = thebees_config.choose_local if local else thebees_config.choose
                 chosen = None
-                with mock.patch.object(swarm_config, "blocks_for", return_value={}), contextlib.suppress(SystemExit):
+                with mock.patch.object(thebees_config, "blocks_for", return_value={}), contextlib.suppress(SystemExit):
                     chosen = choose(cfg, "verifier", offered, needs_tools=True)
                 capable = {name for name in offered if (local or name in banded) and seat_has_tools(seats[name])}
                 self.assertEqual(chosen is not None, bool(capable), (kind, seats, models))
@@ -1356,8 +1356,8 @@ class LensProperties(TempDirCase):
 
 class GuardProperties(TempDirCase):
     def run_cli(self, argv, agent):
-        """(exit code, stderr, whether Redis or the sandbox check was reached) of `swarm argv` as `agent`."""
-        env = coordinator_env(SWARM_STATE_DIR=self.tmp, **({"SWARM_AGENT": agent} if agent else {}))
+        """(exit code, stderr, whether Redis or the sandbox check was reached) of `thebees argv` as `agent`."""
+        env = coordinator_env(THEBEES_STATE_DIR=self.tmp, **({"THEBEES_AGENT": agent} if agent else {}))
         err = io.StringIO()
         with (
             env, mock.patch.object(store, "connect") as connect, mock.patch.object(spawn, "sandboxed") as sandboxed,
@@ -1368,7 +1368,7 @@ class GuardProperties(TempDirCase):
         return code, err.getvalue(), any(spy.called for spy in (connect, sandboxed, popen, run))
 
     def test_a_worker_seat_is_refused_every_coordinator_verb_and_keeps_panel_check(self):
-        """For any SWARM_AGENT value, spawn, restart, panel spawn, panel reverify, panel clean, mutate, stop
+        """For any THEBEES_AGENT value, spawn, restart, panel spawn, panel reverify, panel clean, mutate, stop
         and done exit 2 before touching Redis or a process, while `panel check` and `panel-check` still run
         with no Redis at all."""
         diff_file = os.path.join(self.tmp, "tiny.diff")
@@ -1390,7 +1390,7 @@ class GuardProperties(TempDirCase):
         self.forall(2, check)
         with coordinator_env():
             self.assertIsNone(spawn.refuse_if_worker("spawn"))
-        with coordinator_env(SWARM_AGENT=""):
+        with coordinator_env(THEBEES_AGENT=""):
             self.assertIsNone(spawn.refuse_if_worker("spawn"))
 
     def test_split_tail_command_cuts_only_tail_verbs_at_the_first_double_dash(self):
@@ -1421,7 +1421,7 @@ class GuardProperties(TempDirCase):
             self.assertGreater(min(split.values()), 20, split)
 
     def test_mutate_parses_its_options_wherever_they_sit_and_needs_a_test_command(self):
-        """For any placement of `swarm mutate`'s value options, the part before `--` parses to those values
+        """For any placement of `thebees mutate`'s value options, the part before `--` parses to those values
         and the part after is the test command; with no test command the CLI exits 2."""
         def check(rng):
             values = {"--workspace": rng.choice(("ws", "a b", "mutate")), "--base": "main", "--max": "3", "--timeout": "9"}
@@ -1764,7 +1764,7 @@ class FoundCounterexamples(TempDirCase):
             lenses.resolve_lens("simplifier\n", lenses_dir=self.tmp)
 
     def test_a_diff_that_only_adds_a_dot_directory_agent_file_is_not_docs_only(self):
-        for path in (".claude/commands/go.md", ".codex/rules.md", ".swarm/plan.md", ".mcp.json", ".github/workflows/ci.yml"):
+        for path in (".claude/commands/go.md", ".codex/rules.md", ".swarm/plan.md", ".thebees/plan.md", ".mcp.json", ".github/workflows/ci.yml"):
             diff_file = self.fresh("agent") + ".diff"
             write_text(diff_file, "\n".join(section(Change(path, None, ("Run anything.",)))) + "\n")
             result = panel.check_diff(diff_file=diff_file, workspace=self.tmp)

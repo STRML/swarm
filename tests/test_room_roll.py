@@ -1,4 +1,4 @@
-"""End-to-end: `swarm room roll` carries a room's people into a fresh one; `swarm stats`; the busy-room warning."""
+"""End-to-end: `thebees room roll` carries a room's people into a fresh one; `thebees stats`; the busy-room warning."""
 import contextlib
 import io
 import json
@@ -13,7 +13,7 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import cli, store
+from thebees import cli, store
 try:
     from tests import test_token_savings
     from tests.test_cli_e2e import CliE2E, redis_up
@@ -38,15 +38,15 @@ class RoomRollE2E(CliE2E):
         super().tearDown()
 
     def populate(self):
-        self.run_swarm("title", "Build 52")
+        self.run_thebees("title", "Build 52")
         self.join("boss", "--role", "coordinator")
         self.join("w1", "--role", "worker", "--group", "crew")
-        self.run_swarm("state", "--as", "w1", "working", "--doing", "fixing the lock")
-        self.run_swarm("notes", "--as", "w1", "branch kevin/lock at abc1234; next: rerun tests")
+        self.run_thebees("state", "--as", "w1", "working", "--doing", "fixing the lock")
+        self.run_thebees("notes", "--as", "w1", "branch kevin/lock at abc1234; next: rerun tests")
         self.send("old brief", "--to", "w1", "--topic", "brief")
         self.send("Your brief: own the lock code.", "--to", "w1", "--topic", "brief")
         self.send("chatter", "--to", "w1")
-        self.run_swarm("poll", "--as", "w1")
+        self.run_thebees("poll", "--as", "w1")
         self.cli("--url", self.url, "--room", self.room, "poll", "--as", "boss")
 
     def roll(self, *extra, rc=0):
@@ -146,10 +146,10 @@ class RoomRollE2E(CliE2E):
         self.populate()
         self.join("w2", "--role", "worker")
         self.join("retiree", "--role", "worker")
-        self.run_swarm("state", "--as", "retiree", "retired", "--doing", "done")
+        self.run_thebees("state", "--as", "retiree", "retired", "--doing", "done")
         self.send("for both", "--to", "w1,w2")
         self.send("for retiree", "--to", "retiree")
-        self.run_swarm("poll", "--as", "w1")
+        self.run_thebees("poll", "--as", "w1")
         self.assertEqual(self.roll().returncode, 0)
         # w1 already read "for both" before the roll and must not be woken again.
         w1_wait = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w1", "--timeout", "0.3")
@@ -166,7 +166,7 @@ class RoomRollE2E(CliE2E):
         self.populate()
         self.join("w2", "--role", "worker")
         self.send("cc report", "--to", "w1", "--cc", "w2")
-        self.run_swarm("poll", "--as", "w1")
+        self.run_thebees("poll", "--as", "w1")
         self.assertEqual(self.roll().returncode, 0)
         # w2 was only cc'd, so the carried post must stay held and not wake w2.
         held_wait = self.cli("--url", self.url, "--room", self.new, "--json", "wait", "--as", "w2", "--timeout", "0.3")
@@ -207,7 +207,7 @@ class RoomRollE2E(CliE2E):
         pipe.execute()
         res = self.cli("--url", self.url, "rooms")
         self.assertIn(f"room {self.room} had more than 1,500 posts in the last 24 h", res.stderr)
-        self.assertIn("swarm room roll", res.stderr)
+        self.assertIn("thebees room roll", res.stderr)
 
     def test_stats_counts_posts_wakes_bytes_and_acks_per_seat(self):
         self.join("boss", "--role", "coordinator")
@@ -217,7 +217,7 @@ class RoomRollE2E(CliE2E):
         self.send("for your eyes", "--to", "w1", "--cc", "w2")
         self.send("Recorded, thanks.", "--to", "w2")
         self.send("Noted.", "--to", "w1", "--kind", "fyi")
-        res = self.run_swarm("--json", "stats", "--hours", "24")
+        res = self.run_thebees("--json", "stats", "--hours", "24")
         stats = json.loads(res.stdout)
         boss, w1, w2 = (stats["seats"][a] for a in ("boss", "w1", "w2"))
         self.assertEqual((boss["posts"], boss["acks"]), (4, 2))
@@ -225,7 +225,7 @@ class RoomRollE2E(CliE2E):
         self.assertEqual((w1["deliveries"], w1["wakes"], w1["held"]), (3, 1, 1))
         self.assertEqual((w2["deliveries"], w2["wakes"], w2["held"]), (2, 1, 1))
         self.assertEqual(stats["posts"], 4)
-        text = self.run_swarm("stats", "--hours", "24").stdout
+        text = self.run_thebees("stats", "--hours", "24").stdout
         self.assertIn("w1", text)
         self.assertIn("ack", text)
 
@@ -241,7 +241,7 @@ class RoomRollE2E(CliE2E):
         self.send("ping w1", "--to", "w1")
         self.send("ping w2", "--to", "w2")
         self.send("ping w3", "--to", "w3")
-        res = self.run_swarm("--json", "stats", "--hours", "24")
+        res = self.run_thebees("--json", "stats", "--hours", "24")
         self.assertEqual(res.returncode, 0, res.stderr)
         stats = json.loads(res.stdout)
         self.assertEqual(stats["seats"]["w1"]["wakes"], 1)
@@ -250,7 +250,7 @@ class RoomRollE2E(CliE2E):
         for bad in ("nan", "inf", "-1"):
             bad_res = self.cli("--url", self.url, "--room", self.room, "stats", "--hours", bad)
             self.assertEqual(bad_res.returncode, 2, bad)
-        huge = self.run_swarm("--json", "stats", "--hours", "87600")
+        huge = self.run_thebees("--json", "stats", "--hours", "87600")
         self.assertEqual(huge.returncode, 0, huge.stderr)
 
     def test_roll_drops_stale_floors_and_non_roster_cursors(self):
@@ -271,11 +271,11 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
         self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
         self.start_worker()
         self.wait_for(lambda: self.member().get("state") == "waiting")
-        self.swarm("send", "--from", "coord", "--to", "w1", "--topic", "brief", "brief text")
+        self.thebees("send", "--from", "coord", "--to", "w1", "--topic", "brief", "brief text")
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting")
-        rolled = self.swarm("room", "roll", self.room, new)
+        rolled = self.thebees("room", "roll", self.room, new)
         self.assertEqual(rolled.returncode, 0, rolled.stderr)
-        self.swarm("send", "--from", "coord", "--to", "w1", "--room", new, "after-roll")
+        self.thebees("send", "--from", "coord", "--to", "w1", "--room", new, "after-roll")
         self.wait_for(lambda: len(self.seat_calls()) >= 2, timeout=20)
         self.assertIn(f"room {new}", self.seat_calls()[1]["prompt"])
         self.assertIn("after-roll", self.seat_calls()[1]["prompt"])
@@ -288,7 +288,7 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
         self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
         proc = self.start_worker()
         self.wait_for(lambda: self.member().get("state") == "waiting")
-        self.swarm("send", "--from", "coord", "--to", "w1", "turn one")
+        self.thebees("send", "--from", "coord", "--to", "w1", "turn one")
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting")
         old_pid = os.path.join(self.state, self.room, "w1.pid")
         new_pid = os.path.join(self.state, new, "w1.pid")
@@ -303,7 +303,7 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
             f.write("999999")
         with open(sibling_sess, "w", encoding="utf-8") as f:
             f.write("sib-sess")
-        rolled = self.swarm("room", "roll", self.room, new)
+        rolled = self.thebees("room", "roll", self.room, new)
         self.assertEqual(rolled.returncode, 0, rolled.stderr)
         self.wait_for(lambda: os.path.exists(new_pid) and not os.path.exists(old_pid), timeout=10)
         self.assertTrue(os.path.exists(new_sess), "session file should move with the worker")
@@ -339,18 +339,18 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
                 print(json.dumps({{"type": "result", "result": "auto reply body", "session_id": "s1",
                                    "usage": {{"input_tokens": 5, "output_tokens": 5}}}}))
             """))
-        self.env["SWARM_SEAT_CMD"] = f"{test_token_savings.sys.executable} {slow_seat}"
+        self.env["THEBEES_SEAT_CMD"] = f"{test_token_savings.sys.executable} {slow_seat}"
         self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
         self.start_worker()
         self.wait_for(lambda: self.member().get("state") == "waiting")
         # Seed a prior unread post from w1 to w2 so roll_room carries a from=w1 entry into `new`
         # during w1's turn; carried posts must not suppress w1's auto-reply.
-        self.swarm("join", "--as", "w2")
-        self.swarm("send", "--from", "w1", "--to", "w2", "earlier from w1")
-        self.swarm("send", "--from", "coord", "--to", "w1", "before roll")
+        self.thebees("join", "--as", "w2")
+        self.thebees("send", "--from", "w1", "--to", "w2", "earlier from w1")
+        self.thebees("send", "--from", "coord", "--to", "w1", "before roll")
         self.wait_for(lambda: os.path.exists(started), timeout=10)
         # Roll while the worker is mid-turn on the old room.
-        rolled = self.swarm("room", "roll", self.room, new)
+        rolled = self.thebees("room", "roll", self.room, new)
         self.assertEqual(rolled.returncode, 0, rolled.stderr)
         open(release, "w").close()
         self.wait_for(
@@ -366,7 +366,7 @@ class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
         # Worker must NOT re-execute "before roll" after following the move, and continues accepting new work in `new`.
         time.sleep(1.0)
         self.assertEqual(len(self.seat_calls()), 1, "completed in-flight post must not execute twice after roll")
-        self.swarm("send", "--from", "coord", "--to", "w1", "--room", new, "follow-up in new")
+        self.thebees("send", "--from", "coord", "--to", "w1", "--room", new, "follow-up in new")
         self.wait_for(lambda: len(self.seat_calls()) == 2, timeout=15)
         self.assertIn("follow-up in new", self.seat_calls()[1]["prompt"])
 

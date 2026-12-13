@@ -1,4 +1,4 @@
-"""End-to-end: the messaging and inspection `swarm` CLI as subprocesses against real local Redis (db 15 by default)."""
+"""End-to-end: the messaging and inspection `thebees` CLI as subprocesses against real local Redis (db 15 by default)."""
 import json
 import os
 import queue
@@ -9,11 +9,11 @@ import time
 import unittest
 from unittest.mock import patch
 
-from swarm import store
+from thebees import store
 try:
-    from tests.test_worker_e2e import URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
-    from test_worker_e2e import URL, SwarmE2E, redis_up
+    from test_worker_e2e import URL, ThebeesE2E, redis_up
 
 DEADLINE = 20  # seconds; only a broken CLI ever gets near it
 DEAD_URL = "redis://127.0.0.1:1/15"
@@ -44,7 +44,7 @@ class LineStream:
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class CliE2E(SwarmE2E):
+class CliE2E(ThebeesE2E):
     def setUp(self):
         super().setUp()
         # An inherited PYTHONUNBUFFERED would hide a missing flush in `watch`.
@@ -62,7 +62,7 @@ class CliE2E(SwarmE2E):
 
     def cli(self, *argv, stdin="", **env):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", *argv],
+            [sys.executable, "-m", "thebees", *argv],
             input=stdin,
             capture_output=True,
             encoding="utf-8",
@@ -70,15 +70,15 @@ class CliE2E(SwarmE2E):
             timeout=DEADLINE,
         )
 
-    def run_swarm(self, *args, stdin="", rc=0):
+    def run_thebees(self, *args, stdin="", rc=0):
         res = self.cli("--url", URL, "--room", self.room, *args, stdin=stdin)
-        self.assertEqual(res.returncode, rc, f"swarm {' '.join(args)}\n{res.stdout}{res.stderr}")
+        self.assertEqual(res.returncode, rc, f"thebees {' '.join(args)}\n{res.stdout}{res.stderr}")
         return res
 
     def start(self, *args):
         with open(os.path.join(self.tmp, f"proc-{len(self.procs)}.err"), "w") as err:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, *args],
+                [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=err,
@@ -107,11 +107,11 @@ class CliE2E(SwarmE2E):
     # -- room helpers -------------------------------------------------------
 
     def send(self, body, *flags, frm="boss"):
-        res = self.run_swarm("--json", "send", "--from", frm, *flags, body)
+        res = self.run_thebees("--json", "send", "--from", frm, *flags, body)
         return json.loads(res.stdout)["id"]
 
     def join(self, agent, *flags):
-        self.run_swarm("join", "--as", agent, *flags)
+        self.run_thebees("join", "--as", agent, *flags)
 
     def seed(self, *bodies, topic="", to="all"):
         """Append messages straight to the stream, atomically and without touching presence or cursors."""
@@ -121,7 +121,7 @@ class CliE2E(SwarmE2E):
         return pipe.execute()
 
     def json_lines(self, *args, rc=0):
-        res = self.run_swarm("--json", *args, rc=rc)
+        res = self.run_thebees("--json", *args, rc=rc)
         return [json.loads(line) for line in res.stdout.splitlines()]
 
     def ids(self, *args, rc=0):
@@ -150,18 +150,18 @@ class SendE2E(CliE2E):
     AWKWARD = "line one\n  $(rm -rf nope) `ticks` \"quotes\" 'single' \\n literal\nünïcode ✓"
 
     def test_dash_body_reads_stdin_byte_for_byte_apart_from_outer_whitespace(self):
-        res = self.run_swarm("send", "--from", "a", "-", stdin=f"\n{self.AWKWARD}\n\n")
+        res = self.run_thebees("send", "--from", "a", "-", stdin=f"\n{self.AWKWARD}\n\n")
         [(msg_id, fields)] = self.r.xrange(store.k_stream(self.room))
         self.assertEqual(fields, store.make_fields("a", "all", self.AWKWARD))
         self.assertEqual(res.stdout, f"sent {msg_id} to room={self.room} to=all\n")
         self.assertTrue(self.present("a"))
 
     def test_omitted_body_reads_piped_stdin(self):
-        self.run_swarm("send", "--from", "a", "--to", "b", stdin="piped body\n")
+        self.run_thebees("send", "--from", "a", "--to", "b", stdin="piped body\n")
         self.assertEqual(self.stored(), [store.make_fields("a", "b", "piped body")])
 
     def test_argument_body_wins_over_piped_stdin(self):
-        self.run_swarm("send", "--from", "a", "from argv", stdin="from stdin")
+        self.run_thebees("send", "--from", "a", "from argv", stdin="from stdin")
         self.assertEqual([m["body"] for m in self.stored()], ["from argv"])
 
     def test_body_file_delivers_literal_utf8_from_the_working_directory(self):
@@ -169,7 +169,7 @@ class SendE2E(CliE2E):
         with open(path, "w", encoding="utf-8") as f:
             f.write(f"\n{self.AWKWARD}\n")
         result = subprocess.run(
-            [sys.executable, "-m", "swarm", "send", "--from", "a", "--body-file", "literal body"],
+            [sys.executable, "-m", "thebees", "send", "--from", "a", "--body-file", "literal body"],
             cwd=self.tmp, input="ignored stdin", capture_output=True, text=True, env=self.env, timeout=DEADLINE,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -189,7 +189,7 @@ class SendE2E(CliE2E):
         for path in (outside, "../outside", "symlink", "hardlink", "parent-link/outside", "too-big"):
             with self.subTest(path=path):
                 result = subprocess.run(
-                    [sys.executable, "-m", "swarm", "send", "--from", "a", "--body-file", path],
+                    [sys.executable, "-m", "thebees", "send", "--from", "a", "--body-file", path],
                     cwd=workspace, input="", capture_output=True, text=True, env=self.env, timeout=DEADLINE,
                 )
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -225,7 +225,7 @@ class SendE2E(CliE2E):
         ):
             with self.subTest(path=path, args=args):
                 result = subprocess.run(
-                    [sys.executable, "-m", "swarm", "send", "--from", "a", "--body-file", os.path.basename(path), *args],
+                    [sys.executable, "-m", "thebees", "send", "--from", "a", "--body-file", os.path.basename(path), *args],
                     cwd=self.tmp, input="", capture_output=True, text=True, env=self.env, timeout=DEADLINE,
                 )
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -235,9 +235,9 @@ class SendE2E(CliE2E):
     def test_operator_send_refuses_stop_signals_and_coordinator_completion(self):
         self.join("coordinator", "--role", "coordinator")
         for argv, stdin, guidance in (
-            (("send", "--from", "worker", store.SHUTDOWN), "", "swarm stop"),
-            (("send", "--from", "worker", "-"), f" {store.SHUTDOWN}\n", "swarm stop"),
-            (("send", "--from", "coordinator", "--kind", "done", "finished"), "", "swarm done"),
+            (("send", "--from", "worker", store.SHUTDOWN), "", "thebees stop"),
+            (("send", "--from", "worker", "-"), f" {store.SHUTDOWN}\n", "thebees stop"),
+            (("send", "--from", "coordinator", "--kind", "done", "finished"), "", "thebees done"),
         ):
             with self.subTest(argv=argv):
                 result = self.cli(*argv, stdin=stdin)
@@ -252,38 +252,38 @@ class SendE2E(CliE2E):
             ("wait", "--as", "worker", "--timeout", "0"),
         ):
             with self.subTest(argv=argv):
-                result = self.cli("--url", DEAD_URL, *argv, SWARM_AGENT="worker", SWARM_ROOM="")
+                result = self.cli("--url", DEAD_URL, *argv, THEBEES_AGENT="worker", THEBEES_ROOM="")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("SWARM_ROOM", result.stderr)
+                self.assertIn("THEBEES_ROOM", result.stderr)
 
     def test_worker_send_cannot_stop_members_or_spoof_a_sender(self):
         self.join("coordinator", "--role", "coordinator")
         cases = (
-            (("--from", "verifier", "--kind", "verdict", "PASS"), "", "SWARM_AGENT"),
-            (("--from", "coordinator", "--kind", "done", "finished"), "", "SWARM_AGENT"),
+            (("--from", "verifier", "--kind", "verdict", "PASS"), "", "THEBEES_AGENT"),
+            (("--from", "coordinator", "--kind", "done", "finished"), "", "THEBEES_AGENT"),
             (("--from", "worker", "--to", "coordinator", store.SHUTDOWN), "", "stop"),
             (("--from", "worker", "--reply-to", "1-0", "-"), f"  {store.SHUTDOWN}\n", "stop"),
             (("--from", "worker"), store.SHUTDOWN, "stop"),
         )
         for args, stdin, reason in cases:
             with self.subTest(args=args):
-                result = self.cli("send", *args, stdin=stdin, SWARM_AGENT="worker")
+                result = self.cli("send", *args, stdin=stdin, THEBEES_AGENT="worker")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn(reason, result.stderr)
-        result = self.cli("send", "--from", "coordinator", "--kind", "done", "finished", SWARM_AGENT="coordinator")
+        result = self.cli("send", "--from", "coordinator", "--kind", "done", "finished", THEBEES_AGENT="coordinator")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         with open(os.path.join(self.tmp, "body"), "w") as body_file:
             body_file.write(f"  {store.SHUTDOWN}\n")
         result = subprocess.run(
-            [sys.executable, "-m", "swarm", "send", "--from", "worker", "--body-file", "body"],
-            cwd=self.tmp, input="", capture_output=True, text=True, env=dict(self.env, SWARM_AGENT="worker"),
+            [sys.executable, "-m", "thebees", "send", "--from", "worker", "--body-file", "body"],
+            cwd=self.tmp, input="", capture_output=True, text=True, env=dict(self.env, THEBEES_AGENT="worker"),
             timeout=DEADLINE,
         )
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("stop", result.stderr)
         self.assertEqual(self.stored(), [])
         good = self.cli("send", "--room", self.room, "--from", "verifier", "--kind", "verdict", "PASS",
-                        SWARM_AGENT="verifier", SWARM_ROOM=self.room + "-profile-override")
+                        THEBEES_AGENT="verifier", THEBEES_ROOM=self.room + "-profile-override")
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertEqual([(row["from"], row["kind"]) for row in self.stored()], [("verifier", "verdict")])
 
@@ -292,18 +292,18 @@ class SendE2E(CliE2E):
         cursor = self.cursor("coordinator")
         self.send("unread", "--to", "coordinator")
         for args, reason in (
-            (("poll", "--as=coordinator"), "SWARM_AGENT"),
-            (("wait", "--as", "coordinator", "--timeout", "1"), "SWARM_AGENT"),
-            (("state", "--as", "coordinator", "retired"), "SWARM_AGENT"),
+            (("poll", "--as=coordinator"), "THEBEES_AGENT"),
+            (("wait", "--as", "coordinator", "--timeout", "1"), "THEBEES_AGENT"),
+            (("state", "--as", "coordinator", "retired"), "THEBEES_AGENT"),
         ):
             with self.subTest(args=args):
-                result = self.cli(*args, SWARM_AGENT="worker")
+                result = self.cli(*args, THEBEES_AGENT="worker")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn(reason, result.stderr)
         self.assertEqual(self.cursor("coordinator"), cursor)
         self.assertNotEqual(self.member("coordinator").get("state"), "retired")
         self.assertFalse(self.member("worker").get("state"))
-        good = self.cli("state", "--as", "worker", "waiting", SWARM_AGENT="worker")
+        good = self.cli("state", "--as", "worker", "waiting", THEBEES_AGENT="worker")
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertEqual(self.member("worker").get("state"), "waiting")
 
@@ -315,11 +315,11 @@ class SendE2E(CliE2E):
             {"id": child, "from": "boss", "to": "dev,qa", "topic": "api",
              "reply_to": parent, "kind": "question", "body": "why?"},
         )
-        plain = self.run_swarm("history").stdout
+        plain = self.run_thebees("history").stdout
         self.assertIn(f"{child}  boss -> dev,qa [api] (re {parent})\n  why?\n", plain)
 
     def test_unknown_mention_warns_on_stderr_and_still_delivers(self):
-        res = self.run_swarm("send", "--from", "a", "--to", "@ghost", "hello")
+        res = self.run_thebees("send", "--from", "a", "--to", "@ghost", "hello")
         self.assertIn(f"warning: no agent or group '@ghost' in room={self.room}", res.stderr)
         self.assertNotIn("warning", res.stdout)
         self.join("ghost", "--replay")
@@ -327,7 +327,7 @@ class SendE2E(CliE2E):
 
     def test_known_agent_and_group_mentions_do_not_warn(self):
         self.join("dev", "--group", "backend")
-        res = self.run_swarm("send", "--from", "a", "--to", "@dev,@backend,@nobody", "hi")
+        res = self.run_thebees("send", "--from", "a", "--to", "@dev,@backend,@nobody", "hi")
         self.assertEqual(res.stderr.count("no agent or group"), 1, res.stderr)
         self.assertIn("'@nobody'", res.stderr)
 
@@ -340,7 +340,7 @@ class SendE2E(CliE2E):
         }
         for name, (body_args, stdin) in cases.items():
             with self.subTest(name):
-                res = self.run_swarm("send", "--from", "a", *body_args, stdin=stdin, rc=2)
+                res = self.run_thebees("send", "--from", "a", *body_args, stdin=stdin, rc=2)
                 self.assertIn("empty body", res.stderr)
                 self.assertEqual(res.stdout, "")
                 self.assertEqual(list(self.r.scan_iter(match=f"*{self.room}*")), [])
@@ -348,7 +348,7 @@ class SendE2E(CliE2E):
     def test_worker_reserved_kinds_exit_2_and_write_nothing(self):
         for kind in store.WORKER_KINDS:
             with self.subTest(kind):
-                res = self.run_swarm("send", "--from", "a", "--kind", kind, "x", rc=2)
+                res = self.run_thebees("send", "--from", "a", "--kind", kind, "x", rc=2)
                 self.assertIn("reserved", res.stderr)
                 self.assertEqual(self.stored(), [])
 
@@ -359,8 +359,8 @@ class PollWaitE2E(CliE2E):
         sent = self.send("work", "--to", "w1")
         self.assertEqual(self.ids("poll", "--as", "w1"), [sent])
         self.assertEqual(self.cursor("w1"), sent)
-        self.assertEqual(self.run_swarm("poll", "--as", "w1", rc=10).stdout, "(no new messages)\n")
-        self.assertEqual(self.run_swarm("--json", "poll", "--as", "w1", rc=10).stdout, "")
+        self.assertEqual(self.run_thebees("poll", "--as", "w1", rc=10).stdout, "(no new messages)\n")
+        self.assertEqual(self.run_thebees("--json", "poll", "--as", "w1", rc=10).stdout, "")
 
     def test_poll_topic_narrows_delivery_and_consumes_the_rest(self):
         self.join("w1")
@@ -369,7 +369,7 @@ class PollWaitE2E(CliE2E):
         last = self.send("other", "--topic", "ui")
         self.assertEqual(self.ids("poll", "--as", "w1", "--topic", "api"), [wanted])
         self.assertEqual(self.cursor("w1"), last)
-        self.run_swarm("poll", "--as", "w1", rc=10)
+        self.run_thebees("poll", "--as", "w1", rc=10)
 
     def test_wait_blocks_until_a_second_process_sends(self):
         waiter = self.start("--json", "wait", "--as", "w1", "--timeout", "60")
@@ -419,15 +419,15 @@ class PollWaitE2E(CliE2E):
         self.join("w1")
         for bad in ("", "done,", ",done", "done blocked"):
             with self.subTest(bad):
-                self.run_swarm("wait", "--as", "w1", "--timeout", "0.2", "--kind", bad, rc=2)
+                self.run_thebees("wait", "--as", "w1", "--timeout", "0.2", "--kind", bad, rc=2)
 
     def test_wait_timeout_exits_10_after_blocking_for_the_timeout(self):
         self.join("w1")
         started = time.monotonic()
-        res = self.run_swarm("wait", "--as", "w1", "--timeout", "0.8", rc=10)
+        res = self.run_thebees("wait", "--as", "w1", "--timeout", "0.8", rc=10)
         self.assertGreaterEqual(time.monotonic() - started, 0.8)
         self.assertEqual(res.stdout, "(timeout, no messages)\n")
-        self.assertEqual(self.run_swarm("--json", "wait", "--as", "w1", "--timeout", "0.2", rc=10).stdout, "")
+        self.assertEqual(self.run_thebees("--json", "wait", "--as", "w1", "--timeout", "0.2", rc=10).stdout, "")
 
     def test_shutdown_exits_11_through_topic_and_reply_to_filters(self):
         commands = {
@@ -455,8 +455,8 @@ class PollWaitE2E(CliE2E):
 
     def test_shutdown_for_another_agent_is_not_delivered(self):
         self.join("w1")
-        self.run_swarm("stop", "w2")
-        self.run_swarm("poll", "--as", "w1", rc=10)
+        self.run_thebees("stop", "w2")
+        self.run_thebees("poll", "--as", "w1", rc=10)
 
 
 class WatchE2E(CliE2E):
@@ -533,7 +533,7 @@ class InspectE2E(CliE2E):
 
     def test_thread_unknown_id_exits_1(self):
         self.send("root")
-        res = self.run_swarm("thread", "1-0", rc=1)
+        res = self.run_thebees("thread", "1-0", rc=1)
         self.assertIn(f"message 1-0 not in room {self.room}", res.stderr)
         self.assertEqual(res.stdout, "")
 
@@ -552,7 +552,7 @@ class InspectE2E(CliE2E):
 
         self.assertEqual(self.ids("inbox", "--as", "dev"), expected)
         self.assertEqual(
-            self.run_swarm("inbox", "--as", "dev").stdout.splitlines(),
+            self.run_thebees("inbox", "--as", "dev").stdout.splitlines(),
             [
                 f"@ {direct}  boss: direct",
                 f"@ {group}  boss [api]: group",
@@ -569,13 +569,13 @@ class InspectE2E(CliE2E):
     def test_inbox_is_empty_once_polled(self):
         self.join("dev")
         self.send("direct", "--to", "dev")
-        self.run_swarm("poll", "--as", "dev")
-        self.assertIn("inbox empty", self.run_swarm("inbox", "--as", "dev").stdout)
-        self.assertEqual(self.run_swarm("--json", "inbox", "--as", "dev").stdout, "")
+        self.run_thebees("poll", "--as", "dev")
+        self.assertIn("inbox empty", self.run_thebees("inbox", "--as", "dev").stdout)
+        self.assertEqual(self.run_thebees("--json", "inbox", "--as", "dev").stdout, "")
 
     def test_inbox_peeks_the_same_capped_replay_as_poll(self):
         direct = self.send("early brief", "--to", "@dev")
-        self.run_swarm("stop", "dev")
+        self.run_thebees("stop", "dev")
         self.send("old question", "--kind", "question")
         old_group = self.seed("old group", to="@backend")[0]
         groups = self.seed(*(f"group {n}" for n in range(19)), to="@backend")
@@ -623,7 +623,7 @@ class InspectE2E(CliE2E):
         self.assertEqual(self.ids("history", "-n", "2"), ids[:2])
         self.assertEqual(self.ids("history"), ids)
         self.assertEqual(
-            self.run_swarm("tail", "-n", "1").stdout, f"{ids[-1]}  boss\n  m4\n"
+            self.run_thebees("tail", "-n", "1").stdout, f"{ids[-1]}  boss\n  m4\n"
         )
         self.assertEqual(self.side_state(), before)
 
@@ -642,7 +642,7 @@ class InspectE2E(CliE2E):
             ("tail", "--url", URL), ("roster", "--url", URL), ("state", "--as", "a", "working", "--url", URL),
         ):
             with self.subTest(args=args):
-                res = self.cli(*args, SWARM_ROOM=self.room)
+                res = self.cli(*args, THEBEES_ROOM=self.room)
                 self.assertEqual(res.returncode, 2, res.stdout)
                 self.assertIn("unrecognized arguments", res.stderr)
         self.assertEqual(self.r.xlen(store.k_stream(self.room)), 0)
@@ -650,40 +650,40 @@ class InspectE2E(CliE2E):
         self.assertEqual(self.r.xlen(store.k_stream(self.room)), 1)
 
     def test_roster_shows_the_seat_beside_the_model(self):
-        self.run_swarm("join", "--as", "w1", "--harness", "claude-sigint", "--model", "claude-opus-5-5")
-        self.run_swarm("join", "--as", "w2", "--harness", "codex")
-        self.run_swarm("join", "--as", "w3")
-        rows = {line.split("\t")[0]: line.split("\t")[3] for line in self.run_swarm("roster").stdout.splitlines()}
+        self.run_thebees("join", "--as", "w1", "--harness", "claude-sigint", "--model", "claude-opus-5-5")
+        self.run_thebees("join", "--as", "w2", "--harness", "codex")
+        self.run_thebees("join", "--as", "w3")
+        rows = {line.split("\t")[0]: line.split("\t")[3] for line in self.run_thebees("roster").stdout.splitlines()}
         self.assertEqual(rows, {"w1": "claude-opus-5-5 (claude-sigint)", "w2": "(codex)", "w3": ""})
 
     def test_roster_tells_a_retired_member_from_a_crashed_one_after_presence_lapses(self):
         for agent, state in (("stopped", "retired"), ("crashed", "working"), ("idle", "waiting"), ("new", None)):
             self.join(agent)
             if state:
-                self.run_swarm("state", "--as", agent, state)
+                self.run_thebees("state", "--as", agent, state)
         for agent in ("stopped", "crashed"):
             self.r.delete(store.k_presence(self.room, agent))  # what TTL expiry does
-        rows = [line.split("\t")[:2] for line in self.run_swarm("roster").stdout.splitlines()]
+        rows = [line.split("\t")[:2] for line in self.run_thebees("roster").stdout.splitlines()]
         self.assertEqual(dict(rows), {"stopped": "retired", "crashed": "gone", "idle": "waiting", "new": "?"})
 
     def test_verify_marks_a_member_and_undo_clears_it(self):
-        self.run_swarm("join", "--as", "w1", "--track", "Oracle fixtures")
+        self.run_thebees("join", "--as", "w1", "--track", "Oracle fixtures")
         key = store.k_member(self.room, "w1")
         self.assertEqual(self.r.hget(key, "track"), "Oracle fixtures")
-        self.run_swarm("verify", "w1")
+        self.run_thebees("verify", "w1")
         self.assertTrue(self.r.hget(key, "verified"))
-        self.assertEqual(json.loads(self.run_swarm("--json", "verify", "w1", "--undo").stdout)["verified"], False)
+        self.assertEqual(json.loads(self.run_thebees("--json", "verify", "w1", "--undo").stdout)["verified"], False)
         self.assertIsNone(self.r.hget(key, "verified"))
-        self.assertIn("no member 'nobody'", self.run_swarm("verify", "nobody", rc=1).stderr)
+        self.assertIn("no member 'nobody'", self.run_thebees("verify", "nobody", rc=1).stderr)
         self.assertFalse(self.r.exists(store.k_member(self.room, "nobody")))
 
     def test_agents_lists_only_present_members_of_this_room(self):
         self.assertEqual(
-            self.run_swarm("agents").stdout, f"(no agents present in room={self.room})\n"
+            self.run_thebees("agents").stdout, f"(no agents present in room={self.room})\n"
         )
         for agent in ("zed", "amy", "gone"):
             self.join(agent)
-        self.run_swarm("--room", f"{self.room}-b", "join", "--as", "neighbour")
+        self.run_thebees("--room", f"{self.room}-b", "join", "--as", "neighbour")
         self.r.delete(store.k_presence(self.room, "gone"))  # what TTL expiry does
 
         rows = self.json_lines("agents")[0]
@@ -692,7 +692,7 @@ class InspectE2E(CliE2E):
             self.assertEqual(row["last_seen"], self.r.get(store.k_presence(self.room, row["agent"])))
             self.assertTrue(0 < self.r.ttl(store.k_presence(self.room, row["agent"])) <= store.PRESENCE_TTL)
         self.assertEqual(
-            self.run_swarm("agents").stdout.splitlines(),
+            self.run_thebees("agents").stdout.splitlines(),
             [f"{row['agent']}\tlast_seen={row['last_seen']}" for row in rows],
         )
 
@@ -708,17 +708,17 @@ class PruneE2E(CliE2E):
         self.join("lag")
         self.join("caught")
         self.fill()
-        self.run_swarm("poll", "--as", "caught")
+        self.run_thebees("poll", "--as", "caught")
         before = self.side_state()
 
-        refused = self.run_swarm("prune", "--keep", "3", rc=1)
+        refused = self.run_thebees("prune", "--keep", "3", rc=1)
         self.assertIn("REFUSING - 1 agent cursor(s)", refused.stderr)
         self.assertIn("lag@0-0", refused.stderr)
         self.assertNotIn("caught@", refused.stderr)
         self.assertEqual(refused.stdout, "")
         self.assertEqual(self.bodies(), [f"m{i}" for i in range(10)])
 
-        forced = self.run_swarm("prune", "--keep", "3", "--force")
+        forced = self.run_thebees("prune", "--keep", "3", "--force")
         self.assertIn("dropping unread for 1 lagging agent(s)", forced.stderr)
         self.assertEqual(forced.stdout, f"pruned room {self.room}: removed 7, kept 3 (was 10)\n")
         self.assertEqual(self.bodies(), ["m7", "m8", "m9"])
@@ -729,24 +729,24 @@ class PruneE2E(CliE2E):
         ids = self.fill()
         self.join("dev")
         self.r.set(store.k_cursor(self.room, "dev"), ids[5])  # m6 is unread and would be trimmed
-        self.run_swarm("prune", "--keep", "3", rc=1)
+        self.run_thebees("prune", "--keep", "3", rc=1)
         self.assertEqual(len(self.stored()), 10)
 
         self.r.set(store.k_cursor(self.room, "dev"), ids[6])  # everything unread is inside the window
-        res = self.run_swarm("prune", "--keep", "3")
+        res = self.run_thebees("prune", "--keep", "3")
         self.assertEqual(res.stderr, "")
         self.assertEqual(self.bodies(), ["m7", "m8", "m9"])
 
     def test_prune_within_keep_removes_nothing(self):
         self.join("lag")
         self.fill()
-        res = self.run_swarm("prune", "--keep", "10")
+        res = self.run_thebees("prune", "--keep", "10")
         self.assertIn("10 messages <= keep 10; nothing to trim", res.stdout)
         self.assertEqual(len(self.stored()), 10)
 
     def test_prune_rejects_keep_zero_even_with_force(self):
         self.fill()
-        self.run_swarm("prune", "--keep", "0", "--force", rc=2)
+        self.run_thebees("prune", "--keep", "0", "--force", rc=2)
         self.assertEqual(len(self.stored()), 10)
 
 
@@ -754,27 +754,27 @@ class DoctorAndFlagsE2E(CliE2E):
     def test_roomless_commands_are_available_to_a_worker_without_a_room(self):
         for argv in (("doctor", "--json"), ("init", "--json"), ("rates", "--json"), ("rooms", "--json"), ("--json",)):
             with self.subTest(argv=argv):
-                result = self.cli(*argv, SWARM_AGENT="worker", SWARM_ROOM="")
+                result = self.cli(*argv, THEBEES_AGENT="worker", THEBEES_ROOM="")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 json.loads(result.stdout)
         for argv in (("board",), ("view", "hive")):
-            result = self.cli("--url", DEAD_URL, *argv, SWARM_AGENT="worker", SWARM_ROOM="")
+            result = self.cli("--url", DEAD_URL, *argv, THEBEES_AGENT="worker", THEBEES_ROOM="")
             self.assertIn("cannot reach Redis", result.stderr)
 
     def test_doctor_reports_legacy_url_parsing_and_workspace_executable(self):
         self.env["PATH"] = self.tmp
-        binary = os.path.join(self.tmp, "swarm")
+        binary = os.path.join(self.tmp, "thebees")
         with open(binary, "w", encoding="utf-8") as out:
             out.write("#!/bin/sh\nprintf '  --url URL\\n'\n")
         os.chmod(binary, 0o755)
-        self.run_swarm("init", "--codex-rule")
+        self.run_thebees("init", "--codex-rule")
         result = subprocess.run(
-            [sys.executable, "-m", "swarm", "doctor", "--json"],
+            [sys.executable, "-m", "thebees", "doctor", "--json"],
             cwd=self.tmp, input="", capture_output=True, text=True, env=self.env, timeout=DEADLINE,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
-        self.assertEqual(report["codex_rule"], "unsafe: upgrade swarm")
+        self.assertEqual(report["codex_rule"], "unsafe: upgrade thebees")
         self.assertIn("workspace", " ".join(report["warnings"]))
 
     def doctor(self, *argv, rc=0, **env):
@@ -789,8 +789,8 @@ class DoctorAndFlagsE2E(CliE2E):
         self.assertTrue(report["redis"]["version"])
         self.assertTrue(report["config"]["ok"])
         self.assertFalse(report["config"]["exists"])
-        self.assertEqual(report["config"]["path"], self.env["SWARM_CONFIG"])
-        self.assertEqual(report["state_dir"], self.env["SWARM_STATE_DIR"])
+        self.assertEqual(report["config"]["path"], self.env["THEBEES_CONFIG"])
+        self.assertEqual(report["state_dir"], self.env["THEBEES_STATE_DIR"])
 
     def test_doctor_exits_1_when_redis_is_unreachable(self):
         report = self.doctor("--url", DEAD_URL, "doctor", "--json", rc=1)
@@ -802,7 +802,7 @@ class DoctorAndFlagsE2E(CliE2E):
         path = os.path.join(self.tmp, "bad.yaml")
         with open(path, "w") as f:
             f.write("seats:\n  broken:\n    kind: nonsense\n")
-        report = self.doctor("--url", URL, "doctor", "--json", rc=1, SWARM_CONFIG=path)
+        report = self.doctor("--url", URL, "doctor", "--json", rc=1, THEBEES_CONFIG=path)
         self.assertTrue(report["redis"]["ok"])
         self.assertFalse(report["config"]["ok"])
         self.assertIn("broken", report["config"]["error"])
@@ -811,8 +811,8 @@ class DoctorAndFlagsE2E(CliE2E):
         self.env.update(CODEX_HOME=os.path.join(self.tmp, "codex-home"), PATH=self.tmp)
         rules = os.path.join(self.env["CODEX_HOME"], "rules")
         os.makedirs(rules)
-        self.assertEqual(self.doctor("doctor", "--json")["codex_rule"], "missing (swarm init --codex-rule)")
-        self.run_swarm("init", "--codex-rule")
+        self.assertEqual(self.doctor("doctor", "--json")["codex_rule"], "missing (thebees init --codex-rule)")
+        self.run_thebees("init", "--codex-rule")
         self.assertEqual(self.doctor("doctor", "--json")["codex_rule"], "ok")
         override = os.path.join(rules, "local.rules")
         open(override, "w").close()
@@ -826,12 +826,12 @@ if args == ["execpolicy", "check", "--help"]:
 assert args[:2] == ["execpolicy", "check"], args
 paths = [args[i + 1] for i, arg in enumerate(args) if arg == "--rules"]
 assert {p.rsplit("/", 1)[-1] for p in paths} == {"default.rules", "local.rules"}, args
-print(json.dumps({"decision": "prompt" if args[args.index("swarm") + 1] == "tail" else "allow"}))
+print(json.dumps({"decision": "prompt" if args[args.index("thebees") + 1] == "tail" else "allow"}))
 """)
         os.chmod(binary, 0o755)
         self.assertEqual(self.doctor("doctor", "--json")["codex_rule"], "overridden")
-        self.assertIn("codex rule: overridden", self.run_swarm("doctor").stdout)
-        with open(self.env["SWARM_CONFIG"], "w") as f:
+        self.assertIn("codex rule: overridden", self.run_thebees("doctor").stdout)
+        with open(self.env["THEBEES_CONFIG"], "w") as f:
             f.write("seats:\n  cmd:\n    kind: cmd\n")
         self.assertNotIn("codex_rule", self.doctor("doctor", "--json"))
 
@@ -839,10 +839,10 @@ print(json.dumps({"decision": "prompt" if args[args.index("swarm") + 1] == "tail
         flags = ("--room", self.room, "--json")
         for name, argv in (("before", (*flags, "doctor")), ("after", ("doctor", *flags))):
             with self.subTest(name):
-                self.assertTrue(self.doctor("--url", URL, *argv, SWARM_REDIS_URL=DEAD_URL)["redis"]["ok"])
+                self.assertTrue(self.doctor("--url", URL, *argv, THEBEES_REDIS_URL=DEAD_URL)["redis"]["ok"])
 
     def test_room_and_json_work_before_and_after_subcommands(self):
-        other = f"{self.room}-b"  # differs from SWARM_ROOM, so a dropped --room is visible
+        other = f"{self.room}-b"  # differs from THEBEES_ROOM, so a dropped --room is visible
         flags = ("--room", other, "--json")
         placements = {
             "before": lambda command: ("--url", URL, *flags, *command),
@@ -850,17 +850,17 @@ print(json.dumps({"decision": "prompt" if args[args.index("swarm") + 1] == "tail
         }
         for name, place in placements.items():
             with self.subTest(name):
-                sent = self.cli("--url", URL, *place(("send", "--from", "a", name)), SWARM_REDIS_URL=DEAD_URL)
+                sent = self.cli("--url", URL, *place(("send", "--from", "a", name)), THEBEES_REDIS_URL=DEAD_URL)
                 self.assertEqual(sent.returncode, 0, sent.stderr)
                 receipt = json.loads(sent.stdout)
                 self.assertEqual(receipt["room"], other)
-                read = self.cli("--url", URL, *place(("tail", "-n", "1")), SWARM_REDIS_URL=DEAD_URL)
+                read = self.cli("--url", URL, *place(("tail", "-n", "1")), THEBEES_REDIS_URL=DEAD_URL)
                 self.assertEqual(read.returncode, 0, read.stderr)
                 self.assertEqual(json.loads(read.stdout)["id"], receipt["id"])
         self.assertEqual([m["body"] for m in self.stored(other)], ["before", "after"])
         self.assertEqual(self.stored(), [])
 
-    def test_room_falls_back_to_swarm_room(self):
+    def test_room_falls_back_to_thebees_room(self):
         res = self.cli("--url", URL, "send", "--from", "a", "defaulted")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual([m["body"] for m in self.stored()], ["defaulted"])

@@ -7,7 +7,7 @@ from tests.fake_blocked_seat import CREDITS, RESET, STALE
 
 class FatalSeatErrors(unittest.TestCase):
     def classify(self, kind, code, *events, stderr=""):
-        from swarm.blocks import classify
+        from thebees.blocks import classify
 
         return classify(kind, code, "\n".join(json.dumps(event) for event in events), stderr)
 

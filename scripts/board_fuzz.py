@@ -107,7 +107,7 @@ def main():
     args = parser.parse_args()
     sys.path[:0] = [os.path.abspath(args.src), os.path.join(ROOT, "tests")]
     import test_board as tests
-    from swarm import board
+    from thebees import board
 
     board.time = FrozenTime()
     failed = 0

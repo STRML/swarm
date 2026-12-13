@@ -16,7 +16,7 @@ dead connections fail fast rather than hanging silently.
   receives earlier group briefs when joining with `--replay`.
 - `join --replay` records the current stream head in `replay_floor`. Any `__SHUTDOWN__` or `--kind done` at or before
   `replay_floor` is skipped, so an old stop signal never kills a freshly joined member.
-- `swarm spawn` also records `backlog_floor`. A new worker gets every earlier post that names it, but only the newest 20
+- `thebees spawn` also records `backlog_floor`. A new worker gets every earlier post that names it, but only the newest 20
   earlier group and `all` posts. `join --replay` has no cap.
 - `--cc` posts are split via `store.split_cc(to, cc)` and stored with `to` set to `to` plus `cc`, plus a `cc` field. A member named only in `cc`, or addressed by a post of kind `fyi` or `ack`, gets the post without a wake. Held posts keep the member's cursor before them, so they stay unread until the next real wake. See the [CLI reference](cli.md#wakes-cc-and-held-posts).
 - `__SHUTDOWN__` after `replay_floor` always bypasses `--topic`, `--reply-to` and `--kind` filters so an agent cannot filter
@@ -24,53 +24,53 @@ dead connections fail fast rather than hanging silently.
 
 ## Worker delivery & crash recovery
 
-- **Post-wake cursor commit:** `swarm worker` advances its cursor past unrelated posts immediately, but commits the
+- **Post-wake cursor commit:** `thebees worker` advances its cursor past unrelated posts immediately, but commits the
   cursor for posts addressed to it only *after* `wake()` finishes. Held posts (cc, `fyi`, `ack`) are not skipped: the cursor stays before them until a real wake delivers them. Killing a worker mid-wake and respawning it
   re-delivers those posts; a clean respawn after a completed wake preserves its cursor.
-- **Termination:** On SIGTERM or SIGHUP, `swarm worker` sends SIGTERM to its seat's process group, kills what is left after
+- **Termination:** On SIGTERM or SIGHUP, `thebees worker` sends SIGTERM to its seat's process group, kills what is left after
   5 seconds, saves the session and usage the seat printed, releases the pid lock and exits `128` plus the signal
   number. The respawned worker resumes the session, gets the posts again, and is told to check what it already did.
   Sessions are saved per seat (and for a local seat per model), so a session made by a version that keyed them by member only
   is not resumed. A worker that finds no session for a member whose record shows earlier turns starts a new one and tells
   it to read the board to catch up.
-  Use `swarm stop` to let the turn finish. SIGKILL cannot be caught, so it leaves the seat running.
+  Use `thebees stop` to let the turn finish. SIGKILL cannot be caught, so it leaves the seat running.
 - **Presence heartbeat:** While a seat runs, a daemon thread refreshes `<prefix>:presence:<room>:<agent>` (90s TTL)
   every 30s. If a worker dies hard, presence expires and the board shows `✕ gone`.
-- **Single-instance lock:** Each worker holds `<state_dir>/<room>/<agent>.pid`. A duplicate worker or `swarm spawn`
+- **Single-instance lock:** Each worker holds `<state_dir>/<room>/<agent>.pid`. A duplicate worker or `thebees spawn`
   for a live pid exits `3` without touching the cursor.
-- **Stop rule (`ends_swarm`):** Shared by `swarm worker` and `swarm board`: either `__SHUTDOWN__` from anyone, or
-  a swarm completion from a member whose roster `role` is `coordinator`. `swarm done` and the board's Finish
-  action publish swarm completions. A worker's `send --kind done` is a report and stays a report if its sender
+- **Stop rule:** Shared by `thebees worker` and `thebees board`: either `__SHUTDOWN__` from anyone, or
+  a completion post from a member whose roster `role` is `coordinator`. `thebees done` and the board's Finish
+  action publish completions. A worker's `send --kind done` is a report and stays a report if its sender
   later becomes coordinator.
 
 ## Auto-post loop guard (`auto` / `echo` / `auto="1"`)
 
 Seats that cannot reach Redis directly (such as sandboxed `codex` without `--codex-rule` or read-only `agy`) end their wake without calling
-`swarm send`. The worker posts the seat's final text on its behalf with `kind="auto"`, or—for a read-only verifier whose final non-fenced line matches `VERDICT: (PASS|CHANGES_NEEDED) <sha-or-plan-id>`—promotes it to `kind="verdict"` with `sha`, `status`, `cc` (via `store.split_cc`), and an `auto="1"` field.
+`thebees send`. The worker posts the seat's final text on its behalf with `kind="auto"`, or—for a read-only verifier whose final non-fenced line matches `VERDICT: (PASS|CHANGES_NEEDED) <sha-or-plan-id>`—promotes it to `kind="verdict"` with `sha`, `status`, `cc` (via `store.split_cc`), and an `auto="1"` field.
 
 If two such seats replied to each other, they would ping-pong indefinitely. `Worker.wake()` evaluates `auto_kind()` over the **waking** posts only (never held `fyi`/`cc` bystanders), treating any post with `kind in ("auto", "echo")` or `auto == "1"` as auto-generated. Whenever every waking post in a wake is auto-generated, the worker tags the reply `kind="echo"`. Echoes land on the board for humans and history,
-but `swarm worker` skips waking on `echo` posts (unless the body is `__SHUTDOWN__`). Explicit `swarm send` posts
+but `thebees worker` skips waking on `echo` posts (unless the body is `__SHUTDOWN__`). Explicit `thebees send` posts
 cannot use `auto` or `echo` (rejected with exit `2`). They wake every named recipient except for `--cc` members and kinds that never wake (`fyi`, `ack`).
 
 ## Lens state & room roll verdict carrying
 
-- **Lens persistence (`<agent>.lens`):** `swarm spawn --lens` writes `<state_dir>/<room>/<agent>.lens` atomically only after seat selection succeeds, and stores the display label (`lens`) plus `lens_needs_tools` / `no_snapshot` in Redis member metadata (rather than `MEMBER_FIELDS`). `Worker.system_prompt()` reads only `<state_dir>/<room>/<agent>.lens` (appending it after template substitutions), and `Worker._own_state_names()` includes `<agent>.lens` so `swarm room roll` migrates it to the new room's state directory.
-- **`room roll` verdict carrying:** `roll_room()` carries the latest superseded `kind="verdict"` post per `(from, sha)` (plus any roll-window verdicts) into the new room with `carried_from` and `cc = to`, so `collect_verdicts()` keeps the verdict history while post-roll `swarm spawn` / `--replay` joiners do not wake on carried verdicts.
+- **Lens persistence (`<agent>.lens`):** `thebees spawn --lens` writes `<state_dir>/<room>/<agent>.lens` atomically only after seat selection succeeds, and stores the display label (`lens`) plus `lens_needs_tools` / `no_snapshot` in Redis member metadata (rather than `MEMBER_FIELDS`). `Worker.system_prompt()` reads only `<state_dir>/<room>/<agent>.lens` (appending it after template substitutions), and `Worker._own_state_names()` includes `<agent>.lens` so `thebees room roll` migrates it to the new room's state directory.
+- **`room roll` verdict carrying:** `roll_room()` carries the latest superseded `kind="verdict"` post per `(from, sha)` (plus any roll-window verdicts) into the new room with `carried_from` and `cc = to`, so `collect_verdicts()` keeps the verdict history while post-roll `thebees spawn` / `--replay` joiners do not wake on carried verdicts.
 
 ## Atomic room lifecycle (Lua)
 
-`archive`, `unarchive`, and `clear` run as single Redis Lua scripts (`swarm room roll` archives the old room the same way as `archive --force` and records the move so other commands follow it):
+`archive`, `unarchive`, and `clear` run as single Redis Lua scripts (`thebees room roll` archives the old room the same way as `archive --force` and records the move so other commands follow it):
 
 - Presence checks, idle cutoffs, and live-name conflict checks run inside the script, so concurrent `send` or `join`
   calls land wholly before or wholly after - never tearing a room in half.
 - Key scans match exact prefixes (`<prefix>:<kind>:<room>:`), so room `foo` never touches `foo-2`.
 - `archive` moves `stream`, `meta`, `member:*`, and `groups:*` under `<prefix>:archived:<room>:<epoch-ms>:` with an
-  expiry (`SWARM_ARCHIVE_RETAIN_DAYS`, default `7`), leaving cursors intact. `unarchive` renames them back and calls
+  expiry (`THEBEES_ARCHIVE_RETAIN_DAYS`, default `7`), leaving cursors intact. `unarchive` renames them back and calls
   `PERSIST`.
 
 ## Sandbox & environment hygiene
 
-- On macOS, `swarm spawn` checks `sandbox_check()` via `libSystem.B.dylib` and exits `4` before joining anyone if run
+- On macOS, `thebees spawn` checks `sandbox_check()` via `libSystem.B.dylib` and exits `4` before joining anyone if run
   inside a Seatbelt sandbox (children inherit Seatbelt and cannot drop it).
-- `swarm worker` strips `CMUX_*` env vars, `/cmux-cli-shims` PATH entries, `CLAUDECODE`, and `CLAUDE_CODE_ENTRYPOINT`
+- `thebees worker` strips `CMUX_*` env vars, `/cmux-cli-shims` PATH entries, `CLAUDECODE`, and `CLAUDE_CODE_ENTRYPOINT`
   before spawning seats so nested headless sessions stay isolated from interactive terminal hooks.

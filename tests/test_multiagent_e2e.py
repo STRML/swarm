@@ -7,22 +7,22 @@ from decimal import Decimal
 
 from redis.connection import parse_url
 
-from swarm import store
+from thebees import store
 
 try:
-    from tests.test_worker_e2e import URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
-    from test_worker_e2e import URL, SwarmE2E, redis_up
+    from test_worker_e2e import URL, ThebeesE2E, redis_up
 
 
 @unittest.skipUnless(parse_url(URL).get("db") == 15 and redis_up(), "requires local Redis DB 15")
-class MultiAgentE2E(SwarmE2E):
+class MultiAgentE2E(ThebeesE2E):
     def setUp(self):
         super().setUp()
         self.env.update(
-            SWARM_KEY_PREFIX=f"pfxa-{self.room}",
-            SWARM_ARCHIVE_IDLE_HOURS="0",
-            SWARM_ARCHIVE_RETAIN_DAYS="7",
+            THEBEES_KEY_PREFIX=f"pfxa-{self.room}",
+            THEBEES_ARCHIVE_IDLE_HOURS="0",
+            THEBEES_ARCHIVE_RETAIN_DAYS="7",
         )
 
     def room_keys(self):
@@ -41,9 +41,9 @@ class MultiAgentE2E(SwarmE2E):
             super().tearDown()
 
     def cli(self, *args, prefix=None, expected=0):
-        env = self.env if prefix is None else dict(self.env, SWARM_KEY_PREFIX=prefix)
+        env = self.env if prefix is None else dict(self.env, THEBEES_KEY_PREFIX=prefix)
         result = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, *args],
+            [sys.executable, "-m", "thebees", "--url", URL, *args],
             capture_output=True,
             text=True,
             env=env,
@@ -118,14 +118,14 @@ class MultiAgentE2E(SwarmE2E):
                 with self.subTest(agent=agent):
                     self.assertEqual([post["id"] for post in self.poll(agent)], [briefs[group], broadcast])
 
-        stream = store.k_stream(self.room, prefix=self.env["SWARM_KEY_PREFIX"])
+        stream = store.k_stream(self.room, prefix=self.env["THEBEES_KEY_PREFIX"])
         self.r.xadd(stream, store.make_fields("lead", "all", store.SHUTDOWN))
-        self.cli("done", "--from", "lead", "Previous swarm finished")
+        self.cli("done", "--from", "lead", "Previous run finished")
         followup = self.send("lead", "@backend", "New backend work")
         self.cli("join", "--as", "late", "--role", "worker", "--replay", "--group", "backend")
         self.assertEqual([post["id"] for post in self.poll("late")], [briefs["backend"], broadcast, followup])
 
-        result = self.cli("done", "--json", "--from", "lead", "Current swarm finished")
+        result = self.cli("done", "--json", "--from", "lead", "Current run finished")
         done = json.loads(result.stdout)["id"]
         shutdown = self.r.xadd(stream, store.make_fields("lead", "all", store.SHUTDOWN))
         self.assertEqual([post["id"] for post in self.poll("late", expected=11)], [done, shutdown])
@@ -191,7 +191,7 @@ class MultiAgentE2E(SwarmE2E):
 
     def test_invalid_prefix_exits_two_without_writing_keys(self):
         result = self.cli("send", "--from", "lead", "must not be written", prefix=f"bad:{self.room}", expected=2)
-        self.assertIn("SWARM_KEY_PREFIX", result.stderr)
+        self.assertIn("THEBEES_KEY_PREFIX", result.stderr)
         self.assertEqual(self.room_keys(), set())
 
 

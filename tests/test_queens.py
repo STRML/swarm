@@ -1,4 +1,4 @@
-"""Tests for `swarm queens` coordinator-to-coordinator mesh CLI, config, and SSE framing."""
+"""Tests for `thebees queens` coordinator-to-coordinator mesh CLI, config, and SSE framing."""
 from __future__ import annotations
 
 import contextlib
@@ -19,7 +19,7 @@ import urllib.parse
 from pathlib import Path
 from unittest import mock
 
-from swarm import cli, config, queens
+from thebees import cli, config, queens
 
 
 class _MockHubState:
@@ -265,8 +265,8 @@ class TestQueensCLI(unittest.TestCase):
         env = {
             "QUEENS_URL": self.base_url,
             "QUEENS_STATE": self.state_file,
-            "SWARM_CONFIG": self.cfg_file,
-            "SWARM_STATE_DIR": self.tmp.name,
+            "THEBEES_CONFIG": self.cfg_file,
+            "THEBEES_STATE_DIR": self.tmp.name,
         }
         if env_extra:
             for k, v in env_extra.items():
@@ -278,7 +278,7 @@ class TestQueensCLI(unittest.TestCase):
         clean_env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("QUEENS_", "SWARM_")) and not k.upper().endswith("_PROXY")
+            if not k.startswith(("QUEENS_", "THEBEES_")) and not k.upper().endswith("_PROXY")
         }
         clean_env.update(env)
         stdin_obj = io.StringIO(stdin_text) if stdin_text is not None else io.StringIO("")
@@ -419,7 +419,7 @@ class TestQueensCLI(unittest.TestCase):
             ]),
             (403, [b'{"detail": "stop"}']),
         ]
-        with mock.patch("swarm.queens.time.sleep", return_value=None):
+        with mock.patch("thebees.queens.time.sleep", return_value=None):
             rc, out, _ = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
         self.assertEqual(rc, 1)
         self.assertEqual(len(out.strip().splitlines()), 5)
@@ -445,7 +445,7 @@ class TestQueensCLI(unittest.TestCase):
             (403, [b'{"detail": "done"}']),
         ]
         sleeps: list[float] = []
-        with mock.patch("swarm.queens.time.sleep", side_effect=sleeps.append):
+        with mock.patch("thebees.queens.time.sleep", side_effect=sleeps.append):
             rc, out, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
         self.assertEqual(rc, 1)
         self.assertIn("after retry", out)
@@ -456,7 +456,7 @@ class TestQueensCLI(unittest.TestCase):
         for exc in (ssl.SSLError("bad cert"), urllib.error.URLError(ssl.SSLError("verify failed"))):
             with self.subTest(exc=type(exc).__name__):
                 with mock.patch.object(queens.Client, "open", side_effect=exc), \
-                     mock.patch("swarm.queens.time.sleep", side_effect=AssertionError("must not sleep on TLS error")):
+                     mock.patch("thebees.queens.time.sleep", side_effect=AssertionError("must not sleep on TLS error")):
                     rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api"])
                 self.assertEqual(rc, 3)
                 self.assertIn("TLS error", err)
@@ -494,7 +494,7 @@ class TestQueensCLI(unittest.TestCase):
             (200, [b'data: {"id": 11, "body": "recovered"}\n\n']),
             (403, [b'{"detail": "stop"}']),
         ]
-        with mock.patch("swarm.queens.time.sleep", return_value=None):
+        with mock.patch("thebees.queens.time.sleep", return_value=None):
             rc, out, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
         self.assertEqual(rc, 1)
         self.assertIn("recovered", out)
@@ -795,18 +795,18 @@ class TestQueensCLI(unittest.TestCase):
             self.assertEqual(interval, 0.25)
             ticks["n"] += 1
             if ticks["n"] == 1:
-                # Simulate `swarm queens status` updating the state file on disk
+                # Simulate `thebees queens status` updating the state file on disk
                 st = queens.load_store(Path(self.state_file))
                 st["queens"]["alice:ka"]["summary"] = "updated via status"
                 st["queens"]["alice:ka"]["status"] = "waiting"
                 queens.save_store(Path(self.state_file), st)
             elif ticks["n"] == 2:
-                # Simulate `swarm queens leave` removing this queen from the state file
+                # Simulate `thebees queens leave` removing this queen from the state file
                 st = queens.load_store(Path(self.state_file))
                 st["queens"].pop("alice:ka", None)
                 queens.save_store(Path(self.state_file), st)
 
-        with mock.patch("swarm.queens.time.sleep", side_effect=fake_sleep):
+        with mock.patch("thebees.queens.time.sleep", side_effect=fake_sleep):
             rc, _, err = self.run_cli([
                 "queens", "join", "--id", "alice:ka", "--repo", "org/ka",
                 "--summary", "initial", "--keepalive", "--interval", "0.25",
@@ -824,7 +824,7 @@ class TestQueensCLI(unittest.TestCase):
         def switch_queen(_interval: float) -> None:
             queens.save_state(Path(self.state_file), {"queen_id": "bob:other", "summary": "other"})
 
-        with mock.patch("swarm.queens.time.sleep", side_effect=switch_queen):
+        with mock.patch("thebees.queens.time.sleep", side_effect=switch_queen):
             rc, _, err = self.run_cli([
                 "queens", "join", "--id", "alice:ka", "--keepalive", "--interval", "0.25",
             ])
@@ -908,11 +908,11 @@ class TestQueensCLI(unittest.TestCase):
             ["queens", "send", "--room", "repo:org/api", "hi"],
             ["queens", "leave"],
         ):
-            rc, _, err = self.run_cli(write_argv, env_extra={"SWARM_AGENT": "worker-1"})
+            rc, _, err = self.run_cli(write_argv, env_extra={"THEBEES_AGENT": "worker-1"})
             self.assertEqual(rc, 2, write_argv)
             self.assertIn("coordinator", err.lower())
 
-        rc, out, err = self.run_cli(["queens", "who", "--json"], env_extra={"SWARM_AGENT": "worker-1"})
+        rc, out, err = self.run_cli(["queens", "who", "--json"], env_extra={"THEBEES_AGENT": "worker-1"})
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out), {"queens": []})
 
@@ -946,7 +946,7 @@ class TestQueensCLI(unittest.TestCase):
             (403, [b'{"detail": "stop"}']),
         ]
         with mock.patch.object(queens, "MAX_SSE_LINE_BYTES", 64), \
-             mock.patch("swarm.queens.time.sleep", return_value=None):
+             mock.patch("thebees.queens.time.sleep", return_value=None):
             rc, out, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
         self.assertEqual(rc, 1)
         self.assertIn("after oversize", out)
@@ -961,7 +961,7 @@ class TestQueensCLI(unittest.TestCase):
             (200, [b'data: {"refs":{"id":999},"body":"' + b"z" * 200 + b'","id":5}\n\n']),
         ]
         with mock.patch.object(queens, "MAX_SSE_LINE_BYTES", 64), \
-             mock.patch("swarm.queens.time.sleep", side_effect=AssertionError("must fail fast, not spin")):
+             mock.patch("thebees.queens.time.sleep", side_effect=AssertionError("must fail fast, not spin")):
             rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
         self.assertEqual(rc, 1)
         self.assertIn("stream stuck on malformed event", err)
@@ -975,7 +975,7 @@ class TestQueensCLI(unittest.TestCase):
             (200, [b'data: {"id": 5, "body": "ok"}\n\ndata: {broken\n\n']),
             (200, [b'data: {"id": 5, "body": "ok"}\n\ndata: {broken\n\n']),
         ]
-        with mock.patch("swarm.queens.time.sleep", return_value=None):
+        with mock.patch("thebees.queens.time.sleep", return_value=None):
             rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
         self.assertEqual(rc, 1)
         self.assertIn("without advancing cursor", err)
@@ -1019,20 +1019,20 @@ class TestQueensCLI(unittest.TestCase):
         dir_b = Path(self.tmp.name) / "repo-b"
         dir_a.mkdir()
         dir_b.mkdir()
-        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_a)):
+        with mock.patch("thebees.queens._cwd_key", return_value=str(dir_a)):
             rc, _, err = self.run_cli(["queens", "join", "--id", "alice:one", "--repo", "org/one"])
             self.assertEqual(rc, 0, err)
-        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_b)):
+        with mock.patch("thebees.queens._cwd_key", return_value=str(dir_b)):
             rc, _, err = self.run_cli(["queens", "join", "--id", "alice:two", "--repo", "org/two"])
             self.assertEqual(rc, 0, err)
-        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_a)):
+        with mock.patch("thebees.queens._cwd_key", return_value=str(dir_a)):
             rc, out, err = self.run_cli(["queens", "send", "--room", "repo:org/one", "--json", "from a"])
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads(out)["from"], "alice:one")
             rc, out, err = self.run_cli(["queens", "leave", "--json"])
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads(out), {"left": "alice:one"})
-        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_b)):
+        with mock.patch("thebees.queens._cwd_key", return_value=str(dir_b)):
             rc, out, err = self.run_cli(["queens", "status", "still two", "--json"])
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads(out)["queen_id"], "alice:two")
@@ -1101,8 +1101,8 @@ class TestQueensCLI(unittest.TestCase):
                 raise queens.QueensError(1, "403 forbidden", transient=False)
             return orig_put(client, state)
 
-        with mock.patch("swarm.queens._put_queen", side_effect=flaky_put), \
-             mock.patch("swarm.queens.time.sleep", return_value=None):
+        with mock.patch("thebees.queens._put_queen", side_effect=flaky_put), \
+             mock.patch("thebees.queens.time.sleep", return_value=None):
             rc, _, err = self.run_cli(
                 ["queens", "join", "--id", "alice:ka", "--keepalive", "--interval", "1"]
             )
@@ -1145,7 +1145,7 @@ class TestQueensCLI(unittest.TestCase):
         dir_b = Path(self.tmp.name) / "b" / "app"
         dir_a.mkdir(parents=True)
         dir_b.mkdir(parents=True)
-        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_a)):
+        with mock.patch("thebees.queens._cwd_key", return_value=str(dir_a)):
             id_a = queens.default_id({})
             rc, _, err = self.run_cli(["queens", "join"])
             self.assertEqual(rc, 0, err)
@@ -1158,7 +1158,7 @@ class TestQueensCLI(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             rc, _, err = self.run_cli(["queens", "join", "--id", "shared:id"])
             self.assertEqual(rc, 0, err)
-        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_b)):
+        with mock.patch("thebees.queens._cwd_key", return_value=str(dir_b)):
             id_b = queens.default_id({})
             rc, _, err = self.run_cli(["queens", "join", "--id", "shared:id"])
             self.assertEqual(rc, 2)
@@ -1173,7 +1173,7 @@ class TestQueensCLI(unittest.TestCase):
             st["queens"]["alice:regen"]["generation"] = "newer-generation"
             queens.save_store(Path(self.state_file), st)
 
-        with mock.patch("swarm.queens.time.sleep", side_effect=leave_and_rejoin):
+        with mock.patch("thebees.queens.time.sleep", side_effect=leave_and_rejoin):
             rc, _, err = self.run_cli(["queens", "join", "--id", "alice:regen", "--keepalive", "--interval", "1"])
         self.assertEqual(rc, 0, err)
         puts = [body for m, _, _, body in self.hub.requests if m == "PUT"]
