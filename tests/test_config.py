@@ -1478,6 +1478,32 @@ class LegacyMigrationTest(unittest.TestCase):
                 self.assertEqual(lenses._user_lenses_dir(), os.path.join(primary_cfg, "lenses"))
                 self.assertEqual(settings.default_path(), primary_board)
 
+                # Distinct custom lenses across primary and legacy dirs are both resolved and listed; primary wins on collision.
+                with open(os.path.join(legacy_cfg, "lenses", "legacy-only.md"), "w") as f:
+                    f.write("---\nneeds_tools: false\nmin_role: verifier-lite\nphase: diff\n---\nLegacy lens body\n")
+                with open(os.path.join(legacy_cfg, "lenses", "shared.md"), "w") as f:
+                    f.write("---\nneeds_tools: false\nmin_role: verifier-lite\nphase: diff\n---\nLegacy shared\n")
+                with open(os.path.join(primary_cfg, "lenses", "new-only.md"), "w") as f:
+                    f.write("---\nneeds_tools: true\nmin_role: verifier\nphase: diff\n---\nNew lens body\n")
+                with open(os.path.join(primary_cfg, "lenses", "shared.md"), "w") as f:
+                    f.write("---\nneeds_tools: true\nmin_role: verifier\nphase: diff\n---\nPrimary shared\n")
+                with open(os.path.join(legacy_cfg, "lenses", "broken.md"), "w") as f:
+                    f.write("---\nneeds_tools: false\nmin_role: verifier-lite\nphase: diff\n---\nLegacy valid\n")
+                with open(os.path.join(primary_cfg, "lenses", "broken.md"), "w") as f:
+                    f.write("---\nneeds_tools: not-a-bool\n---\nBroken primary\n")
+
+                self.assertEqual(lenses.resolve_lens("legacy-only").body.strip(), "Legacy lens body")
+                self.assertEqual(lenses.resolve_lens("new-only").body.strip(), "New lens body")
+                self.assertEqual(lenses.resolve_lens("shared").body.strip(), "Primary shared")
+                with self.assertRaises(lenses.LensError):
+                    lenses.resolve_lens("broken")
+                listed = {row["name"]: row for row in lenses.list_lenses()}
+                self.assertIn("legacy-only", listed)
+                self.assertIn("new-only", listed)
+                self.assertIn("shared", listed)
+                self.assertIn(os.path.realpath(os.path.join(primary_cfg, "lenses", "shared.md")), listed["shared"]["description"])
+                self.assertNotIn("broken", listed)
+
 
 if __name__ == "__main__":
     unittest.main()

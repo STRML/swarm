@@ -121,19 +121,22 @@ BUILTIN_LENSES: dict[str, LensMeta] = {
 }
 
 
-def _user_lenses_dir(lenses_dir: str | None = None) -> str:
+def _user_lenses_dirs(lenses_dir: str | None = None) -> list[str]:
     if lenses_dir is not None:
-        return lenses_dir
+        return [lenses_dir]
     env_dir = os.environ.get("THEBEES_LENSES_DIR")
     if env_dir:
-        return env_dir
-    primary = os.path.expanduser("~/.config/thebees/lenses")
-    if os.path.exists(primary):
-        return primary
-    legacy = os.path.expanduser("~/.config/swarm/lenses")
-    if os.path.isdir(legacy):
-        return legacy
-    return primary
+        return [env_dir]
+    cfg_root = os.path.expanduser("~/.config")
+    return [os.path.join(cfg_root, "thebees", "lenses"), os.path.join(cfg_root, "swarm", "lenses")]
+
+
+def _user_lenses_dir(lenses_dir: str | None = None) -> str:
+    dirs = _user_lenses_dirs(lenses_dir)
+    for d in dirs:
+        if os.path.exists(d):
+            return d
+    return dirs[0]
 
 
 def _validate_bytes(data: bytes, origin: str) -> str:
@@ -316,30 +319,36 @@ def _load_explicit_path(spec: str, cwd: str | None) -> Lens:
 
 
 def _load_user_lens(name: str, lenses_dir: str | None) -> Lens:
-    resolved_dir = os.path.realpath(_user_lenses_dir(lenses_dir))
-    try:
-        dir_fd = os.open(resolved_dir, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError as exc:
-        raise LensError(f"Unknown lens {name!r}") from exc
-    try:
-        raw_text = _read_lens_fd(dir_fd, f"{name}.md", f"user:{name}")
-    except LensError as exc:
-        if isinstance(exc.__cause__, FileNotFoundError):
-            raise LensError(f"Unknown lens {name!r}") from exc
-        raise
-    finally:
-        os.close(dir_fd)
+    seen_dirs: set[str] = set()
+    for raw_dir in _user_lenses_dirs(lenses_dir):
+        resolved_dir = os.path.realpath(raw_dir)
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
+        try:
+            dir_fd = os.open(resolved_dir, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            continue
+        try:
+            raw_text = _read_lens_fd(dir_fd, f"{name}.md", f"user:{name}")
+        except LensError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                continue
+            raise
+        finally:
+            os.close(dir_fd)
 
-    needs_tools, min_role, phase, body = _parse_frontmatter(raw_text, f"user:{name}")
-    return Lens(
-        name=name,
-        label=f"user:{name}",
-        body=body,
-        needs_tools=needs_tools,
-        min_role=min_role,
-        phase=phase,
-        source=os.path.join(resolved_dir, f"{name}.md"),
-    )
+        needs_tools, min_role, phase, body = _parse_frontmatter(raw_text, f"user:{name}")
+        return Lens(
+            name=name,
+            label=f"user:{name}",
+            body=body,
+            needs_tools=needs_tools,
+            min_role=min_role,
+            phase=phase,
+            source=os.path.join(resolved_dir, f"{name}.md"),
+        )
+    raise LensError(f"Unknown lens {name!r}")
 
 
 def resolve_lens(
@@ -387,39 +396,46 @@ def list_lenses(*, lenses_dir: str | None = None) -> list[dict]:
             }
         )
 
-    user_dir = os.path.realpath(_user_lenses_dir(lenses_dir))
-    try:
-        dir_fd = os.open(user_dir, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        return rows
+    seen_names: set[str] = set(BUILTIN_LENSES)
+    seen_dirs: set[str] = set()
+    for raw_dir in _user_lenses_dirs(lenses_dir):
+        user_dir = os.path.realpath(raw_dir)
+        if user_dir in seen_dirs:
+            continue
+        seen_dirs.add(user_dir)
+        try:
+            dir_fd = os.open(user_dir, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            continue
 
-    try:
-        with os.scandir(dir_fd) as entries:
-            candidates = sorted(entries, key=lambda e: e.name)
-        for entry in candidates:
-            if not entry.name.endswith(".md"):
-                continue
-            stem = entry.name[:-3]
-            if not VALID_NAME_RE.fullmatch(stem) or stem in BUILTIN_LENSES:
-                continue
-            try:
-                raw_text = _read_lens_fd(dir_fd, entry.name, f"user:{stem}")
-                needs_tools, min_role, phase, _ = _parse_frontmatter(raw_text, f"user:{stem}")
-            except LensError:
-                continue
-            rows.append(
-                {
-                    "name": stem,
-                    "label": f"user:{stem}",
-                    "source": "user",
-                    "needs_tools": needs_tools,
-                    "min_role": min_role,
-                    "phase": phase,
-                    "description": f"User lens ({os.path.join(user_dir, entry.name)})",
-                }
-            )
-    finally:
-        os.close(dir_fd)
+        try:
+            with os.scandir(dir_fd) as entries:
+                candidates = sorted(entries, key=lambda e: e.name)
+            for entry in candidates:
+                if not entry.name.endswith(".md"):
+                    continue
+                stem = entry.name[:-3]
+                if not VALID_NAME_RE.fullmatch(stem) or stem in seen_names:
+                    continue
+                seen_names.add(stem)
+                try:
+                    raw_text = _read_lens_fd(dir_fd, entry.name, f"user:{stem}")
+                    needs_tools, min_role, phase, _ = _parse_frontmatter(raw_text, f"user:{stem}")
+                except LensError:
+                    continue
+                rows.append(
+                    {
+                        "name": stem,
+                        "label": f"user:{stem}",
+                        "source": "user",
+                        "needs_tools": needs_tools,
+                        "min_role": min_role,
+                        "phase": phase,
+                        "description": f"User lens ({os.path.join(user_dir, entry.name)})",
+                    }
+                )
+        finally:
+            os.close(dir_fd)
 
     return rows
 

@@ -396,14 +396,48 @@ def state_path(qcfg: dict) -> Path:
         return Path(os.path.expanduser(raw))
     if os.environ.get("THEBEES_STATE_DIR"):
         return Path(os.path.abspath(os.environ["THEBEES_STATE_DIR"])) / "queens.json"
-    xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    primary = Path(xdg) / "thebees" / "queens.json"
-    if primary.exists():
-        return primary
-    legacy = Path(xdg) / "swarm" / "queens.json"
-    if legacy.exists():
-        return legacy
-    return primary
+    xdg = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
+    swarm_state = xdg / "swarm" / "queens.json"
+    thebees_state = xdg / "thebees" / "queens.json"
+    if store.key_prefix() == "swarm":
+        return swarm_state
+    if thebees_state.exists():
+        return thebees_state
+    if swarm_state.exists():
+        return swarm_state
+    return thebees_state
+
+
+def _sibling_state_path(qcfg: dict, st_path: Path) -> Path | None:
+    """Return the companion `swarm`/`thebees` queens state file when both namespaces can coexist on disk."""
+    if os.environ.get("QUEENS_STATE") or qcfg.get("state") or os.environ.get("THEBEES_STATE_DIR"):
+        return None
+    xdg = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
+    candidates = (xdg / "thebees" / "queens.json", xdg / "swarm" / "queens.json")
+    for candidate in candidates:
+        if candidate != st_path and candidate.exists():
+            return candidate
+    return None
+
+
+def _check_existing_owner(existing: dict, qid: str, cwd: str, *, replace: bool) -> None:
+    existing_cwd = existing.get("cwd")
+    if isinstance(existing_cwd, str) and existing_cwd and existing_cwd != cwd:
+        raise QueensError(
+            2,
+            f"queen id {qid!r} is already joined from {existing_cwd}; pass --id to pick a distinct id",
+        )
+    existing_pid = existing.get("keepalive_pid")
+    if existing_pid is not None and existing_pid != os.getpid() and _pid_alive(existing_pid):
+        raise QueensError(
+            2,
+            f"queen id {qid!r} already has an active keepalive session (pid {existing_pid}); pass --id",
+        )
+    if not replace:
+        raise QueensError(
+            2,
+            f"queen id {qid!r} is already joined; pass --id to use a distinct id, or --replace to refresh it",
+        )
 
 
 @contextlib.contextmanager
@@ -623,28 +657,21 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
     }
     if args.keepalive:
         state["keepalive_pid"] = os.getpid()
-    with _state_lock(st_path):
+    sibling = _sibling_state_path(qcfg, st_path)
+    lock_paths = sorted({st_path, sibling} - {None}, key=lambda p: str(p))
+    with contextlib.ExitStack() as stack:
+        for lp in lock_paths:
+            stack.enter_context(_state_lock(lp))
         st = load_store(st_path)
         qid = str(state["queen_id"])
+        replace = bool(getattr(args, "replace", False))
+        if sibling is not None and sibling.exists():
+            sibling_existing = load_store(sibling)["queens"].get(qid)
+            if sibling_existing is not None:
+                _check_existing_owner(sibling_existing, qid, cwd, replace=replace)
         existing = st["queens"].get(qid)
         if existing is not None:
-            existing_cwd = existing.get("cwd")
-            if isinstance(existing_cwd, str) and existing_cwd and existing_cwd != cwd:
-                raise QueensError(
-                    2,
-                    f"queen id {qid!r} is already joined from {existing_cwd}; pass --id to pick a distinct id",
-                )
-            existing_pid = existing.get("keepalive_pid")
-            if existing_pid is not None and existing_pid != os.getpid() and _pid_alive(existing_pid):
-                raise QueensError(
-                    2,
-                    f"queen id {qid!r} already has an active keepalive session (pid {existing_pid}); pass --id",
-                )
-            if not getattr(args, "replace", False):
-                raise QueensError(
-                    2,
-                    f"queen id {qid!r} is already joined; pass --id to use a distinct id, or --replace to refresh it",
-                )
+            _check_existing_owner(existing, qid, cwd, replace=replace)
         rec = _put_queen(client, state)
         st["queens"][qid] = state
         cwd_list = list(st["by_cwd"].get(cwd, []))
