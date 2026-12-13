@@ -327,8 +327,10 @@ def _load_user_lens(name: str, lenses_dir: str | None) -> Lens:
         seen_dirs.add(resolved_dir)
         try:
             dir_fd = os.open(resolved_dir, os.O_RDONLY | os.O_DIRECTORY)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise LensError(f"Cannot open lenses directory {resolved_dir}: {exc}") from exc
         try:
             raw_text = _read_lens_fd(dir_fd, f"{name}.md", f"user:{name}")
         except LensError as exc:
@@ -405,8 +407,10 @@ def list_lenses(*, lenses_dir: str | None = None) -> list[dict]:
         seen_dirs.add(user_dir)
         try:
             dir_fd = os.open(user_dir, os.O_RDONLY | os.O_DIRECTORY)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise LensError(f"Cannot open lenses directory {user_dir}: {exc}") from exc
 
         try:
             with os.scandir(dir_fd) as entries:

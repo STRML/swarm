@@ -1504,6 +1504,17 @@ class LegacyMigrationTest(unittest.TestCase):
                 self.assertIn(os.path.realpath(os.path.join(primary_cfg, "lenses", "shared.md")), listed["shared"]["description"])
                 self.assertNotIn("broken", listed)
 
+                # Unreadable primary lenses directory fails closed instead of falling back to legacy.
+                primary_lenses = os.path.join(primary_cfg, "lenses")
+                os.chmod(primary_lenses, 0o000)
+                try:
+                    with self.assertRaises(lenses.LensError):
+                        lenses.resolve_lens("legacy-only")
+                    with self.assertRaises(lenses.LensError):
+                        lenses.list_lenses()
+                finally:
+                    os.chmod(primary_lenses, 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

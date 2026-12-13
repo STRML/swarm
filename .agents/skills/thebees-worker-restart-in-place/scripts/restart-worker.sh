@@ -36,7 +36,13 @@ for a in "$@"; do
   case $a in --as|--as=*|--room|--room=*) die "do not pass $a after --; use the ROOM and SEAT arguments" ;; esac
 done
 
-state_root=${THEBEES_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/thebees}
+if [ -n "${THEBEES_STATE_DIR:-}" ]; then
+  state_root=$THEBEES_STATE_DIR
+elif [ "${THEBEES_KEY_PREFIX:-thebees}" = "swarm" ]; then
+  state_root=${XDG_STATE_HOME:-$HOME/.local/state}/swarm
+else
+  state_root=${XDG_STATE_HOME:-$HOME/.local/state}/thebees
+fi
 case $state_root in /*) ;; *) state_root=$PWD/$state_root ;; esac
 pidfile="$state_root/$room/$seat.pid"
 key="${THEBEES_KEY_PREFIX:-thebees}:member:$room:$seat"
