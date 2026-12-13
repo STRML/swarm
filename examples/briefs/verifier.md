@@ -4,12 +4,12 @@
 Independently verify the completed diff for Track 1 (`lexer`) once Phase 1 commits are ready, staying inside your assigned `--lens` scope.
 
 ## Target
-- Worktree: `/path/to/repo-worktrees/lexer` (branch `swarm/lexer`, base `main`)
+- Worktree: `/path/to/repo-worktrees/lexer` (branch `thebees/lexer`, base `main`)
 - Owned files: `src/lexer.py`, `tests/test_lexer.py`
 - Locked invariants: `plan-invariants.md` (if present)
 
 ## Audit checklist
-1. Scope & git state: confirm only owned files changed and the commit is clean on `swarm/lexer`.
+1. Scope & git state: confirm only owned files changed and the commit is clean on `thebees/lexer`.
 2. Execution & tests: run `pytest tests/test_lexer.py -v` (3x for async/concurrency tests) and exercise real inputs/edge cases rather than only reading code.
 3. Correctness: check invariants, error paths, boundary cases (BOM, unclosed strings, multi-byte UTF-8), and resource cleanup.
 

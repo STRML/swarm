@@ -1,4 +1,4 @@
-"""Tests for vendor diversity in seat picking, model role allowlists, and `swarm headroom --pick`."""
+"""Tests for vendor diversity in seat picking, model role allowlists, and `thebees headroom --pick`."""
 import datetime
 import json
 import os
@@ -12,15 +12,15 @@ import types
 import unittest
 from unittest import mock
 
-from swarm import blocks, headroom, local, spawn, store
-from swarm import config as swarm_config
+from thebees import blocks, headroom, local, spawn, store
+from thebees import config as thebees_config
 
 try:
     from tests.probe_server import ProbeServer
-    from tests.test_worker_e2e import SRC, URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import SRC, URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
     from probe_server import ProbeServer
-    from test_worker_e2e import SRC, URL, SwarmE2E, redis_up
+    from test_worker_e2e import SRC, URL, ThebeesE2E, redis_up
 
 
 BASE_CFG = {
@@ -58,7 +58,7 @@ BASE_CFG = {
 
 
 class ScratchEnvMixin:
-    """Isolate HOME, CODEX_HOME, CLAUDE_CONFIG_DIR, SWARM_STATE_DIR, SWARM_RATINGS, and strip worker vars."""
+    """Isolate HOME, CODEX_HOME, CLAUDE_CONFIG_DIR, THEBEES_STATE_DIR, THEBEES_RATINGS, and strip worker vars."""
 
     def setup_scratch_env(self):
         self.scratch = tempfile.mkdtemp()
@@ -76,8 +76,8 @@ class ScratchEnvMixin:
                 "HOME": self.home,
                 "CODEX_HOME": self.codex,
                 "CLAUDE_CONFIG_DIR": self.claude_dir,
-                "SWARM_STATE_DIR": self.state,
-                "SWARM_RATINGS": self.ratings_path,
+                "THEBEES_STATE_DIR": self.state,
+                "THEBEES_RATINGS": self.ratings_path,
             },
         )
         self.patch_env.start()
@@ -86,15 +86,18 @@ class ScratchEnvMixin:
     def clean_subproc_env(self, extra=None):
         env = {
             k: v for k, v in os.environ.items()
-            if k not in ("SWARM_AGENT", "SWARM_ROOM", "SWARM_CONFIG", "SWARM_COORDINATOR", "SWARM_SESSION")
+            if k not in (
+                "THEBEES_AGENT", "THEBEES_ROOM", "THEBEES_CONFIG", "THEBEES_COORDINATOR", "THEBEES_SESSION",
+                "SWARM_AGENT", "SWARM_ROOM", "SWARM_CONFIG", "SWARM_COORDINATOR", "SWARM_SESSION",
+            )
         }
         env.update(
             HOME=self.home,
             CODEX_HOME=self.codex,
             CLAUDE_CONFIG_DIR=self.claude_dir,
-            SWARM_STATE_DIR=self.state,
-            SWARM_RATINGS=self.ratings_path,
-            SWARM_REDIS_URL=URL,
+            THEBEES_STATE_DIR=self.state,
+            THEBEES_RATINGS=self.ratings_path,
+            THEBEES_REDIS_URL=URL,
             PYTHONPATH=os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p),
         )
         if extra:
@@ -106,22 +109,22 @@ class VendorFunctionTest(unittest.TestCase):
     """Item 1: vendor from model name, else seat kind, and local is its own vendor."""
 
     def test_model_prefixes_determine_cloud_vendor_across_seat_kinds(self):
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "claude-a", "claude-opus-5-5"), "anthropic")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "agy-claude", "claude-opus-5-5"), "anthropic")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "omp-a", "anthropic/claude-sonnet-5-5"), "anthropic")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "codex", "gpt-*-sol"), "openai")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "codex", "gpt-6.2-astra"), "openai")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "omp-a", "openai/gpt-5"), "openai")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "agy", "gemini-4-neon-high"), "google")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "omp-a", "google/gemini-2.5-pro"), "google")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "claude-a", "Claude-Sonnet-5-5"), "anthropic")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "claude-a", "claude-opus-5-5"), "anthropic")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "agy-claude", "claude-opus-5-5"), "anthropic")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "omp-a", "anthropic/claude-sonnet-5-5"), "anthropic")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "codex", "gpt-*-sol"), "openai")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "codex", "gpt-6.2-astra"), "openai")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "omp-a", "openai/gpt-5"), "openai")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "agy", "gemini-4-neon-high"), "google")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "omp-a", "google/gemini-2.5-pro"), "google")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "claude-a", "Claude-Sonnet-5-5"), "anthropic")
 
     def test_unknown_model_or_none_falls_back_to_the_seat_kinds_vendor(self):
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "omp-a", "deepseek/deepseek-v4"), "omp")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "cmd", "smart-1"), "cmd")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "claude-a", "opus"), "anthropic")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "codex", None), "openai")
-        self.assertEqual(swarm_config.vendor(BASE_CFG, "agy", ""), "google")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "omp-a", "deepseek/deepseek-v4"), "omp")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "cmd", "smart-1"), "cmd")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "claude-a", "opus"), "anthropic")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "codex", None), "openai")
+        self.assertEqual(thebees_config.vendor(BASE_CFG, "agy", ""), "google")
 
     def test_local_seat_is_always_its_own_vendor(self):
         cfg = {
@@ -131,9 +134,9 @@ class VendorFunctionTest(unittest.TestCase):
                 "gpu-claude": {"kind": "claude", "local": True, "endpoint": "http://127.0.0.1:8080"},
             },
         }
-        self.assertEqual(swarm_config.vendor(cfg, "gpu-omp", "gpu-box/deepseek-v4"), "local")
-        self.assertEqual(swarm_config.vendor(cfg, "gpu-codex", "gpt-oss-120b"), "local")
-        self.assertEqual(swarm_config.vendor(cfg, "gpu-claude", "claude-local-1"), "local")
+        self.assertEqual(thebees_config.vendor(cfg, "gpu-omp", "gpu-box/deepseek-v4"), "local")
+        self.assertEqual(thebees_config.vendor(cfg, "gpu-codex", "gpt-oss-120b"), "local")
+        self.assertEqual(thebees_config.vendor(cfg, "gpu-claude", "claude-local-1"), "local")
 
 
 class PenaltySettingsTest(ScratchEnvMixin, unittest.TestCase):
@@ -146,7 +149,7 @@ class PenaltySettingsTest(ScratchEnvMixin, unittest.TestCase):
         path = os.path.join(self.scratch, "config.yaml")
         with open(path, "w") as f:
             f.write("seats:\n  a: {kind: cmd}\n" + extra)
-        return swarm_config.load(path)
+        return thebees_config.load(path)
 
     def test_defaults_and_zero_disable(self):
         cfg = self.load()
@@ -171,29 +174,29 @@ class VerifierVendorPenaltyTest(ScratchEnvMixin, unittest.TestCase):
 
     def test_verifier_docks_writer_vendor_across_all_seats_serving_it(self):
         scores = {"claude-a": 30, "claude-b": 35, "agy-claude": 38, "codex": 10, "agy": 5}
-        picked = swarm_config.choose(BASE_CFG, "verifier", scores, track_vendors={"anthropic"})
+        picked = thebees_config.choose(BASE_CFG, "verifier", scores, track_vendors={"anthropic"})
         # claude-a (-10), claude-b (-5), agy-claude (-2) all docked 40; codex (10) wins
         self.assertEqual(picked["harness"], "codex")
 
     def test_verifier_penalty_is_a_dock_so_same_vendor_wins_when_only_it_has_room(self):
         scores = {"claude-a": 50, "claude-b": "throttled", "agy-claude": "throttled", "codex": "throttled", "agy": "throttled"}
-        picked = swarm_config.choose(BASE_CFG, "verifier", scores, track_vendors={"anthropic"})
+        picked = thebees_config.choose(BASE_CFG, "verifier", scores, track_vendors={"anthropic"})
         self.assertEqual(picked["harness"], "claude-a")
 
         scores_ahead = {"claude-a": 60, "claude-b": "throttled", "agy-claude": "throttled", "codex": 10, "agy": 5}
-        picked_ahead = swarm_config.choose(BASE_CFG, "verifier", scores_ahead, track_vendors={"anthropic"})
+        picked_ahead = thebees_config.choose(BASE_CFG, "verifier", scores_ahead, track_vendors={"anthropic"})
         # 60 - 40 = 20 > 10
         self.assertEqual(picked_ahead["harness"], "claude-a")
 
     def test_writing_role_does_not_take_verifier_vendor_penalty(self):
         scores = {"claude-a": 30, "omp-a": 0, "claude-b": 0, "codex": 10}
-        picked = swarm_config.choose(BASE_CFG, "worker", scores, track_vendors={"anthropic"})
+        picked = thebees_config.choose(BASE_CFG, "worker", scores, track_vendors={"anthropic"})
         self.assertEqual(picked["harness"], "claude-a")
 
     def test_zero_verifier_vendor_penalty_turns_feature_off(self):
         cfg = dict(BASE_CFG, verifier_vendor_penalty=0.0)
         scores = {"claude-a": 30, "claude-b": 20, "agy-claude": 10, "codex": 10, "agy": 5}
-        picked = swarm_config.choose(cfg, "verifier", scores, track_vendors={"anthropic"})
+        picked = thebees_config.choose(cfg, "verifier", scores, track_vendors={"anthropic"})
         self.assertEqual(picked["harness"], "claude-a")
 
 
@@ -210,7 +213,7 @@ class WorkerVendorPenaltyTest(ScratchEnvMixin, unittest.TestCase):
         # omp-a:    20 - 10 (spread) = 10
         # claude-b: 20 - 5 (vendor) = 15
         # codex:    17 - 0 = 17 -> codex wins!
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             BASE_CFG, "worker", scores,
             load={"acct-a": 1},
             vendor_load={"anthropic": {"acct-a": 1}},
@@ -226,7 +229,7 @@ class WorkerVendorPenaltyTest(ScratchEnvMixin, unittest.TestCase):
         # codex: 13 - 0 = 13
         # If omp-a were double-docked it would be 9 and lose to codex/claude-b.
         scores = {"claude-a": 22, "omp-a": 24, "claude-b": 18, "codex": 13}
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             BASE_CFG, "worker", scores,
             load={"acct-a": 1},
             vendor_load={"anthropic": {"acct-a": 1}},
@@ -237,7 +240,7 @@ class WorkerVendorPenaltyTest(ScratchEnvMixin, unittest.TestCase):
         cfg = dict(BASE_CFG, spread_penalty=0.0, vendor_penalty=5.0)
         # Two live anthropic members in acct-a: with spread=0, claude-a STILL loses 10 (2 * 5).
         scores = {"claude-a": 20, "omp-a": 20, "claude-b": 20, "codex": 12}
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             cfg, "worker", scores,
             load={"acct-a": 2},
             vendor_load={"anthropic": {"acct-a": 2}},
@@ -247,7 +250,7 @@ class WorkerVendorPenaltyTest(ScratchEnvMixin, unittest.TestCase):
     def test_zero_vendor_penalty_turns_feature_off(self):
         cfg = dict(BASE_CFG, vendor_penalty=0.0)
         scores = {"claude-a": 20, "omp-a": 20, "claude-b": 20, "codex": 17}
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             cfg, "worker", scores,
             load={"acct-a": 1},
             vendor_load={"anthropic": {"acct-a": 1}},
@@ -256,7 +259,7 @@ class WorkerVendorPenaltyTest(ScratchEnvMixin, unittest.TestCase):
 
     def test_read_only_role_does_not_take_writing_vendor_penalty(self):
         scores = {"claude-a": 20, "claude-b": 20, "agy-claude": 10, "codex": 17, "agy": 10}
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             BASE_CFG, "verifier", scores,
             load={"acct-a": 1},
             vendor_load={"anthropic": {"acct-a": 1}},
@@ -274,7 +277,7 @@ class ModelRolesTest(ScratchEnvMixin, unittest.TestCase):
         path = os.path.join(self.scratch, "config.yaml")
         with open(path, "w") as f:
             f.write(yaml_text)
-        return swarm_config.load(path)
+        return thebees_config.load(path)
 
     def test_unknown_role_in_model_roles_is_a_config_error(self):
         bad_yaml = (
@@ -307,8 +310,8 @@ class ModelRolesTest(ScratchEnvMixin, unittest.TestCase):
             ],
         )
         scores = {"claude-a": 90, "codex": 10}
-        self.assertEqual(swarm_config.choose(cfg, "deep", scores)["harness"], "codex")
-        self.assertEqual(swarm_config.choose(cfg, "verifier", scores)["harness"], "claude-a")
+        self.assertEqual(thebees_config.choose(cfg, "deep", scores)["harness"], "codex")
+        self.assertEqual(thebees_config.choose(cfg, "verifier", scores)["harness"], "claude-a")
         self.assertEqual(headroom.seats_in_band(cfg, "deep"), {"codex"})
         self.assertEqual(headroom.seats_in_band(cfg, "verifier"), {"claude-a", "codex"})
 
@@ -335,10 +338,10 @@ class ModelRolesTest(ScratchEnvMixin, unittest.TestCase):
         self.assertEqual((picked_m["harness"], picked_m["model"]), ("claude-a", "claude-opus-5-5"))
 
         # Local choose_local honors roles: without model, ignores roles: with explicit model
-        self.assertIsNone(swarm_config.choose_local(cfg, "worker", {"gpu": 100.0}))
-        self.assertEqual(swarm_config.choose_local(cfg, "verifier", {"gpu": 100.0})["harness"], "gpu")
+        self.assertIsNone(thebees_config.choose_local(cfg, "worker", {"gpu": 100.0}))
+        self.assertEqual(thebees_config.choose_local(cfg, "verifier", {"gpu": 100.0})["harness"], "gpu")
         self.assertEqual(
-            swarm_config.choose_local(cfg, "worker", {"gpu": 100.0}, model="gpu-box/deepseek-v4")["harness"],
+            thebees_config.choose_local(cfg, "worker", {"gpu": 100.0}, model="gpu-box/deepseek-v4")["harness"],
             "gpu",
         )
 
@@ -352,26 +355,26 @@ class TierOrderAndLockTest(ScratchEnvMixin, unittest.TestCase):
     def test_dock_never_moves_metered_below_failed_or_failed_below_overdue(self):
         # Metered claude-a docked by 40 (5 - 40 = -35) STILL beats failed codex (tier FAILED)
         scores = {"claude-a": 5, "claude-b": "throttled", "agy-claude": "throttled", "codex": "failed", "agy": "throttled"}
-        picked = swarm_config.choose(BASE_CFG, "verifier", scores, track_vendors={"anthropic"})
+        picked = thebees_config.choose(BASE_CFG, "verifier", scores, track_vendors={"anthropic"})
         self.assertEqual(picked["harness"], "claude-a")
 
         # Failed claude-a docked by 40 STILL beats overdue codex (tier OVERDUE)
         old = time.time() - 7200
         blocks.write(blocks.Key("seat", "codex"), blocks.Mark("billing", "out of credits", old, old + 60, 60))
         scores2 = {"claude-a": "failed", "claude-b": "throttled", "agy-claude": "throttled", "codex": 90, "agy": "throttled"}
-        picked2 = swarm_config.choose(BASE_CFG, "verifier", scores2, track_vendors={"anthropic"})
+        picked2 = thebees_config.choose(BASE_CFG, "verifier", scores2, track_vendors={"anthropic"})
         self.assertEqual(picked2["harness"], "claude-a")
 
         # Within OVERDUE tier, the dock still prefers the other vendor
         blocks.write(blocks.Key("seat", "claude-a"), blocks.Mark("billing", "out of credits", old, old + 60, 60))
         scores_od = {"claude-a": 90, "claude-b": "throttled", "agy-claude": "throttled", "codex": 10, "agy": "throttled"}
-        picked_od = swarm_config.choose(BASE_CFG, "verifier", scores_od, track_vendors={"anthropic"})
+        picked_od = thebees_config.choose(BASE_CFG, "verifier", scores_od, track_vendors={"anthropic"})
         self.assertEqual(picked_od["harness"], "codex")
         blocks.remove(blocks.Key("seat", "claude-a"))
 
         # Within FAILED tier, the dock still prefers the other vendor
         scores3 = {"claude-a": "failed", "claude-b": "throttled", "agy-claude": "throttled", "codex": "throttled", "agy": "failed"}
-        picked3 = swarm_config.choose(BASE_CFG, "verifier", scores3, track_vendors={"anthropic"})
+        picked3 = thebees_config.choose(BASE_CFG, "verifier", scores3, track_vendors={"anthropic"})
         self.assertEqual(picked3["harness"], "agy")
 
     def test_vendor_dock_does_not_pull_local_in_past_local_below(self):
@@ -384,7 +387,7 @@ class TierOrderAndLockTest(ScratchEnvMixin, unittest.TestCase):
         )
         # claude-a has raw score 50 (> local_below 20). Even after -40 verifier dock -> 10, local must NOT join.
         scores = {"claude-a": 50, "claude-b": "throttled", "agy-claude": "throttled", "codex": "throttled", "agy": "throttled"}
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             cfg, "verifier", scores,
             local_scores={"gpu": 100.0}, local_below=20.0,
             track_vendors={"anthropic"},
@@ -401,7 +404,7 @@ class TierOrderAndLockTest(ScratchEnvMixin, unittest.TestCase):
         )
         # Local wrote track T; local offered (100 - 40 = 60) vs cloud codex (70) -> codex wins!
         scores = {"claude-a": "throttled", "claude-b": "throttled", "agy-claude": "throttled", "codex": 70, "agy": "throttled"}
-        picked = swarm_config.choose(
+        picked = thebees_config.choose(
             cfg, "verifier", scores,
             local_scores={"gpu": 100.0},
             track_vendors={"local"},
@@ -410,7 +413,7 @@ class TierOrderAndLockTest(ScratchEnvMixin, unittest.TestCase):
 
         # Local wrote track T; local offered (100 - 40 = 60, METERED) vs FAILED codex -> local STILL wins!
         scores_failed = {"claude-a": "throttled", "claude-b": "throttled", "agy-claude": "throttled", "codex": "failed", "agy": "throttled"}
-        picked_failed = swarm_config.choose(
+        picked_failed = thebees_config.choose(
             cfg, "verifier", scores_failed,
             local_scores={"gpu": 100.0},
             track_vendors={"local"},
@@ -424,11 +427,11 @@ class TierOrderAndLockTest(ScratchEnvMixin, unittest.TestCase):
                 self.hgetalls = 0
                 self.exists_calls = 0
                 self.members = {
-                    "swarm:member:r:w1": {
+                    "thebees:member:r:w1": {
                         "role": "worker", "track": "auth", "harness": "claude-a",
                         "model": "claude-sonnet-5-5", "state": "retired",
                     },
-                    "swarm:member:r:w2": {
+                    "thebees:member:r:w2": {
                         "role": "worker", "track": "other", "harness": "claude-b",
                         "model": "claude-sonnet-5-5", "state": "working",
                     },
@@ -461,20 +464,23 @@ class TierOrderAndLockTest(ScratchEnvMixin, unittest.TestCase):
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class VendorDiversityE2E(ScratchEnvMixin, SwarmE2E):
-    """Items 2, 3, 4, 5 E2E: spawn and `swarm headroom --pick` agree against real Redis (db 15)."""
+class VendorDiversityE2E(ScratchEnvMixin, ThebeesE2E):
+    """Items 2, 3, 4, 5 E2E: spawn and `thebees headroom --pick` agree against real Redis (db 15)."""
 
     def setUp(self):
         self.setup_scratch_env()
         super().setUp()
         self.pids = []
-        for var in ("SWARM_AGENT", "SWARM_ROOM", "SWARM_CONFIG", "SWARM_COORDINATOR", "SWARM_SESSION"):
+        for var in (
+            "THEBEES_AGENT", "THEBEES_ROOM", "THEBEES_CONFIG", "THEBEES_COORDINATOR", "THEBEES_SESSION",
+            "SWARM_AGENT", "SWARM_ROOM", "SWARM_CONFIG", "SWARM_COORDINATOR", "SWARM_SESSION",
+        ):
             self.env.pop(var, None)
         self.env.update(
             HOME=self.home,
             CODEX_HOME=self.codex,
             CLAUDE_CONFIG_DIR=self.claude_dir,
-            SWARM_RATINGS=self.ratings_path,
+            THEBEES_RATINGS=self.ratings_path,
         )
 
     def tearDown(self):
@@ -489,7 +495,7 @@ class VendorDiversityE2E(ScratchEnvMixin, SwarmE2E):
         picker = os.path.join(self.tmp, "picker.py")
         with open(picker, "w") as f:
             f.write(f"import json\nprint(json.dumps({scores_dict!r}))\n")
-        path = os.path.join(self.tmp, "swarm.yaml")
+        path = os.path.join(self.tmp, "thebees.yaml")
         text = (
             "seats:\n"
             "  claude-a: {kind: cmd, pool: acct-a}\n"
@@ -511,11 +517,11 @@ class VendorDiversityE2E(ScratchEnvMixin, SwarmE2E):
         )
         with open(path, "w") as f:
             f.write(text)
-        self.env["SWARM_CONFIG"] = path
+        self.env["THEBEES_CONFIG"] = path
 
     def run_cli(self, *args):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, *args],
+            [sys.executable, "-m", "thebees", "--url", URL, *args],
             capture_output=True, text=True, env=self.env, timeout=30,
         )
 
@@ -537,7 +543,7 @@ class VendorDiversityE2E(ScratchEnvMixin, SwarmE2E):
         # Even after presence expires, retired writer on track 'auth' still docks anthropic
         self.r.delete(store.k_presence(self.room, "w1"))
 
-        # `swarm headroom --pick verifier --room R --track auth` matches what spawn picks
+        # `thebees headroom --pick verifier --room R --track auth` matches what spawn picks
         pick_res = self.run_cli("headroom", "--pick", "verifier", "--room", self.room, "--track", "auth")
         self.assertEqual(pick_res.returncode, 0, pick_res.stderr)
         preview = json.loads(pick_res.stdout)
@@ -610,7 +616,7 @@ class VendorDiversityE2E(ScratchEnvMixin, SwarmE2E):
         picker = os.path.join(self.tmp, "picker.py")
         with open(picker, "w") as f:
             f.write('import json\nprint(json.dumps({"claude-a": 50}))\n')
-        path = os.path.join(self.tmp, "swarm.yaml")
+        path = os.path.join(self.tmp, "thebees.yaml")
         with open(path, "w") as f:
             f.write(
                 "seats:\n"
@@ -624,7 +630,7 @@ class VendorDiversityE2E(ScratchEnvMixin, SwarmE2E):
                 "  verifier: {min: 41, max: 55, writes: false}\n"
                 f"picker: ['{sys.executable}', '{picker}']\n"
             )
-        self.env["SWARM_CONFIG"] = path
+        self.env["THEBEES_CONFIG"] = path
         # Record a local writer on track 'auth', then set room mode to local prefer:
         # local tier STILL beats cloud tier even though 'local' wrote track 'auth'.
         store.join_member(

@@ -22,8 +22,8 @@ def account_check(folder, kind, agent, argv):
     with (folder / "account.log").open("a") as log:
         log.write(json.dumps({
             "agent": agent, "kind": kind, "mode": mode, "argv": argv,
-            "profile": os.environ.get("SWARM_FAKE_PROFILE", ""),
-            "swarm_env": sorted(key for key in os.environ if key.startswith("SWARM_")),
+            "profile": os.environ.get("THEBEES_FAKE_PROFILE", ""),
+            "thebees_env": sorted(key for key in os.environ if key.startswith("THEBEES_")),
         }) + "\n")
     initialized = False
     for line in sys.stdin:
@@ -53,7 +53,7 @@ def account_check(folder, kind, agent, argv):
 def main():
     folder, kind, *argv = sys.argv[1:]
     folder = Path(folder)
-    agent = os.environ.get("SWARM_AGENT") or os.environ.get("FAKE_ACCOUNT_AGENT", "")
+    agent = os.environ.get("THEBEES_AGENT") or os.environ.get("FAKE_ACCOUNT_AGENT", "")
     if kind == "codex" and argv[-1:] == ["app-server"]:
         return account_check(folder, kind, agent, argv)
     mode_file = folder / f"{agent}.mode"
@@ -63,8 +63,8 @@ def main():
         log.write(json.dumps({
             "agent": agent, "mode": mode, "prompt": prompt, "argv": argv,
             "cwd": os.getcwd(), "files": sorted(os.listdir()), "at": time.monotonic(),
-            "session": os.environ.get("SWARM_SESSION", ""),
-            "swarm_env": sorted(key for key in os.environ if key.startswith("SWARM_")),
+            "session": os.environ.get("THEBEES_SESSION", ""),
+            "thebees_env": sorted(key for key in os.environ if key.startswith("THEBEES_")),
         }) + "\n")
 
     if mode == "gated-success":

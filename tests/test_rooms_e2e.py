@@ -1,4 +1,4 @@
-"""End-to-end: `swarm rooms / archive / unarchive / clear` against real local Redis (db 15 by default)."""
+"""End-to-end: `thebees rooms / archive / unarchive / clear` against real local Redis (db 15 by default)."""
 import json
 import os
 import subprocess
@@ -7,20 +7,20 @@ import threading
 import time
 import unittest
 
-from swarm import store
+from thebees import store
 try:
-    from tests.test_worker_e2e import URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
-    from test_worker_e2e import URL, SwarmE2E, redis_up
+    from test_worker_e2e import URL, ThebeesE2E, redis_up
 
 DAY_MS = 86_400_000
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class RoomsE2E(SwarmE2E):
+class RoomsE2E(ThebeesE2E):
     def setUp(self):
         super().setUp()
-        self.env["SWARM_ARCHIVE_IDLE_HOURS"] = "0"
+        self.env["THEBEES_ARCHIVE_IDLE_HOURS"] = "0"
         self.extra = []
 
     def tearDown(self):
@@ -32,7 +32,7 @@ class RoomsE2E(SwarmE2E):
 
     def cli(self, *args, **env):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, *args],
+            [sys.executable, "-m", "thebees", "--url", URL, *args],
             capture_output=True,
             text=True,
             env=dict(self.env, **env),
@@ -56,7 +56,7 @@ class RoomsE2E(SwarmE2E):
 
     def join(self, agent, room=None, present=True):
         room = room or self.room
-        self.swarm("--room", room, "join", "--as", agent, "--role", "worker", "--group", "api")
+        self.thebees("--room", room, "join", "--as", agent, "--role", "worker", "--group", "api")
         if not present:
             self.r.delete(store.k_presence(room, agent))
 
@@ -123,11 +123,11 @@ class RoomsE2E(SwarmE2E):
     def test_bad_retention_or_idle_env_fails_before_anything_moves(self):
         self.fill(self.room, age_ms=48 * 3_600_000)
         for name, value in (
-            ("SWARM_ARCHIVE_RETAIN_DAYS", "soon"),
-            ("SWARM_ARCHIVE_RETAIN_DAYS", "0"),
-            ("SWARM_ARCHIVE_IDLE_HOURS", "nan"),
+            ("THEBEES_ARCHIVE_RETAIN_DAYS", "soon"),
+            ("THEBEES_ARCHIVE_RETAIN_DAYS", "0"),
+            ("THEBEES_ARCHIVE_IDLE_HOURS", "nan"),
         ):
-            cmd = ("rooms",) if name == "SWARM_ARCHIVE_IDLE_HOURS" else ("--room", self.room, "archive")
+            cmd = ("rooms",) if name == "THEBEES_ARCHIVE_IDLE_HOURS" else ("--room", self.room, "archive")
             res = self.cli(*cmd, **{name: value})
             self.assertEqual(res.returncode, 2)
             self.assertIn(name, res.stderr)
@@ -159,7 +159,7 @@ class RoomsE2E(SwarmE2E):
         for room, pid in ((asleep, os.getpid()), (dead, gone.pid)):
             self.fill(room, age_ms=8 * 3_600_000)
             self.join("w1", room=room, present=False)
-            folder = os.path.join(self.env["SWARM_STATE_DIR"], room)
+            folder = os.path.join(self.env["THEBEES_STATE_DIR"], room)
             os.makedirs(folder)
             with open(os.path.join(folder, "w1.pid"), "w") as f:
                 f.write(str(pid))
@@ -171,7 +171,7 @@ class RoomsE2E(SwarmE2E):
     def test_unarchive_refuses_when_live_name_is_taken(self):
         self.fill(self.room, count=2)
         aid = json.loads(self.cli("--room", self.room, "archive", "--json").stdout)["archive_id"]
-        self.swarm("send", "--from", "coord", "after the archive")
+        self.thebees("send", "--from", "coord", "after the archive")
         res = self.cli("unarchive", aid)
         self.assertEqual(res.returncode, 1)
         self.assertIn("REFUSING", res.stderr)

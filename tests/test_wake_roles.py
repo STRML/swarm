@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 
-from swarm import store, worker
+from thebees import store, worker
 try:
     from tests import test_token_savings
 except ImportError:
@@ -56,8 +56,8 @@ class WakeRolesE2E(CliE2E):
         self.assertEqual(self.wait_bodies("watcher")[0], ["both"])
 
     def test_cc_by_group_holds_every_member_not_named_in_to(self):
-        self.run_swarm("join", "--as", "w1", "--group", "crew")
-        self.run_swarm("join", "--as", "w2", "--group", "crew")
+        self.run_thebees("join", "--as", "w1", "--group", "crew")
+        self.run_thebees("join", "--as", "w2", "--group", "crew")
         self.send("crew note", "--to", "w1", "--cc", "@crew")
         self.assertEqual(self.wait_bodies("w1")[0], ["crew note"])
         self.assertEqual(self.wait_bodies("w2")[0], [])
@@ -101,10 +101,10 @@ class WakeRolesE2E(CliE2E):
 
     def test_tail_marks_who_was_only_cc_d(self):
         self.send("report", "--to", "owner", "--cc", "watcher")
-        self.assertIn("-> owner cc watcher", self.run_swarm("tail").stdout)
+        self.assertIn("-> owner cc watcher", self.run_thebees("tail").stdout)
 
     def test_a_shutdown_wakes_even_a_cc_only_seat(self):
-        self.run_swarm("stop", "watcher", "--from", "boss")
+        self.run_thebees("stop", "watcher", "--from", "boss")
         self.assertEqual(self.wait_bodies("watcher")[0], [store.SHUTDOWN])
 
     def test_wait_caps_held_posts_by_count_and_warns_on_stderr(self):
@@ -175,7 +175,7 @@ class WakeRolesE2E(CliE2E):
         self.assertEqual(self.cli(*base, "--kind", "verdict", "PASS, no sha").returncode, 0, "older verdict callers")
 
     def test_latest_verdict_per_verifier_and_sha_supersedes_earlier_ones_in_a_wake(self):
-        self.run_swarm("join", "--as", "verifier2")
+        self.run_thebees("join", "--as", "verifier2")
         for status, body in (("CHANGES_NEEDED", "fix the lock"), ("PASS", "lock fixed")):
             self.send(body, "--to", "owner", "--kind", "verdict", "--sha", SHA, "--status", status, frm="verifier")
         self.send("other verifier", "--to", "owner", "--kind", "verdict", "--sha", SHA, "--status", "PASS",
@@ -187,17 +187,17 @@ class WakeRolesE2E(CliE2E):
     # -- send lint ----------------------------------------------------------
 
     def test_more_than_two_to_recipients_warns_but_sends(self):
-        res = self.run_swarm("send", "--from", "boss", "--to", "owner,watcher,verifier", "x" * 300)
+        res = self.run_thebees("send", "--from", "boss", "--to", "owner,watcher,verifier", "x" * 300)
         self.assertIn("--cc", res.stderr)
         self.assertEqual(len(self.stored()), 1)
 
     def test_bare_acknowledgment_warns_with_a_fyi_hint(self):
-        res = self.run_swarm("send", "--from", "boss", "--to", "owner", "Recorded, thanks.")
+        res = self.run_thebees("send", "--from", "boss", "--to", "owner", "Recorded, thanks.")
         self.assertIn("--kind fyi", res.stderr)
 
     def test_acknowledgment_with_a_sha_or_path_does_not_warn(self):
         for body in (f"Recorded {SHA[:9]} as merged.", "Recorded the log at docs/run.md."):
-            res = self.run_swarm("send", "--from", "boss", "--to", "owner", body)
+            res = self.run_thebees("send", "--from", "boss", "--to", "owner", body)
             self.assertEqual(res.stderr, "", body)
 
     def test_acks_that_ask_for_something_are_not_bare(self):
@@ -209,7 +209,7 @@ class WakeRolesE2E(CliE2E):
             self.assertTrue(store.looks_like_ack(body), body)
 
     def test_fyi_acknowledgment_does_not_warn(self):
-        res = self.run_swarm("send", "--from", "boss", "--to", "owner", "--kind", "fyi", "Recorded, thanks.")
+        res = self.run_thebees("send", "--from", "boss", "--to", "owner", "--kind", "fyi", "Recorded, thanks.")
         self.assertEqual(res.stderr, "")
 
 
@@ -277,11 +277,11 @@ class WorkerHoldE2E(test_token_savings.TokenSavingsE2E):
 
     def test_cc_and_fyi_posts_start_no_turn_and_ride_along_with_the_next_one(self):
         self.ready()
-        self.swarm("send", "--from", "coord", "--to", "coord", "--cc", "w1", "cc-note")
-        self.swarm("send", "--from", "coord", "--to", "w1", "--kind", "fyi", "fyi-note")
+        self.thebees("send", "--from", "coord", "--to", "coord", "--cc", "w1", "cc-note")
+        self.thebees("send", "--from", "coord", "--to", "w1", "--kind", "fyi", "fyi-note")
         time.sleep(1.5)
         self.assertEqual(self.seat_calls(), [])
-        self.swarm("send", "--from", "coord", "--to", "w1", "real-work")
+        self.thebees("send", "--from", "coord", "--to", "w1", "real-work")
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting")
         [call] = self.seat_calls()
         prompt = call["prompt"]
@@ -291,9 +291,9 @@ class WorkerHoldE2E(test_token_savings.TokenSavingsE2E):
 
     def test_superseded_verdicts_are_left_out_of_the_wake(self):
         self.ready()
-        self.swarm("send", "--from", "coord", "--to", "coord", "--cc", "w1", "--kind", "verdict", "--sha", SHA,
+        self.thebees("send", "--from", "coord", "--to", "coord", "--cc", "w1", "--kind", "verdict", "--sha", SHA,
                    "--status", "CHANGES_NEEDED", "old-verdict")
-        self.swarm("send", "--from", "coord", "--to", "w1", "--kind", "verdict", "--sha", SHA, "--status", "PASS",
+        self.thebees("send", "--from", "coord", "--to", "w1", "--kind", "verdict", "--sha", SHA, "--status", "PASS",
                    "new-verdict")
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting")
         prompt = self.seat_calls()[0]["prompt"]
@@ -302,9 +302,9 @@ class WorkerHoldE2E(test_token_savings.TokenSavingsE2E):
 
     def test_a_held_post_stays_unread_until_the_wake_hands_it_over(self):
         self.ready()
-        self.swarm("send", "--from", "coord", "--to", "w1", "--kind", "fyi", "fyi-note")
+        self.thebees("send", "--from", "coord", "--to", "w1", "--kind", "fyi", "fyi-note")
         time.sleep(1.5)
-        inbox = self.swarm("--json", "inbox", "--as", "w1")
+        inbox = self.thebees("--json", "inbox", "--as", "w1")
         self.assertIn("fyi-note", inbox.stdout)
 
 
@@ -314,7 +314,7 @@ class VerifierPromptTest(unittest.TestCase):
         w.agent, w.room, w.coordinator = "v1", "room", "coord"
         w.seat = {"kind": "claude"}
         w.r = type("R", (), {"hget": lambda _self, key, field: role})()
-        w.notes_command = lambda: "swarm notes"
+        w.notes_command = lambda: "thebees notes"
         return w.system_prompt()
 
     def test_verifier_prompt_asks_for_verdicts_only(self):

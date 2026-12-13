@@ -13,9 +13,9 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import cli, store
+from thebees import cli, store
 
-ROOM = "swarm-t"
+ROOM = "thebees-t"
 
 
 def _args(**kw):
@@ -144,7 +144,7 @@ class StoreRedisTest(unittest.TestCase):
         self.assertEqual([m["body"] for m in self.poll("w1")], ["new brief", "after join"])
 
     def test_replay_skips_done_sent_before_join(self):
-        self.r.xadd(store.k_stream(ROOM), store.finish_fields("coord", "old swarm over"))
+        self.r.xadd(store.k_stream(ROOM), store.finish_fields("coord", "old run over"))
         self.run_cmd(cli.cmd_join, as_agent="w1", replay=True)
         self.assertEqual(self.poll("w1"), [])
 
@@ -232,7 +232,7 @@ class ParserTest(unittest.TestCase):
         self.assertEqual((a.room, a.json), ("r1", True))
         self.assertEqual((b.room, b.json), ("r1", True))
 
-    def test_join_accepts_swarm_flags(self):
+    def test_join_accepts_thebees_flags(self):
         args = cli.build_parser().parse_args([
             "join", "--as", "w1", "--replay", "--group", "api", "--group", "ui",
             "--role", "worker", "--model", "m", "--workspace", "/w", "--conversation", "c",
@@ -240,7 +240,7 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(args.group, ["api", "ui"])
         self.assertTrue(args.replay)
 
-    def test_bare_swarm_parses_without_subcommand(self):
+    def test_bare_thebees_parses_without_subcommand(self):
         args = cli.build_parser().parse_args([])
         self.assertIsNone(args.cmd)
 

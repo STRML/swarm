@@ -8,8 +8,8 @@ from unittest import mock
 
 import fakeredis
 
-from swarm import config as swarm_config
-from swarm import store, worker
+from thebees import config as thebees_config
+from thebees import spawn, store, worker
 
 
 def _fake_worker(
@@ -34,7 +34,7 @@ def _fake_worker(
     w.seat = seat or {"kind": "claude"}
     w.cfg = cfg if cfg is not None else {}
     w.workspace = workspace
-    w.claude_flags = list(claude_flags) if claude_flags is not None else list(swarm_config.DEFAULT_CLAUDE_FLAGS)
+    w.claude_flags = list(claude_flags) if claude_flags is not None else list(thebees_config.DEFAULT_CLAUDE_FLAGS)
     w.model = model
     w.effort = effort
     w.url = "redis://localhost:6379/0"
@@ -82,12 +82,12 @@ class LensPromptAndMigrationTest(unittest.TestCase):
         prompt = w.system_prompt()
         self.assertIn("Pass the body on stdin.", prompt)
 
-    def test_stdout_system_prompt_and_render_omit_swarm_send(self):
+    def test_stdout_system_prompt_and_render_omit_thebees_send(self):
         r = fakeredis.FakeRedis(decode_responses=True)
         store.join_member(r, "room", "v1", role="verifier", harness="agy", model="gemini")
         w = _fake_worker(r, seat={"kind": "agy", "writes": False})
         sys_prompt = w.system_prompt()
-        self.assertNotIn("swarm send", sys_prompt)
+        self.assertNotIn("thebees send", sys_prompt)
         self.assertNotIn("Pass the body on stdin", sys_prompt)
         self.assertIn("VERDICT: PASS <sha-or-plan-id>", sys_prompt)
         self.assertIn("NO_REPLY", sys_prompt)
@@ -135,7 +135,7 @@ class FailoverLensSeamTest(unittest.TestCase):
             captured["args"] = spawn_args
             return None, None
 
-        with mock.patch.object(worker.swarm_spawn, "failover_pick_and_join", side_effect=fake_failover):
+        with mock.patch.object(spawn, "failover_pick_and_join", side_effect=fake_failover):
             result = w.attempt_failover([])
 
         self.assertFalse(result)
@@ -151,7 +151,7 @@ class ClaudeLockdownTest(unittest.TestCase):
         r = fakeredis.FakeRedis(decode_responses=True)
         store.join_member(r, "room", "v1", role="verifier", harness="claude", model="sonnet")
         cases = [
-            (["--allowedTools", "Edit", "Write", "Read", "Bash(gh:*)", "Bash(swarm:*)", "--verbose"], ["Read", "Bash(swarm:*)"]),
+            (["--allowedTools", "Edit", "Write", "Read", "Bash(gh:*)", "Bash(thebees:*)", "--verbose"], ["Read", "Bash(thebees:*)"]),
             (["--allowedTools", "Edit,Write,Read,Bash(gh:*)", "--verbose"], ["Read"]),
             (["--allowedTools=Edit,Write,Read,Bash(gh:*)"], ["--allowedTools=Read"]),
             (["--allowedTools", "Edit", "Write", "Bash(gh:*)", "--verbose"], []),

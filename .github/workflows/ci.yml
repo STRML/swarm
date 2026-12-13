@@ -36,6 +36,6 @@ jobs:
 
       - name: Run full unit and Redis E2E suite (parallel)
         env:
-          SWARM_TEST_REQUIRE_REDIS: "1"
-          SWARM_TEST_URL: "redis://127.0.0.1:6379/15"
+          THEBEES_TEST_REQUIRE_REDIS: "1"
+          THEBEES_TEST_URL: "redis://127.0.0.1:6379/15"
         run: python -m pytest -n auto tests

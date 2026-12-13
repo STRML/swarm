@@ -1,4 +1,4 @@
-"""Private benchmark ratings: the file, lookups by effort, and their place in `swarm rates` and the seat pick. Numbers are invented."""
+"""Private benchmark ratings: the file, lookups by effort, and their place in `thebees rates` and the seat pick. Numbers are invented."""
 import contextlib
 import io
 import json
@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from swarm import cli, ratings
-from swarm import config as swarm_config
+from thebees import cli, ratings
+from thebees import config as thebees_config
 
 FILE = {
     "source": "Test Index v1", "as_of": "2026-01-02",
@@ -41,7 +41,7 @@ class RatingsCase(unittest.TestCase):
         self.put(FILE)
         with open(self.config, "w") as f:
             f.write(CONFIG)
-        env = mock.patch.dict(os.environ, {"SWARM_RATINGS": self.path, "SWARM_CONFIG": self.config})
+        env = mock.patch.dict(os.environ, {"THEBEES_RATINGS": self.path, "THEBEES_CONFIG": self.config})
         env.start()
         self.addCleanup(env.stop)
 
@@ -66,7 +66,7 @@ class FileTests(RatingsCase):
     def test_a_broken_file_names_what_is_wrong(self):
         for text in ("{", "[]", '{"models": []}', '{"models": {"big": 3}}'):
             self.put(text)
-            with self.assertRaisesRegex(SystemExit, "swarm ratings: .*ratings.json"):
+            with self.assertRaisesRegex(SystemExit, "thebees ratings: .*ratings.json"):
                 ratings.load()
         for entry in (3, {}, {"index": "x"}, {"index": True}, {"index": -1}, {"index": 10 ** 400}, {"index": 5, "task_usd": "x"}):
             self.put({"models": {"big": {"max": entry}}})
@@ -140,7 +140,7 @@ class FailedBaselineTests(RatingsCase):
         }})
 
     def test_a_failed_seat_never_sets_the_cost_line_for_the_seats_that_can_work(self):
-        picked = swarm_config.choose(swarm_config.load(), "top", {"c": 0, "d": 0, "f": "failed"})
+        picked = thebees_config.choose(thebees_config.load(), "top", {"c": 0, "d": 0, "f": "failed"})
         self.assertEqual(picked["harness"], "d")
 
     def test_a_failed_seat_does_not_dock_the_seats_that_can_work_by_its_own_price(self):
@@ -152,12 +152,12 @@ class FailedBaselineTests(RatingsCase):
                 "roles: {worker: {min: 55, max: 65}}\n"
             )
         self.put({"models": {"lean": {"high": {"index": 60, "task_usd": 1.0}}, "pricey": {"high": {"index": 60, "task_usd": 16.0}}}})
-        cfg = swarm_config.load()
-        self.assertEqual(swarm_config.choose(cfg, "worker", {"u": 50, "c": 0, "f": "failed"})["harness"], "u")
-        self.assertEqual(swarm_config.choose(cfg, "worker", {"u": 50, "c": 0, "f": "throttled"})["harness"], "u")
+        cfg = thebees_config.load()
+        self.assertEqual(thebees_config.choose(cfg, "worker", {"u": 50, "c": 0, "f": "failed"})["harness"], "u")
+        self.assertEqual(thebees_config.choose(cfg, "worker", {"u": 50, "c": 0, "f": "throttled"})["harness"], "u")
 
     def test_a_working_cheap_seat_does_set_the_line(self):
-        picked = swarm_config.choose(swarm_config.load(), "top", {"c": 0, "d": 0, "f": 0})
+        picked = thebees_config.choose(thebees_config.load(), "top", {"c": 0, "d": 0, "f": 0})
         self.assertEqual(picked["harness"], "f")
 
 
@@ -167,7 +167,7 @@ class PickTests(RatingsCase):
         self.rewrite("", "")
 
     def pick(self, scores, load=None):
-        return swarm_config.choose(swarm_config.load(), "top", scores, load)
+        return thebees_config.choose(thebees_config.load(), "top", scores, load)
 
     def rewrite(self, old, new):
         with open(self.config, "w") as f:
@@ -210,7 +210,7 @@ class PickTests(RatingsCase):
     def test_a_star_model_is_priced_as_the_model_it_resolves_to(self):
         self.rewrite("house/lean", "gpt-*-sol")
         self.put({"models": {"gpt-6.2-sol": {"max": {"index": 70, "task_usd": 1}}, "big": {"max": {"index": 70, "task_usd": 5}}}})
-        with mock.patch.object(swarm_config, "codex_catalog", return_value=["gpt-6.1-sol", "gpt-6.2-sol"]):
+        with mock.patch.object(thebees_config, "codex_catalog", return_value=["gpt-6.1-sol", "gpt-6.2-sol"]):
             self.assertEqual(self.pick({"a": 5, "b": 5})["harness"], "b")
 
     def test_a_free_task_is_the_cheapest_not_unrated_and_not_a_division_by_zero(self):

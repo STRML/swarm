@@ -1,4 +1,4 @@
-# Contributing to swarm
+# Contributing to thebees
 
 ## Keep embedded skills, prompts, and docs in sync
 
@@ -8,18 +8,18 @@ Check every row that touches your change:
 
 | Surface | Files to update |
 |---|---|
-| Coordinator workflow, spawning, `swarm restart`, watching/waiting, presence, verification, reaping, wakeups, room roll | `skills/swarm/SKILL.md` |
-| Joining rooms, `swarm wait` / `poll` / `watch.sh`, addressing (`--to`, `--cc`, `--kind`), verdicts, notes, search | `skills/rooms/SKILL.md`, `skills/rooms/scripts/watch.sh` |
+| Coordinator workflow, spawning, `thebees restart`, watching/waiting, presence, verification, reaping, wakeups, room roll | `skills/thebees/SKILL.md` |
+| Joining rooms, `thebees wait` / `poll` / `watch.sh`, addressing (`--to`, `--cc`, `--kind`), verdicts, notes, search | `skills/rooms/SKILL.md`, `skills/rooms/scripts/watch.sh` |
 | Headroom meters, seat/model/role selection, local inference seats, rates/ratings, cost/compaction settings | `skills/headroom/SKILL.md` |
-| Cross-engineer coordinator mesh (`swarm queens`), hub config, trust boundary | `skills/queens/SKILL.md`, `docs/queens.md` |
-| Behavior expected of spawned headless workers and verifiers | `src/swarm/prompts/worker.md` |
-| Built-in verifier lenses (`swarm lenses`, `swarm panel-check`, `--lens`) | `src/swarm/prompts/lenses/*.md`, `src/swarm/lenses.py`, `src/swarm/panel.py` |
+| Cross-engineer coordinator mesh (`thebees queens`), hub config, trust boundary | `skills/queens/SKILL.md`, `docs/queens.md` |
+| Behavior expected of spawned headless workers and verifiers | `src/thebees/prompts/worker.md` |
+| Built-in verifier lenses (`thebees lenses`, `thebees panel-check`, `--lens`) | `src/thebees/prompts/lenses/*.md`, `src/thebees/lenses.py`, `src/thebees/panel.py` |
 | Reference docs & starter config | `docs/cli.md`, `docs/seats.md`, `docs/board.md`, `docs/setup.md`, `docs/queens.md`, `docs/architecture.md`, `examples/config.yaml`, `examples/global-rules.md` |
 | Agent architecture maps (after structural changes) | `codemaps/architecture.md` and the matching `codemaps/<subsystem>.md` |
 
 Notes:
-- `swarm init --link-skills` symlinks `skills/*` directly into `~/.agents/skills/` (and agent skill dirs), so skill edits apply immediately once saved.
-- `src/swarm/prompts/*.md` and `src/swarm/prompts/lenses/*.md` are bundled as package data (`pyproject.toml`), so reinstall (or use an editable install) after editing them or Python modules.
+- `thebees init --link-skills` symlinks `skills/*` directly into `~/.agents/skills/` (and agent skill dirs), so skill edits apply immediately once saved.
+- `src/thebees/prompts/*.md` and `src/thebees/prompts/lenses/*.md` are bundled as package data (`pyproject.toml`), so reinstall (or use an editable install) after editing them or Python modules.
 
 ## Development & testing
 
@@ -30,18 +30,18 @@ Requires Python 3.10+ and a local Redis server for E2E tests (`./examples/start-
 pip install -e ".[dev]"
 
 # Full unit + Redis E2E suite, parallel (matches CI in .github/workflows/ci.yml)
-SWARM_TEST_REQUIRE_REDIS=1 SWARM_TEST_URL=redis://127.0.0.1:6379/15 \
+THEBEES_TEST_REQUIRE_REDIS=1 THEBEES_TEST_URL=redis://127.0.0.1:6379/15 \
   PYTHONPATH=src:tests:. python -m pytest -n auto tests
 
 # The stdlib entry point still works, serially
-SWARM_TEST_REQUIRE_REDIS=1 SWARM_TEST_URL=redis://127.0.0.1:6379/15 \
+THEBEES_TEST_REQUIRE_REDIS=1 THEBEES_TEST_URL=redis://127.0.0.1:6379/15 \
   PYTHONPATH=src:tests:. python -m unittest discover -s tests -v
 
 # Targeted tests (unit/fake-Redis classes run without a live Redis server)
 PYTHONPATH=src:tests:. python -m unittest tests/test_config.py tests/test_blocks.py -v
 
-# Pull latest commits and rebuild the installed `swarm` CLI
-swarm selfupdate          # or: uv tool install --reinstall .
+# Pull latest commits and rebuild the installed `thebees` CLI
+thebees selfupdate          # or: uv tool install --reinstall .
 ```
 
 ## Pull requests

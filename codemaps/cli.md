@@ -1,17 +1,17 @@
-# CLI: swarm command
+# CLI: thebees command
 
 > Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
 
-Entry: `swarm = swarm.cli:main` (`pyproject.toml`), `python -m swarm` (`src/swarm/__main__.py`).
+Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`src/thebees/__main__.py`).
 
-## Entry & Dispatch (`src/swarm/cli.py`)
+## Entry & Dispatch (`src/thebees/cli.py`)
 
 | Stage | Symbol | Behavior |
 |---|---|---|
 | Tail split | `cli.py::split_tail_command` | Splits `-- CMD ARGS...` at the first `--` for `headroom tee` and `mutate` (`split_tee_command` alias) |
 | Parser | `cli.py::build_parser` | Shared global flags (`--url`, `--room`, `--json`) via `parents=[shared]`, `allow_abbrev=False` |
 | Default verb | `cli.py::main` | No subcommand -> `board` on TTY, else `rooms` |
-| Worker guard | `cli.py::_worker_scope_error` | When `SWARM_AGENT` is set, enforces `--room`/`SWARM_ROOM` and identity match on `codex_rule.py::VERBS` |
+| Worker guard | `cli.py::_worker_scope_error` | When `THEBEES_AGENT` is set, enforces `--room`/`THEBEES_ROOM` and identity match on `codex_rule.py::VERBS` |
 | Room follow | `cli.py::_follow_move` | Follows `store.py::moved_to` redirects except for `ROOM_SCOPED_ADMIN` (`archive`, `clear`, `prune`) |
 | Redis dispatch | `cli.py::DISPATCH` | Connects Redis (exit `3` on failure) and calls `cmd_<verb>(r, args)` |
 
@@ -30,7 +30,7 @@ Entry: `swarm = swarm.cli:main` (`pyproject.toml`), `python -m swarm` (`src/swar
 
 ## Direct-Dispatch Commands (bypass `DISPATCH`)
 
-Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `queens`, `mutate`, `rates`, `doctor`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`queens` write actions (`join`/`status`/`send`/`leave`)/`mutate`/`stop`/`done` with exit `2` when `SWARM_AGENT` is set.
+Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `queens`, `mutate`, `rates`, `doctor`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`queens` write actions (`join`/`status`/`send`/`leave`)/`mutate`/`stop`/`done` with exit `2` when `THEBEES_AGENT` is set.
 
 ## Key CLI Contracts & Exit Codes
 

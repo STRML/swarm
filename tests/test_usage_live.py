@@ -1,4 +1,4 @@
-"""Live, cached usage readings: refresh_minutes, cross-process cache/locks, Fable model limit, and `swarm headroom refresh`."""
+"""Live, cached usage readings: refresh_minutes, cross-process cache/locks, Fable model limit, and `thebees headroom refresh`."""
 import contextlib
 import datetime
 import json
@@ -16,8 +16,8 @@ import unittest
 import zoneinfo
 from unittest import mock
 
-from swarm import config as swarm_config
-from swarm import headroom, spawn, usage_live
+from thebees import config as thebees_config
+from thebees import headroom, spawn, usage_live
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
@@ -36,7 +36,7 @@ def read_text(path):
 
 
 class LiveCase(unittest.TestCase):
-    """Isolated scratch HOME, SWARM_STATE_DIR, CODEX_HOME, PATH and SWARM_CONFIG. Never touches real home dirs."""
+    """Isolated scratch HOME, THEBEES_STATE_DIR, CODEX_HOME, PATH and THEBEES_CONFIG. Never touches real home dirs."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -49,23 +49,23 @@ class LiveCase(unittest.TestCase):
             os.makedirs(folder, exist_ok=True)
         self.prefix = isolate_redis_keys(self)
         self.env = {
-            "SWARM_KEY_PREFIX": self.prefix,
+            "THEBEES_KEY_PREFIX": self.prefix,
             "HOME": self.home,
-            "SWARM_HOME": self.home,
-            "SWARM_STATE_DIR": self.state,
+            "THEBEES_HOME": self.home,
+            "THEBEES_STATE_DIR": self.state,
             "CODEX_HOME": self.codex,
-            "SWARM_CONFIG": os.path.join(self.tmp, "swarm.yaml"),
-            "SWARM_REDIS_URL": URL,
+            "THEBEES_CONFIG": os.path.join(self.tmp, "thebees.yaml"),
+            "THEBEES_REDIS_URL": URL,
             "PATH": f"{self.bindir}:/usr/bin:/bin",
             "PYTHONPATH": os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p),
         }
 
     def use(self, text):
-        with open(self.env["SWARM_CONFIG"], "w", encoding="utf-8") as f:
+        with open(self.env["THEBEES_CONFIG"], "w", encoding="utf-8") as f:
             f.write(text)
 
     def cfg(self):
-        return swarm_config.load(self.env["SWARM_CONFIG"])
+        return thebees_config.load(self.env["THEBEES_CONFIG"])
 
     def script(self, relpath, body, executable=True):
         path = os.path.join(self.tmp, relpath)
@@ -75,15 +75,15 @@ class LiveCase(unittest.TestCase):
         os.chmod(path, os.stat(path).st_mode | (stat.S_IXUSR if executable else 0))
         return path
 
-    def swarm(self, *args, env=None):
+    def thebees(self, *args, env=None):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", *args],
+            [sys.executable, "-m", "thebees", *args],
             capture_output=True, text=True,
             env={**self.env, **(env or {})}, timeout=60,
         )
 
     def seats(self, env=None):
-        res = self.swarm("--json", "headroom", env=env)
+        res = self.thebees("--json", "headroom", env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)["seats"]
 
@@ -92,8 +92,8 @@ class LiveCase(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.dict(os.environ, {
             "HOME": self.home,
-            "SWARM_HOME": self.home,
-            "SWARM_STATE_DIR": self.state,
+            "THEBEES_HOME": self.home,
+            "THEBEES_STATE_DIR": self.state,
             "CODEX_HOME": self.codex,
             "PATH": self.env["PATH"],
         }, clear=False))
@@ -185,7 +185,7 @@ class LiveCase(unittest.TestCase):
 class ConfigValidationTest(LiveCase):
     def refuses(self, text, key):
         self.use(text)
-        res = self.swarm("headroom")
+        res = self.thebees("headroom")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn(key, res.stderr + res.stdout)
 
@@ -321,7 +321,7 @@ class ClaudeLiveTest(LiveCase):
         )
         self.put_claude_status("claude-sigint", week_used=20, age_s=3600)
         first_proc = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--json", "headroom"],
+            [sys.executable, "-m", "thebees", "--json", "headroom"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
         )
         self.addCleanup(first_proc.kill)
@@ -422,7 +422,7 @@ class LimitsAndCleanupTest(LiveCase):
             "  local-x: {kind: codex, local: true, endpoint: 'http://127.0.0.1:8080'}\n"
         )
         self.seats()
-        res = self.swarm("headroom", "refresh")
+        res = self.thebees("headroom", "refresh")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self.calls(c_calls), [])
         self.assertEqual(self.calls(x_calls), [])
@@ -465,7 +465,7 @@ class FableLimitAndDisplayTest(LiveCase):
             "headroom: {daily_pct: 14, floor_pct: 5}\n"
             "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
         )
-        res = self.swarm("headroom")
+        res = self.thebees("headroom")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("SOURCE", res.stdout)
         self.assertIn("live", res.stdout)
@@ -486,8 +486,8 @@ class FableLimitAndDisplayTest(LiveCase):
             "  fable: {min: 58, max: 62}\n"
             "  worker: {min: 45, max: 55}\n"
         )
-        fable_pick = json.loads(self.swarm("headroom", "--pick", "fable").stdout)
-        worker_pick = json.loads(self.swarm("headroom", "--pick", "worker").stdout)
+        fable_pick = json.loads(self.thebees("headroom", "--pick", "fable").stdout)
+        worker_pick = json.loads(self.thebees("headroom", "--pick", "worker").stdout)
         self.assertEqual(fable_pick["harness"], "claude-b")
         self.assertEqual(worker_pick["harness"], "claude-a")
 
@@ -506,8 +506,8 @@ class FableLimitAndDisplayTest(LiveCase):
             "  fable: {min: 58, max: 62}\n"
             "  worker: {min: 45, max: 55}\n"
         )
-        fable_pick = json.loads(self.swarm("headroom", "--pick", "fable").stdout)
-        worker_pick = json.loads(self.swarm("headroom", "--pick", "worker").stdout)
+        fable_pick = json.loads(self.thebees("headroom", "--pick", "fable").stdout)
+        worker_pick = json.loads(self.thebees("headroom", "--pick", "worker").stdout)
         self.assertEqual(fable_pick["harness"], "claude-b")
         self.assertEqual(worker_pick["harness"], "claude-a")
 
@@ -523,7 +523,7 @@ class RefreshCommandTest(LiveCase):
             "  codex: {kind: codex}\n"
             "  gpu: {kind: claude, local: true, endpoint: 'http://127.0.0.1:8080'}\n"
         )
-        res = self.swarm("headroom", "refresh")
+        res = self.thebees("headroom", "refresh")
         self.assertEqual(res.returncode, 0, res.stderr)
         lines = res.stdout.strip().splitlines()
         seats_out = {line.split("\t")[0]: line for line in lines}
@@ -545,7 +545,7 @@ class RefreshCommandTest(LiveCase):
             "  codex: {kind: codex}\n"
         )
         self.put_claude_status("claude", week_used=20, age_s=60)
-        res = self.swarm("headroom", "refresh", "--if-older", "10")
+        res = self.thebees("headroom", "refresh", "--if-older", "10")
         self.assertEqual(res.returncode, 0, res.stderr)
         seats_out = {line.split("\t")[0]: line for line in res.stdout.strip().splitlines()}
         self.assertIn("fresh", seats_out["claude"])
@@ -556,11 +556,11 @@ class RefreshCommandTest(LiveCase):
     def test_refresh_exits_zero_when_a_seat_fails_and_refuses_bad_if_older(self):
         self.fake_claude("claude", "", body="exit 1\n")
         self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  claude: {kind: claude, launcher: [claude]}\n")
-        res = self.swarm("headroom", "refresh")
+        res = self.thebees("headroom", "refresh")
         self.assertEqual(res.returncode, 0, res.stderr)
         seats_out = {line.split("\t")[0]: line for line in res.stdout.strip().splitlines()}
         self.assertIn("failed", seats_out["claude"])
-        bad = self.swarm("headroom", "refresh", "--if-older", "-5")
+        bad = self.thebees("headroom", "refresh", "--if-older", "-5")
         self.assertEqual(bad.returncode, 2)
 
     def test_refresh_deduplicates_shared_claude_account_and_refreshes_agy(self):
@@ -576,7 +576,7 @@ class RefreshCommandTest(LiveCase):
             "  omp: {kind: omp, meter: claude, account: claude-sigint}\n"
             f"  agy: {{kind: agy, command: ['{agy}']}}\n"
         )
-        res = self.swarm("headroom", "refresh", "--json")
+        res = self.thebees("headroom", "refresh", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
         self.assertEqual(data["claude-sigint"]["status"], "refreshed")
@@ -661,7 +661,7 @@ class EdgeCaseTest(LiveCase):
             "roles:\n"
             "  fable: {min: 58, max: 62}\n"
         )
-        self.assertEqual(json.loads(self.swarm("headroom", "--pick", "fable").stdout)["harness"], "claude-b")
+        self.assertEqual(json.loads(self.thebees("headroom", "--pick", "fable").stdout)["harness"], "claude-b")
 
         self.fake_claude("claude-only", self.claude_report(session=20, week=20, fable=97))
         self.use(
@@ -674,8 +674,8 @@ class EdgeCaseTest(LiveCase):
             "  fable: {min: 58, max: 62}\n"
             "  worker: {min: 45, max: 55}\n"
         )
-        self.assertNotEqual(self.swarm("headroom", "--pick", "fable").returncode, 0)
-        worker_res = self.swarm("headroom", "--pick", "worker")
+        self.assertNotEqual(self.thebees("headroom", "--pick", "fable").returncode, 0)
+        worker_res = self.thebees("headroom", "--pick", "worker")
         self.assertEqual(worker_res.returncode, 0, worker_res.stderr)
         self.assertEqual(json.loads(worker_res.stdout)["harness"], "claude-only")
 
@@ -731,7 +731,7 @@ class HugeIntOverflowTest(LiveCase):
             val = sign * self.HUGE
             with self.subTest(sign=sign):
                 self.assertFalse(headroom.finite(val))
-                self.assertFalse(swarm_config.valid_score(val))
+                self.assertFalse(thebees_config.valid_score(val))
 
     def test_picker_printing_huge_integer_marks_seat_failed_and_warns(self):
         picker = self.script("picker.py", f'print(\'{{"huge": {self.HUGE}, "good": 3}}\')\n', executable=False)
@@ -741,7 +741,7 @@ class HugeIntOverflowTest(LiveCase):
             "roles:\n  worker: {min: 50, max: 60}\n"
             f"picker: ['{sys.executable}', '{picker}']\n"
         )
-        res = self.swarm("headroom", "--pick", "worker")
+        res = self.thebees("headroom", "--pick", "worker")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout)["harness"], "good")
         self.assertIn("huge", res.stderr)
@@ -813,7 +813,7 @@ class ReviewFixTest(LiveCase):
         })])
         seats = self.seats()
         for args in ((), ("--if-older", "0")):
-            result = self.swarm("headroom", "refresh", *args)
+            result = self.thebees("headroom", "refresh", *args)
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(c_calls), [])
         self.assertEqual(self.calls(x_calls), [])
@@ -823,7 +823,7 @@ class ReviewFixTest(LiveCase):
         self.assertEqual(seats["codex"]["source"], "session")
 
         # Even with a stale agy cache on disk, refresh_minutes: 0 uses the cache without running agy
-        with mock.patch.dict(os.environ, {"SWARM_STATE_DIR": self.state}):
+        with mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": self.state}):
             agy_cache = headroom.agy_cache_paths([agy_path])[0]
         os.makedirs(os.path.dirname(agy_cache), exist_ok=True)
         with open(agy_cache, "w", encoding="utf-8") as f:
@@ -915,7 +915,7 @@ class ReviewFixTest(LiveCase):
             "headroom: {daily_pct: 14, floor_pct: 5}\n"
             f"seats:\n  claude: {{kind: claude, launcher: [claude]}}\n  codex: {{kind: codex}}\n  agy: {{kind: agy, command: ['{agy_path}']}}\n"
         )
-        res = self.swarm("headroom", "refresh", env={"SWARM_STATE_DIR": blocker})
+        res = self.thebees("headroom", "refresh", env={"THEBEES_STATE_DIR": blocker})
         self.assertEqual(res.returncode, 0, res.stderr)
         lines = {line.split("\t")[0]: line for line in res.stdout.strip().splitlines()}
         for name in ("claude", "codex", "agy"):
@@ -929,7 +929,7 @@ class ReviewFixTest(LiveCase):
         open(os.path.join(claude_dir, "claude.live.lock"), "w").close()
         os.chmod(claude_dir, 0o500)
         self.addCleanup(os.chmod, claude_dir, 0o700)
-        res2 = self.swarm("headroom", "refresh")
+        res2 = self.thebees("headroom", "refresh")
         self.assertEqual(res2.returncode, 0, res2.stderr)
         lines2 = {line.split("\t")[0]: line for line in res2.stdout.strip().splitlines()}
         self.assertIn("failed", lines2["claude"])
@@ -946,7 +946,7 @@ class ReviewFixTest(LiveCase):
             f"  agy-g: {{kind: agy, command: ['{agy_path}']}}\n"
             f"  agy-c: {{kind: agy, command: ['{agy_path}'], meter: {{agy: 'Claude and GPT models'}}}}\n"
         )
-        res = self.swarm("headroom", "refresh")
+        res = self.thebees("headroom", "refresh")
         self.assertEqual(res.returncode, 0, res.stderr)
         lines = {line.split("\t")[0]: line for line in res.stdout.strip().splitlines()}
         for name in ("claude-sigint", "omp", "agy-g", "agy-c"):

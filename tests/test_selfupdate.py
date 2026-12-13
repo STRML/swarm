@@ -1,4 +1,4 @@
-"""Unit and local-git E2E tests for `swarm selfupdate`."""
+"""Unit and local-git E2E tests for `thebees selfupdate`."""
 import contextlib
 import io
 import json
@@ -10,11 +10,11 @@ import tempfile
 import unittest
 from unittest import mock
 
-from swarm import cli, selfupdate
+from thebees import cli, selfupdate
 
 
 class _FakeDist:
-    def __init__(self, installer="", direct_url=None, name="agent-swarm"):
+    def __init__(self, installer="", direct_url=None, name="thebees"):
         self._installer = installer
         self._direct_url = direct_url
         self.metadata = {"Name": name}
@@ -29,17 +29,17 @@ class _FakeDist:
 
 class SelfUpdateUnitTest(unittest.TestCase):
     def test_detect_install_parses_local_editable_non_editable_spaces_and_ignores_archive_urls(self):
-        dist = _FakeDist("uv\n", {"url": "file://localhost/tmp/my%20swarm%20repo", "dir_info": {"editable": True}})
+        dist = _FakeDist("uv\n", {"url": "file://localhost/tmp/my%20thebees%20repo", "dir_info": {"editable": True}})
         with mock.patch.object(selfupdate, "_distribution", return_value=dist), \
                 mock.patch.object(selfupdate, "_is_uv_tool_env", return_value=False):
             info = selfupdate.detect_install()
         self.assertEqual(info.mode, "local")
-        self.assertEqual(info.repo, "/tmp/my swarm repo")
+        self.assertEqual(info.repo, "/tmp/my thebees repo")
         self.assertTrue(info.editable)
         self.assertEqual(info.installer, "uv")
         self.assertFalse(info.uv_tool)
 
-        dist2 = _FakeDist("pip\n", {"url": "file:///tmp/swarm-repo", "dir_info": {}})
+        dist2 = _FakeDist("pip\n", {"url": "file:///tmp/thebees-repo", "dir_info": {}})
         with mock.patch.object(selfupdate, "_distribution", return_value=dist2), \
                 mock.patch.object(selfupdate, "_is_uv_tool_env", return_value=True):
             info2 = selfupdate.detect_install()
@@ -48,7 +48,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
         self.assertTrue(info2.uv_tool)
 
         # A local wheel (`archive_info` instead of `dir_info`) is NOT treated as a git checkout.
-        wheel_dist = _FakeDist("pip\n", {"url": "file:///tmp/agent_swarm-0.1.0.whl", "archive_info": {}})
+        wheel_dist = _FakeDist("pip\n", {"url": "file:///tmp/thebees-0.1.0.whl", "archive_info": {}})
         with mock.patch.object(selfupdate, "_distribution", return_value=wheel_dist), \
                 mock.patch.object(selfupdate, "_checkout_from_source_tree", return_value=""):
             info3 = selfupdate.detect_install()
@@ -71,56 +71,56 @@ class SelfUpdateUnitTest(unittest.TestCase):
         self.assertTrue(info.editable)
 
         dist = _FakeDist("pip", {
-            "url": "https://github.com/STRML/swarm.git",
+            "url": "https://github.com/STRML/thebees.git",
             "vcs_info": {"vcs": "git", "commit_id": "abc123", "requested_revision": "main"},
         })
         with mock.patch.object(selfupdate, "_distribution", return_value=dist), \
                 mock.patch.object(selfupdate, "_is_uv_tool_env", return_value=False):
             info_vcs = selfupdate.detect_install()
         self.assertEqual(info_vcs.mode, "vcs")
-        self.assertEqual(info_vcs.vcs_url, "https://github.com/STRML/swarm.git")
+        self.assertEqual(info_vcs.vcs_url, "https://github.com/STRML/thebees.git")
         self.assertEqual(info_vcs.requested_revision, "main")
 
     def test_rebuild_command_selects_uv_tool_uv_pip_and_pip_with_vcs_force_reinstall(self):
         base = dict(
-            mode="local", repo="/tmp/swarm", vcs_url="", requested_revision="", commit_id="",
+            mode="local", repo="/tmp/thebees", vcs_url="", requested_revision="", commit_id="",
             python_exe="/venv/bin/python",
         )
         uv_tool = selfupdate.InstallInfo(**base, editable=False, installer="uv", uv_tool=True)
         self.assertEqual(
             selfupdate.rebuild_command(uv_tool, which=lambda n: "/usr/bin/uv" if n == "uv" else None),
-            ["/usr/bin/uv", "tool", "install", "--force", "--reinstall-package", "agent-swarm", "/tmp/swarm"],
+            ["/usr/bin/uv", "tool", "install", "--force", "--reinstall-package", "thebees", "/tmp/thebees"],
         )
 
         uv_venv = selfupdate.InstallInfo(**base, editable=True, installer="uv", uv_tool=False)
         self.assertEqual(
             selfupdate.rebuild_command(uv_venv, which=lambda n: "/usr/bin/uv" if n == "uv" else None),
             ["/usr/bin/uv", "pip", "install", "--python", "/venv/bin/python",
-             "--reinstall-package", "agent-swarm", "-e", "/tmp/swarm"],
+             "--reinstall-package", "thebees", "-e", "/tmp/thebees"],
         )
 
         pip_venv = selfupdate.InstallInfo(**base, editable=True, installer="pip", uv_tool=False)
         self.assertEqual(
             selfupdate.rebuild_command(pip_venv, which=lambda _: None, has_pip=True),
-            ["/venv/bin/python", "-m", "pip", "install", "-e", "/tmp/swarm"],
+            ["/venv/bin/python", "-m", "pip", "install", "-e", "/tmp/thebees"],
         )
 
         # Remote VCS install with pip MUST pass --force-reinstall because version stays 0.1.0.
         pip_vcs = selfupdate.InstallInfo(
-            mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git", requested_revision="main",
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/thebees.git", requested_revision="main",
             commit_id="1111111", editable=False, installer="pip", uv_tool=False, python_exe="/venv/bin/python",
         )
         self.assertEqual(
             selfupdate.rebuild_command(pip_vcs, which=lambda _: None, has_pip=True),
             ["/venv/bin/python", "-m", "pip", "install", "--upgrade", "--force-reinstall",
-             "git+https://github.com/STRML/swarm.git@main"],
+             "git+https://github.com/STRML/thebees.git@main"],
         )
 
         # Fallback to uv when pip is missing from a uv-created venv.
         self.assertEqual(
             selfupdate.rebuild_command(pip_venv, which=lambda n: "/usr/bin/uv" if n == "uv" else None, has_pip=False),
             ["/usr/bin/uv", "pip", "install", "--python", "/venv/bin/python",
-             "--reinstall-package", "agent-swarm", "-e", "/tmp/swarm"],
+             "--reinstall-package", "thebees", "-e", "/tmp/thebees"],
         )
 
     def test_rebuild_command_rejects_unsafe_vcs_urls_and_revisions(self):
@@ -143,7 +143,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
 
     def test_vcs_mode_run_check_ls_remote_pinned_warning_and_rebuild(self):
         info = selfupdate.InstallInfo(
-            mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git", requested_revision="main",
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/thebees.git", requested_revision="main",
             commit_id="1111111111111111111111111111111111111111",
             editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
         )
@@ -161,7 +161,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
         with mock.patch.object(selfupdate, "detect_install", return_value=info), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
                 mock.patch.object(selfupdate, "_run_cmd", side_effect=fake_run), \
-                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}, clear=True), \
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}, clear=True), \
                 contextlib.redirect_stdout(out):
             rc = cli.main(["--json", "selfupdate", "--check"])
         self.assertEqual(rc, 0)
@@ -174,7 +174,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
 
         # Pinned SHA warns user in output.
         pinned = selfupdate.InstallInfo(
-            mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git",
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/thebees.git",
             requested_revision="1111111111111111111111111111111111111111",
             commit_id="1111111111111111111111111111111111111111",
             editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
@@ -183,7 +183,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
         with mock.patch.object(selfupdate, "detect_install", return_value=pinned), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
                 mock.patch.object(selfupdate, "_run_cmd", side_effect=fake_run), \
-                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}, clear=True), \
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}, clear=True), \
                 contextlib.redirect_stdout(out):
             rc = cli.main(["selfupdate"])
         self.assertEqual(rc, 0)
@@ -194,27 +194,27 @@ class SelfUpdateUnitTest(unittest.TestCase):
         with mock.patch.object(selfupdate, "detect_install", return_value=info), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
                 mock.patch.object(selfupdate, "_run_cmd", side_effect=fake_run), \
-                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}, clear=True), \
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}, clear=True), \
                 contextlib.redirect_stdout(out):
             rc = cli.main(["selfupdate"])
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 1)
         self.assertIn("--force-reinstall", calls[0])
-        self.assertIn("source:  git+https://github.com/STRML/swarm.git@main", out.getvalue())
+        self.assertIn("source:  git+https://github.com/STRML/thebees.git@main", out.getvalue())
 
     def test_project_name_ignores_comments_and_other_sections_with_and_without_tomllib(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         comment_only = os.path.join(tmp, "comment.toml")
         with open(comment_only, "w", encoding="utf-8") as f:
-            f.write('# name = "agent-swarm"\n[tool.other]\nname = "agent-swarm"\n[project]\nname = "other"\n')
+            f.write('# name = "thebees"\n[tool.other]\nname = "thebees"\n[project]\nname = "other"\n')
         valid = os.path.join(tmp, "valid.toml")
         with open(valid, "w", encoding="utf-8") as f:
-            f.write('[project]\nname="agent-swarm"\n')
+            f.write('[project]\nname="thebees"\n')
         for mod in (selfupdate.tomllib, None):
             with mock.patch.object(selfupdate, "tomllib", mod):
                 self.assertEqual(selfupdate._project_name(comment_only), "other")
-                self.assertEqual(selfupdate._project_name(valid), "agent-swarm")
+                self.assertEqual(selfupdate._project_name(valid), "thebees")
 
 
 class SelfUpdateGitE2ETest(unittest.TestCase):
@@ -226,7 +226,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         self._git(None, "init", "--bare", self.origin)
         self._git(None, "clone", self.origin, self.seed)
         self._config_git(self.seed)
-        self._write(os.path.join(self.seed, "pyproject.toml"), '[project]\nname = "agent-swarm"\nversion = "0.1.0"\n')
+        self._write(os.path.join(self.seed, "pyproject.toml"), '[project]\nname = "thebees"\nversion = "0.1.0"\n')
         self._write(os.path.join(self.seed, "README.md"), "v1\n")
         self._git(self.seed, "add", ".")
         self._git(self.seed, "commit", "-m", "initial")
@@ -270,7 +270,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
             return real_run_cmd(cmd, cwd=cwd, timeout=timeout, env=env)
 
         out, err = io.StringIO(), io.StringIO()
-        env = {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}
+        env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}
         if env_extra:
             env.update(env_extra)
         with mock.patch.dict(os.environ, env, clear=True), \
@@ -328,7 +328,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
 
     def test_refuses_dirty_staged_detached_no_upstream_diverged_empty_repo_and_worker_env(self):
         # Worker shell refused with exit 2.
-        rc, _, err = self._run_cli(["selfupdate", "--repo", self.clone], env_extra={"SWARM_AGENT": "w1"})
+        rc, _, err = self._run_cli(["selfupdate", "--repo", self.clone], env_extra={"THEBEES_AGENT": "w1"})
         self.assertEqual(rc, 2)
         self.assertIn("workers cannot self-update", err)
 
@@ -369,13 +369,13 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("detached HEAD", err)
 
-    def test_refuses_non_swarm_repo_and_reports_rebuild_failure(self):
+    def test_refuses_non_thebees_repo_and_reports_rebuild_failure(self):
         other = os.path.join(self.tmp, "other-repo")
         self._git(None, "init", other)
-        self._write(os.path.join(other, "pyproject.toml"), '# name = "agent-swarm"\n[project]\nname = "other-pkg"\n')
+        self._write(os.path.join(other, "pyproject.toml"), '# name = "thebees"\n[project]\nname = "other-pkg"\n')
         rc, _, err = self._run_cli(["selfupdate", "--repo", other])
         self.assertEqual(rc, 1)
-        self.assertIn("not agent-swarm", err)
+        self.assertIn("not thebees", err)
 
         rc, _, err = self._run_cli(["selfupdate", "--repo", self.clone], rebuild_rc=1)
         self.assertEqual(rc, 1)
@@ -390,7 +390,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
             return real_git(repo, *args)
 
         out, err = io.StringIO(), io.StringIO()
-        env = {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}
+        env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(selfupdate, "_git", side_effect=failing_rev_list), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -409,7 +409,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         # 2. `--check` succeeds even when neither `uv` nor `pip` is available (it never rebuilds).
         out = io.StringIO()
         real_which = shutil.which
-        env = {k: v for k, v in os.environ.items() if k != "SWARM_AGENT"}
+        env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=False), \
                 mock.patch.object(selfupdate.shutil, "which", side_effect=lambda n: real_which(n) if n == "git" else None), \
@@ -420,7 +420,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
 
         # 3. VCS `--check` text matches JSON for short-SHA pin and missing commit_id.
         short_pin = selfupdate.InstallInfo(
-            mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git",
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/thebees.git",
             requested_revision="1111111", commit_id="1111111111111111111111111111111111111111",
             editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
         )
@@ -434,7 +434,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         self.assertNotIn("update available", out.getvalue())
 
         no_cid = selfupdate.InstallInfo(
-            mode="vcs", repo="", vcs_url="https://github.com/STRML/swarm.git",
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/thebees.git",
             requested_revision="main", commit_id="",
             editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
         )

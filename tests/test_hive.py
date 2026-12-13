@@ -13,7 +13,7 @@ try:
 except ImportError:  # pragma: no cover
     fakeredis = None
 
-from swarm import board, cli, hive, settings, store
+from thebees import board, cli, hive, settings, store
 try:
     from tests.test_board import ROOM, SIZE, BoardCase, text_of
 except ModuleNotFoundError:
@@ -178,7 +178,7 @@ class HiveBoardTests(BoardCase):
         self.r.hset(store.k_member(ROOM, "w1"), "track", "Board work")
 
     def make(self, hive_full=False, **values):
-        return board.SwarmBoard(self.r, ROOM, interval=0, settings=settings.Settings(**values), hive_full=hive_full)
+        return board.ThebeesBoard(self.r, ROOM, interval=0, settings=settings.Settings(**values), hive_full=hive_full)
 
     async def test_v_switches_the_roster_and_back(self):
         app = self.make()
@@ -280,7 +280,7 @@ class HiveBoardTests(BoardCase):
     async def test_settings_change_the_board_at_once_and_are_saved(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "sub", "board.json")
-            app = board.SwarmBoard(self.r, ROOM, interval=0, settings=settings.Settings(path))
+            app = board.ThebeesBoard(self.r, ROOM, interval=0, settings=settings.Settings(path))
             async with app.run_test(size=SIZE) as pilot:
                 await self.load(app, pilot)
                 await pilot.press("comma")
@@ -292,7 +292,7 @@ class HiveBoardTests(BoardCase):
                 self.assertTrue(app.state.hive_shown)
             with open(path) as f:
                 self.assertEqual(json.load(f), {"view": "hive", "bell": True, "message": False})
-            again = board.SwarmBoard(self.r, ROOM, interval=0, settings=settings.Settings(path))
+            again = board.ThebeesBoard(self.r, ROOM, interval=0, settings=settings.Settings(path))
             async with again.run_test(size=SIZE) as pilot:
                 await self.load(again, pilot)
                 self.assertTrue(again.state.hive_shown)
@@ -332,7 +332,7 @@ class HiveBoardTests(BoardCase):
         with tempfile.TemporaryDirectory() as folder:
             blocker = os.path.join(folder, "file")
             open(blocker, "w").close()
-            app = board.SwarmBoard(self.r, ROOM, interval=0, settings=settings.Settings(os.path.join(blocker, "board.json")))
+            app = board.ThebeesBoard(self.r, ROOM, interval=0, settings=settings.Settings(os.path.join(blocker, "board.json")))
             async with app.run_test(size=SIZE) as pilot:
                 await self.load(app, pilot)
                 await pilot.press("comma")
@@ -343,7 +343,7 @@ class HiveBoardTests(BoardCase):
                 self.assertEqual(app.state.view, "hive")
 
     async def test_the_picker_opens_settings_and_hands_them_to_the_next_board(self):
-        app = board.SwarmApp(self.r, picker_interval=0, board_interval=0)
+        app = board.ThebeesApp(self.r, picker_interval=0, board_interval=0)
         async with app.run_test(size=SIZE) as pilot:
             await pilot.pause(0.3)
             await pilot.press("comma")

@@ -1,4 +1,4 @@
-"""End-to-end: `swarm spawn` and `swarm headroom` use the built-in scores, against Redis (db 15) and fake seats."""
+"""End-to-end: `thebees spawn` and `thebees headroom` use the built-in scores, against Redis (db 15) and fake seats."""
 import json
 import os
 import signal
@@ -7,14 +7,14 @@ import sys
 import time
 import unittest
 
-from swarm import store
+from thebees import store
 
 try:
     from tests.probe_server import ProbeServer
-    from tests.test_worker_e2e import URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
     from probe_server import ProbeServer
-    from test_worker_e2e import URL, SwarmE2E, redis_up
+    from test_worker_e2e import URL, ThebeesE2E, redis_up
 
 SECTION = "headroom: {daily_pct: 14, floor_pct: 5}\n"
 
@@ -28,7 +28,7 @@ def read_file(path):
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class HeadroomSpawnE2E(SwarmE2E):
+class HeadroomSpawnE2E(ThebeesE2E):
     def setUp(self):
         super().setUp()
         self.pids = []
@@ -48,10 +48,10 @@ class HeadroomSpawnE2E(SwarmE2E):
         return f"meter: {{command: ['{sys.executable}', '{path}']}}"
 
     def use(self, text):
-        path = os.path.join(self.tmp, "swarm.yaml")
+        path = os.path.join(self.tmp, "thebees.yaml")
         with open(path, "w") as f:
             f.write(text)
-        self.env["SWARM_CONFIG"] = path
+        self.env["THEBEES_CONFIG"] = path
 
     def config(self, fast=10, slow=4, extra=""):
         return (
@@ -62,7 +62,7 @@ class HeadroomSpawnE2E(SwarmE2E):
 
     def spawn(self, *args):
         res = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", *args],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "spawn", *args],
             capture_output=True, text=True, env=self.env, timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -82,7 +82,7 @@ class HeadroomSpawnE2E(SwarmE2E):
 
     def test_words_that_look_like_the_tee_command_are_just_arguments_to_other_commands(self):
         res = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "send", "--from", "headroom", "--to", "tee", "--", "hello"],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "send", "--from", "headroom", "--to", "tee", "--", "hello"],
             capture_output=True, text=True, env=self.env, timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -127,7 +127,7 @@ class HeadroomSpawnE2E(SwarmE2E):
         lock = self.r.lock(store.k_spawn_lock(self.room), timeout=60)
         lock.acquire()
         proc = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", "--as", "w1"],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "spawn", "--as", "w1"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
         )
         self.addCleanup(proc.kill)
@@ -157,9 +157,9 @@ class HeadroomSpawnE2E(SwarmE2E):
         with open(path, "w") as f:
             f.write(
                 "import os, redis\n"
-                "r = redis.Redis.from_url(os.environ['SWARM_REDIS_URL'])\n"
-                "room = os.environ['SWARM_ROOM']\n"
-                "prefix = os.environ.get('SWARM_KEY_PREFIX') or 'swarm'\n"
+                "r = redis.Redis.from_url(os.environ['THEBEES_REDIS_URL'])\n"
+                "room = os.environ['THEBEES_ROOM']\n"
+                "prefix = os.environ.get('THEBEES_KEY_PREFIX') or 'thebees'\n"
                 "held = r.exists(f'{prefix}:lock:spawn:{room}') or r.exists(f'{prefix}:lock:pool:gpu-{room}')\n"
                 f"open({out!r}, 'a').write('locked' if held else 'free')\n"
                 "print(3)\n"
@@ -182,7 +182,7 @@ class HeadroomSpawnE2E(SwarmE2E):
         for mode, agent in ((None, "w1"), ("prefer", "w2")):
             with self.subTest(mode=mode):
                 if mode:
-                    self.swarm("local", mode)
+                    self.thebees("local", mode)
                 self.spawn("--as", agent)
         server.status = 500
         self.spawn("--as", "w3")
@@ -195,16 +195,16 @@ class HeadroomSpawnE2E(SwarmE2E):
         self.addCleanup(server.stop)
         out = os.path.join(self.tmp, "lock-states")
         self.use(self.lock_config(out, server.url))
-        self.swarm("local", "only")
+        self.thebees("local", "only")
         lock = self.r.lock(store.k_spawn_lock(self.room), timeout=60)
         lock.acquire()
         proc = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", "--as", "w1", "--role", "worker"],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "spawn", "--as", "w1", "--role", "worker"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
         )
         self.addCleanup(proc.kill)
         time.sleep(1.0)
-        self.swarm("local", "off")
+        self.thebees("local", "off")
         lock.release()
         stdout, stderr = proc.communicate(timeout=90)
         self.assertEqual(proc.returncode, 0, stderr)
@@ -236,7 +236,7 @@ class HeadroomSpawnE2E(SwarmE2E):
                 self.picker_config(f"open({runs!r}, 'a').write('x')\nprint({body})\n")
                 started = time.monotonic()
                 res = subprocess.run(
-                    [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", "--as", "w9"],
+                    [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "spawn", "--as", "w9"],
                     capture_output=True, text=True, env=self.env, timeout=60,
                 )
                 self.assertNotEqual(res.returncode, 0)
@@ -248,7 +248,7 @@ class HeadroomSpawnE2E(SwarmE2E):
     def test_a_picker_score_that_is_not_a_score_counts_as_failed_and_is_named_on_stderr(self):
         self.picker_config("print('{\"fast\": NaN, \"slow\": 3}')\n")
         res = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", "--as", "w1"],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "spawn", "--as", "w1"],
             capture_output=True, text=True, env=self.env, timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -269,7 +269,7 @@ class HeadroomSpawnE2E(SwarmE2E):
             f"  cloud: {{kind: cmd, {self.meter('cloud', 6)}}}\n" + SECTION
         )
         res = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "--json", "headroom"],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "--json", "headroom"],
             capture_output=True, text=True, env=self.env, timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -278,7 +278,7 @@ class HeadroomSpawnE2E(SwarmE2E):
         self.assertEqual(seats["cloud"]["score"], 6.0)
         server.status = 500
         down = json.loads(subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "--json", "headroom"],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "--json", "headroom"],
             capture_output=True, text=True, env=self.env, timeout=60,
         ).stdout)["seats"]["gpu"]
         self.assertIsNone(down["score"])

@@ -18,8 +18,8 @@ try:
 except ImportError:  # pragma: no cover
     redis = None
 
-from swarm import codex_rule, store, worker
-from swarm import config as swarm_config
+from thebees import codex_rule, store, worker
+from thebees import config as thebees_config
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
@@ -28,7 +28,7 @@ except ModuleNotFoundError:
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 SRC = os.path.join(ROOT, "src")
-URL = os.environ.get("SWARM_TEST_URL", "redis://127.0.0.1:6379/15")
+URL = os.environ.get("THEBEES_TEST_URL", "redis://127.0.0.1:6379/15")
 
 
 def redis_up():
@@ -36,8 +36,8 @@ def redis_up():
         up = redis is not None and redis.Redis.from_url(URL).ping()
     except redis.RedisError:
         up = False
-    if not up and os.environ.get("SWARM_TEST_REQUIRE_REDIS"):
-        raise RuntimeError(f"SWARM_TEST_REQUIRE_REDIS is set but Redis is not reachable at {URL}")
+    if not up and os.environ.get("THEBEES_TEST_REQUIRE_REDIS"):
+        raise RuntimeError(f"THEBEES_TEST_REQUIRE_REDIS is set but Redis is not reachable at {URL}")
     return up
 
 
@@ -110,15 +110,15 @@ class PeakContextAndConfigTest(unittest.TestCase):
         self.assertIsNone(agy_out.get("peak_context"))
 
     def test_config_validates_cold_and_coalesce_settings(self):
-        cfg_path = os.path.join(self.tmp, "swarm.yaml")
-        cfg = swarm_config.load(cfg_path)
+        cfg_path = os.path.join(self.tmp, "thebees.yaml")
+        cfg = thebees_config.load(cfg_path)
         self.assertEqual(cfg["cold_minutes"], 60.0)
         self.assertEqual(cfg["cold_context_tokens"], 150000.0)
         self.assertEqual(cfg["coalesce_seconds"], 3.0)
 
         with open(cfg_path, "w", encoding="utf-8") as f:
             f.write("cold_minutes: 0\ncold_context_tokens: 0\ncoalesce_seconds: 0\n")
-        zero = swarm_config.load(cfg_path)
+        zero = thebees_config.load(cfg_path)
         self.assertEqual((zero["cold_minutes"], zero["cold_context_tokens"], zero["coalesce_seconds"]), (0.0, 0.0, 0.0))
 
         for key in ("cold_minutes", "cold_context_tokens", "coalesce_seconds"):
@@ -127,7 +127,7 @@ class PeakContextAndConfigTest(unittest.TestCase):
                     with open(cfg_path, "w", encoding="utf-8") as f:
                         f.write(f"{key}: {bad}\n")
                     with self.assertRaises(SystemExit) as caught:
-                        swarm_config.load(cfg_path)
+                        thebees_config.load(cfg_path)
                     self.assertIn(key, str(caught.exception))
 
 
@@ -139,7 +139,7 @@ class SendDoingPromptAndRuleTest(unittest.TestCase):
         self.assertIn("--doing", prompt)
         self.assertIn("nothing to post", prompt.lower())
         self.assertTrue(
-            any("--doing" in line and "swarm send" in line for line in prompt.splitlines()),
+            any("--doing" in line and "thebees send" in line for line in prompt.splitlines()),
             prompt,
         )
         self.assertEqual(codex_rule.VERBS, ("send", "poll", "state", "tail", "roster", "wait", "search", "notes"))
@@ -163,8 +163,8 @@ CLAUDE_COLD_SEAT = textwrap.dedent("""\
         with open(marker, "w") as f:
             f.write("work-on-disk")
     subprocess.run([
-        sys.executable, "-m", "swarm", "--url", os.environ["SWARM_REDIS_URL"],
-        "--room", os.environ["SWARM_ROOM"], "send", "--from", os.environ["SWARM_AGENT"],
+        sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
+        "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
         "--to", "coord", f"progress turn {turn}",
     ], check=True, capture_output=True, timeout=10)
     peak = int(os.environ.get("FAKE_PEAK_CONTEXT", "200000"))
@@ -197,8 +197,8 @@ OMP_COLD_SEAT = textwrap.dedent("""\
     with open(log, "a") as f:
         f.write(json.dumps({"resumed": resumed, "argv": argv, "prompt": prompt}) + "\\n")
     subprocess.run([
-        sys.executable, "-m", "swarm", "--url", os.environ["SWARM_REDIS_URL"],
-        "--room", os.environ["SWARM_ROOM"], "send", "--from", os.environ["SWARM_AGENT"],
+        sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
+        "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
         "--to", "coord", "omp progress",
     ], check=True, capture_output=True, timeout=10)
     peak = int(os.environ.get("FAKE_PEAK_CONTEXT", "200000"))
@@ -213,10 +213,10 @@ SIMPLE_CMD_SEAT = textwrap.dedent("""\
     prompt = sys.stdin.read()
     log = os.environ["FAKE_LOG"]
     with open(log, "a") as f:
-        f.write(json.dumps({"session": os.environ.get("SWARM_SESSION", ""), "prompt": prompt, "pid": os.getpid()}) + "\\n")
+        f.write(json.dumps({"session": os.environ.get("THEBEES_SESSION", ""), "prompt": prompt, "pid": os.getpid()}) + "\\n")
     subprocess.run([
-        sys.executable, "-m", "swarm", "--url", os.environ["SWARM_REDIS_URL"],
-        "--room", os.environ["SWARM_ROOM"], "send", "--from", os.environ["SWARM_AGENT"],
+        sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
+        "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
         "--to", "coord", "ack",
     ], check=True, capture_output=True, timeout=10)
     print(json.dumps({"type": "result", "session_id": "sess-1", "usage": {"input_tokens": 10, "output_tokens": 5}}))
@@ -241,27 +241,27 @@ class TokenSavingsE2E(unittest.TestCase):
         for folder in (self.home, self.state, self.codex, self.claude_dir, self.bindir, self.work):
             os.makedirs(folder, exist_ok=True)
         self.log = os.path.join(self.tmp, "seat.log")
-        self.cfg_path = os.path.join(self.tmp, "swarm.yaml")
+        self.cfg_path = os.path.join(self.tmp, "thebees.yaml")
         self.cmd_seat = os.path.join(self.tmp, "cmd_seat.py")
         with open(self.cmd_seat, "w", encoding="utf-8") as f:
             f.write(SIMPLE_CMD_SEAT)
         pypath = os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p)
         self.env = {
-            "SWARM_KEY_PREFIX": self.prefix,
+            "THEBEES_KEY_PREFIX": self.prefix,
             "HOME": self.home,
-            "SWARM_HOME": self.home,
-            "SWARM_STATE_DIR": self.state,
+            "THEBEES_HOME": self.home,
+            "THEBEES_STATE_DIR": self.state,
             "CODEX_HOME": self.codex,
             "CLAUDE_CONFIG_DIR": self.claude_dir,
-            "SWARM_CONFIG": self.cfg_path,
-            "SWARM_REDIS_URL": URL,
-            "SWARM_ROOM": self.room,
-            "SWARM_COORDINATOR": "coord",
-            "SWARM_WAIT_SECS": "0.5",
-            "SWARM_HEARTBEAT_SECS": "0.2",
+            "THEBEES_CONFIG": self.cfg_path,
+            "THEBEES_REDIS_URL": URL,
+            "THEBEES_ROOM": self.room,
+            "THEBEES_COORDINATOR": "coord",
+            "THEBEES_WAIT_SECS": "0.5",
+            "THEBEES_HEARTBEAT_SECS": "0.2",
             # Fast wakes by default; the four coalescing tests below opt back into their configured window.
-            "SWARM_COALESCE_SECS": "0",
-            "SWARM_SEAT_CMD": f"{sys.executable} {self.cmd_seat}",
+            "THEBEES_COALESCE_SECS": "0",
+            "THEBEES_SEAT_CMD": f"{sys.executable} {self.cmd_seat}",
             "FAKE_LOG": self.log,
             "PATH": f"{self.bindir}:/usr/bin:/bin",
             "PYTHONPATH": pypath,
@@ -312,17 +312,17 @@ class TokenSavingsE2E(unittest.TestCase):
         with open(self.cfg_path, "w", encoding="utf-8") as f:
             f.write(text)
 
-    def swarm(self, *args, env=None, timeout=20):
+    def thebees(self, *args, env=None, timeout=20):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, *args],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
             capture_output=True, text=True, env={**self.env, **(env or {})}, timeout=timeout,
         )
 
     def start_worker(self, agent="w1", harness="cmd", **extra_env):
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", agent, "--replay", "--role", "worker", "--harness", harness)
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", agent, "--replay", "--role", "worker", "--harness", harness)
         p = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", agent, harness, "--workspace", self.work],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "worker", agent, harness, "--workspace", self.work],
             env={**self.env, **extra_env},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -357,16 +357,16 @@ class TokenSavingsE2E(unittest.TestCase):
             f"seats:\n  c: {{kind: claude, launcher: ['{seat}']}}\n"
         )
         work_file = os.path.join(self.work, "artifact.txt")
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         brief_text = "FULL BRIEF BODY: own src/foo.py and never break bar."
-        self.swarm("send", "--from", "coord", "--to", "@w1", "--topic", "brief", brief_text)
+        self.thebees("send", "--from", "coord", "--to", "@w1", "--topic", "brief", brief_text)
         self.start_worker(harness="c", FAKE_WORK_FILE=work_file, FAKE_PEAK_CONTEXT="200000")
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting")
         first_sid = self.seat_calls()[0]["sid"]
         self.assertTrue(os.path.exists(work_file))
         self.assertAlmostEqual(float(self.member()["cost_usd"]), 1.0)
 
-        self.assertEqual(self.swarm("notes", "--as", "w1", "REMEMBER: chose plan B").returncode, 0)
+        self.assertEqual(self.thebees("notes", "--as", "w1", "REMEMBER: chose plan B").returncode, 0)
 
         # Age the saved context file by 65 minutes so next wake is a cold resume.
         ctx_path = os.path.join(self.state, self.room, "w1.c.context")
@@ -376,23 +376,23 @@ class TokenSavingsE2E(unittest.TestCase):
         with open(ctx_path, "w", encoding="utf-8") as f:
             json.dump(ctx, f)
 
-        self.swarm("send", "--from", "coord", "--to", "w1", "follow-up after break")
+        self.thebees("send", "--from", "coord", "--to", "w1", "follow-up after break")
         self.wait_for(lambda: self.member().get("turns") == "2" and self.member().get("state") == "waiting")
         second = self.seat_calls()[1]
         self.assertEqual(second["resumed"], "", "cold wake must start a fresh session, not resume")
         self.assertNotEqual(second["sid"], first_sid)
-        self.assertIn("swarm tail --room", second["prompt"])
+        self.assertIn("thebees tail --room", second["prompt"])
         self.assertIn(brief_text, second["prompt"])
         self.assertIn("progress turn 1", second["prompt"])
         self.assertIn("follow-up after break", second["prompt"])
         self.assertIn("REMEMBER: chose plan B", second["prompt"])
-        self.assertIn(f"swarm search --room {self.room} --agent w1", second["prompt"])
-        self.assertIn(f"swarm notes --room {self.room} --as w1 -", second["prompt"])
+        self.assertIn(f"thebees search --room {self.room} --agent w1", second["prompt"])
+        self.assertIn(f"thebees notes --room {self.room} --as w1 -", second["prompt"])
         self.assertEqual(read_text(work_file), "work-on-disk")
         self.assertAlmostEqual(float(self.member()["cost_usd"]), 1.4)
 
         # Turn 3 immediately after (warm) resumes the new session and adds only the delta (+0.5 -> 1.9).
-        self.swarm("send", "--from", "coord", "--to", "w1", "warm follow-up")
+        self.thebees("send", "--from", "coord", "--to", "w1", "warm follow-up")
         self.wait_for(lambda: self.member().get("turns") == "3" and self.member().get("state") == "waiting")
         third = self.seat_calls()[2]
         self.assertEqual(third["resumed"], second["sid"])
@@ -406,8 +406,8 @@ class TokenSavingsE2E(unittest.TestCase):
             "cold_context_tokens: 150000\n"
             f"seats:\n  o: {{kind: omp, launcher: ['{seat}']}}\n"
         )
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("send", "--from", "coord", "--to", "@w1", "--topic", "brief", "OMP FULL BRIEF")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("send", "--from", "coord", "--to", "@w1", "--topic", "brief", "OMP FULL BRIEF")
         self.start_worker(harness="o", FAKE_PEAK_CONTEXT="200000")
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting")
         ctx_path = os.path.join(self.state, self.room, "w1.o.context")
@@ -417,7 +417,7 @@ class TokenSavingsE2E(unittest.TestCase):
         with open(ctx_path, "w", encoding="utf-8") as f:
             json.dump(ctx, f)
 
-        self.swarm("send", "--from", "coord", "--to", "w1", "after idle")
+        self.thebees("send", "--from", "coord", "--to", "w1", "after idle")
         self.wait_for(lambda: self.member().get("turns") == "2" and self.member().get("state") == "waiting")
         second = self.seat_calls()[1]
         self.assertFalse(second["resumed"])
@@ -481,7 +481,7 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_first_spawn_with_large_backlog_delivers_brief_in_wake_1(self):
         self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         stream = store.k_stream(self.room)
         pipe = self.r.pipeline(transaction=False)
         # 250 entries: 20 broadcasts to all scattered across entries 110..250 so they span the 100-entry page boundary.
@@ -494,7 +494,7 @@ class TokenSavingsE2E(unittest.TestCase):
         brief_file = os.path.join(self.tmp, "brief.md")
         with open(brief_file, "w", encoding="utf-8") as f:
             f.write("UNIQUE_BRIEF_FOR_FIRST_SPAWN")
-        res = self.swarm("spawn", "--as", "w1", "--harness", "cmd", "--brief", brief_file, "--workspace", self.work)
+        res = self.thebees("spawn", "--as", "w1", "--harness", "cmd", "--brief", brief_file, "--workspace", self.work)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.pids.append(json.loads(res.stdout)["pid"])
         self.wait_for(lambda: self.member("w1").get("turns") == "1", timeout=15)
@@ -504,11 +504,11 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_respawn_with_stale_cursor_delivers_unread_mail_and_new_brief_in_wake_1(self):
         self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         brief1 = os.path.join(self.tmp, "brief1.md")
         with open(brief1, "w", encoding="utf-8") as f:
             f.write("INITIAL_BRIEF")
-        res1 = self.swarm("spawn", "--as", "w1", "--harness", "cmd", "--brief", brief1, "--workspace", self.work)
+        res1 = self.thebees("spawn", "--as", "w1", "--harness", "cmd", "--brief", brief1, "--workspace", self.work)
         self.assertEqual(res1.returncode, 0, res1.stderr)
         pid1 = json.loads(res1.stdout)["pid"]
         self.pids.append(pid1)
@@ -533,7 +533,7 @@ class TokenSavingsE2E(unittest.TestCase):
         brief2 = os.path.join(self.tmp, "brief2.md")
         with open(brief2, "w", encoding="utf-8") as f:
             f.write("RESPAWN_NEW_BRIEF")
-        res2 = self.swarm("spawn", "--as", "w1", "--harness", "cmd", "--brief", brief2, "--workspace", self.work)
+        res2 = self.thebees("spawn", "--as", "w1", "--harness", "cmd", "--brief", brief2, "--workspace", self.work)
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.pids.append(json.loads(res2.stdout)["pid"])
         self.wait_for(lambda: len(self.seat_calls()) >= 2, timeout=15)
@@ -542,47 +542,47 @@ class TokenSavingsE2E(unittest.TestCase):
         self.assertIn("UNREAD_LATE_140", respawn_wake1)
         self.assertIn("RESPAWN_NEW_BRIEF", respawn_wake1)
 
-    # ---- Item 3: swarm send --doing ----
+    # ---- Item 3: thebees send --doing ----
 
     def test_send_doing_sets_doing_without_changing_state_and_preserves_refusals(self):
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker")
-        self.swarm("state", "--as", "w1", "working", "--doing", "initial")
-        res = self.swarm("send", "--from", "w1", "--to", "coord", "--doing", "running tests", "progress report")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker")
+        self.thebees("state", "--as", "w1", "working", "--doing", "initial")
+        res = self.thebees("send", "--from", "w1", "--to", "coord", "--doing", "running tests", "progress report")
         self.assertEqual(res.returncode, 0, res.stderr)
         m = self.member("w1")
         self.assertEqual(m["doing"], "running tests")
         self.assertEqual(m["state"], "working")
 
         # State stays waiting when send --doing is called while waiting.
-        self.swarm("state", "--as", "w1", "waiting")
-        res2 = self.swarm("send", "--from", "w1", "--to", "coord", "--doing", "awaiting review", "ready")
+        self.thebees("state", "--as", "w1", "waiting")
+        res2 = self.thebees("send", "--from", "w1", "--to", "coord", "--doing", "awaiting review", "ready")
         self.assertEqual(res2.returncode, 0, res2.stderr)
         m2 = self.member("w1")
         self.assertEqual(m2["doing"], "awaiting review")
         self.assertEqual(m2["state"], "waiting")
 
         # Refusals leave doing untouched.
-        bad_stop = self.swarm("send", "--from", "w1", "--to", "w1", "--doing", "bad1", store.SHUTDOWN)
+        bad_stop = self.thebees("send", "--from", "w1", "--to", "w1", "--doing", "bad1", store.SHUTDOWN)
         self.assertEqual(bad_stop.returncode, 2)
         self.assertEqual(self.member("w1")["doing"], "awaiting review")
 
-        bad_done = self.swarm("send", "--from", "coord", "--kind", "done", "--doing", "bad2", "done")
+        bad_done = self.thebees("send", "--from", "coord", "--kind", "done", "--doing", "bad2", "done")
         self.assertEqual(bad_done.returncode, 2)
         self.assertNotEqual(self.member("coord").get("doing"), "bad2")
 
-        bad_spoof = self.swarm("send", "--from", "coord", "--to", "all", "--doing", "spoof", "hi", env={"SWARM_AGENT": "w1"})
+        bad_spoof = self.thebees("send", "--from", "coord", "--to", "all", "--doing", "spoof", "hi", env={"THEBEES_AGENT": "w1"})
         self.assertEqual(bad_spoof.returncode, 2)
         self.assertNotEqual(self.member("coord").get("doing"), "spoof")
 
         # send does not accept --state (cannot set blocked/retired).
-        bad_state = self.swarm("send", "--from", "w1", "--to", "coord", "--state", "blocked", "hi")
+        bad_state = self.thebees("send", "--from", "w1", "--to", "coord", "--state", "blocked", "hi")
         self.assertEqual(bad_state.returncode, 2)
 
     def test_send_doing_refuses_non_member_and_creates_no_hash(self):
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         before_len = self.r.xlen(store.k_stream(self.room))
-        res = self.swarm("send", "--from", "ghost", "--to", "coord", "--doing", "lurking", "hello")
+        res = self.thebees("send", "--from", "ghost", "--to", "coord", "--doing", "lurking", "hello")
         self.assertEqual(res.returncode, 1)
         self.assertIn("no member 'ghost'", res.stderr)
         self.assertEqual(self.r.exists(store.k_member(self.room, "ghost")), 0)
@@ -591,10 +591,10 @@ class TokenSavingsE2E(unittest.TestCase):
     # ---- PR 49 review blockers & hardening ----
 
     def test_cold_rotation_keeps_session_and_context_on_failure_and_retries_fresh_with_prefix(self):
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker")
-        self.swarm("send", "--from", "coord", "--to", "@w1", "--topic", "brief", "THE BRIEF TEXT")
-        self.swarm("send", "--from", "w1", "--to", "coord", "my last status post")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker")
+        self.thebees("send", "--from", "coord", "--to", "@w1", "--topic", "brief", "THE BRIEF TEXT")
+        self.thebees("send", "--from", "w1", "--to", "coord", "my last status post")
 
         w = worker.Worker.__new__(worker.Worker)
         w.r, w.room, w.agent, w.state_dir, w.key = self.r, self.room, "w1", self.tmp, "k"
@@ -660,8 +660,8 @@ class TokenSavingsE2E(unittest.TestCase):
         self.assertEqual(w.last_context()[2], 5000)
 
     def test_cold_context_prefix_notes_missing_brief_and_bounds_long_brief(self):
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker")
         w = worker.Worker.__new__(worker.Worker)
         w.r, w.room, w.agent, w.coordinator = self.r, self.room, "w1", "coord"
 
@@ -671,15 +671,15 @@ class TokenSavingsE2E(unittest.TestCase):
 
         # Very long brief (25,000 chars) -> bounded at 20,000 chars with a truncation note.
         long_brief = "A" * 25000
-        self.swarm("send", "--from", "coord", "--to", "@w1", "--topic", "brief", long_brief)
+        self.thebees("send", "--from", "coord", "--to", "@w1", "--topic", "brief", long_brief)
         bounded_prefix = w.cold_context_prefix("Starting fresh.")
         self.assertNotIn("A" * 20500, bounded_prefix)
         self.assertIn("20,000", bounded_prefix)
         self.assertIn("truncated", bounded_prefix.lower())
 
     def test_drain_to_head_caps_posts_and_bytes_with_brief_direct_newest_first_and_omission_line(self):
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker")
         stream = store.k_stream(self.room)
         # Seed a brief + 300 posts (150 @w1 direct posts and 150 'all' broadcasts).
         self.r.xadd(stream, store.make_fields("coord", "@w1", "THE_ROOM_BRIEF", topic="brief"))
@@ -705,16 +705,16 @@ class TokenSavingsE2E(unittest.TestCase):
         self.assertTrue(all(m["to"] != "all" for m in delivered))
         rendered = w.render(delivered)
         self.assertIn("201", rendered)  # 301 total - 100 kept = 201 left out
-        self.assertIn("swarm tail", rendered)
-        self.assertIn("swarm inbox", rendered)
+        self.assertIn("thebees tail", rendered)
+        self.assertIn("thebees inbox", rendered)
         # Moving cursor to head means nothing is delivered twice.
         w.commit(last)
         again, _, _ = w.read_deliverable(block_ms=10)
         self.assertEqual(again, [])
 
     def test_drain_to_head_caps_at_200kb_even_with_fewer_than_100_posts(self):
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker")
         stream = store.k_stream(self.room)
         # 40 direct posts of 10 KB each = 400 KB (> 200 KB cap, < 100 post cap).
         pipe = self.r.pipeline(transaction=False)
@@ -733,14 +733,14 @@ class TokenSavingsE2E(unittest.TestCase):
         self.assertIn("big-39-", delivered[0]["body"])
         rendered = w.render(delivered)
         self.assertIn("left out", rendered)
-        self.assertIn("swarm tail", rendered)
-        self.assertIn("swarm inbox", rendered)
+        self.assertIn("thebees tail", rendered)
+        self.assertIn("thebees inbox", rendered)
 
     # ---- Item 4: Coalescing ----
 
     def test_coalesce_batches_rapid_mail_and_ignores_unrelated_traffic(self):
         self.use_config("coalesce_seconds: 0.6\nseats:\n  cmd: {kind: cmd}\n")
-        self.env.pop("SWARM_COALESCE_SECS", None)  # the window must come from coalesce_seconds in the config
+        self.env.pop("THEBEES_COALESCE_SECS", None)  # the window must come from coalesce_seconds in the config
         self.start_worker()
         self.wait_for(lambda: self.member().get("state") == "waiting")
         stream = store.k_stream(self.room)
@@ -760,8 +760,8 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_coalesce_caps_total_wait_at_max_seconds(self):
         self.use_config("coalesce_seconds: 0.5\nseats:\n  cmd: {kind: cmd}\n")
-        self.env.pop("SWARM_COALESCE_SECS", None)  # the window must come from coalesce_seconds in the config
-        self.start_worker(SWARM_COALESCE_MAX_SECS="1.0")
+        self.env.pop("THEBEES_COALESCE_SECS", None)  # the window must come from coalesce_seconds in the config
+        self.start_worker(THEBEES_COALESCE_MAX_SECS="1.0")
         self.wait_for(lambda: self.member().get("state") == "waiting")
         t0 = time.monotonic()
         # Keep writing every 0.2s for 4s. The 0.5s quiet window never closes while the drip runs, so only the
@@ -781,39 +781,39 @@ class TokenSavingsE2E(unittest.TestCase):
 
     def test_coalesce_never_delays_stop_done_or_local_only_switch(self):
         self.use_config("coalesce_seconds: 6\nseats:\n  cmd: {kind: cmd}\n")
-        self.env["SWARM_COALESCE_SECS"] = "6"
+        self.env["THEBEES_COALESCE_SECS"] = "6"
 
         # (a) stop
         p_stop = self.start_worker(agent="wstop")
         self.wait_for(lambda: self.member("wstop").get("state") == "waiting")
-        self.swarm("send", "--from", "coord", "--to", "wstop", "normal mail")
+        self.thebees("send", "--from", "coord", "--to", "wstop", "normal mail")
         time.sleep(0.2)
         t0 = time.monotonic()
-        self.swarm("stop", "wstop", "--from", "coord")
+        self.thebees("stop", "wstop", "--from", "coord")
         self.assertEqual(p_stop.wait(timeout=4), 0)
         self.assertLess(time.monotonic() - t0, 5.0)
 
         # (b) done
         p_done = self.start_worker(agent="wdone")
         self.wait_for(lambda: self.member("wdone").get("state") == "waiting")
-        self.swarm("send", "--from", "coord", "--to", "wdone", "normal mail")
+        self.thebees("send", "--from", "coord", "--to", "wdone", "normal mail")
         time.sleep(0.2)
         t0 = time.monotonic()
-        self.swarm("done", "--from", "coord", "all done")
+        self.thebees("done", "--from", "coord", "all done")
         self.assertEqual(p_done.wait(timeout=4), 0)
         self.assertLess(time.monotonic() - t0, 5.0)
 
         # (c) local-only switch (use fresh room so prior done doesn't affect it)
         old_room = self.room
         self.room = "swts-" + uuid.uuid4().hex[:8]
-        self.env["SWARM_ROOM"] = self.room
+        self.env["THEBEES_ROOM"] = self.room
         try:
             self.start_worker(agent="wloc")
             self.wait_for(lambda: self.member("wloc").get("state") == "waiting")
-            self.swarm("send", "--from", "coord", "--to", "wloc", "mail before local-only")
+            self.thebees("send", "--from", "coord", "--to", "wloc", "mail before local-only")
             time.sleep(0.2)
             t0 = time.monotonic()
-            res = self.swarm("local", "only")
+            res = self.thebees("local", "only")
             self.assertEqual(res.returncode, 0, res.stderr)
             self.wait_for(lambda: self.member("wloc").get("turns") == "1", timeout=4)
             self.assertLess(time.monotonic() - t0, 5.0)
@@ -823,20 +823,20 @@ class TokenSavingsE2E(unittest.TestCase):
                 self.r.delete(key)
             self.r.delete(store.k_stream(self.room))
             self.room = old_room
-            self.env["SWARM_ROOM"] = old_room
+            self.env["THEBEES_ROOM"] = old_room
 
-    def test_coordinator_swarm_wait_is_not_affected_by_coalesce(self):
+    def test_coordinator_thebees_wait_is_not_affected_by_coalesce(self):
         self.use_config("coalesce_seconds: 6\nseats:\n  cmd: {kind: cmd}\n")
-        self.env["SWARM_COALESCE_SECS"] = "6"
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.env["THEBEES_COALESCE_SECS"] = "6"
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         waiter = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "wait", "--as", "coord", "--timeout", "10"],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "wait", "--as", "coord", "--timeout", "10"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
         )
         self.procs.append(waiter)
         time.sleep(0.2)
         t0 = time.monotonic()
-        self.swarm("send", "--from", "w1", "--to", "coord", "instant reply")
+        self.thebees("send", "--from", "w1", "--to", "coord", "instant reply")
         out, err = waiter.communicate(timeout=4)
         self.assertEqual(waiter.returncode, 0, err)
         self.assertIn("instant reply", out)

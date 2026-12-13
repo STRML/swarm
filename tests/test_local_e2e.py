@@ -13,14 +13,14 @@ import unittest
 from datetime import datetime, timedelta
 from unittest import mock
 
-from swarm import local, spawn, store
+from thebees import local, spawn, store
 
 try:
     from tests.probe_server import ProbeServer, closed_port_url
-    from tests.test_worker_e2e import URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
     from probe_server import ProbeServer, closed_port_url
-    from test_worker_e2e import URL, SwarmE2E, redis_up
+    from test_worker_e2e import URL, ThebeesE2E, redis_up
 
 MODEL = "gpu-box/deepseek-v4"
 
@@ -31,7 +31,7 @@ def window(start_hours, end_hours):
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class LocalE2E(SwarmE2E):
+class LocalE2E(ThebeesE2E):
     def setUp(self):
         super().setUp()
         self.room_b = self.room + "-b"
@@ -68,20 +68,20 @@ class LocalE2E(SwarmE2E):
         return text + section
 
     def use(self, config):
-        path = os.path.join(self.tmp, "swarm.yaml")
+        path = os.path.join(self.tmp, "thebees.yaml")
         with open(path, "w") as f:
             f.write(config)
-        self.env["SWARM_CONFIG"] = path
+        self.env["THEBEES_CONFIG"] = path
 
-    def run_swarm(self, *args, room=None, timeout=60):
+    def run_thebees(self, *args, room=None, timeout=60):
         argv = ["--url", URL, "--room", room or self.room, *args]
         return subprocess.run(
-            [sys.executable, "-m", "swarm", *argv],
+            [sys.executable, "-m", "thebees", *argv],
             capture_output=True, text=True, env=self.env, timeout=timeout,
         )
 
     def spawn(self, *args, room=None):
-        return self.run_swarm("spawn", *args, room=room)
+        return self.run_thebees("spawn", *args, room=room)
 
     def spawn_ok(self, *args, room=None):
         res = self.spawn(*args, room=room)
@@ -91,7 +91,7 @@ class LocalE2E(SwarmE2E):
         return out
 
     def status(self, room=None):
-        res = self.run_swarm("--json", "local", room=room)
+        res = self.run_thebees("--json", "local", room=room)
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)
 
@@ -122,7 +122,7 @@ class LocalE2E(SwarmE2E):
                 self.assertEqual(row["up"], up)
                 self.assertIn(reason, row["reason"])
                 self.assertEqual(row["score"], 100.0 if up else None)
-        text = self.run_swarm("local").stdout
+        text = self.run_thebees("local").stdout
         self.assertIn("gpu", text)
         self.assertIn("timed out", text)
 
@@ -146,7 +146,7 @@ class LocalE2E(SwarmE2E):
     def test_prefer_falls_back_to_cloud_and_names_the_full_pool(self):
         self.use(self.config(capacity=1))
         self.fill_the_pool()
-        self.assertEqual(self.run_swarm("local", "prefer", room=self.room_b).returncode, 0)
+        self.assertEqual(self.run_thebees("local", "prefer", room=self.room_b).returncode, 0)
         res = self.spawn("--as", "b1", room=self.room_b)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.pids.append(json.loads(res.stdout)["pid"])
@@ -157,7 +157,7 @@ class LocalE2E(SwarmE2E):
     def test_only_exits_5_when_the_pool_is_full(self):
         self.use(self.config(capacity=1))
         self.fill_the_pool()
-        self.run_swarm("local", "only", room=self.room_b)
+        self.run_thebees("local", "only", room=self.room_b)
         res = self.spawn("--as", "b1", room=self.room_b)
         self.assertEqual(res.returncode, 5)
         self.assertIn(self.pool, res.stderr)
@@ -166,7 +166,7 @@ class LocalE2E(SwarmE2E):
 
     def test_only_exits_5_when_the_probe_is_down(self):
         self.use(self.config(probe=closed_port_url()))
-        self.run_swarm("local", "only")
+        self.run_thebees("local", "only")
         res = self.spawn("--as", "w1")
         self.assertEqual(res.returncode, 5)
         self.assertIn("refused", res.stderr)
@@ -175,10 +175,10 @@ class LocalE2E(SwarmE2E):
         self.server.delay = 0.6
         self.use(self.config(capacity=1))
         for room in (self.room, self.room_b):
-            self.run_swarm("local", "only", room=room)
+            self.run_thebees("local", "only", room=room)
         procs = [
             subprocess.Popen(
-                [sys.executable, "-m", "swarm", "--url", URL, "--room", room, "spawn", "--as", "w1"],
+                [sys.executable, "-m", "thebees", "--url", URL, "--room", room, "spawn", "--as", "w1"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
             )
             for room in (self.room, self.room_b)
@@ -193,10 +193,10 @@ class LocalE2E(SwarmE2E):
         self.server.delay = 0.6
         self.use(self.config(capacity=1))
         for room in (self.room, self.room_b):
-            self.run_swarm("local", "prefer", room=room)
+            self.run_thebees("local", "prefer", room=room)
         procs = [
             subprocess.Popen(
-                [sys.executable, "-m", "swarm", "--url", URL, "--room", room, "spawn", "--as", "w1"],
+                [sys.executable, "-m", "thebees", "--url", URL, "--room", room, "spawn", "--as", "w1"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
             )
             for room in (self.room, self.room_b)
@@ -225,7 +225,7 @@ class LocalE2E(SwarmE2E):
 
     def test_a_respawn_does_not_count_its_own_slot(self):
         self.use(self.config(capacity=1))
-        self.run_swarm("local", "only")
+        self.run_thebees("local", "only")
         first = self.spawn_ok("--as", "w1")
         os.kill(first["pid"], signal.SIGKILL)
         self.wait_for(lambda: subprocess.run(["kill", "-0", str(first["pid"])], capture_output=True).returncode)
@@ -235,11 +235,11 @@ class LocalE2E(SwarmE2E):
     def test_respawning_a_retired_member_holds_its_slot_before_the_worker_starts(self):
         self.use(self.config(capacity=1))
         self.fill_the_pool()
-        self.run_swarm("stop", "a1", "done")
+        self.run_thebees("stop", "a1", "done")
         self.wait_for(lambda: self.member("a1").get("state") == "retired")
         self.assertEqual(self.seat_row(self.room_b)["free"], 1)
         args = types.SimpleNamespace(room=self.room, agent="a1", role="worker", workspace=None, group=None, track=None)
-        with mock.patch.dict(os.environ, {"SWARM_STATE_DIR": os.path.join(self.tmp, "state")}):
+        with mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": os.path.join(self.tmp, "state")}):
             spawn.join_or_rejoin(self.r, args, {"harness": "gpu", "model": MODEL, "effort": None})
         self.assertEqual(self.member("a1")["state"], "waiting")
         self.assertEqual(self.seat_row(self.room_b)["free"], 0)
@@ -259,9 +259,9 @@ class LocalE2E(SwarmE2E):
             group=None, workspace=None, brief=None, frm="coordinator", base=None, track=None,
         )
         env = {
-            "SWARM_KEY_PREFIX": self.prefix,
-            "SWARM_STATE_DIR": os.path.join(self.tmp, "state"),
-            "SWARM_CONFIG": self.env["SWARM_CONFIG"],
+            "THEBEES_KEY_PREFIX": self.prefix,
+            "THEBEES_STATE_DIR": os.path.join(self.tmp, "state"),
+            "THEBEES_CONFIG": self.env["THEBEES_CONFIG"],
         }
         with mock.patch.dict(os.environ, env), mock.patch.object(spawn, "refuse_if_sandboxed"), \
                 mock.patch.object(spawn, "start_worker", return_value=(0, "log")), \
@@ -270,11 +270,11 @@ class LocalE2E(SwarmE2E):
         self.assertEqual(len(reads), 1)
 
     def stop_and_wait(self, agent="w1"):
-        self.swarm("stop", agent, "switching seats")
+        self.thebees("stop", agent, "switching seats")
         self.wait_for(lambda: self.member(agent).get("state") == "retired")
 
     def wake(self, count, agent="w1"):
-        self.swarm("send", "--from", "coord", "--to", agent, f"wake {count}")
+        self.thebees("send", "--from", "coord", "--to", agent, f"wake {count}")
         self.wait_for(lambda: self.member(agent).get("turns") == str(count))
 
     def test_a_session_is_resumed_on_the_same_seat_and_dropped_on_another(self):
@@ -320,7 +320,7 @@ class LocalE2E(SwarmE2E):
             url=URL, room=room or self.room, room_given=True, agent=agent, harness=harness, model=None, effort=None, role=role,
             group=None, workspace=None, brief=None, frm="coordinator", base=None, track=None,
         )
-        env = {"SWARM_STATE_DIR": os.path.join(self.tmp, "state"), "SWARM_CONFIG": self.env["SWARM_CONFIG"]}
+        env = {"THEBEES_STATE_DIR": os.path.join(self.tmp, "state"), "THEBEES_CONFIG": self.env["THEBEES_CONFIG"]}
         err = io.StringIO()
         with mock.patch.dict(os.environ, env), mock.patch.object(spawn, "refuse_if_sandboxed"), \
                 mock.patch.object(spawn, "start_worker", return_value=(0, "log")) as started, \
@@ -330,7 +330,7 @@ class LocalE2E(SwarmE2E):
 
     def test_a_spawn_that_cannot_get_the_pool_lock_in_time_exits_cleanly_and_joins_nobody(self):
         self.use(self.config(capacity=2))
-        self.run_swarm("local", "prefer")
+        self.run_thebees("local", "prefer")
         lock = self.r.lock(store.k_pool_lock(self.pool), timeout=60)
         lock.acquire()
         try:
@@ -346,7 +346,7 @@ class LocalE2E(SwarmE2E):
     def test_locks_that_expire_while_a_spawn_works_never_leave_a_member_without_its_worker(self):
         self.server.delay = 1.6
         self.use(self.config(capacity=2))
-        self.run_swarm("local", "prefer")
+        self.run_thebees("local", "prefer")
         with mock.patch.object(spawn, "LOCK_LIFE", 1):
             code, err, started = self.run_in_process()
         self.assertEqual(code, 0, err)
@@ -375,7 +375,7 @@ class LocalE2E(SwarmE2E):
         thread = threading.Thread(target=lambda: results.append(self.run_in_process(harness="cloud")))
         thread.start()
         time.sleep(0.5)
-        self.run_swarm("local", "only")
+        self.run_thebees("local", "only")
         lock.release()
         thread.join(30)
         self.assertEqual(results[0][0], 5, results[0][1])
@@ -384,7 +384,7 @@ class LocalE2E(SwarmE2E):
     def test_a_retired_member_frees_its_slot(self):
         self.use(self.config(capacity=1))
         self.fill_the_pool()
-        self.run_swarm("stop", "a1", "done")
+        self.run_thebees("stop", "a1", "done")
         self.wait_for(lambda: self.member("a1").get("state") == "retired")
         self.assertEqual(self.seat_row(self.room_b)["free"], 1)
 
@@ -392,7 +392,7 @@ class LocalE2E(SwarmE2E):
 
     def test_only_with_a_cloud_harness_exits_5_and_joins_nobody(self):
         self.use(self.config())
-        self.run_swarm("local", "only")
+        self.run_thebees("local", "only")
         brief = os.path.join(self.tmp, "brief.md")
         with open(brief, "w") as f:
             f.write("do the thing")
@@ -400,20 +400,20 @@ class LocalE2E(SwarmE2E):
         self.assertEqual(res.returncode, 5)
         self.assertIn(self.room, res.stderr)
         self.assertIn("local-only", res.stderr)
-        self.assertIn(f"swarm --room {self.room} local off", res.stderr)
+        self.assertIn(f"thebees --room {self.room} local off", res.stderr)
         self.assertFalse(self.has_member("w1"))
         self.assertEqual(self.stream_length(), 0)
 
     def test_a_coordinator_role_spawn_follows_the_worker_rules(self):
         self.use(self.config())
-        self.run_swarm("local", "only")
+        self.run_thebees("local", "only")
         res = self.spawn("--as", "boss", "--role", "coordinator", "--harness", "cloud", "--model", "cloud-1")
         self.assertEqual(res.returncode, 5)
         self.assertFalse(self.has_member("boss"))
 
     def test_only_needs_a_listed_model_on_a_local_seat(self):
         self.use(self.config())
-        self.run_swarm("local", "only")
+        self.run_thebees("local", "only")
         for extra in ([], ["--model", "somebody-elses-model"]):
             with self.subTest(extra=extra):
                 res = self.spawn("--as", "w1", "--harness", "gpu", *extra)
@@ -427,7 +427,7 @@ class LocalE2E(SwarmE2E):
 
     def test_only_spawns_a_local_seat_with_a_listed_model_and_never_runs_the_picker(self):
         self.use(self.config(capacity=2, picker="sys.exit(1)"))
-        self.run_swarm("local", "only")
+        self.run_thebees("local", "only")
         out = self.spawn_ok("--as", "w1", "--role", "worker")
         self.assertEqual((out["harness"], out["model"]), ("gpu", MODEL))
         explicit = self.spawn_ok("--as", "w2", "--harness", "gpu", "--model", MODEL)
@@ -436,7 +436,7 @@ class LocalE2E(SwarmE2E):
 
     def test_a_track_survives_the_pool_locks_on_a_spawn_and_a_respawn(self):
         self.use(self.config(capacity=2))
-        self.run_swarm("local", "only")
+        self.run_thebees("local", "only")
         first = self.spawn_ok("--as", "w1", "--track", "parser")
         self.assertEqual(self.member("w1")["track"], "parser")
         os.kill(first["pid"], signal.SIGKILL)
@@ -453,13 +453,13 @@ class LocalE2E(SwarmE2E):
 
     def test_without_local_seats_prefer_falls_back_and_only_exits_5(self):
         self.use(self.config(local_seat=False))
-        self.run_swarm("local", "prefer")
+        self.run_thebees("local", "prefer")
         out = self.spawn("--as", "w1")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.pids.append(json.loads(out.stdout)["pid"])
         self.assertEqual(json.loads(out.stdout)["harness"], "cloud")
         self.assertIn("no local seats", out.stderr)
-        self.run_swarm("local", "only", room=self.room_b)
+        self.run_thebees("local", "only", room=self.room_b)
         res = self.spawn("--as", "w2", room=self.room_b)
         self.assertEqual(res.returncode, 5)
         self.assertIn("no local seats", res.stderr)
@@ -476,15 +476,15 @@ class LocalE2E(SwarmE2E):
 
     def run_worker(self, agent, seat, *args):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", agent, seat, *args],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "worker", agent, seat, *args],
             capture_output=True, text=True, env=self.env, timeout=30,
         )
 
     def test_a_worker_refuses_to_start_a_cloud_seat_in_an_only_room(self):
         self.use(self.config())
         self.join_coordinator()
-        self.swarm("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "cloud")
-        self.run_swarm("local", "only")
+        self.thebees("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "cloud")
+        self.run_thebees("local", "only")
         res = self.run_worker("w1", "cloud")
         self.assertEqual(res.returncode, 5, res.stderr)
         self.assertEqual(self.member("w1")["state"], "retired")
@@ -497,17 +497,17 @@ class LocalE2E(SwarmE2E):
 
     def test_a_worker_refuses_a_local_seat_with_a_model_the_config_does_not_list(self):
         self.use(self.config())
-        self.swarm("join", "--as", "w1", "--role", "worker", "--harness", "gpu")
-        self.run_swarm("local", "only")
+        self.thebees("join", "--as", "w1", "--role", "worker", "--harness", "gpu")
+        self.run_thebees("local", "only")
         self.assertEqual(self.run_worker("w1", "gpu", "--model", "elsewhere/other").returncode, 5)
         self.assertEqual(self.run_worker("w1", "gpu").returncode, 5)
 
     def test_a_worker_on_a_local_seat_with_a_listed_model_starts_in_an_only_room(self):
         self.use(self.config())
-        self.run_swarm("local", "only")
-        self.swarm("join", "--as", "w1", "--role", "worker", "--harness", "gpu")
+        self.run_thebees("local", "only")
+        self.thebees("join", "--as", "w1", "--role", "worker", "--harness", "gpu")
         proc = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "worker", "w1", "gpu", "--model", MODEL],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "worker", "w1", "gpu", "--model", MODEL],
             env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self.procs.append(proc)
@@ -518,8 +518,8 @@ class LocalE2E(SwarmE2E):
     def test_setting_a_mode_needs_an_explicit_room(self):
         self.use(self.config())
         res = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "local", "only"],
-            capture_output=True, text=True, env=dict(self.env, SWARM_ROOM=self.room), timeout=30,
+            [sys.executable, "-m", "thebees", "--url", URL, "local", "only"],
+            capture_output=True, text=True, env=dict(self.env, THEBEES_ROOM=self.room), timeout=30,
         )
         self.assertEqual(res.returncode, 2)
         self.assertIn("--room", res.stderr)
@@ -529,11 +529,11 @@ class LocalE2E(SwarmE2E):
         self.use(self.config())
         self.assertIsNone(self.status()["mode"])
         for mode in ("prefer", "only"):
-            res = self.run_swarm("local", mode)
+            res = self.run_thebees("local", mode)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(self.status()["mode"], mode)
-            self.assertIn(mode, self.run_swarm("local").stdout)
-        self.assertEqual(self.run_swarm("local", "off").returncode, 0)
+            self.assertIn(mode, self.run_thebees("local").stdout)
+        self.assertEqual(self.run_thebees("local", "off").returncode, 0)
         self.assertIsNone(self.status()["mode"])
         self.assertIsNone(self.r.hget(store.k_meta(self.room), "local_mode"))
 
@@ -547,24 +547,24 @@ class LocalE2E(SwarmE2E):
             {"seat": "gpu", "pool": self.pool, "capacity": 3, "used": 1, "free": 2, "up": True, "models": [MODEL]},
         )
         self.assertAlmostEqual(row["score"], 100 * 2 / 3)
-        text = self.run_swarm("local").stdout
+        text = self.run_thebees("local").stdout
         self.assertIn("1/3", text)
         self.assertIn(self.pool, text)
 
     def test_local_with_no_local_seats_says_so(self):
         self.use(self.config(local_seat=False))
         self.assertEqual(self.status()["seats"], [])
-        self.assertIn("no local seats", self.run_swarm("local").stdout)
+        self.assertIn("no local seats", self.run_thebees("local").stdout)
 
     def test_only_lists_running_cloud_workers_and_stops_none_of_them(self):
         self.use(self.config())
         cloud = self.spawn_ok("--as", "c1", "--harness", "cloud", "--model", "cloud-1")
         self.wait_for(lambda: self.member("c1").get("state") == "waiting")
-        self.swarm("join", "--as", "boss-pane", "--role", "coordinator", "--harness", "cloud")
-        res = self.run_swarm("local", "only")
+        self.thebees("join", "--as", "boss-pane", "--role", "coordinator", "--harness", "cloud")
+        res = self.run_thebees("local", "only")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("c1", res.stdout)
-        self.assertIn(f"swarm --room {self.room} stop c1", res.stdout)
+        self.assertIn(f"thebees --room {self.room} stop c1", res.stdout)
         self.assertNotIn("boss-pane", res.stdout)
         os.kill(cloud["pid"], 0)
         self.assertEqual(self.member("c1")["state"], "waiting")
@@ -572,9 +572,9 @@ class LocalE2E(SwarmE2E):
 
     def test_archive_and_unarchive_keep_the_mode_and_clear_drops_it(self):
         self.use(self.config())
-        self.run_swarm("local", "only")
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("send", "--from", "coord", "--to", "all", "hello")
+        self.run_thebees("local", "only")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("send", "--from", "coord", "--to", "all", "hello")
         archived = store.archive_room(self.r, self.room, 100, force=True)
         self.assertEqual(archived["status"], "ok")
         self.assertEqual(self.r.hget(store.archive_meta(archived["archive_id"]), "local_mode"), "only")
@@ -621,13 +621,13 @@ class LocalE2E(SwarmE2E):
 
     def test_prefer_takes_a_local_seat_for_any_role_and_waives_the_band_minimum(self):
         self.use(self.config())
-        self.run_swarm("local", "prefer")
+        self.run_thebees("local", "prefer")
         out = self.spawn_ok("--as", "w1", "--role", "worker")
         self.assertEqual((out["harness"], out["model"]), ("gpu", MODEL))
 
     def test_prefer_falls_back_to_cloud_when_the_seat_is_down_and_says_so(self):
         self.use(self.config(probe=closed_port_url()))
-        self.run_swarm("local", "prefer")
+        self.run_thebees("local", "prefer")
         res = self.spawn("--as", "w1", "--role", "worker")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.pids.append(json.loads(res.stdout)["pid"])
@@ -637,14 +637,14 @@ class LocalE2E(SwarmE2E):
 
     def test_prefer_honors_an_explicit_cloud_harness(self):
         self.use(self.config())
-        self.run_swarm("local", "prefer")
+        self.run_thebees("local", "prefer")
         self.assertEqual(self.spawn_ok("--as", "w1", "--harness", "cloud", "--model", "cloud-1")["harness"], "cloud")
 
     # ---- doctor ---------------------------------------------------------------------------------
 
     def test_doctor_reports_the_probe_of_each_local_seat(self):
         self.use(self.config(probe=closed_port_url()))
-        report = json.loads(self.run_swarm("--json", "doctor").stdout)
+        report = json.loads(self.run_thebees("--json", "doctor").stdout)
         self.assertFalse(report["seats"]["gpu"]["probe"]["up"])
         self.assertIn("refused", report["seats"]["gpu"]["probe"]["reason"])
         self.assertNotIn("probe", report["seats"]["cloud"])

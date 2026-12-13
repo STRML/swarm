@@ -1,4 +1,4 @@
-"""`swarm ratings fetch` against a local server that answers in the API's shape. Models and numbers are invented."""
+"""`thebees ratings fetch` against a local server that answers in the API's shape. Models and numbers are invented."""
 import contextlib
 import http.server
 import io
@@ -10,7 +10,7 @@ import threading
 import unittest
 from unittest import mock
 
-from swarm import cli, ratings
+from thebees import cli, ratings
 
 
 def row(slug, name, index, cost=None):
@@ -60,8 +60,8 @@ class FetchTests(unittest.TestCase):
         self.config = os.path.join(folder.name, "config.yaml")
         self.configure("")
         self.env = {
-            "SWARM_RATINGS": self.path, "SWARM_CONFIG": self.config, "AA_API_KEY": "k-secret",
-            "SWARM_RATINGS_URL": f"http://127.0.0.1:{self.server.server_port}/models",
+            "THEBEES_RATINGS": self.path, "THEBEES_CONFIG": self.config, "AA_API_KEY": "k-secret",
+            "THEBEES_RATINGS_URL": f"http://127.0.0.1:{self.server.server_port}/models",
         }
 
     def configure(self, text):
@@ -84,7 +84,7 @@ class FetchTests(unittest.TestCase):
             return json.load(f)
 
     def test_every_page_is_read_and_each_effort_becomes_one_rating(self):
-        text = self.fetch(SWARM_AGENT="worker", SWARM_ROOM="")
+        text = self.fetch(THEBEES_AGENT="worker", THEBEES_ROOM="")
         self.assertEqual([path for path, _ in self.server.seen], ["/models?page=1", "/models?page=2"])
         self.assertEqual({key for _, key in self.server.seen}, {"k-secret"})
         self.assertEqual(self.saved()["models"], {
@@ -175,6 +175,61 @@ class FetchTests(unittest.TestCase):
         self.fails("more than 20 pages")
         self.assertEqual(len(self.server.seen), 20)
         self.assertFalse(os.path.exists(self.path))
+
+    def test_legacy_fallback_fetch_preserves_manual_entries_and_leaves_legacy_untouched(self):
+        home = os.path.join(self.folder, "home")
+        legacy = os.path.join(home, ".config", "swarm", "ratings.json")
+        primary = os.path.join(home, ".config", "thebees", "ratings.json")
+        os.makedirs(os.path.dirname(legacy), exist_ok=True)
+        legacy_raw = '{"models": {"manual-legacy": {"low": {"index": 7}}}}\n'
+        with open(legacy, "w", encoding="utf-8") as f:
+            f.write(legacy_raw)
+
+        out = io.StringIO()
+        env = {k: v for k, v in self.env.items() if k != "THEBEES_RATINGS"}
+        env["HOME"] = home
+        with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            os.environ.pop("THEBEES_RATINGS", None)
+            self.assertEqual(cli.main(["ratings", "fetch"]), 0)
+
+        self.assertTrue(os.path.exists(primary))
+        with open(legacy, encoding="utf-8") as f:
+            self.assertEqual(f.read(), legacy_raw)
+        with open(primary, encoding="utf-8") as f:
+            written = json.load(f)
+        self.assertEqual(written["models"]["manual-legacy"], {"low": {"index": 7}})
+        self.assertIn("big-1-2", written["models"])
+
+    def test_legacy_fallback_fetch_aborts_if_primary_appears_concurrently(self):
+        home = os.path.join(self.folder, "home-race")
+        legacy = os.path.join(home, ".config", "swarm", "ratings.json")
+        primary = os.path.join(home, ".config", "thebees", "ratings.json")
+        os.makedirs(os.path.dirname(legacy), exist_ok=True)
+        legacy_raw = '{"models": {"manual-legacy": {"low": {"index": 7}}}}\n'
+        primary_raw = '{"models": {"manual-new": {"high": {"index": "oops"}}}}\n'
+        with open(legacy, "w", encoding="utf-8") as f:
+            f.write(legacy_raw)
+
+        def answer_and_race(handler):
+            if "page=1" in handler.path and not os.path.exists(primary):
+                os.makedirs(os.path.dirname(primary), exist_ok=True)
+                with open(primary, "w", encoding="utf-8") as f:
+                    f.write(primary_raw)
+            return normal_answer(handler)
+
+        self.server.answer = answer_and_race
+        out = io.StringIO()
+        env = {k: v for k, v in self.env.items() if k != "THEBEES_RATINGS"}
+        env["HOME"] = home
+        with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            os.environ.pop("THEBEES_RATINGS", None)
+            with self.assertRaisesRegex(SystemExit, "appeared during fetch"):
+                cli.main(["ratings", "fetch"])
+
+        with open(legacy, encoding="utf-8") as f:
+            self.assertEqual(f.read(), legacy_raw)
+        with open(primary, encoding="utf-8") as f:
+            self.assertEqual(f.read(), primary_raw)
 
 
 if __name__ == "__main__":

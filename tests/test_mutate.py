@@ -17,7 +17,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from swarm import mutate
+from thebees import mutate
 
 SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 
@@ -312,9 +312,9 @@ class PythonExtractionTest(unittest.TestCase):
         (first,) = mutate.extract_candidates("m.py", source)
         canary = mutate._canary_source(source, first)
         self.assertEqual(
-            canary.split("\n")[3:6], ["", 'raise RuntimeError("swarm-mutate-canary")', "@decorator"]
+            canary.split("\n")[3:6], ["", 'raise RuntimeError("thebees-mutate-canary")', "@decorator"]
         )
-        with self.assertRaisesRegex(RuntimeError, "swarm-mutate-canary"):
+        with self.assertRaisesRegex(RuntimeError, "thebees-mutate-canary"):
             exec(compile(canary, "m.py", "exec"), {})
 
     def test_selection_drops_mutants_that_no_longer_parse(self):
@@ -663,7 +663,7 @@ class CanaryProvenanceTest(ScratchCase):
             """\
             import sys
             text = open("web/app.js", encoding="utf-8").read()
-            if "swarm-mutate-canary" in text or "limit > 3" in text:
+            if "thebees-mutate-canary" in text or "limit > 3" in text:
                 sys.exit(1)
             """
         )
@@ -727,11 +727,12 @@ class PristineRunTest(ScratchCase):
         )
         repo = _calc_repo(self.tmp, extra_feature={"src/keep.py": "x = 1\n"})
         hostile = {
-            "SWARM_ROOM": "room", "SWARM_REDIS_URL": "redis://x", "SWARM_AGENT_TOKEN": "t",
+            "THEBEES_ROOM": "room", "THEBEES_REDIS_URL": "redis://x", "THEBEES_AGENT_TOKEN": "t",
             "AWS_SECRET_ACCESS_KEY": "hunter2", "GITHUB_TOKEN": "ghp_x", "PYTHONPATH": "/ext/site",
             "LANG": "C.UTF-8",
         }
         with mock.patch.dict(os.environ, hostile):
+            os.environ.pop("THEBEES_AGENT", None)
             os.environ.pop("SWARM_AGENT", None)
             code, report = self.run_mutations(repo, [sys.executable, "-c", dump, seen])
         self.assertEqual(code, 2, "a command that ignores the code cannot kill the canary")
@@ -739,15 +740,16 @@ class PristineRunTest(ScratchCase):
         with open(seen, encoding="utf-8") as handle:
             child = json.load(handle)
         env, cwd = child["env"], child["cwd"]
-        swarm_vars = {k: v for k, v in env.items() if k.startswith("SWARM_")}
-        self.assertEqual(list(swarm_vars), ["SWARM_AGENT"])
-        self.assertRegex(swarm_vars["SWARM_AGENT"], r"^mutate-[0-9a-f]{8}$")
+        thebees_vars = {k: v for k, v in env.items() if k.startswith("THEBEES_")}
+        self.assertEqual(list(thebees_vars), ["THEBEES_AGENT"])
+        self.assertRegex(thebees_vars["THEBEES_AGENT"], r"^mutate-[0-9a-f]{8}$")
+        self.assertEqual(env.get("SWARM_AGENT"), thebees_vars["THEBEES_AGENT"])
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertNotIn("GITHUB_TOKEN", env)
         self.assertEqual(env["LANG"], "C.UTF-8")
         self.assertEqual(env["HOME"], os.environ["HOME"])
         self.assertEqual(env["PYTHONPATH"].split(os.pathsep), [f"{cwd}/src", cwd, "/ext/site"])
-        self.assertRegex(os.path.relpath(cwd, self.scratch_parent), r"^swarm-mutate-[^/]+/run-\d+$")
+        self.assertRegex(os.path.relpath(cwd, self.scratch_parent), r"^thebees-mutate-[^/]+/run-\d+$")
         self.assertTrue(env["TMPDIR"].startswith(os.path.dirname(cwd) + os.sep))
         self.assertTrue(child["tmp_is_dir"])
         self.assertFalse(os.path.exists(cwd))
@@ -1052,7 +1054,7 @@ class FailureTest(ScratchCase):
             dict(workspace=repo, base="main", test_cmd=["true"], timeout=0),
             dict(workspace=os.path.join(repo, "tests"), base="main", test_cmd=["true"]),
             dict(workspace=self.scratch_parent, base="main", test_cmd=["true"]),
-            dict(workspace=repo, base="main", test_cmd=["/no/such/binary-for-swarm-mutate"]),
+            dict(workspace=repo, base="main", test_cmd=["/no/such/binary-for-thebees-mutate"]),
         ]
         for kwargs in cases:
             code, report = mutate.run_mutations(quiet=True, **kwargs)
@@ -1070,8 +1072,8 @@ class FailureTest(ScratchCase):
             mutate.run_mutations(
                 workspace=repo, base="main", max_mutants=1, test_cmd=[sys.executable, "tests/check.py"]
             )
-        self.assertIn("swarm mutate: canary calc.py killed\n", stderr.getvalue())
-        self.assertIn("swarm mutate: calc.py:2 >_to_>= SURVIVED\n", stderr.getvalue())
+        self.assertIn("thebees mutate: canary calc.py killed\n", stderr.getvalue())
+        self.assertIn("thebees mutate: calc.py:2 >_to_>= SURVIVED\n", stderr.getvalue())
 
     def test_scratch_io_failure_exits_two_not_one(self):
         repo = _calc_repo(self.tmp)
@@ -1151,7 +1153,7 @@ class ProcessGroupTest(ScratchCase):
         child = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(300)"
         driver = (
             "import sys\n"
-            "from swarm import mutate\n"
+            "from thebees import mutate\n"
             "code, _ = mutate.run_mutations(workspace=sys.argv[1], base='main', quiet=True,\n"
             "    timeout=300, test_cmd=[sys.executable, '-c', sys.argv[2], sys.argv[3]])\n"
             "sys.exit(code)\n"
@@ -1259,6 +1261,7 @@ class CommandTest(ScratchCase):
     def setUp(self):
         super().setUp()
         self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("THEBEES_AGENT", None)
         os.environ.pop("SWARM_AGENT", None)
 
     def run_cmd(self, args):
@@ -1269,10 +1272,10 @@ class CommandTest(ScratchCase):
 
     def test_worker_caller_is_refused(self):
         repo = _src_layout_repo(self.tmp)
-        os.environ["SWARM_AGENT"] = "b-worker"
+        os.environ["THEBEES_AGENT"] = "b-worker"
         code, out, err = self.run_cmd(_args(repo, UNITTEST_CMD))
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("SWARM_AGENT", err)
+        self.assertIn("THEBEES_AGENT", err)
         self.assertEqual(os.listdir(self.scratch_parent), [])
 
     def test_empty_tail_and_dash_base_are_usage_errors(self):
@@ -1286,7 +1289,7 @@ class CommandTest(ScratchCase):
         ):
             code, out, err = self.run_cmd(args)
             self.assertEqual((code, out), (2, ""))
-            self.assertTrue(err.startswith("swarm mutate: "), err)
+            self.assertTrue(err.startswith("thebees mutate: "), err)
 
     def test_unclosed_php_heredoc_and_rust_raw_string_mask_in_linear_time(self):
         php_src = "<?php\n$s = <<<EOF\n" + ("a\n" * 20000)
@@ -1394,7 +1397,7 @@ class CommandTest(ScratchCase):
             self.assertIn(mutant["operator"], mutate.ALLOWED_OPERATORS)
             self.assertIn(mutant["status"], {"KILLED", "SURVIVED", "TIMEOUT", "UNVERIFIED"})
             self.assertIsInstance(mutant["line"], int)
-        for leaked in ("age", "points", "Ran ", "Traceback", "swarm-mutate-canary"):
+        for leaked in ("age", "points", "Ran ", "Traceback", "thebees-mutate-canary"):
             self.assertNotIn(leaked, out)
 
     def test_table_output_and_exit_code(self):

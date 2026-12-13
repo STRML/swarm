@@ -8,8 +8,8 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from swarm import panel
-from swarm.panel import check_diff, check_plan, cmd_panel_check
+from thebees import panel
+from thebees.panel import check_diff, check_plan, cmd_panel_check
 
 SLOP_RULES = {"high_comment_ratio", "ai_tell_comment", "excuse_comment", "debug_leftover", "swallowed_error"}
 CHAOS_RULES = {"concurrency_lock", "database_sql", "parser_codec", "hooks_ipc", "money_state"}
@@ -181,7 +181,7 @@ class TestPanelCheck(unittest.TestCase):
             _init_repo(tmp)
             plan = os.path.join(tmp, "plan.md")
             with open(plan, "w", encoding="utf-8") as f:
-                f.write("# Plan\nUpdate `src/swarm/lenses.py` and `resolve_lens()`.\n")
+                f.write("# Plan\nUpdate `src/thebees/lenses.py` and `resolve_lens()`.\n")
 
             res = check_plan(plan, workspace=tmp)
             self.assertTrue(res["target"].startswith("plan-"))
@@ -844,7 +844,7 @@ class TestHardeningRegressions(unittest.TestCase):
                 self.assertIn("pentester", res["required_lenses"], content[:30])
 
     def test_safe_path_exact_length_boundary_and_post_string_debug_leftover(self):
-        from swarm.panel import MAX_PATH_CHARS, SANITIZED_PATH, safe_path
+        from thebees.panel import MAX_PATH_CHARS, SANITIZED_PATH, safe_path
 
         exact = "a" * MAX_PATH_CHARS
         self.assertEqual(safe_path(exact), exact)
@@ -863,6 +863,7 @@ class TestHardeningRegressions(unittest.TestCase):
             "sub/.gemini/notes.md",
             "sub/.codex/rules.md",
             "sub/.swarm/plan.md",
+            "sub/.thebees/plan.md",
         ):
             with self.subTest(rel=rel), tempfile.TemporaryDirectory() as tmp:
                 _init_repo(tmp)

@@ -4,8 +4,8 @@ import tempfile
 import types
 import unittest
 
-from swarm import config as swarm_config
-from swarm import local
+from thebees import config as thebees_config
+from thebees import local
 
 
 def _panel_cfg():
@@ -47,47 +47,47 @@ class ReadonlyRoleTest(unittest.TestCase):
                 "writer-verifier": {"min": 55, "max": 62, "writes": True},
             }
         }
-        self.assertFalse(swarm_config.is_readonly_role(cfg, "worker"))
-        self.assertTrue(swarm_config.is_readonly_role(cfg, "auditor"))
-        self.assertFalse(swarm_config.is_readonly_role(cfg, "writer-verifier"))
-        self.assertFalse(swarm_config.is_readonly_role(cfg, ""))
-        self.assertFalse(swarm_config.is_readonly_role(cfg, None))
+        self.assertFalse(thebees_config.is_readonly_role(cfg, "worker"))
+        self.assertTrue(thebees_config.is_readonly_role(cfg, "auditor"))
+        self.assertFalse(thebees_config.is_readonly_role(cfg, "writer-verifier"))
+        self.assertFalse(thebees_config.is_readonly_role(cfg, ""))
+        self.assertFalse(thebees_config.is_readonly_role(cfg, None))
 
     def test_empty_roles_treats_default_verifiers_as_readonly(self):
         cfg = {"roles": {}}
-        self.assertTrue(swarm_config.is_readonly_role(cfg, "verifier"))
-        self.assertTrue(swarm_config.is_readonly_role(cfg, "verifier-lite"))
-        self.assertFalse(swarm_config.is_readonly_role(cfg, "worker"))
-        self.assertFalse(swarm_config.is_readonly_role(None, "worker"))
-        self.assertTrue(swarm_config.is_readonly_role(None, "verifier"))
+        self.assertTrue(thebees_config.is_readonly_role(cfg, "verifier"))
+        self.assertTrue(thebees_config.is_readonly_role(cfg, "verifier-lite"))
+        self.assertFalse(thebees_config.is_readonly_role(cfg, "worker"))
+        self.assertFalse(thebees_config.is_readonly_role(None, "worker"))
+        self.assertTrue(thebees_config.is_readonly_role(None, "verifier"))
 
     def test_is_writer_member_uses_is_readonly_role_without_config_roles(self):
-        cfg = {"seats": swarm_config.DEFAULT_SEATS, "roles": {}}
-        self.assertFalse(swarm_config.is_writer_member(cfg, {"role": "verifier", "harness": "claude"}))
-        self.assertFalse(swarm_config.is_writer_member(cfg, {"role": "verifier-lite", "harness": "codex"}))
-        self.assertFalse(swarm_config.is_writer_member(cfg, {"role": "coordinator", "harness": "claude"}))
-        self.assertFalse(swarm_config.is_writer_member(cfg, {"role": "worker", "harness": "agy"}))
-        self.assertTrue(swarm_config.is_writer_member(cfg, {"role": "worker", "harness": "claude"}))
+        cfg = {"seats": thebees_config.DEFAULT_SEATS, "roles": {}}
+        self.assertFalse(thebees_config.is_writer_member(cfg, {"role": "verifier", "harness": "claude"}))
+        self.assertFalse(thebees_config.is_writer_member(cfg, {"role": "verifier-lite", "harness": "codex"}))
+        self.assertFalse(thebees_config.is_writer_member(cfg, {"role": "coordinator", "harness": "claude"}))
+        self.assertFalse(thebees_config.is_writer_member(cfg, {"role": "worker", "harness": "agy"}))
+        self.assertTrue(thebees_config.is_writer_member(cfg, {"role": "worker", "harness": "claude"}))
 
 
 class HasToolsTest(unittest.TestCase):
     def test_seat_defaults_and_overrides(self):
-        self.assertFalse(swarm_config.has_tools({"kind": "agy"}))
-        self.assertTrue(swarm_config.has_tools({"kind": "agy", "writes": True}))
-        self.assertTrue(swarm_config.has_tools({"kind": "agy", "writes": False, "tools": True}))
-        self.assertTrue(swarm_config.has_tools({"kind": "agy", "tools": True}))
+        self.assertFalse(thebees_config.has_tools({"kind": "agy"}))
+        self.assertTrue(thebees_config.has_tools({"kind": "agy", "writes": True}))
+        self.assertTrue(thebees_config.has_tools({"kind": "agy", "writes": False, "tools": True}))
+        self.assertTrue(thebees_config.has_tools({"kind": "agy", "tools": True}))
         for kind in ("claude", "codex", "omp", "cmd"):
-            self.assertTrue(swarm_config.has_tools({"kind": kind}))
-        self.assertFalse(swarm_config.has_tools({"kind": "cmd", "tools": False}))
-        self.assertTrue(swarm_config.has_tools({"kind": "claude", "writes": False}))
+            self.assertTrue(thebees_config.has_tools({"kind": kind}))
+        self.assertFalse(thebees_config.has_tools({"kind": "cmd", "tools": False}))
+        self.assertTrue(thebees_config.has_tools({"kind": "claude", "writes": False}))
 
     def test_check_seat_rejects_non_bool_tools_and_writes(self):
-        swarm_config.check_seat("ok", {"kind": "agy", "tools": True, "writes": False})
+        thebees_config.check_seat("ok", {"kind": "agy", "tools": True, "writes": False})
         for field in ("tools", "writes"):
             for bad in (1, 0, "true", "false", None):
                 with self.subTest(field=field, bad=bad):
                     with self.assertRaises(SystemExit) as ctx:
-                        swarm_config.check_seat("bad", {"kind": "cmd", field: bad})
+                        thebees_config.check_seat("bad", {"kind": "cmd", field: bad})
                     self.assertIn(field, str(ctx.exception))
 
 
@@ -97,7 +97,7 @@ class PanelVendorSpreadTest(unittest.TestCase):
             tmp.write("panel_vendor_penalty: 25\n")
             path = tmp.name
         try:
-            cfg = swarm_config.load(path)
+            cfg = thebees_config.load(path)
             self.assertEqual(cfg["panel_vendor_penalty"], 25.0)
         finally:
             os.unlink(path)
@@ -107,7 +107,7 @@ class PanelVendorSpreadTest(unittest.TestCase):
             path = tmp.name
         try:
             with self.assertRaises(SystemExit):
-                swarm_config.load(path)
+                thebees_config.load(path)
         finally:
             os.unlink(path)
 
@@ -117,14 +117,14 @@ class PanelVendorSpreadTest(unittest.TestCase):
         track_vendors = {"anthropic"}
 
         # First verifier: anthropic wrote on track, so claude is docked 40 (50 -> 10); codex wins at 45.
-        v1 = swarm_config.choose(cfg, "verifier", scores, track_vendors=track_vendors)
+        v1 = thebees_config.choose(cfg, "verifier", scores, track_vendors=track_vendors)
         self.assertEqual(v1["harness"], "codex")
 
         # Second verifier: openai now in panel_vendors & load; codex is docked 10 (spread) + 30 (panel - spread) = 5,
         # codex-b (different pool, not in load) is docked full 40 (-10), claude is docked 40 (10); agy wins at 40.
         panel_vendors = {"openai": {"codex": 1}}
         load = {"codex": 1}
-        v2 = swarm_config.choose(
+        v2 = thebees_config.choose(
             cfg, "verifier", scores, load=load, track_vendors=track_vendors, panel_vendors=panel_vendors
         )
         self.assertEqual(v2["harness"], "agy")
@@ -132,30 +132,30 @@ class PanelVendorSpreadTest(unittest.TestCase):
         # Verify exact anti-double-dock math on codex vs codex-b:
         band = cfg["roles"]["verifier"]
         self.assertEqual(
-            swarm_config.vendor_dock(cfg, "codex", "sol", band, load=load, panel_vendors=panel_vendors),
+            thebees_config.vendor_dock(cfg, "codex", "sol", band, load=load, panel_vendors=panel_vendors),
             30.0,
         )
         self.assertEqual(
-            swarm_config.vendor_dock(cfg, "codex-b", "sol", band, load=load, panel_vendors=panel_vendors),
+            thebees_config.vendor_dock(cfg, "codex-b", "sol", band, load=load, panel_vendors=panel_vendors),
             40.0,
         )
         # Local seat never subtracts spread_penalty:
         self.assertEqual(
-            swarm_config.vendor_dock(
+            thebees_config.vendor_dock(
                 cfg, "codex", "sol", band, load=load, panel_vendors=panel_vendors, is_local_seat=True
             ),
             40.0,
         )
         # Flat int fallback works too:
         self.assertEqual(
-            swarm_config.vendor_dock(cfg, "codex", "sol", band, panel_vendors={"openai": 2}),
+            thebees_config.vendor_dock(cfg, "codex", "sol", band, panel_vendors={"openai": 2}),
             80.0,
         )
 
         # Third verifier: both openai and google are in panel_vendors; claude (10) beats codex (5) and agy (0).
         panel_vendors["google"] = {"agy": 1}
         load["agy"] = 1
-        v3 = swarm_config.choose(
+        v3 = thebees_config.choose(
             cfg, "verifier", scores, load=load, track_vendors=track_vendors, panel_vendors=panel_vendors
         )
         self.assertEqual(v3["harness"], "claude")
@@ -164,7 +164,7 @@ class PanelVendorSpreadTest(unittest.TestCase):
         cfg = _panel_cfg()
         scores = {"claude": "throttled", "codex": "failed", "codex-b": "throttled", "agy": -20}
         # agy is METERED (-20 - 40 = -60), codex is FAILED (0). METERED still beats FAILED.
-        chosen = swarm_config.choose(
+        chosen = thebees_config.choose(
             cfg,
             "verifier",
             scores,
@@ -180,29 +180,29 @@ class NeedsToolsTest(unittest.TestCase):
         band = cfg["roles"]["verifier"]
 
         # eligible()
-        self.assertIsNotNone(swarm_config.eligible(cfg, band, "agy", needs_tools=False))
-        self.assertIsNone(swarm_config.eligible(cfg, band, "agy", needs_tools=True))
-        self.assertIsNotNone(swarm_config.eligible(cfg, band, "claude", needs_tools=True))
+        self.assertIsNotNone(thebees_config.eligible(cfg, band, "agy", needs_tools=False))
+        self.assertIsNone(thebees_config.eligible(cfg, band, "agy", needs_tools=True))
+        self.assertIsNotNone(thebees_config.eligible(cfg, band, "claude", needs_tools=True))
 
         # candidates()
         scores = {"claude": 10, "codex": 20, "codex-b": 5, "agy": 99}
-        cands_no_tools = [c[2] for c in swarm_config.candidates(cfg, band, scores, needs_tools=False)]
-        cands_tools = [c[2] for c in swarm_config.candidates(cfg, band, scores, needs_tools=True)]
+        cands_no_tools = [c[2] for c in thebees_config.candidates(cfg, band, scores, needs_tools=False)]
+        cands_tools = [c[2] for c in thebees_config.candidates(cfg, band, scores, needs_tools=True)]
         self.assertIn("agy", cands_no_tools)
         self.assertNotIn("agy", cands_tools)
 
         # choose()
-        self.assertEqual(swarm_config.choose(cfg, "verifier", scores, needs_tools=False)["harness"], "agy")
-        self.assertEqual(swarm_config.choose(cfg, "verifier", scores, needs_tools=True)["harness"], "codex")
+        self.assertEqual(thebees_config.choose(cfg, "verifier", scores, needs_tools=False)["harness"], "agy")
+        self.assertEqual(thebees_config.choose(cfg, "verifier", scores, needs_tools=True)["harness"], "codex")
 
         # local_candidates() and choose_local()
         local_scores = {"local-toolless": 90.0, "local-omp": 10.0}
-        local_no_tools = [c[2] for c in swarm_config.local_candidates(cfg, band, local_scores, needs_tools=False)]
-        local_tools = [c[2] for c in swarm_config.local_candidates(cfg, band, local_scores, needs_tools=True)]
+        local_no_tools = [c[2] for c in thebees_config.local_candidates(cfg, band, local_scores, needs_tools=False)]
+        local_tools = [c[2] for c in thebees_config.local_candidates(cfg, band, local_scores, needs_tools=True)]
         self.assertIn("local-toolless", local_no_tools)
         self.assertNotIn("local-toolless", local_tools)
-        self.assertEqual(swarm_config.choose_local(cfg, "verifier", local_scores, needs_tools=False)["harness"], "local-toolless")
-        self.assertEqual(swarm_config.choose_local(cfg, "verifier", local_scores, needs_tools=True)["harness"], "local-omp")
+        self.assertEqual(thebees_config.choose_local(cfg, "verifier", local_scores, needs_tools=False)["harness"], "local-toolless")
+        self.assertEqual(thebees_config.choose_local(cfg, "verifier", local_scores, needs_tools=True)["harness"], "local-omp")
 
     def test_local_pick_only_threads_needs_tools_and_gives_clear_refusal(self):
         cfg = _panel_cfg()

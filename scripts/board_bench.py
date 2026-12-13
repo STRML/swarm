@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare the CPU and terminal output of one or more board builds on a live room.
 
-Each build runs `swarm board` in a hidden terminal at the same time, so they share the room's activity and the
+Each build runs `thebees board` in a hidden terminal at the same time, so they share the room's activity and the
 machine's load. The boards only read Redis: the idle-room sweep that a board runs at start is off. CPU is a percent of
 one core over each window. Linux `ps` counts whole seconds, so use long windows there.
 
@@ -30,8 +30,8 @@ class Board:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.environ.update(PYTHONPATH=os.path.abspath(src), TERM="xterm-256color", COLORTERM="truecolor",
-                              SWARM_ARCHIVE_IDLE_HOURS="0")
-            os.execv(sys.executable, [sys.executable, "-m", "swarm", "board", "--room", room])
+                              THEBEES_ARCHIVE_IDLE_HOURS="0")
+            os.execv(sys.executable, [sys.executable, "-m", "thebees", "board", "--room", room])
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         threading.Thread(target=self.drain, daemon=True).start()
 

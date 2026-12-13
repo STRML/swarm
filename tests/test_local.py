@@ -9,8 +9,8 @@ import unittest
 from datetime import datetime
 from unittest import mock
 
-from swarm import config as swarm_config
-from swarm import cli, local, worker
+from thebees import config as thebees_config
+from thebees import cli, local, worker
 
 try:
     from tests.probe_server import ProbeServer, closed_port_url
@@ -30,7 +30,7 @@ def load(text):
         path = os.path.join(folder, "config.yaml")
         with open(path, "w") as f:
             f.write(text)
-        return swarm_config.load(path)
+        return thebees_config.load(path)
 
 
 BASE = """
@@ -53,8 +53,8 @@ class LocalConfigTest(unittest.TestCase):
         self.assertEqual(cfg["local"]["hours"], [(18 * 60, 9 * 60)])
         self.assertEqual(cfg["local"]["days"], frozenset({5, 6}))
         self.assertEqual(cfg["local"]["below"], 20.0)
-        self.assertTrue(swarm_config.is_local(cfg["seats"]["gpu"]))
-        self.assertFalse(swarm_config.is_local(cfg["seats"]["cloud"]))
+        self.assertTrue(thebees_config.is_local(cfg["seats"]["gpu"]))
+        self.assertFalse(thebees_config.is_local(cfg["seats"]["cloud"]))
 
     def test_without_a_local_section_no_role_uses_local_seats_by_default(self):
         cfg = load(BASE)
@@ -67,7 +67,7 @@ class LocalConfigTest(unittest.TestCase):
         self.assertEqual(row["score"], 125.0)
         self.assertIsNone(local.seat_row(cfg, "gpu", 4, (True, ""))["score"])
         self.assertIsNone(local.seat_row(cfg, "gpu", 0, (False, "down"))["score"])
-        picked = swarm_config.choose(cfg, "worker", {"cloud": 90}, None, local_scores={"gpu": row["score"]})
+        picked = thebees_config.choose(cfg, "worker", {"cloud": 90}, None, local_scores={"gpu": row["score"]})
         self.assertEqual(picked["harness"], "gpu")
         for bad in ("-1", "true", "lots", ".inf"):
             with self.subTest(bad=bad):
@@ -117,7 +117,7 @@ class LocalConfigTest(unittest.TestCase):
         for word in words:
             self.assertIn(word, message)
 
-    def test_a_local_claude_or_codex_seat_declares_its_endpoint_and_swarm_sets_the_variable_itself(self):
+    def test_a_local_claude_or_codex_seat_declares_its_endpoint_and_thebees_sets_the_variable_itself(self):
         for kind in ("claude", "codex"):
             with self.subTest(kind=kind):
                 self.refuses_seat(f"seats:\n  edge: {{kind: {kind}, local: true}}\n", "endpoint")
@@ -169,7 +169,7 @@ class LocalConfigTest(unittest.TestCase):
     def test_capacity_defaults_to_one_and_pool_to_the_seat_name(self):
         cfg = load("seats:\n  solo: {kind: cmd, local: true}\n")
         self.assertEqual(local.capacity(cfg, "solo"), 1)
-        self.assertEqual(swarm_config.pool(cfg, "solo"), "solo")
+        self.assertEqual(thebees_config.pool(cfg, "solo"), "solo")
 
 
 class WindowTest(unittest.TestCase):
@@ -250,55 +250,55 @@ class CandidatesTest(unittest.TestCase):
 
     def test_the_band_minimum_is_waived_for_local_seats_and_the_maximum_kept(self):
         band = {"min": 54, "max": 58}
-        found = swarm_config.local_candidates(self.cfg, band, {"gpu": 80.0, "big": 50.0})
+        found = thebees_config.local_candidates(self.cfg, band, {"gpu": 80.0, "big": 50.0})
         self.assertEqual(sorted(name for _, _, name, _, _ in found), ["big", "gpu"])
-        self.assertEqual(swarm_config.local_candidates(self.cfg, {"min": 54, "max": 50}, {"gpu": 80.0, "big": 50.0})[0][2], "gpu")
+        self.assertEqual(thebees_config.local_candidates(self.cfg, {"min": 54, "max": 50}, {"gpu": 80.0, "big": 50.0})[0][2], "gpu")
 
     def test_a_seat_without_a_score_is_not_a_candidate(self):
-        self.assertEqual(swarm_config.local_candidates(self.cfg, {"min": 0, "max": 99}, {"gpu": None}), [])
-        self.assertEqual(swarm_config.local_candidates(self.cfg, {"min": 0, "max": 99}, {}), [])
+        self.assertEqual(thebees_config.local_candidates(self.cfg, {"min": 0, "max": 99}, {"gpu": None}), [])
+        self.assertEqual(thebees_config.local_candidates(self.cfg, {"min": 0, "max": 99}, {}), [])
 
     def test_a_named_model_narrows_the_candidates(self):
-        found = swarm_config.local_candidates(self.cfg, {"min": 0, "max": 99}, {"gpu": 80.0, "big": 50.0}, model="big-local")
+        found = thebees_config.local_candidates(self.cfg, {"min": 0, "max": 99}, {"gpu": 80.0, "big": 50.0}, model="big-local")
         self.assertEqual([name for _, _, name, _, _ in found], ["big"])
 
     def test_cloud_candidates_never_include_local_seats(self):
-        found = swarm_config.candidates(self.cfg, {"min": 0, "max": 99}, {"cloud": 5})
+        found = thebees_config.candidates(self.cfg, {"min": 0, "max": 99}, {"cloud": 5})
         self.assertEqual({name for _, _, name, _, _ in found}, {"cloud"})
 
     def test_choose_lets_local_seats_compete_without_the_spread_penalty(self):
         scores = {"cloud": 30}
         load = {"gpu-box": 3, "cloud": 0}
-        seat = swarm_config.choose(self.cfg, "worker", scores, load, local_scores={"gpu": 40.0})
+        seat = thebees_config.choose(self.cfg, "worker", scores, load, local_scores={"gpu": 40.0})
         self.assertEqual(seat["harness"], "gpu")
         self.assertEqual(seat["model"], "gpu-box/deepseek-v4")
 
     def test_a_cloud_seat_with_more_headroom_still_wins_in_the_default_mode(self):
-        seat = swarm_config.choose(self.cfg, "worker", {"cloud": 90}, None, local_scores={"gpu": 40.0})
+        seat = thebees_config.choose(self.cfg, "worker", {"cloud": 90}, None, local_scores={"gpu": 40.0})
         self.assertEqual(seat["harness"], "cloud")
 
     def test_below_admits_local_seats_only_when_no_cloud_seat_scores_above_it(self):
         spare = {"gpu": 40.0}
-        self.assertEqual(swarm_config.choose(self.cfg, "worker", {"cloud": 50}, None, local_scores=spare, local_below=20)["harness"], "cloud")
-        self.assertEqual(swarm_config.choose(self.cfg, "worker", {"cloud": 20}, None, local_scores=spare, local_below=20)["harness"], "gpu")
-        self.assertEqual(swarm_config.choose(self.cfg, "worker", {"cloud": "throttled"}, None, local_scores=spare, local_below=20)["harness"], "gpu")
+        self.assertEqual(thebees_config.choose(self.cfg, "worker", {"cloud": 50}, None, local_scores=spare, local_below=20)["harness"], "cloud")
+        self.assertEqual(thebees_config.choose(self.cfg, "worker", {"cloud": 20}, None, local_scores=spare, local_below=20)["harness"], "gpu")
+        self.assertEqual(thebees_config.choose(self.cfg, "worker", {"cloud": "throttled"}, None, local_scores=spare, local_below=20)["harness"], "gpu")
 
     def test_a_cloud_seat_with_no_reading_counts_as_not_above_the_threshold(self):
-        seat = swarm_config.choose(self.cfg, "worker", {"cloud": None}, None, local_scores={"gpu": 40.0}, local_below=20)
+        seat = thebees_config.choose(self.cfg, "worker", {"cloud": None}, None, local_scores={"gpu": 40.0}, local_below=20)
         self.assertEqual(seat["harness"], "gpu")
 
     def test_choose_local_takes_the_best_local_seat_or_nothing(self):
-        best = swarm_config.choose_local(self.cfg, "worker", {"gpu": 25.0, "big": 50.0})
+        best = thebees_config.choose_local(self.cfg, "worker", {"gpu": 25.0, "big": 50.0})
         self.assertEqual((best["harness"], best["model"]), ("big", "big-local"))
-        self.assertIsNone(swarm_config.choose_local(self.cfg, "worker", {}))
+        self.assertIsNone(thebees_config.choose_local(self.cfg, "worker", {}))
 
     def test_read_only_local_seats_do_not_take_writing_roles(self):
         cfg = load(
             "seats:\n  ro: {kind: cmd, local: true, writes: false}\nmodels:\n  - {model: m, index: 50, seats: [ro]}\n"
             "roles:\n  worker: {min: 40, max: 60}\n  verifier: {min: 40, max: 60, writes: false}\n"
         )
-        self.assertIsNone(swarm_config.choose_local(cfg, "worker", {"ro": 100.0}))
-        self.assertEqual(swarm_config.choose_local(cfg, "verifier", {"ro": 100.0})["harness"], "ro")
+        self.assertIsNone(thebees_config.choose_local(cfg, "worker", {"ro": 100.0}))
+        self.assertEqual(thebees_config.choose_local(cfg, "verifier", {"ro": 100.0})["harness"], "ro")
 
 
 class ProbeTest(unittest.TestCase):
@@ -459,7 +459,7 @@ class LauncherTest(unittest.TestCase):
             system_prompt=lambda: "SYS", claude_flags=[], harness="seat", key="seat",
         )
 
-    def test_a_local_omp_seat_gets_its_profile_from_swarm_on_a_first_wake_and_a_resume(self):
+    def test_a_local_omp_seat_gets_its_profile_from_thebees_on_a_first_wake_and_a_resume(self):
         seat = {"kind": "omp", "local": True, "profile": "local"}
         first, _, _ = worker.omp_seat(self.worker(seat, model="gpu-box/m"), "hi", "")
         resumed, _, _ = worker.omp_seat(self.worker(seat, model="gpu-box/m"), "hi", "sid")

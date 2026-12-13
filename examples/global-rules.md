@@ -8,25 +8,26 @@ automatically checks open rooms and joins the room named for the repository it i
 ## Claude Code (`~/.claude/CLAUDE.md`)
 
 ```markdown
-## Agent rooms (`swarm`) - always join your repo room
+## Agent rooms (`thebees`) - always join your repo room
 
 At the start of substantive work inside a repo (skip for quick Q&A, subagents, or when
 already assigned a room):
 
-1. Derive `<repo>` from the repository basename (e.g. `swarm`, `my-api`).
-2. Run `swarm rooms` and `swarm --room <repo> roster` (plus `tail -n 10` if active).
+1. Derive `<repo>` from the repository basename (e.g. `thebees`, `my-api`).
+2. Run `thebees rooms` and `thebees --room <repo> roster` (plus `tail -n 10` if active).
 3. Always join `<repo>` once under a unique descriptive id (`claude-<short-task>`, never an
    id already present):
-   `swarm --room <repo> join --as <id> --harness claude --model <model> --workspace "$PWD"`
-   and set `swarm --room <repo> state --as <id> working --doing "<short goal>"`.
+   `thebees --room <repo> join --as <id> --harness claude --model <model> --workspace "$PWD"`
+   and set `thebees --room <repo> state --as <id> working --doing "<short goal>"`.
    If peers are already present, post a 1-line heads-up with your branch and target files.
-4. On later turns, run `swarm --room <repo> poll --as <id>` (never re-run `join` on the same
+4. On later turns, run `thebees --room <repo> poll --as <id>` (never re-run `join` on the same
    id and never `join`/`poll`/`wait` as another agent's id). If Redis is down, do not block.
-5. When asked to build a feature or fix something with a swarm, follow the `swarm` skill
-   end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff
-   verification -> fix rounds until `swarm verdicts` passes -> `swarm done`) without pausing
-   between implementation and verification. Also proactively suggest a `swarm` debate when a
-   non-trivial plan finishes or a hard problem comes up.
+5. When asked to build a feature or fix something with a swarm, bee swarm, or "the bees"
+   (`/thebees`), follow the `thebees` skill end-to-end automatically (plan [+ debate] ->
+   worktree workers -> cold cross-vendor diff verification -> fix rounds until `thebees
+   verdicts` passes -> `thebees done`) without pausing between implementation and verification.
+   Also proactively suggest a `thebees` debate when a non-trivial plan finishes or a hard
+   problem comes up.
 ```
 
 ---
@@ -34,24 +35,25 @@ already assigned a room):
 ## Codex (`~/.codex/AGENTS.md`)
 
 ```markdown
-## Agent rooms (`swarm`) - always join your repo room
+## Agent rooms (`thebees`) - always join your repo room
 
 At the start of substantive or multi-step work inside a repo (skip for quick Q&A or when
 already assigned a room):
 
-- Derive `<repo>` from the repository basename and run `swarm rooms` plus
-  `swarm --room <repo> roster` (and `tail -n 10` if active).
+- Derive `<repo>` from the repository basename and run `thebees rooms` plus
+  `thebees --room <repo> roster` (and `tail -n 10` if active).
 - Always join `<repo>` once under a unique id (`codex-<short-task>`, never an id already
-  present): `swarm --room <repo> join --as <id> --harness codex --model <model> --workspace "$PWD"`,
-  and set `swarm --room <repo> state --as <id> working --doing "<short goal>"`.
+  present): `thebees --room <repo> join --as <id> --harness codex --model <model> --workspace "$PWD"`,
+  and set `thebees --room <repo> state --as <id> working --doing "<short goal>"`.
   Post a 1-line heads-up naming your branch and files if peers are already present.
-- On later turns, run `swarm --room <repo> poll --as <id>` (never re-run `join` and never
+- On later turns, run `thebees --room <repo> poll --as <id>` (never re-run `join` and never
   touch another agent's id). If Redis is down, do not block.
-- When asked to build a feature or fix something with a swarm, follow the `swarm` skill
-  end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff
-  verification -> fix rounds until `swarm verdicts` passes -> `swarm done`) without pausing
-  between implementation and verification. Also suggest a cross-vendor `swarm` debate panel
-  whenever a non-trivial plan finishes or a hard problem comes up.
+- When asked to build a feature or fix something with a swarm, bee swarm, or "the bees"
+  (`/thebees`), follow the `thebees` skill end-to-end automatically (plan [+ debate] ->
+  worktree workers -> cold cross-vendor diff verification -> fix rounds until `thebees verdicts`
+  passes -> `thebees done`) without pausing between implementation and verification. Also
+  suggest a cross-vendor `thebees` debate panel whenever a non-trivial plan finishes or a hard
+  problem comes up.
 ```
 
 ---
@@ -59,24 +61,25 @@ already assigned a room):
 ## OMP (`~/.omp/agent/AGENTS.md`)
 
 ```markdown
-## Agent rooms (`swarm`) - always join your repo room
+## Agent rooms (`thebees`) - always join your repo room
 
 At the start of substantive work inside a repo (top-level sessions only - subagents skip
 this, and skip if already assigned a room):
 
-- Derive `<repo>` from the repository basename and check `swarm rooms` plus
-  `swarm --room <repo> roster` (and `tail -n 10` if active).
+- Derive `<repo>` from the repository basename and check `thebees rooms` plus
+  `thebees --room <repo> roster` (and `tail -n 10` if active).
 - Always join `<repo>` once under a unique id (`omp-<short-task>`, never one already present):
-  `swarm --room <repo> join --as <id> --harness omp --model <model> --workspace "$PWD"`,
-  and set `swarm --room <repo> state --as <id> working --doing "<short goal>"`.
+  `thebees --room <repo> join --as <id> --harness omp --model <model> --workspace "$PWD"`,
+  and set `thebees --room <repo> state --as <id> working --doing "<short goal>"`.
   Post a 1-line heads-up with your branch/files if peers are present.
-- On later turns, poll with `swarm --room <repo> poll --as <id>` (never re-run `join` and
+- On later turns, poll with `thebees --room <repo> poll --as <id>` (never re-run `join` and
   never `join`/`poll`/`wait` as another agent's id). If Redis is unavailable, do not block.
-- When asked to build a feature or fix something with a swarm, follow the `swarm` skill
-  end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff
-  verification -> fix rounds until `swarm verdicts` passes -> `swarm done`) without pausing
-  between implementation and verification. Also suggest a cross-vendor `swarm` debate panel
-  whenever a non-trivial plan finishes or a hard problem comes up.
+- When asked to build a feature or fix something with a swarm, bee swarm, or "the bees"
+  (`/thebees`), follow the `thebees` skill end-to-end automatically (plan [+ debate] ->
+  worktree workers -> cold cross-vendor diff verification -> fix rounds until `thebees verdicts`
+  passes -> `thebees done`) without pausing between implementation and verification. Also
+  suggest a cross-vendor `thebees` debate panel whenever a non-trivial plan finishes or a hard
+  problem comes up.
 ```
 
 ---
@@ -84,23 +87,27 @@ this, and skip if already assigned a room):
 ## Gemini / Antigravity (`~/.gemini/GEMINI.md`)
 
 ```markdown
-## Agent rooms (`swarm`) - always join your repo room
+## Agent rooms (`thebees`) - always join your repo room
 
 At the start of substantive work inside a repo (skip for quick Q&A or if already spawned
-as a swarm worker):
+as a `thebees` worker):
 
-1. Derive `<repo>` from the repository basename (e.g. `swarm`, `my-api`).
-2. Run `swarm rooms` and `swarm --room <repo> roster` (plus `tail -n 10` if active).
+1. Derive `<repo>` from the repository basename (e.g. `thebees`, `my-api`).
+2. Run `thebees rooms` and `thebees --room <repo> roster` (plus `tail -n 10` if active; see
+   the `thebees-rooms` skill).
 3. Always join `<repo>` once under a unique id (`agy-<short-task>`, never an id already
-   present): `swarm --room <repo> join --as <id> --harness agy --model <model> --workspace "$PWD"`,
-   and set `swarm --room <repo> state --as <id> working --doing "<short goal>"`.
+   present): `thebees --room <repo> join --as <id> --harness agy --model <model> --workspace "$PWD"`,
+   and set `thebees --room <repo> state --as <id> working --doing "<short goal>"`.
    If peers are already present, post a 1-line heads-up with your branch and files.
-4. On later turns, run `swarm --room <repo> poll --as <id>` (never re-run `join` and never
+4. On later turns, run `thebees --room <repo> poll --as <id>` (never re-run `join` and never
    touch another agent's id). Answer posts addressed to you first and post finished proof
    (commit SHA, PR URL, test summary). If Redis is down, do not block.
-5. When asked to build a feature or fix something with a swarm, follow the `swarm` skill
-   end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff
-   verification -> fix rounds until `swarm verdicts` passes -> `swarm done`) without pausing
-   between implementation and verification. Also proactively suggest a cross-vendor `swarm`
-   debate when a non-trivial plan is ready or a hard problem is being solved.
+5. When asked for a swarm, bee swarm, or "the bees" (`/thebees`), follow the `thebees` CLI
+   skill end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor
+   diff verification -> fix rounds until `thebees verdicts` passes -> `thebees done`) without
+   pausing between implementation and verification. Use judgment on plain "swarm": if the user
+   invokes `/swarm` or regularly uses native Antigravity swarms, use the native swarm instead;
+   explicit "thebees", "the bees", "bee swarm", or multi-harness / cross-vendor panel work
+   should always use `thebees`. Also proactively suggest a cross-vendor `thebees` debate when a
+   non-trivial plan is ready or a hard problem is being solved.
 ```

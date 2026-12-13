@@ -17,8 +17,8 @@ try:
 except ImportError:  # pragma: no cover
     redis = None
 
-from swarm import blocks, store, worker
-from swarm import config as swarm_config
+from thebees import blocks, store, worker
+from thebees import config as thebees_config
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
@@ -32,7 +32,7 @@ except ModuleNotFoundError:
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 SRC = os.path.join(ROOT, "src")
-URL = os.environ.get("SWARM_TEST_URL", "redis://127.0.0.1:6379/15")
+URL = os.environ.get("THEBEES_TEST_URL", "redis://127.0.0.1:6379/15")
 
 
 def redis_up():
@@ -40,8 +40,8 @@ def redis_up():
         up = redis is not None and redis.Redis.from_url(URL).ping()
     except redis.RedisError:
         up = False
-    if not up and os.environ.get("SWARM_TEST_REQUIRE_REDIS"):
-        raise RuntimeError(f"SWARM_TEST_REQUIRE_REDIS is set but Redis is not reachable at {URL}")
+    if not up and os.environ.get("THEBEES_TEST_REQUIRE_REDIS"):
+        raise RuntimeError(f"THEBEES_TEST_REQUIRE_REDIS is set but Redis is not reachable at {URL}")
     return up
 
 
@@ -70,10 +70,10 @@ FAILOVER_SEAT = textwrap.dedent("""\
     with open(log, "a", encoding="utf-8") as f:
         f.write(json.dumps({
             "seat": seat_name,
-            "agent": os.environ.get("SWARM_AGENT", ""),
+            "agent": os.environ.get("THEBEES_AGENT", ""),
             "resumed": resumed,
             "sid": sid,
-            "base": os.environ.get("SWARM_BASE", ""),
+            "base": os.environ.get("THEBEES_BASE", ""),
             "cwd": os.getcwd(),
             "prompt": prompt,
         }) + "\\n")
@@ -86,8 +86,8 @@ FAILOVER_SEAT = textwrap.dedent("""\
         }))
         sys.exit(1)
     subprocess.run([
-        sys.executable, "-m", "swarm", "--url", os.environ["SWARM_REDIS_URL"],
-        "--room", os.environ["SWARM_ROOM"], "send", "--from", os.environ["SWARM_AGENT"],
+        sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
+        "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
         "--to", "coord", f"done on {seat_name}",
     ], check=True, capture_output=True, timeout=10)
     print(json.dumps({
@@ -103,20 +103,20 @@ class FailoverConfigTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def test_config_failover_defaults_false_and_validates_bool(self):
-        cfg_path = os.path.join(self.tmp, "swarm.yaml")
-        self.assertIs(swarm_config.load(cfg_path)["failover"], False)
+        cfg_path = os.path.join(self.tmp, "thebees.yaml")
+        self.assertIs(thebees_config.load(cfg_path)["failover"], False)
 
         for value, expected in (("true", True), ("false", False)):
             with open(cfg_path, "w", encoding="utf-8") as f:
                 f.write(f"failover: {value}\n")
-            self.assertIs(swarm_config.load(cfg_path)["failover"], expected)
+            self.assertIs(thebees_config.load(cfg_path)["failover"], expected)
 
         for bad in ('"yes"', "1", "0", "[]", "null"):
             with self.subTest(bad=bad):
                 with open(cfg_path, "w", encoding="utf-8") as f:
                     f.write(f"failover: {bad}\n")
                 with self.assertRaises(SystemExit) as caught:
-                    swarm_config.load(cfg_path)
+                    thebees_config.load(cfg_path)
                 self.assertIn("failover", str(caught.exception))
 
 
@@ -137,23 +137,23 @@ class FailoverE2E(unittest.TestCase):
         self.seat_script = os.path.join(self.tmp, "failover_seat.py")
         with open(self.seat_script, "w", encoding="utf-8") as f:
             f.write(FAILOVER_SEAT)
-        self.cfg_path = os.path.join(self.tmp, "swarm.yaml")
+        self.cfg_path = os.path.join(self.tmp, "thebees.yaml")
         pypath = os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p)
         self.env = {
-            "SWARM_KEY_PREFIX": self.prefix,
-            "SWARM_HOME": self.home,
+            "THEBEES_KEY_PREFIX": self.prefix,
+            "THEBEES_HOME": self.home,
             "HOME": self.home,
-            "SWARM_STATE_DIR": self.state,
+            "THEBEES_STATE_DIR": self.state,
             "CODEX_HOME": self.codex,
             "CLAUDE_CONFIG_DIR": self.claude_dir,
-            "SWARM_CONFIG": self.cfg_path,
-            "SWARM_REDIS_URL": URL,
-            "SWARM_ROOM": self.room,
-            "SWARM_COORDINATOR": "coord",
-            "SWARM_WAIT_SECS": "0.1",
-            "SWARM_HEARTBEAT_SECS": "0.2",
-            "SWARM_COALESCE_SECS": "0",
-            "SWARM_BLOCK_PROBE_SECS": "30",
+            "THEBEES_CONFIG": self.cfg_path,
+            "THEBEES_REDIS_URL": URL,
+            "THEBEES_ROOM": self.room,
+            "THEBEES_COORDINATOR": "coord",
+            "THEBEES_WAIT_SECS": "0.1",
+            "THEBEES_HEARTBEAT_SECS": "0.2",
+            "THEBEES_COALESCE_SECS": "0",
+            "THEBEES_BLOCK_PROBE_SECS": "30",
             "PATH": "/usr/bin:/bin",
             "PYTHONPATH": pypath,
         }
@@ -227,14 +227,14 @@ class FailoverE2E(unittest.TestCase):
             cfg.update(extra)
         return cfg
 
-    def swarm(self, *args, env=None, timeout=20):
+    def thebees(self, *args, env=None, timeout=20):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, *args],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
             capture_output=True, text=True, env={**self.env, **(env or {})}, timeout=timeout,
         )
 
     def spawn_ok(self, *args):
-        res = self.swarm("spawn", *args)
+        res = self.thebees("spawn", *args)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         out = json.loads(res.stdout)
         self.pids.append(out["pid"])
@@ -269,11 +269,11 @@ class FailoverE2E(unittest.TestCase):
         cfg = self.base_config(failover=False)
         del cfg["failover"]
         self.write_config(cfg)
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         self.set_mode("seat-a", "billing")
         out = self.spawn_ok("--as", "w1", "--role", "worker", "--workspace", self.work)
         self.assertEqual(out["harness"], "seat-a")
-        self.swarm("send", "--from", "coord", "--to", "w1", "task 1")
+        self.thebees("send", "--from", "coord", "--to", "w1", "task 1")
         self.wait_for(lambda: self.member().get("state") == "blocked")
         time.sleep(0.8)
         self.assertEqual(self.member()["harness"], "seat-a")
@@ -282,7 +282,7 @@ class FailoverE2E(unittest.TestCase):
 
     def test_failover_moves_role_worker_preserves_metadata_brief_unread_and_clears_stall(self):
         self.write_config(self.base_config(failover=True))
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         brief_path = os.path.join(self.tmp, "brief.md")
         with open(brief_path, "w", encoding="utf-8") as f:
             f.write("BRIEF_BODY_FOR_FAILOVER_TEST")
@@ -296,7 +296,7 @@ class FailoverE2E(unittest.TestCase):
 
         # Now seat-a fails with billing error on turn 2; w1 should fail over to seat-b.
         self.set_mode("seat-a", "billing")
-        self.swarm("send", "--from", "coord", "--to", "w1", "SECOND_TASK_UNREAD")
+        self.thebees("send", "--from", "coord", "--to", "w1", "SECOND_TASK_UNREAD")
         self.wait_for(lambda: any(p["body"] == "done on seat-b" for p in self.posts()), timeout=20)
         self.wait_for(lambda: not pid_alive(old_pid), timeout=10)
 
@@ -306,7 +306,7 @@ class FailoverE2E(unittest.TestCase):
         self.assertTrue(pid_alive(new_pid))
 
         # Roster & stall check.
-        roster = json.loads(self.swarm("--json", "roster").stdout)
+        roster = json.loads(self.thebees("--json", "roster").stdout)
         w1_row = next(row for row in roster if row["agent"] == "w1")
         self.assertEqual(w1_row["harness"], "seat-b")
         self.assertEqual(w1_row["model"], "m-b")
@@ -334,7 +334,7 @@ class FailoverE2E(unittest.TestCase):
         self.assertIn("BRIEF_BODY_FOR_FAILOVER_TEST", call["prompt"])
         self.assertIn("SECOND_TASK_UNREAD", call["prompt"])
         self.assertIn("done on seat-a", call["prompt"])
-        self.assertIn("swarm tail --room", call["prompt"])
+        self.assertIn("thebees tail --room", call["prompt"])
 
     def test_failover_rate_limited_to_once_per_hour_no_ping_pong(self):
         cfg = self.base_config(
@@ -351,12 +351,12 @@ class FailoverE2E(unittest.TestCase):
             ],
         )
         self.write_config(cfg)
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         self.set_mode("seat-a", "billing")
         self.set_mode("seat-b", "billing")
         out = self.spawn_ok("--as", "w1", "--role", "worker", "--workspace", self.work)
         self.assertEqual(out["harness"], "seat-a")
-        self.swarm("send", "--from", "coord", "--to", "w1", "work")
+        self.thebees("send", "--from", "coord", "--to", "w1", "work")
         # First block fails over seat-a -> seat-b; second block within the hour stays blocked on seat-b.
         self.wait_for(
             lambda: self.member().get("harness") == "seat-b" and self.member().get("state") == "blocked",
@@ -374,11 +374,11 @@ class FailoverE2E(unittest.TestCase):
             models=[{"model": "m-a", "index": 56, "seats": ["seat-a"]}],
         )
         self.write_config(cfg)
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         self.set_mode("seat-a", "billing")
         out = self.spawn_ok("--as", "w1", "--role", "worker", "--workspace", self.work)
         pid = out["pid"]
-        self.swarm("send", "--from", "coord", "--to", "w1", "work")
+        self.thebees("send", "--from", "coord", "--to", "w1", "work")
         self.wait_for(lambda: self.member().get("state") == "blocked")
         time.sleep(0.8)
         self.assertTrue(pid_alive(pid))
@@ -387,11 +387,11 @@ class FailoverE2E(unittest.TestCase):
 
     def test_pinned_harness_never_fails_over(self):
         self.write_config(self.base_config(failover=True))
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         self.set_mode("seat-a", "billing")
         out = self.spawn_ok("--as", "w-harness", "--role", "worker", "--workspace", self.work, "--harness", "seat-a")
         self.assertEqual(out["harness"], "seat-a")
-        self.swarm("send", "--from", "coord", "--to", "w-harness", "pinned task")
+        self.thebees("send", "--from", "coord", "--to", "w-harness", "pinned task")
         self.wait_for(lambda: self.member("w-harness").get("state") == "blocked")
         time.sleep(0.8)
         self.assertEqual(self.member("w-harness")["harness"], "seat-a")
@@ -399,11 +399,11 @@ class FailoverE2E(unittest.TestCase):
 
     def test_pinned_model_never_fails_over(self):
         self.write_config(self.base_config(failover=True))
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         self.set_mode("seat-a", "billing")
         out = self.spawn_ok("--as", "w-model", "--role", "worker", "--workspace", self.work, "--model", "m-a")
         self.assertEqual(out["harness"], "seat-a")
-        self.swarm("send", "--from", "coord", "--to", "w-model", "pinned task")
+        self.thebees("send", "--from", "coord", "--to", "w-model", "pinned task")
         self.wait_for(lambda: self.member("w-model").get("state") == "blocked")
         time.sleep(0.8)
         self.assertEqual(self.member("w-model")["harness"], "seat-a")
@@ -421,8 +421,8 @@ class FailoverE2E(unittest.TestCase):
                 with open({os.path.join(self.tmp, 'calls.jsonl')!r}, "a", encoding="utf-8") as out:
                     out.write(json.dumps({{"seat": {gpu_seat!r}, "prompt": prompt}}) + "\\n")
                 subprocess.run([
-                    sys.executable, "-m", "swarm", "--url", os.environ["SWARM_REDIS_URL"],
-                    "--room", os.environ["SWARM_ROOM"], "send", "--from", os.environ["SWARM_AGENT"],
+                    sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
+                    "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
                     "--to", "coord", "done on gpu",
                 ], check=True, capture_output=True, timeout=10)
             """))
@@ -443,28 +443,28 @@ class FailoverE2E(unittest.TestCase):
             ],
         )
         self.write_config(cfg)
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         out = self.spawn_ok("--as", "w1", "--role", "worker", "--workspace", self.work)
         self.assertEqual(out["harness"], "seat-a")
         self.wait_for(lambda: self.member().get("state") == "waiting")
 
         # Switch room to local-only, then block seat-a: must move to gpu (NOT cloud seat-b).
-        self.assertEqual(self.swarm("local", "only").returncode, 0)
+        self.assertEqual(self.thebees("local", "only").returncode, 0)
         self.set_mode("seat-a", "billing")
-        self.swarm("send", "--from", "coord", "--to", "w1", "local failover task")
+        self.thebees("send", "--from", "coord", "--to", "w1", "local failover task")
         self.wait_for(lambda: any(p["body"] == "done on gpu" for p in self.posts()), timeout=20)
         self.assertEqual(self.member()["harness"], gpu_seat)
         self.assertEqual([c for c in self.calls() if c["seat"] == "seat-b"], [])
 
         # When local probe is down in a local-only room, a cloud worker that cannot move retires under PR 27's rule.
-        self.swarm("local", "off")
+        self.thebees("local", "off")
         out2 = self.spawn_ok("--as", "w2", "--role", "worker", "--workspace", self.work)
         self.assertEqual(out2["harness"], "seat-b")
         self.wait_for(lambda: self.member("w2").get("state") == "waiting")
         server.status = 500
-        self.assertEqual(self.swarm("local", "only").returncode, 0)
+        self.assertEqual(self.thebees("local", "only").returncode, 0)
         self.set_mode("seat-b", "billing")
-        self.swarm("send", "--from", "coord", "--to", "w2", "no local up")
+        self.thebees("send", "--from", "coord", "--to", "w2", "no local up")
         self.wait_for(lambda: self.member("w2").get("state") == "retired", timeout=15)
         self.wait_for(lambda: not pid_alive(out2["pid"]), timeout=10)
         self.assertEqual(self.member("w2")["harness"], "seat-b")
@@ -477,9 +477,9 @@ class FailoverE2E(unittest.TestCase):
         with open(meter_py, "w", encoding="utf-8") as f:
             f.write(
                 "import os, redis\n"
-                "r = redis.Redis.from_url(os.environ['SWARM_REDIS_URL'])\n"
-                "room = os.environ['SWARM_ROOM']\n"
-                "prefix = os.environ.get('SWARM_KEY_PREFIX') or 'swarm'\n"
+                "r = redis.Redis.from_url(os.environ['THEBEES_REDIS_URL'])\n"
+                "room = os.environ['THEBEES_ROOM']\n"
+                "prefix = os.environ.get('THEBEES_KEY_PREFIX') or 'thebees'\n"
                 "held = r.exists(f'{prefix}:lock:spawn:{room}')\n"
                 f"open({lock_log!r}, 'a').write('locked\\n' if held else 'free\\n')\n"
                 "print(20)\n"
@@ -493,10 +493,10 @@ class FailoverE2E(unittest.TestCase):
             extra={"headroom": {"daily_pct": 14, "floor_pct": 5, "refresh_minutes": 0}},
         )
         self.write_config(cfg)
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         self.set_mode("seat-a", "billing")
         self.spawn_ok("--as", "w1", "--role", "worker", "--workspace", self.work)
-        self.swarm("send", "--from", "coord", "--to", "w1", "trigger failover")
+        self.thebees("send", "--from", "coord", "--to", "w1", "trigger failover")
         self.wait_for(lambda: any(p["body"] == "done on seat-b" for p in self.posts()), timeout=20)
         lines = read_text(lock_log).splitlines()
         self.assertGreaterEqual(len(lines), 3)
@@ -504,11 +504,11 @@ class FailoverE2E(unittest.TestCase):
 
     def test_failover_failure_keeps_old_worker_blocked_and_reports_why(self):
         self.write_config(self.base_config(failover=True))
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
         self.r.hset(store.k_member(self.room, "w1"), mapping={"auto_seat": "1", "state": "blocked", "failure_id": "1-0", "failure_kind": "blocked", "failure_reason": "Credit balance is too low"})
         with mock.patch.dict(os.environ, self.env):
-            cfg = swarm_config.load(self.cfg_path)
+            cfg = thebees_config.load(self.cfg_path)
             w = worker.Worker(
                 type("Args", (), {
                     "agent": "w1", "harness": "seat-a", "model": "m-a", "effort": None,
@@ -521,7 +521,7 @@ class FailoverE2E(unittest.TestCase):
             mark = blocks.Mark.new(blocks.Fatal("billing", "Credit balance is too low"), default=300, cap=3600)
             key = blocks.Key("pool", "seat-a")
             blocks.record(key, mark)
-            with mock.patch("swarm.spawn.launch_worker", side_effect=OSError("spawn exploded")):
+            with mock.patch("thebees.spawn.launch_worker", side_effect=OSError("spawn exploded")):
                 moved = w.attempt_failover([(key, mark)])
         self.assertFalse(moved)
         m = self.member("w1")
@@ -534,9 +534,9 @@ class FailoverE2E(unittest.TestCase):
 
     def test_failover_early_exit_rolls_back_brief_and_redis(self):
         self.write_config(self.base_config(failover=True))
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
-        self.swarm("send", "--from", "coord", "--to", "@w1", "--topic", "brief", "ORIGINAL_BRIEF")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
+        self.thebees("send", "--from", "coord", "--to", "@w1", "--topic", "brief", "ORIGINAL_BRIEF")
         # Move cursor past brief so failover re-sends it, then verify rollback deletes the re-sent brief.
         head = self.r.xrevrange(store.k_stream(self.room), count=1)[0][0]
         self.r.set(store.k_cursor(self.room, "w1"), head)
@@ -545,7 +545,7 @@ class FailoverE2E(unittest.TestCase):
             "failure_kind": "blocked", "failure_reason": "Credit balance is too low",
         })
         with mock.patch.dict(os.environ, self.env):
-            cfg = swarm_config.load(self.cfg_path)
+            cfg = thebees_config.load(self.cfg_path)
             w = worker.Worker(
                 type("Args", (), {
                     "agent": "w1", "harness": "seat-a", "model": "m-a", "effort": None,
@@ -563,7 +563,7 @@ class FailoverE2E(unittest.TestCase):
                 proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(2)"], start_new_session=True)
                 return proc, os.path.join(self.state, self.room, "w1.log")
 
-            with mock.patch("swarm.spawn.launch_worker", side_effect=dying_worker):
+            with mock.patch("thebees.spawn.launch_worker", side_effect=dying_worker):
                 moved = w.attempt_failover([(key, mark)])
         self.assertFalse(moved)
         m = self.member("w1")
@@ -577,11 +577,11 @@ class FailoverE2E(unittest.TestCase):
 
     def test_failover_skips_overdue_marks(self):
         self.write_config(self.base_config(failover=True))
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
         self.r.hset(store.k_member(self.room, "w1"), mapping={"auto_seat": "1", "state": "blocked"})
         with mock.patch.dict(os.environ, self.env):
-            cfg = swarm_config.load(self.cfg_path)
+            cfg = thebees_config.load(self.cfg_path)
             w = worker.Worker(
                 type("Args", (), {
                     "agent": "w1", "harness": "seat-a", "model": "m-a", "effort": None,
@@ -611,15 +611,15 @@ class FailoverE2E(unittest.TestCase):
             ],
         )
         self.write_config(cfg)
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
         # A Claude writer already wrote on track t1; codex-b should win over claude-b on verifier failover.
-        self.swarm("join", "--as", "writer1", "--role", "worker", "--track", "t1", "--harness", "claude-a", "--model", "claude-sonnet-5-5")
-        self.swarm("join", "--as", "v1", "--role", "verifier", "--track", "t1", "--harness", "claude-a", "--model", "claude-sonnet-5-5", "--workspace", self.work)
+        self.thebees("join", "--as", "writer1", "--role", "worker", "--track", "t1", "--harness", "claude-a", "--model", "claude-sonnet-5-5")
+        self.thebees("join", "--as", "v1", "--role", "verifier", "--track", "t1", "--harness", "claude-a", "--model", "claude-sonnet-5-5", "--workspace", self.work)
         self.r.hset(store.k_member(self.room, "v1"), mapping={"auto_seat": "1", "state": "blocked"})
-        from swarm import spawn as swarm_spawn
+        from thebees import spawn as thebees_spawn
         import datetime
         with mock.patch.dict(os.environ, self.env):
-            loaded = swarm_config.load(self.cfg_path)
+            loaded = thebees_config.load(self.cfg_path)
             mark = blocks.Mark.new(blocks.Fatal("billing", "Credit balance is too low"), default=300, cap=3600)
             key = blocks.Key("pool", "claude-a")
             blocks.record(key, mark)
@@ -628,34 +628,34 @@ class FailoverE2E(unittest.TestCase):
                 "effort": None, "role": "verifier", "track": "t1", "group": [], "workspace": self.work,
                 "brief": None, "frm": "coord", "base": None,
             })()
-            seat, _ = swarm_spawn.failover_pick_and_join(loaded, args, self.r, datetime.datetime.now(), "claude-a")
+            seat, _ = thebees_spawn.failover_pick_and_join(loaded, args, self.r, datetime.datetime.now(), "claude-a")
         self.assertIsNotNone(seat)
         self.assertEqual(seat["harness"], "codex-b")
 
     def test_failover_keeps_replay_floor_and_stop_sentinel(self):
         self.write_config(self.base_config(failover=True))
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        from swarm import spawn as swarm_spawn
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        from thebees import spawn as thebees_spawn
         import datetime
         with mock.patch.dict(os.environ, self.env):
-            loaded = swarm_config.load(self.cfg_path)
+            loaded = thebees_config.load(self.cfg_path)
             args = type("Args", (), {
                 "agent": "w1", "room": self.room, "url": URL, "harness": None, "model": None,
                 "effort": None, "role": "worker", "track": "", "group": [], "workspace": self.work,
                 "brief": None, "frm": "coord", "base": "",
             })()
             self.r.xadd(store.k_stream(self.room), store.make_fields("coord", "@w1", "brief text", topic="brief"))
-            swarm_spawn.join_or_rejoin(self.r, args, {"harness": "seat-a", "model": "m-a", "effort": None})
+            thebees_spawn.join_or_rejoin(self.r, args, {"harness": "seat-a", "model": "m-a", "effort": None})
             original_floor = self.member("w1").get("replay_floor")
             sentinel = os.path.join(self.state, self.room, "stop-w1")
             os.makedirs(os.path.dirname(sentinel), exist_ok=True)
             with open(sentinel, "w", encoding="utf-8") as f:
                 f.write("stop now\n")
-            # A swarm done arrives during the failover pick window.
+            # A thebees done arrives during the failover pick window.
             store.finish_room(self.r, self.room, store.finish_fields("coord", "wrap up"))
             mark = blocks.Mark.new(blocks.Fatal("billing", "Credit balance is too low"), default=300, cap=3600)
             blocks.record(blocks.Key("pool", "seat-a"), mark)
-            seat, _ = swarm_spawn.failover_pick_and_join(loaded, args, self.r, datetime.datetime.now(), "seat-a")
+            seat, _ = thebees_spawn.failover_pick_and_join(loaded, args, self.r, datetime.datetime.now(), "seat-a")
         self.assertIsNotNone(seat)
         self.assertEqual(seat["harness"], "seat-b")
         self.assertEqual(self.member("w1").get("replay_floor"), original_floor)
@@ -668,14 +668,14 @@ class FailoverE2E(unittest.TestCase):
             with self.subTest(trigger=trigger):
                 agent = f"w-{trigger}"
                 self.write_config(self.base_config(failover=True))
-                self.swarm("join", "--as", "coord", "--role", "coordinator")
-                self.swarm("join", "--as", agent, "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
+                self.thebees("join", "--as", "coord", "--role", "coordinator")
+                self.thebees("join", "--as", agent, "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
                 self.r.hset(store.k_member(self.room, agent), mapping={
                     "auto_seat": "1", "state": "blocked", "failure_id": "1-0",
                     "failure_kind": "blocked", "failure_reason": "Credit balance is too low",
                 })
-                from swarm import spawn as swarm_spawn
-                real_pick = swarm_spawn.failover_pick_and_join
+                from thebees import spawn as thebees_spawn
+                real_pick = thebees_spawn.failover_pick_and_join
 
                 def pick_then_stop(*a, **kw):
                     res = real_pick(*a, **kw)
@@ -689,7 +689,7 @@ class FailoverE2E(unittest.TestCase):
                     return res
 
                 with mock.patch.dict(os.environ, self.env):
-                    cfg = swarm_config.load(self.cfg_path)
+                    cfg = thebees_config.load(self.cfg_path)
                     w = worker.Worker(
                         type("Args", (), {
                             "agent": agent, "harness": "seat-a", "model": "m-a", "effort": None,
@@ -700,8 +700,8 @@ class FailoverE2E(unittest.TestCase):
                     mark = blocks.Mark.new(blocks.Fatal("billing", "Credit balance is too low"), default=300, cap=3600)
                     key = blocks.Key("pool", "seat-a")
                     blocks.record(key, mark)
-                    with mock.patch("swarm.spawn.failover_pick_and_join", side_effect=pick_then_stop), \
-                         mock.patch("swarm.spawn.launch_worker") as launch_mock:
+                    with mock.patch("thebees.spawn.failover_pick_and_join", side_effect=pick_then_stop), \
+                         mock.patch("thebees.spawn.launch_worker") as launch_mock:
                         moved = w.attempt_failover([(key, mark)])
                 self.assertFalse(moved)
                 launch_mock.assert_not_called()
@@ -717,12 +717,12 @@ class FailoverE2E(unittest.TestCase):
 
     def test_failover_lock_busy_does_not_burn_attempt(self):
         self.write_config(self.base_config(failover=True))
-        self.swarm("join", "--as", "coord", "--role", "coordinator")
-        self.swarm("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
+        self.thebees("join", "--as", "coord", "--role", "coordinator")
+        self.thebees("join", "--as", "w1", "--role", "worker", "--harness", "seat-a", "--model", "m-a", "--workspace", self.work)
         self.r.hset(store.k_member(self.room, "w1"), mapping={"auto_seat": "1", "state": "blocked"})
-        from swarm import spawn as swarm_spawn
+        from thebees import spawn as thebees_spawn
         with mock.patch.dict(os.environ, self.env):
-            cfg = swarm_config.load(self.cfg_path)
+            cfg = thebees_config.load(self.cfg_path)
             w = worker.Worker(
                 type("Args", (), {
                     "agent": "w1", "harness": "seat-a", "model": "m-a", "effort": None,
@@ -734,7 +734,7 @@ class FailoverE2E(unittest.TestCase):
             key = blocks.Key("pool", "seat-a")
             blocks.record(key, mark)
             marks = [(key, mark)]
-            with mock.patch("swarm.spawn.failover_pick_and_join", side_effect=swarm_spawn.LockBusy(f"room {self.room}")):
+            with mock.patch("thebees.spawn.failover_pick_and_join", side_effect=thebees_spawn.LockBusy(f"room {self.room}")):
                 self.assertFalse(w.attempt_failover(marks))
             # LockBusy must NOT count as an attempt: next check is still eligible.
             self.assertTrue(w.should_attempt_failover(marks))

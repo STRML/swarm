@@ -1,8 +1,8 @@
 # Live TUI board & room picker
 
-Run `swarm board` to open the room picker, or `swarm board --room <R>` to jump straight into a room.
+Run `thebees board` to open the room picker, or `thebees board --room <R>` to jump straight into a room.
 
-![Swarm board](assets/board.gif)
+![thebees board](assets/board.gif)
 
 ## Roster & animated avatars
 
@@ -23,7 +23,7 @@ The orange `⊘` badge marks a blocked worker on the roster and in the hive. The
   spawn a worker without `--model`, its card shows the harness until the seat reports its model. Claude, Codex and OMP seats report it within seconds. `agy` and
   `cmd` seats don't, so pass `--model`. The reported model replaces an alias such as `opus`. Interactive Claude Code
   and Codex coordinators bind to their local session transcript automatically, so mid-session `/model` switches appear
-  on the board without rejoining; any member can also update its model with `swarm state --as ID --model MODEL`.
+  on the board without rejoining; any member can also update its model with `thebees state --as ID --model MODEL`.
 - Post rows tag `verdict` posts (`verdict` in `KIND_TAGS`) and preserve `sha` and `status` metadata.
 - The roster grows until every member shows, as long as the other panes keep a minimum height. While the
   board follows new posts, the message pane fits its text and the posts list takes the rest. While you read back
@@ -39,7 +39,7 @@ The orange `⊘` badge marks a blocked worker on the roster and in the hive. The
   (`sender ▸ @recipient ══▸▸●`) whenever a message lands, and sweeps a subtle radar pulse while units are working.
 - **Heat sparkline & victory shimmer:** the posts header renders a heat-colored activity sparkline
   (`▁▂▄▆█`, blue → cyan → emerald → gold), elapsed mission duration, and `[bell]` when alerts are enabled.
-  When a swarm completion lands, a `✓ MISSION COMPLETE` banner sweeps across the summary.
+  When a run completion lands, a `✓ MISSION COMPLETE` banner sweeps across the summary.
 - **Tactical Comms Map (`g`):** toggle an agent-to-agent flow graph with proportional colored routes, active
   traffic pulses, and per-unit activity bars.
 - The focused pane gets a `#58a6ff` left accent bar. Click any pane or press `tab` to switch focus.
@@ -68,14 +68,14 @@ they move at their own pace. No action moves or resizes a pane. There is no redu
 
 ## Hive view
 
-`swarm view hive` opens the board with the roster drawn as a honeycomb that fills the screen. `v` switches between the
+`thebees view hive` opens the board with the roster drawn as a honeycomb that fills the screen. `v` switches between the
 cards and the hive on any board, and `z` fills the screen with the hive while the roster has focus.
 
 - The coordinator's cell is in the middle with a crowned bee. Every other cell is one track, with a bee per member in
-  that member's color. Set the track with `swarm spawn --track "Oracle fixtures"` or `swarm join --track`. Members without
+  that member's color. Set the track with `thebees spawn --track "Oracle fixtures"` or `thebees join --track`. Members without
   a track share a cell by role.
 - Working bees flap and shimmer, waiting ones are dark with a `z`, and gone ones are gray with a red `✕`.
-- `swarm verify <agent>` marks a member's work as done (`--undo` clears it). Its bee gets a `✓`, its track counts `1/2`, and
+- `thebees verify <agent>` marks a member's work as done (`--undo` clears it). Its bee gets a `✓`, its track counts `1/2`, and
   the cell fills with honey. Read-only verifier roles (`verifier`, `verifier-lite`) are routed into uncounted `roles` cells regardless of `--track`, so multi-verifier panels do not inflate worker track denominators (and writerless review-only tracks render without division-by-zero). A verified member stays in its cell after it retires. Respawning it clears the mark.
 - A new post draws an arc from the sender to each recipient.
 - Arrow keys step through members (left and right) and tracks (up and down). `1`-`9`, clicks and `s` / `l` / `o` work as on cards.
@@ -85,29 +85,29 @@ cards and the hive on any board, and `z` fills the screen with the hive while th
 ## Settings
 
 `,` opens settings on the board and in the picker: roster view, alert bell and message pane. They are saved in
-`~/.config/swarm/board.json` (`SWARM_BOARD_SETTINGS` overrides the path). `swarm view` and `--bell` apply to one run and are not saved.
+`~/.config/thebees/board.json` (`THEBEES_BOARD_SETTINGS` overrides the path). `thebees view` and `--bell` apply to one run and are not saved.
 
 ## Room picker & archive view
 
 A room shows **stalled** when a live worker is blocked or has crashed, nobody present is working, and the
-latest failure has been unread by the coordinator for 15 minutes. The board header, picker, `swarm rooms`,
-and `swarm roster` show the same status.
+latest failure has been unread by the coordinator for 15 minutes. The board header, picker, `thebees rooms`,
+and `thebees roster` show the same status.
 
 On macOS, the first worker to detect a stall sends one banner for the episode. The banner names the room and
-lists the affected workers and their last failure or block reason. Set `stall_minutes` in the swarm config
+lists the affected workers and their last failure or block reason. Set `stall_minutes` in the `thebees` config
 to change the default 15-minute threshold. Set `alert_command` to run a different command. Write it as a list
-of arguments, such as `[/path/to/stall-notifier]`. Swarm passes the alert text on standard input and in
-`SWARM_ALERT_TEXT`, and gives the command 10 seconds to finish. Without an alert command, other platforms show
+of arguments, such as `[/path/to/stall-notifier]`. `thebees` passes the alert text on standard input and in
+`THEBEES_ALERT_TEXT`, and gives the command 10 seconds to finish. Without an alert command, other platforms show
 the status in the CLI and board.
 
 
 ![Room picker](assets/picker.png)
 
-When opened with no `--room`, the picker sweeps rooms idle longer than `SWARM_ARCHIVE_IDLE_HOURS` (default `6`,
+When opened with no `--room`, the picker sweeps rooms idle longer than `THEBEES_ARCHIVE_IDLE_HOURS` (default `6`,
 set `0` to disable) that have zero present members, then opens a tabbed view with **Live** (`1`) and
 **Archived** (`2`) tabs inside a single Textual app (zero terminal flash when entering or leaving rooms).
 
-- **Tab title:** the terminal tab reads `🐝 <room>`, `🐝 <room> (archived)` or `🐝 swarm` in the picker, and gets its
+- **Tab title:** the terminal tab reads `🐝 <room>`, `🐝 <room> (archived)` or `🐝 thebees` in the picker, and gets its
   old title back on exit if the terminal supports saving titles.
 - Highlight a live or archived room to see its roster and recent posts below the table. Each post shows a header and
   up to three wrapped body lines. The newest post is at the bottom. The preview grows with the terminal and hides
@@ -116,7 +116,7 @@ set `0` to disable) that have zero present members, then opens a tabbed view wit
 - **`/` live filter:** press `/` to filter rooms by name or title (`enter` locks the filter, `esc` clears it).
 - In **Live** (`1`): `a` archives (when members are present, press `a` a second time to force-archive; `esc` or any
   other key cancels) and `x` then `y` clears (refuses when members are present and prints the exact
-  `swarm clear --force` command).
+  `thebees clear --force` command).
 - In **Archived** (`2`): `enter` opens the archived room on a read-only board (messages, roster, usage, and any
   worker logs still on disk), `u` restores it to live, and `x` then `y` deletes the archive permanently.
 - Press `?` anywhere (picker or board) for the full keybinding and CLI quick-reference overlay.
@@ -145,7 +145,7 @@ or messages.
 | `l` | Toggle live log peek for selected member (`esc` or `l` closes) | - |
 | `g` | Toggle tactical comms map (agent-to-agent flow graph; `esc` or `g` closes) | - |
 | `s` then `y` | Stop selected worker (`__SHUTDOWN__` + stop sentinel) | - |
-| `d` then `y` | Finish swarm (same event as `swarm done`). Any other key cancels. | - |
+| `d` then `y` | Finish run (same event as `thebees done`). Any other key cancels. | - |
 | `c` | Copy selected post body (or selected member's workspace path) to clipboard | - |
 | `t` | Isolate `reply_to` thread for selected post (`t` or `esc` clears) | - |
 | `a` | Toggle terminal alert bell (rings on questions, crashes, and done) | Archive selected live room (press `a` twice to force when members are present) |

@@ -10,14 +10,14 @@ import types
 import unittest
 from unittest import mock
 
-from swarm import config as swarm_config
-from swarm import setup as swarm_setup
-from swarm import spawn, store, worker
+from thebees import config as thebees_config
+from thebees import setup as thebees_setup
+from thebees import spawn, store, worker
 
 try:
-    from tests.test_worker_e2e import SRC, URL, SwarmE2E, redis_up
+    from tests.test_worker_e2e import SRC, URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
-    from test_worker_e2e import SRC, URL, SwarmE2E, redis_up
+    from test_worker_e2e import SRC, URL, ThebeesE2E, redis_up
 
 
 class BandModelValidationTest(unittest.TestCase):
@@ -50,14 +50,14 @@ class BandModelValidationTest(unittest.TestCase):
             with self.subTest(band=band):
                 cfg = self.cfg_with(band)
                 with self.assertRaises(SystemExit) as choose_err:
-                    swarm_config.choose(cfg, "worker", {})
+                    thebees_config.choose(cfg, "worker", {})
                 with self.assertRaises(SystemExit) as band_err:
-                    swarm_config.band_model(cfg, "worker", "codex")
+                    thebees_config.band_model(cfg, "worker", "codex")
                 self.assertEqual(str(band_err.exception), str(choose_err.exception))
 
     def test_band_model_returns_empty_when_role_has_no_entry(self):
         cfg = self.cfg_with({"min": 40, "max": 60})
-        self.assertEqual(swarm_config.band_model(cfg, "no-such-role", "codex"), {})
+        self.assertEqual(thebees_config.band_model(cfg, "no-such-role", "codex"), {})
 
 
 class InitCodexCatalogFallbackTest(unittest.TestCase):
@@ -72,10 +72,10 @@ class InitCodexCatalogFallbackTest(unittest.TestCase):
             os.makedirs(folder, exist_ok=True)
         self.env = {
             "HOME": self.home,
-            "SWARM_HOME": self.home,
-            "SWARM_CONFIG": self.config,
+            "THEBEES_HOME": self.home,
+            "THEBEES_CONFIG": self.config,
             "CODEX_HOME": self.codex_home,
-            "SWARM_RATINGS": os.path.join(self.tmp, "no-ratings.json"),
+            "THEBEES_RATINGS": os.path.join(self.tmp, "no-ratings.json"),
             "PATH": self.bin,
             "PYTHONPATH": os.pathsep.join(p for p in (SRC, os.environ.get("PYTHONPATH", "")) if p),
         }
@@ -94,7 +94,7 @@ class InitCodexCatalogFallbackTest(unittest.TestCase):
 
     def run_init(self, *args):
         return subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", "redis://127.0.0.1:1/0", "init", *args],
+            [sys.executable, "-m", "thebees", "--url", "redis://127.0.0.1:1/0", "init", *args],
             capture_output=True, text=True, env=self.env, timeout=30,
         )
 
@@ -105,12 +105,12 @@ class InitCodexCatalogFallbackTest(unittest.TestCase):
         # Must print one note line explaining why concrete models were written
         catalog_notes = [line for line in res.stdout.splitlines() if "catalog" in line.lower() or "models_cache" in line.lower()]
         self.assertEqual(len(catalog_notes), 1, res.stdout)
-        cfg = swarm_config.load(self.config)
-        with mock.patch.dict(os.environ, {"CODEX_HOME": self.codex_home, "SWARM_RATINGS": self.env["SWARM_RATINGS"]}):
+        cfg = thebees_config.load(self.config)
+        with mock.patch.dict(os.environ, {"CODEX_HOME": self.codex_home, "THEBEES_RATINGS": self.env["THEBEES_RATINGS"]}):
             for role in ("simple", "worker", "deep", "verifier", "verifier-lite"):
                 with self.subTest(role=role):
-                    chosen = swarm_config.choose(cfg, role, {})
-                    resolved = swarm_config.resolve_model(cfg, chosen["harness"], chosen["model"])
+                    chosen = thebees_config.choose(cfg, role, {})
+                    resolved = thebees_config.resolve_model(cfg, chosen["harness"], chosen["model"])
                     self.assertTrue(resolved)
                     self.assertNotIn("*", resolved)
 
@@ -119,13 +119,13 @@ class InitCodexCatalogFallbackTest(unittest.TestCase):
         self.write_catalog(["gpt-6.5-sol"])
         res = self.run_init()
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        cfg = swarm_config.load(self.config)
+        cfg = thebees_config.load(self.config)
         models = [m["model"] for m in cfg["models"]]
         self.assertIn("gpt-*-sol", models)
-        with mock.patch.dict(os.environ, {"CODEX_HOME": self.codex_home, "SWARM_RATINGS": self.env["SWARM_RATINGS"]}):
+        with mock.patch.dict(os.environ, {"CODEX_HOME": self.codex_home, "THEBEES_RATINGS": self.env["THEBEES_RATINGS"]}):
             for role in ("simple", "worker", "deep", "verifier", "verifier-lite"):
-                chosen = swarm_config.choose(cfg, role, {})
-                resolved = swarm_config.resolve_model(cfg, chosen["harness"], chosen["model"])
+                chosen = thebees_config.choose(cfg, role, {})
+                resolved = thebees_config.resolve_model(cfg, chosen["harness"], chosen["model"])
                 self.assertTrue(resolved)
                 self.assertNotIn("*", resolved)
         catalog_notes = [line for line in res.stdout.splitlines() if "catalog" in line.lower() or "models_cache" in line.lower()]
@@ -136,7 +136,7 @@ class InitCodexCatalogFallbackTest(unittest.TestCase):
         self.write_catalog(["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"])
         res = self.run_init()
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        cfg = swarm_config.load(self.config)
+        cfg = thebees_config.load(self.config)
         self.assertEqual([m["model"] for m in cfg["models"]], ["gpt-*-terra", "gpt-*-sol", "gpt-*-astra"])
         catalog_notes = [line for line in res.stdout.splitlines() if "catalog" in line.lower() or "models_cache" in line.lower()]
         self.assertEqual(catalog_notes, [], res.stdout)
@@ -241,7 +241,7 @@ class AgyReadOnlySeatTest(unittest.TestCase):
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
-class RespawnHarnessBandModelE2E(SwarmE2E):
+class RespawnHarnessBandModelE2E(ThebeesE2E):
     def tearDown(self):
         for pid in getattr(self, "pids", []):
             try:
@@ -251,12 +251,12 @@ class RespawnHarnessBandModelE2E(SwarmE2E):
         super().tearDown()
 
     def spawn(self, *args, config):
-        path = os.path.join(self.tmp, "swarm.yaml")
+        path = os.path.join(self.tmp, "thebees.yaml")
         with open(path, "w", encoding="utf-8") as f:
             f.write(config)
-        env = dict(self.env, SWARM_CONFIG=path)
+        env = dict(self.env, THEBEES_CONFIG=path)
         res = subprocess.run(
-            [sys.executable, "-m", "swarm", "--url", URL, "--room", self.room, "spawn", *args],
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "spawn", *args],
             capture_output=True, text=True, env=env, timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -279,7 +279,7 @@ class RespawnHarnessBandModelE2E(SwarmE2E):
         self.assertEqual(self.member("w1")["model"], "custom-old")
         self.wait_for(lambda: self.member("w1").get("state") == "waiting")
 
-        self.swarm("stop", "w1", "respawn on band model")
+        self.thebees("stop", "w1", "respawn on band model")
         self.wait_for(lambda: subprocess.run(["kill", "-0", str(first["pid"])], capture_output=True).returncode)
 
         # Respawn without --model on --role deep: must re-apply deep band's model
@@ -288,7 +288,7 @@ class RespawnHarnessBandModelE2E(SwarmE2E):
         self.assertEqual(self.member("w1")["model"], "deep-v1")
         self.wait_for(lambda: self.member("w1").get("state") == "waiting")
 
-        self.swarm("stop", "w1", "config updated")
+        self.thebees("stop", "w1", "config updated")
         self.wait_for(lambda: subprocess.run(["kill", "-0", str(second["pid"])], capture_output=True).returncode)
 
         # Respawn on same role after config's band model changed: must pick up new band model
