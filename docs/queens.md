@@ -42,7 +42,7 @@ queens:
 
 | Command | Purpose |
 |---|---|
-| `swarm queens join [--repo OWNER/REPO]... [--env E] [--branch B] [--summary S] [--touching PATH]... [--status S] [--harness H] [--model M] [--id ID] [--keepalive] [--interval 30]` | Register or refresh coordinator presence; optional `--keepalive` heartbeats in the foreground, picks up `status` updates from the state file, and exits cleanly when `leave` runs |
+| `swarm queens join [--repo OWNER/REPO]... [--env E] [--branch B] [--summary S] [--touching PATH]... [--status S] [--harness H] [--model M] [--id ID] [--replace] [--keepalive] [--interval 30]` | Register coordinator presence (refuses already-joined ids unless `--replace` is passed); optional `--keepalive` heartbeats in the foreground, tracks `status` updates, and exits cleanly when `leave` runs |
 | `swarm queens status TEXT [--state S] [--id ID]` | Update summary (and optionally status) using saved join state |
 | `swarm queens who [--repo R] [--env E] [--owner O] [--status S]` | List live peer coordinators |
 | `swarm queens rooms` | List active hub rooms (`repo:<owner/repo>` auto-rooms and rooms with messages) |

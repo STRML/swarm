@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -312,7 +313,8 @@ class Client:
                         line = line.removeprefix("\ufeff")
                         first_line = False
                     if line.startswith(":"):
-                        deadline = time.monotonic() + self.sse_timeout
+                        if not buf:
+                            deadline = time.monotonic() + self.sse_timeout
                         continue
                     if line.startswith("data:"):
                         val = line[5:]
@@ -565,14 +567,22 @@ def _build_client(args: argparse.Namespace, qcfg: dict) -> Client:
     )
 
 
-LOCAL_STATE_FIELDS = frozenset({"queen_id", "cwd", "keepalive_pid"})
+LOCAL_STATE_FIELDS = frozenset({"queen_id", "cwd", "keepalive_pid", "generation"})
 
 
 def _put_queen(client: Client, state: dict) -> dict:
     payload = {k: v for k, v in state.items() if k not in LOCAL_STATE_FIELDS}
     rec = client.call("PUT", queen_path(state["queen_id"]), payload)
-    if not isinstance(rec, dict) or not isinstance(rec.get("queen_id"), str) or not rec["queen_id"].strip():
-        raise QueensError(1, "invalid hub response: missing queen_id")
+    if (
+        not isinstance(rec, dict)
+        or rec.get("queen_id") != state["queen_id"]
+        or not isinstance(rec.get("owner"), str)
+        or not rec["owner"].strip()
+        or not isinstance(rec.get("rooms"), list)
+        or not isinstance(rec.get("updated_at"), str)
+        or not rec["updated_at"].strip()
+    ):
+        raise QueensError(1, "invalid hub response: incomplete queen record")
     return rec
 
 
@@ -588,6 +598,7 @@ def _read_send_body(raw_body: str | None) -> str:
 
 def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
     cwd = _cwd_key()
+    joined_gen = uuid.uuid4().hex
     state: dict[str, object] = {
         "queen_id": getattr(args, "id", None) or default_id(qcfg),
         "repos": list(args.repo),
@@ -599,6 +610,7 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
         "harness": args.harness,
         "model": args.model,
         "cwd": cwd,
+        "generation": joined_gen,
     }
     if args.keepalive:
         state["keepalive_pid"] = os.getpid()
@@ -618,6 +630,11 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
                 raise QueensError(
                     2,
                     f"queen id {qid!r} already has an active keepalive session (pid {existing_pid}); pass --id",
+                )
+            if not getattr(args, "replace", False):
+                raise QueensError(
+                    2,
+                    f"queen id {qid!r} is already joined; pass --id to use a distinct id, or --replace to refresh it",
                 )
         rec = _put_queen(client, state)
         st["queens"][qid] = state
@@ -641,7 +658,11 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
                 with _state_lock(st_path):
                     st = load_store(st_path)
                     current = st["queens"].get(joined_id)
-                    if current is None:
+                    if (
+                        current is None
+                        or current.get("generation") != joined_gen
+                        or current.get("keepalive_pid") != os.getpid()
+                    ):
                         return 0
                     try:
                         _put_queen(client, current)
@@ -659,7 +680,11 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
                     st = None
                 if st is not None:
                     cur = st["queens"].get(joined_id)
-                    if isinstance(cur, dict) and cur.get("keepalive_pid") == os.getpid():
+                    if (
+                        isinstance(cur, dict)
+                        and cur.get("generation") == joined_gen
+                        and cur.get("keepalive_pid") == os.getpid()
+                    ):
                         cur.pop("keepalive_pid", None)
                         save_store(st_path, st)
     return 0
@@ -741,8 +766,16 @@ def _cmd_send(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
         "refs": dict(args.ref),
     }
     rec = client.call("POST", f"{room_path(args.room)}/messages", payload)
-    if not isinstance(rec, dict) or rec.get("id") is None:
-        raise QueensError(1, "invalid hub response: missing message id")
+    if (
+        not isinstance(rec, dict)
+        or _int_id(rec.get("id")) is None
+        or rec.get("room") != args.room
+        or not isinstance(rec.get("owner"), str)
+        or not rec["owner"].strip()
+        or not isinstance(rec.get("ts"), str)
+        or not rec["ts"].strip()
+    ):
+        raise QueensError(1, "invalid hub response: incomplete message record")
     if getattr(args, "json", False):
         print(json.dumps(rec))
     else:
@@ -923,6 +956,7 @@ def add_arguments(options: argparse.ArgumentParser) -> None:
     sub.add_argument("--model", default="", help="coordinator model id")
     sub.add_argument("--id", help="queen id (<owner>:<name>; default: $QUEENS_ID or <user>:<cwd>)")
     sub.add_argument("--keepalive", action="store_true", default=False, help="heartbeat continuously in the foreground")
+    sub.add_argument("--replace", action="store_true", default=False, help="refresh an already-joined queen id in this directory")
     sub.add_argument("--interval", type=_positive_float, default=DEFAULT_KEEPALIVE_INTERVAL, help="keepalive seconds (default: 30)")
 
     sub = action("status", "update this coordinator's summary (and optionally status)")
