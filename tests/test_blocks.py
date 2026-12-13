@@ -172,24 +172,42 @@ class MultiStoreLockTest(unittest.TestCase):
         with blocks.locked(self.key, blocking=False) as acquired:
             self.assertFalse(acquired)
 
-    def test_removal_waits_for_a_legacy_renewal_and_then_clears_both_marks(self):
-        mark = self.mark()
+    def test_removal_waits_for_a_legacy_renewal_and_leaves_the_renewed_mark(self):
+        old = self.mark()
         for path in (self.primary, self.legacy):
-            self.write_mark(path, mark)
+            self.write_mark(path, old)
         fd = self.hold(self.legacy.with_suffix(".mark.lock"))
         result = {}
-        worker = threading.Thread(target=lambda: result.update(removed=blocks.remove(self.key, expected=mark)))
+        worker = threading.Thread(target=lambda: result.update(removed=blocks.remove(self.key, expected=old)))
         worker.start()
         self.addCleanup(worker.join, 5)
         time.sleep(0.2)
         self.assertTrue(worker.is_alive(), "remove did not wait for the legacy mark lock")
-        self.assertTrue(self.legacy.exists())
+        renewed = blocks.Mark("billing", "out of credits", time.time(), old.next_probe_at + 30, old.delay)
+        self.write_mark(self.legacy, renewed)
         fcntl.flock(fd, fcntl.LOCK_UN)
         worker.join(5)
         self.assertFalse(worker.is_alive())
-        self.assertTrue(result.get("removed"))
-        self.assertFalse(self.primary.exists())
-        self.assertFalse(self.legacy.exists())
+        self.assertFalse(result.get("removed"))
+        self.assertEqual(blocks.read(self.key), renewed)
+        self.assertTrue(self.legacy.exists())
+        self.assertTrue(self.primary.exists())
+
+    def test_a_failed_nonblocking_acquire_releases_the_lock_it_already_held(self):
+        self.legacy.parent.mkdir(parents=True, exist_ok=True)
+        with blocks.locked(self.key):
+            pass
+        first, second = sorted(
+            (self.primary.with_suffix(".mark.lock"), self.legacy.with_suffix(".mark.lock")),
+            key=lambda path: (path.stat().st_dev, path.stat().st_ino),
+        )
+        self.hold(second)
+        probe = os.open(first, os.O_RDWR)
+        self.addCleanup(os.close, probe)
+        with blocks.locked(self.key, blocking=False) as acquired:
+            self.assertFalse(acquired)
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
 
     def test_removing_a_primary_mark_tolerates_a_regular_file_at_the_legacy_blocked_path(self):
         self.write_mark(self.primary, self.mark())

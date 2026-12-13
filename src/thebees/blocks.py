@@ -303,7 +303,9 @@ def codex_recovered_at(key):
     return best
 
 
-SKIP_LEGACY_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.EACCES, errno.EROFS, errno.EPERM)
+SKIP_LEGACY_ERRNOS = (
+    errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.EACCES, errno.EROFS, errno.EPERM, errno.ELOOP,
+)
 
 
 @contextmanager
@@ -313,19 +315,12 @@ def locked(key, purpose="mark", *, blocking=True):
     Every store holding this mark is locked, in `(st_dev, st_ino)` order, so a legacy worker
     still renewing a pre-upgrade mark cannot race a removal that unlinks both copies."""
     opened = {}
-    locked_fds = []
+    locked = []
     try:
         for idx, path in enumerate(key.paths):
             lock_path = path.with_suffix(f".{purpose}.lock")
             if idx == 0:
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            else:
-                try:
-                    is_dir = path.parent.is_dir()
-                except OSError:
-                    is_dir = False
-                if not is_dir:
-                    continue
             try:
                 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             except OSError as exc:
@@ -350,15 +345,22 @@ def locked(key, purpose="mark", *, blocking=True):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except BlockingIOError:
+                for held in reversed(locked):
+                    fd_held = opened.pop(held)
+                    with suppress(OSError):
+                        fcntl.flock(fd_held, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(fd_held)
+                locked.clear()
                 acquired = False
                 break
-            locked_fds.append(fd)
+            locked.append(inode)
         try:
             yield acquired
         finally:
-            for fd in reversed(locked_fds):
+            for inode in reversed(locked):
                 with suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    fcntl.flock(opened[inode], fcntl.LOCK_UN)
     finally:
         for fd in opened.values():
             with suppress(OSError):
