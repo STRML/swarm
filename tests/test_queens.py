@@ -1038,23 +1038,6 @@ class TestQueensCLI(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out)["queen_id"], "alice:two")
 
-        # 4. Legacy per-ID files under <state_dir>/queens/*.json are migrated seamlessly into queens.json
-        legacy_dir = Path(self.tmp.name) / "queens"
-        legacy_dir.mkdir(parents=True, exist_ok=True)
-        Path(self.tmp.name, "queens.json").unlink(missing_ok=True)
-        legacy_file = legacy_dir / "alice_legacy-deadbeef.json"
-        legacy_file.write_text(
-            json.dumps({"queen_id": "alice:legacy", "repos": ["org/leg"], "status": "working", "summary": "old"}),
-            encoding="utf-8",
-        )
-        rc, out, err = self.run_cli(
-            ["queens", "status", "migrated ok", "--json"],
-            env_extra={"QUEENS_STATE": None},
-        )
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(json.loads(out)["queen_id"], "alice:legacy")
-        self.assertFalse(legacy_file.exists())
-
     def test_watch_rejects_non_sse_content_type(self):
         self.hub.raw_response = (200, b"<html>login</html>", "OK")
         rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--once"])

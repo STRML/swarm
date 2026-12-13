@@ -458,13 +458,6 @@ def _validate_queen_record(rec: object, path: Path) -> dict:
     return rec
 
 
-def _legacy_per_id_dir(path: Path) -> Path | None:
-    if path.name != "queens.json":
-        return None
-    candidate = path.parent / "queens"
-    return candidate if candidate.is_dir() else None
-
-
 def _normalize_by_cwd(raw_cwds: object, queens_map: dict[str, dict]) -> dict[str, list[str]]:
     if not isinstance(raw_cwds, dict):
         return {}
@@ -484,19 +477,8 @@ def _normalize_by_cwd(raw_cwds: object, queens_map: dict[str, dict]) -> dict[str
 
 def load_store(path: Path) -> dict:
     """Load the multi-queen state store (`{version: 2, queens: {id: rec}, by_cwd: {cwd: [ids]}}`)."""
-    queens_map: dict[str, dict] = {}
-    by_cwd: dict[str, list[str]] = {}
-    legacy_dir = _legacy_per_id_dir(path)
-    if legacy_dir is not None:
-        for item in sorted(legacy_dir.glob("*.json")):
-            try:
-                raw_item = json.loads(item.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(raw_item, dict) and isinstance(raw_item.get("queen_id"), str) and raw_item["queen_id"].strip():
-                queens_map[raw_item["queen_id"]] = raw_item
     if not path.exists():
-        return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
+        return {"version": 2, "queens": {}, "by_cwd": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -504,6 +486,7 @@ def load_store(path: Path) -> dict:
     if not isinstance(data, dict):
         raise QueensError(1, f"invalid queens state {path}: expected JSON object")
     if data.get("version") == 2 and isinstance(data.get("queens"), dict):
+        queens_map: dict[str, dict] = {}
         for key, rec in data["queens"].items():
             validated = _validate_queen_record(rec, path)
             queens_map[str(key)] = validated
@@ -511,21 +494,16 @@ def load_store(path: Path) -> dict:
         return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
     # Legacy v1 single-queen dict
     if not data:
-        return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
+        return {"version": 2, "queens": {}, "by_cwd": {}}
     validated = _validate_queen_record(data, path)
-    queens_map[validated["queen_id"]] = validated
-    return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
+    return {"version": 2, "queens": {validated["queen_id"]: validated}, "by_cwd": {}}
 
 
 def save_store(path: Path, data: dict) -> None:
     if not data.get("queens"):
         path.unlink(missing_ok=True)
-    else:
-        save_state(path, data)
-    legacy_dir = _legacy_per_id_dir(path)
-    if legacy_dir is not None:
-        for item in legacy_dir.glob("*.json"):
-            item.unlink(missing_ok=True)
+        return
+    save_state(path, data)
 
 
 def load_state(path: Path, queen_id: str | None = None) -> dict:
