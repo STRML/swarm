@@ -534,6 +534,8 @@ class TestQueensCLI(unittest.TestCase):
 
         # SSE monotonic per-event deadline trips on slow drip
         class _SlowResp:
+            headers = {"Content-Type": "text/event-stream"}
+
             def __enter__(self):
                 return self
 
@@ -867,6 +869,112 @@ class TestQueensCLI(unittest.TestCase):
         rc, out, err = self.run_cli(["--json", "queens", "rooms"])
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out), {"rooms": []})
+
+    def test_send_body_size_cap_and_oversized_sse_skipped_in_continuous_watch(self):
+        with mock.patch.object(queens, "MAX_SEND_BODY_BYTES", 32):
+            rc, _, err = self.run_cli(["queens", "send", "--room", "repo:org/api", "x" * 64])
+        self.assertEqual(rc, 2)
+        self.assertIn("exceeds", err)
+
+        # Oversized SSE line in continuous mode is drained/skipped without blocking later messages
+        self.hub.requests.clear()
+        self.hub.sse_raw_queue = [
+            (
+                200,
+                [
+                    b'data: {"id": 5, "body": "' + b"z" * 200 + b'"}\n\n'
+                    b'data: {"id": 6, "body": "after oversize"}\n\n',
+                ],
+            ),
+            (403, [b'{"detail": "stop"}']),
+        ]
+        with mock.patch.object(queens, "MAX_SSE_LINE_BYTES", 64), \
+             mock.patch("swarm.queens.time.sleep", return_value=None):
+            rc, out, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("after oversize", out)
+        self.assertIn("SSE line exceeds size limit", err)
+        stream_reqs = [p for m, p, _, _ in self.hub.requests if m == "GET" and "/stream" in p]
+        self.assertIn("after=6", stream_reqs[1])
+
+    def test_discovery_fails_closed_on_empty_or_missing_collection(self):
+        for cmd, body in (
+            (["queens", "who"], b""),
+            (["queens", "who"], b"{}"),
+            (["queens", "who"], b'{"queens": null}'),
+            (["queens", "rooms"], b""),
+            (["queens", "rooms"], b"{}"),
+            (["queens", "rooms"], b'{"rooms": null}'),
+            (["queens", "tail", "--room", "repo:org/api"], b""),
+            (["queens", "tail", "--room", "repo:org/api"], b"{}"),
+            (["queens", "tail", "--room", "repo:org/api"], b'{"messages": null}'),
+        ):
+            self.hub.raw_response = (200, body, "OK")
+            rc, _, err = self.run_cli(cmd)
+            self.assertEqual(rc, 1, (cmd, body, err))
+            self.assertIn("invalid hub response", err)
+        self.hub.raw_response = None
+
+    def test_simultaneous_coordinators_have_isolated_default_state_files(self):
+        rc, _, err = self.run_cli(
+            ["queens", "join", "--id", "alice:one", "--repo", "org/one"],
+            env_extra={"QUEENS_STATE": None},
+        )
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.run_cli(
+            ["queens", "join", "--id", "alice:two", "--repo", "org/two"],
+            env_extra={"QUEENS_STATE": None},
+        )
+        self.assertEqual(rc, 0, err)
+
+        # Updating and leaving alice:one leaves alice:two intact
+        rc, _, err = self.run_cli(
+            ["queens", "status", "--id", "alice:one", "still one"],
+            env_extra={"QUEENS_STATE": None},
+        )
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.run_cli(
+            ["queens", "leave", "--id", "alice:one"],
+            env_extra={"QUEENS_STATE": None},
+        )
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.run_cli(
+            ["queens", "status", "--id", "alice:two", "still two", "--json"],
+            env_extra={"QUEENS_STATE": None},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["queen_id"], "alice:two")
+
+    def test_watch_rejects_non_sse_content_type(self):
+        self.hub.raw_response = (200, b"<html>login</html>", "OK")
+        rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--once"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unexpected content-type", err)
+        self.hub.raw_response = None
+
+    def test_keepalive_retries_transient_error_and_stops_on_4xx(self):
+        calls = {"n": 0}
+        orig_put = queens._put_queen
+
+        def flaky_put(client, state):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise queens.QueensError(1, "503 temporary", transient=True)
+            if calls["n"] == 3:
+                return orig_put(client, state)
+            if calls["n"] == 4:
+                raise queens.QueensError(1, "403 forbidden", transient=False)
+            return orig_put(client, state)
+
+        with mock.patch("swarm.queens._put_queen", side_effect=flaky_put), \
+             mock.patch("swarm.queens.time.sleep", return_value=None):
+            rc, _, err = self.run_cli(
+                ["queens", "join", "--id", "alice:ka", "--keepalive", "--interval", "1"]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("keepalive failed (503 temporary); retrying", err)
+        self.assertIn("403 forbidden", err)
+        self.assertEqual(calls["n"], 4)
 
 
 if __name__ == "__main__":
