@@ -13,7 +13,15 @@ OPTIONS = {
 
 
 def default_path():
-    return os.environ.get("THEBEES_BOARD_SETTINGS") or os.path.expanduser("~/.config/thebees/board.json")
+    if os.environ.get("THEBEES_BOARD_SETTINGS"):
+        return os.environ["THEBEES_BOARD_SETTINGS"]
+    primary = os.path.expanduser("~/.config/thebees/board.json")
+    if os.path.exists(primary):
+        return primary
+    legacy = os.path.expanduser("~/.config/swarm/board.json")
+    if os.path.exists(legacy):
+        return legacy
+    return primary
 
 
 def read(path):

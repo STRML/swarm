@@ -577,7 +577,7 @@ class InitE2E(CliE2E):
     def test_refuses_to_overwrite_without_force(self):
         self.write(self.config, "mine: true\n")
         self.install("claude")
-        res = self.init("--link-skills", rc=1)
+        res = self.init(rc=1)
         self.assertIn("--force", res.stderr)
         self.assertIn(self.config, res.stderr)
         self.assertEqual(self.read(self.config), "mine: true\n")
@@ -717,6 +717,20 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.assertEqual(report["config"], primary)
         self.assertIn(legacy, " ".join(report["notes"]))
         self.assertEqual(self.read(legacy), "legacy: true\n")
+
+    def test_link_skills_keeps_legacy_and_existing_config_untouched(self):
+        self.env.pop("THEBEES_CONFIG")
+        legacy = os.path.join(self.home, ".config", "swarm", "config.yaml")
+        primary = os.path.join(self.home, ".config", "thebees", "config.yaml")
+        self.write(legacy, "mine: true\n")
+        self.install("claude")
+        report = self.report("--link-skills")
+        self.assertEqual(report["config"], legacy)
+        self.assertNotIn("seats", report)
+        self.assertFalse(os.path.exists(primary))
+        self.assertEqual(self.read(legacy), "mine: true\n")
+        self.assert_linked(".claude")
+        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked"])
 
     def skill_link(self, harness, name, home=None):
         return os.path.join(home or self.home, harness, "skills", name)

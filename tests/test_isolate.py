@@ -186,7 +186,7 @@ class ClaudeSeatTest(unittest.TestCase):
         w.room, w.agent = "heeler-2", "sushi-3"
         w.seat = {"kind": "claude", "local": True, "endpoint": "http://127.0.0.1:11234"}
         argv, _, env = worker.claude_seat(w, "hi", "sess-42")
-        expected = "X-Thebees-Room: heeler-2\nX-Thebees-Member: sushi-3\nX-Session-Id: sess-42"
+        expected = "X-Swarm-Room: heeler-2\nX-Swarm-Member: sushi-3\nX-Session-Id: sess-42"
         self.assertEqual(env["ANTHROPIC_CUSTOM_HEADERS"], expected)
         settings = json.loads(last_value(argv, "--settings"))
         self.assertEqual(settings["env"]["ANTHROPIC_CUSTOM_HEADERS"], expected)

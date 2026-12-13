@@ -130,18 +130,19 @@ def kept_models(path, fetched):
 
 def run(cfg):
     key = api_key(cfg["ratings_key_command"])
-    path = ratings.default_path()
-    ratings.load(path)  # refuse to replace a file that is broken
+    source_path = ratings.default_path()
+    target_path = ratings.write_path()
+    ratings.load(source_path)  # refuse to replace a file that is broken
     models, version = collect(os.environ.get("THEBEES_RATINGS_URL") or URL, key)
     data = {
         "source": f"Artificial Analysis Intelligence Index v{version} (https://artificialanalysis.ai/), for your own use",
         "as_of": datetime.date.today().isoformat(),
-        "models": {**kept_models(path, models), **models},
+        "models": {**kept_models(source_path, models), **models},
     }
     try:
-        save(path, data)
+        save(target_path, data)
     except OSError as exc:
-        raise SystemExit(f"thebees ratings: cannot write {path}: {exc.strerror}")
-    print(f"wrote {sum(map(len, models.values()))} ratings of {len(models)} models to {path}")
+        raise SystemExit(f"thebees ratings: cannot write {target_path}: {exc.strerror}")
+    print(f"wrote {sum(map(len, models.values()))} ratings of {len(models)} models to {target_path}")
     print(f"Data: {ATTRIBUTION}. For your own use: its terms restrict redistribution, so don't commit or publish the file.")
     return 0

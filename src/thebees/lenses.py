@@ -127,7 +127,13 @@ def _user_lenses_dir(lenses_dir: str | None = None) -> str:
     env_dir = os.environ.get("THEBEES_LENSES_DIR")
     if env_dir:
         return env_dir
-    return os.path.expanduser("~/.config/thebees/lenses")
+    primary = os.path.expanduser("~/.config/thebees/lenses")
+    if os.path.exists(primary):
+        return primary
+    legacy = os.path.expanduser("~/.config/swarm/lenses")
+    if os.path.isdir(legacy):
+        return legacy
+    return primary
 
 
 def _validate_bytes(data: bytes, origin: str) -> str:

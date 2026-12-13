@@ -1204,6 +1204,21 @@ class TestQueensCLI(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 list(inc_client.events("repo:org/api"))
 
+    def test_state_path_falls_back_to_legacy_swarm_queens_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "swarm" / "queens.json"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text('{"version": 2, "queens": {}, "by_cwd": {}}\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=False):
+                os.environ.pop("QUEENS_STATE", None)
+                os.environ.pop("THEBEES_STATE_DIR", None)
+                os.environ.pop("THEBEES_KEY_PREFIX", None)
+                self.assertEqual(queens.state_path({}), legacy)
+                primary = Path(tmp) / "thebees" / "queens.json"
+                primary.parent.mkdir(parents=True)
+                primary.write_text('{"version": 2, "queens": {}, "by_cwd": {}}\n', encoding="utf-8")
+                self.assertEqual(queens.state_path({}), primary)
+
 
 if __name__ == "__main__":
     unittest.main()

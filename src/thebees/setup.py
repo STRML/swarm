@@ -224,7 +224,7 @@ def run_init(args):
     notes = []
     if not args.codex_rule and "codex" in detected and codex_rule.status(None) == codex_rule.MISSING:
         notes.append(f"Codex rule {codex_rule.MISSING}")
-    if keep_config and not args.codex_rule:
+    if keep_config and not args.codex_rule and not args.link_skills:
         message = f"{existing} already exists; pass --force to write a new config"
         if notes:
             message += f"\nnote:    {notes[0]}"

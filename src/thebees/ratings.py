@@ -23,8 +23,20 @@ class Ratings(NamedTuple):
     models: dict = {}
 
 
-def default_path():
+def write_path():
     return os.environ.get("THEBEES_RATINGS") or os.path.expanduser("~/.config/thebees/ratings.json")
+
+
+def default_path():
+    if os.environ.get("THEBEES_RATINGS"):
+        return os.environ["THEBEES_RATINGS"]
+    primary = os.path.expanduser("~/.config/thebees/ratings.json")
+    if os.path.exists(primary):
+        return primary
+    legacy = os.path.expanduser("~/.config/swarm/ratings.json")
+    if os.path.exists(legacy):
+        return legacy
+    return primary
 
 
 def number(value):

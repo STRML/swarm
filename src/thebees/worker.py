@@ -2231,6 +2231,7 @@ def _lockdown_claude_flags(flags):
 def claude_seat(w, prompt, sid):
     flags = list(shlex.split(os.environ["THEBEES_CLAUDE_FLAGS"]) if "THEBEES_CLAUDE_FLAGS" in os.environ else w.claude_flags)
     isolate.refuse_terminator(flags, "THEBEES_CLAUDE_FLAGS" if "THEBEES_CLAUDE_FLAGS" in os.environ else "claude_flags")
+    flags = thebees_config.migrate_legacy_claude_flags(flags)
     r = getattr(w, "r", None)
     role = r.hget(store.k_member(w.room, w.agent), "role") if r is not None else getattr(w, "role", None)
     if thebees_config.is_readonly_role(getattr(w, "cfg", None), role):

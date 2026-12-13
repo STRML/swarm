@@ -394,7 +394,13 @@ def state_path(qcfg: dict) -> Path:
     raw = os.environ.get("QUEENS_STATE") or qcfg.get("state")
     if raw:
         return Path(os.path.expanduser(raw))
-    return Path(store.state_root()) / "queens.json"
+    primary = Path(store.state_root()) / "queens.json"
+    if not primary.exists() and not os.environ.get("THEBEES_STATE_DIR"):
+        xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        legacy = Path(xdg) / "swarm" / "queens.json"
+        if legacy.exists():
+            return legacy
+    return primary
 
 
 @contextlib.contextmanager

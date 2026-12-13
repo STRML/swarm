@@ -1378,5 +1378,92 @@ class PreferRoutingTest(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue())["harness"], "gpu")
 
 
+class LegacyMigrationTest(unittest.TestCase):
+    def test_migrate_legacy_claude_flags_adds_thebees_only_to_allowed_tools(self):
+        from thebees import config as cfg_mod, worker
+
+        spaced = ["--permission-mode", "acceptEdits", "--allowedTools", "Bash(git:*)", "Bash(swarm:*)", "--verbose"]
+        migrated = cfg_mod.migrate_legacy_claude_flags(spaced)
+        self.assertEqual(
+            migrated,
+            ["--permission-mode", "acceptEdits", "--allowedTools", "Bash(git:*)", "Bash(swarm:*)", "Bash(thebees:*)", "--verbose"],
+        )
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(migrated), migrated)
+
+        eq = ["--allowedTools=Bash(git:*),Bash(swarm:*)"]
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(eq), ["--allowedTools=Bash(git:*),Bash(swarm:*),Bash(thebees:*)"])
+
+        comma_arg = ["--allowedTools", "Bash(git:*),Bash(swarm:*)"]
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(comma_arg), ["--allowedTools", "Bash(git:*),Bash(swarm:*),Bash(thebees:*)"])
+
+        disallowed = ["--disallowedTools", "Bash(swarm:*)"]
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(disallowed), disallowed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "swarm.yaml")
+            with open(cfg_path, "w") as f:
+                f.write('claude_flags: "--allowedTools Bash(git:*) Bash(swarm:*)"\nseats:\n  c: {kind: claude}\n')
+            loaded = cfg_mod.load(cfg_path)
+            self.assertIn("Bash(thebees:*)", loaded["claude_flags"])
+
+            w = types.SimpleNamespace(
+                seat={"kind": "claude"}, model="claude-sonnet-5-5", effort="high",
+                claude_flags=[], agent="w1", room="r", url="redis://x", key="k",
+                compact_tokens=0, system_prompt=lambda: "SYS",
+            )
+            with mock.patch.dict(os.environ, {"THEBEES_CLAUDE_FLAGS": "--allowedTools Bash(swarm:*)"}):
+                argv, _, _ = worker.claude_seat(w, "hi", "")
+            self.assertIn("Bash(thebees:*)", argv)
+
+    def test_state_root_uses_legacy_swarm_dir_for_swarm_prefix(self):
+        from thebees import store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = os.path.join(tmp, "swarm")
+            os.makedirs(legacy)
+            env = {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": "swarm"}
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("THEBEES_STATE_DIR", None)
+                self.assertEqual(store.state_root(), legacy)
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=False):
+                os.environ.pop("THEBEES_STATE_DIR", None)
+                os.environ.pop("THEBEES_KEY_PREFIX", None)
+                self.assertEqual(store.state_root(), os.path.join(tmp, "thebees"))
+
+    def test_ratings_lenses_and_settings_fall_back_to_legacy_swarm_config(self):
+        from thebees import lenses, ratings, settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_cfg = os.path.join(tmp, ".config", "swarm")
+            os.makedirs(os.path.join(legacy_cfg, "lenses"))
+            legacy_ratings = os.path.join(legacy_cfg, "ratings.json")
+            legacy_board = os.path.join(legacy_cfg, "board.json")
+            with open(legacy_ratings, "w") as f:
+                f.write('{"models": {}}\n')
+            with open(legacy_board, "w") as f:
+                f.write('{"bell": true}\n')
+
+            with mock.patch.dict(os.environ, {"HOME": tmp}, clear=False):
+                for key in ("THEBEES_RATINGS", "THEBEES_LENSES_DIR", "THEBEES_BOARD_SETTINGS"):
+                    os.environ.pop(key, None)
+                self.assertEqual(ratings.default_path(), legacy_ratings)
+                self.assertEqual(ratings.write_path(), os.path.join(tmp, ".config", "thebees", "ratings.json"))
+                self.assertEqual(lenses._user_lenses_dir(), os.path.join(legacy_cfg, "lenses"))
+                self.assertEqual(settings.default_path(), legacy_board)
+
+                # Once primary paths exist, they take precedence over legacy.
+                primary_cfg = os.path.join(tmp, ".config", "thebees")
+                os.makedirs(os.path.join(primary_cfg, "lenses"))
+                primary_ratings = os.path.join(primary_cfg, "ratings.json")
+                primary_board = os.path.join(primary_cfg, "board.json")
+                with open(primary_ratings, "w") as f:
+                    f.write('{"models": {}}\n')
+                with open(primary_board, "w") as f:
+                    f.write('{"bell": false}\n')
+                self.assertEqual(ratings.default_path(), primary_ratings)
+                self.assertEqual(lenses._user_lenses_dir(), os.path.join(primary_cfg, "lenses"))
+                self.assertEqual(settings.default_path(), primary_board)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -360,6 +360,70 @@ def parse_local(raw):
     }
 
 
+def _has_allowed_tool(flags, target):
+    i = 0
+    while i < len(flags):
+        arg = flags[i]
+        if arg.startswith("--allowedTools="):
+            if target in (t for t in arg.split("=", 1)[1].split(",") if t):
+                return True
+            i += 1
+            continue
+        if arg == "--allowedTools":
+            j = i + 1
+            while j < len(flags) and not flags[j].startswith("-"):
+                if target in (t for t in flags[j].split(",") if t):
+                    return True
+                j += 1
+            i = j
+            continue
+        i += 1
+    return False
+
+
+def migrate_legacy_claude_flags(flags):
+    """Add `Bash(thebees:*)` alongside legacy `Bash(swarm:*)` in `--allowedTools` so migrated configs keep working."""
+    if not _has_allowed_tool(flags, "Bash(swarm:*)") or _has_allowed_tool(flags, "Bash(thebees:*)"):
+        return list(flags)
+    out = []
+    added = False
+    i = 0
+    while i < len(flags):
+        arg = flags[i]
+        if not added and arg.startswith("--allowedTools="):
+            parts = [t for t in arg.split("=", 1)[1].split(",") if t]
+            if "Bash(swarm:*)" in parts:
+                parts.append("Bash(thebees:*)")
+                out.append(f"--allowedTools={','.join(parts)}")
+                added = True
+                i += 1
+                continue
+        if not added and arg == "--allowedTools":
+            out.append(arg)
+            j = i + 1
+            saw_legacy = False
+            while j < len(flags) and not flags[j].startswith("-"):
+                parts = [t for t in flags[j].split(",") if t]
+                if not added and "Bash(swarm:*)" in parts:
+                    if "," in flags[j]:
+                        out.append(flags[j] + ",Bash(thebees:*)")
+                        added = True
+                    else:
+                        out.append(flags[j])
+                        saw_legacy = True
+                else:
+                    out.append(flags[j])
+                j += 1
+            if saw_legacy and not added:
+                out.append("Bash(thebees:*)")
+                added = True
+            i = j
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
 def load(path=None):
     raw = read_file(path or config_path())
     seats = dict(raw.get("seats") or DEFAULT_SEATS)
@@ -402,7 +466,9 @@ def load(path=None):
         "idle_compact_seconds": setting(raw, "idle_compact_seconds", 3600, minimum=0),
         "coalesce_seconds": setting(raw, "coalesce_seconds", 3, minimum=0),
         "failover": bool_setting(raw, "failover", False),
-        "claude_flags": check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats)),
+        "claude_flags": migrate_legacy_claude_flags(
+            check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats))
+        ),
     }
 
 

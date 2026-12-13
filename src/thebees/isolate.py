@@ -102,11 +102,14 @@ def omp_model_problem(model):
 
 
 def claude_thebees_headers(room="", agent="", session_id=""):
-    """Format `ANTHROPIC_CUSTOM_HEADERS` for local Claude seats so mlx-router attributes requests by thebees room/member/session."""
+    """Format `ANTHROPIC_CUSTOM_HEADERS` for local Claude seats so mlx-router attributes requests by room/member/session.
+
+    Keep the `X-Swarm-*` wire header names until mlx-router recognizes and strips `X-Thebees-*`.
+    """
     lines = []
     for name, raw in (
-        ("X-Thebees-Room", room),
-        ("X-Thebees-Member", agent),
+        ("X-Swarm-Room", room),
+        ("X-Swarm-Member", agent),
         ("X-Session-Id", session_id),
     ):
         val = " ".join(str(raw or "").splitlines()).strip()
