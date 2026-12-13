@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import getpass
 import hashlib
@@ -23,6 +24,7 @@ import math
 import os
 import re
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,10 +65,11 @@ MAX_SSE_EVENT_BYTES = 524_304   # 512 KiB
 class QueensError(Exception):
     """A user-facing error carrying the exit code `thebees queens` should return."""
 
-    def __init__(self, code: int, message: str, *, transient: bool = False) -> None:
+    def __init__(self, code: int, message: str, *, transient: bool = False, status: int | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.transient = transient
+        self.status = status
 
 
 class MalformedEventError(QueensError):
@@ -223,7 +226,7 @@ class Client:
             with self.open(method, path, data) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            raise QueensError(1, _format_http_error(exc), transient=exc.code >= 500) from exc
+            raise QueensError(1, _format_http_error(exc), transient=exc.code >= 500, status=exc.code) from exc
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             raise QueensError(
@@ -390,34 +393,62 @@ def _resolve_token(qcfg: dict) -> str:
     return _validate_token(tok, "queens.token_command output")
 
 
-def state_path(qcfg: dict) -> Path:
+def _dir_alias_key(path: Path) -> tuple[str, str]:
+    try:
+        parent = os.path.realpath(path.parent)
+    except OSError:
+        parent = str(path.parent)
+    return (parent, path.name)
+
+
+def state_paths(qcfg: dict) -> list[Path]:
+    """Return ordered queen state store paths (`[primary]` when explicit, or `[primary, legacy]` under XDG)."""
     raw = os.environ.get("QUEENS_STATE") or qcfg.get("state")
     if raw:
-        return Path(os.path.expanduser(raw))
+        return [Path(os.path.expanduser(raw))]
     if os.environ.get("THEBEES_STATE_DIR"):
-        return Path(os.path.abspath(os.environ["THEBEES_STATE_DIR"])) / "queens.json"
+        return [Path(os.path.abspath(os.environ["THEBEES_STATE_DIR"])) / "queens.json"]
     xdg = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
-    thebees_state = xdg / "thebees" / "queens.json"
-    if thebees_state.exists():
-        return thebees_state
-    swarm_state = xdg / "swarm" / "queens.json"
-    if swarm_state.exists():
-        return swarm_state
-    return thebees_state
+    candidates = [xdg / "thebees" / "queens.json", xdg / "swarm" / "queens.json"]
+    deduped: list[Path] = []
+    seen: set[tuple[str, str]] = set()
+    for candidate in candidates:
+        key = _dir_alias_key(candidate)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(candidate)
+    return deduped
 
 
-def _sibling_state_path(qcfg: dict, st_path: Path) -> Path | None:
-    """Return the companion `swarm`/`thebees` queens state file so concurrent joins serialize on both locks."""
-    if os.environ.get("QUEENS_STATE") or qcfg.get("state") or os.environ.get("THEBEES_STATE_DIR"):
-        return None
-    xdg = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
-    thebees_state = xdg / "thebees" / "queens.json"
-    swarm_state = xdg / "swarm" / "queens.json"
-    if st_path == thebees_state:
-        return swarm_state
-    if st_path == swarm_state:
-        return thebees_state
-    return None
+def state_path(qcfg: dict) -> Path:
+    """Compatibility helper returning the primary state path (or legacy if primary is absent and legacy exists)."""
+    paths = state_paths(qcfg)
+    if len(paths) == 1:
+        return paths[0]
+    for candidate in paths:
+        try:
+            os.lstat(candidate)
+            return candidate
+        except OSError:
+            continue
+    return paths[0]
+
+
+def _check_regular_state_file(path: Path) -> bool:
+    """Return True if `path` exists as a single-link regular file, False if absent, or raise QueensError."""
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise QueensError(1, f"cannot inspect queens state {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise QueensError(1, f"invalid queens state {path}: symlink state files are not supported")
+    if not stat.S_ISREG(st.st_mode):
+        raise QueensError(1, f"invalid queens state {path}: expected regular file")
+    if st.st_nlink > 1:
+        raise QueensError(1, f"invalid queens state {path}: hardlinked state files are not supported")
+    return True
 
 
 def _check_existing_owner(existing: dict, qid: str, cwd: str, *, replace: bool) -> None:
@@ -440,11 +471,23 @@ def _check_existing_owner(existing: dict, qid: str, cwd: str, *, replace: bool) 
         )
 
 
+def _require_writable_owner(owner_path: Path, locked_paths: set[Path]) -> None:
+    """Fail closed before any hub mutation if `owner_path` is unlocked, aliased, or in a non-writable directory."""
+    if owner_path not in locked_paths:
+        raise QueensError(1, f"cannot modify queens state {owner_path}: lock could not be acquired")
+    _check_regular_state_file(owner_path)
+    if not os.access(owner_path.parent, os.W_OK | os.X_OK):
+        raise QueensError(1, f"cannot modify queens state {owner_path}: directory {owner_path.parent} is not writable")
+
+
 @contextlib.contextmanager
 def _state_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = Path(f"{path}.lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(f"{path}.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise QueensError(1, f"cannot acquire queens lock for {path}: {exc}") from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -453,6 +496,82 @@ def _state_lock(path: Path) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def _lock_stores(paths: list[Path], *, mode: str) -> Iterator[set[Path]]:
+    """Open eligible `.lock` fds, deduplicate and sort by `(st_dev, st_ino)`, and acquire `LOCK_EX`."""
+    if mode not in ("join", "mutate", "read"):
+        raise ValueError(f"unknown lock mode {mode!r}")
+    if mode == "join" and paths:
+        try:
+            paths[0].parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise QueensError(1, f"cannot create queens state directory {paths[0].parent}: {exc}") from exc
+
+    opened_by_inode: dict[tuple[int, int], tuple[int, list[Path]]] = {}
+    locked_fds: list[int] = []
+    try:
+        for idx, p in enumerate(paths):
+            exists = _check_regular_state_file(p)
+            lock_path = Path(f"{p}.lock")
+            fd: int | None = None
+            if mode == "read":
+                try:
+                    fd = os.open(lock_path, os.O_RDWR)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EROFS, errno.EPERM):
+                        continue
+                    raise QueensError(1, f"cannot open queens lock {lock_path}: {exc}") from exc
+            elif mode == "join" and idx == 0:
+                try:
+                    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                except OSError as exc:
+                    raise QueensError(1, f"cannot open queens lock {lock_path}: {exc}") from exc
+            else:
+                try:
+                    parent_is_dir = p.parent.is_dir()
+                except OSError as exc:
+                    raise QueensError(1, f"cannot inspect queens state directory {p.parent}: {exc}") from exc
+                if not exists and not parent_is_dir:
+                    continue
+                try:
+                    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                except OSError as exc:
+                    if exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM, errno.ENOENT, errno.ENOTDIR):
+                        continue
+                    raise QueensError(1, f"cannot open queens lock {lock_path}: {exc}") from exc
+
+            try:
+                lst = os.fstat(fd)
+            except OSError as exc:
+                os.close(fd)
+                raise QueensError(1, f"cannot stat queens lock {lock_path}: {exc}") from exc
+            inode_key = (lst.st_dev, lst.st_ino)
+            if inode_key in opened_by_inode:
+                os.close(fd)
+                opened_by_inode[inode_key][1].append(p)
+            else:
+                opened_by_inode[inode_key] = (fd, [p])
+
+        locked_paths: set[Path] = set()
+        for inode_key in sorted(opened_by_inode):
+            fd, mapped = opened_by_inode[inode_key]
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise QueensError(1, f"cannot lock queens state: {exc}") from exc
+            locked_fds.append(fd)
+            locked_paths.update(mapped)
+
+        yield locked_paths
+    finally:
+        for fd in reversed(locked_fds):
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        for fd, _ in opened_by_inode.values():
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _cwd_key() -> str:
@@ -490,11 +609,17 @@ def _normalize_by_cwd(raw_cwds: object, queens_map: dict[str, dict]) -> dict[str
 
 def load_store(path: Path) -> dict:
     """Load the multi-queen state store (`{version: 2, queens: {id: rec}, by_cwd: {cwd: [ids]}}`)."""
-    if not path.exists():
+    if not _check_regular_state_file(path):
         return {"version": 2, "queens": {}, "by_cwd": {}}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"version": 2, "queens": {}, "by_cwd": {}}
+    except (OSError, UnicodeDecodeError) as exc:
+        raise QueensError(1, f"cannot read queens state {path}: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
         raise QueensError(1, f"cannot read queens state {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise QueensError(1, f"invalid queens state {path}: expected JSON object")
@@ -512,9 +637,79 @@ def load_store(path: Path) -> dict:
     return {"version": 2, "queens": {validated["queen_id"]: validated}, "by_cwd": {}}
 
 
+def _load_stores(paths: list[Path]) -> list[tuple[Path, dict]]:
+    """Load deduplicated store snapshots across `paths` inside a locked section."""
+    stores: list[tuple[Path, dict]] = []
+    seen_dirs: set[tuple[str, str]] = set()
+    for idx, p in enumerate(paths):
+        alias_key = _dir_alias_key(p)
+        if alias_key in seen_dirs:
+            continue
+        exists = _check_regular_state_file(p)
+        if idx == 0 or exists:
+            seen_dirs.add(alias_key)
+            stores.append((p, load_store(p)))
+    return stores
+
+
+def _resolve_queen_across_stores(
+    stores: list[tuple[Path, dict]],
+    explicit_id: str | None,
+    qcfg: dict,
+    *,
+    allow_multi: bool = False,
+) -> tuple[str | None, list[tuple[Path, dict]]]:
+    """Select one queen_id globally across `stores`, then check all its owners."""
+    candidate: str | None = None
+    if explicit_id:
+        candidate = explicit_id
+    else:
+        configured = os.environ.get("QUEENS_ID") or qcfg.get("id")
+        if configured:
+            candidate = configured
+        else:
+            cwd = _cwd_key()
+            cwd_ids: list[str] = []
+            for _, st in stores:
+                for qid in st["by_cwd"].get(cwd, []):
+                    if qid in st["queens"] and qid not in cwd_ids:
+                        cwd_ids.append(qid)
+            if len(cwd_ids) > 1:
+                joined = ", ".join(cwd_ids)
+                raise QueensError(2, f"multiple queens are joined in this directory ({joined}); pass --id or set QUEENS_ID")
+            if len(cwd_ids) == 1:
+                candidate = cwd_ids[0]
+            else:
+                all_ids: list[str] = []
+                for _, st in stores:
+                    for qid in st["queens"]:
+                        if qid not in all_ids:
+                            all_ids.append(qid)
+                if len(all_ids) > 1:
+                    raise QueensError(2, "multiple queens are joined in this state file; pass --id or set QUEENS_ID")
+                if len(all_ids) == 1:
+                    candidate = all_ids[0]
+    if not candidate:
+        return None, []
+    owners = [(p, st) for p, st in stores if candidate in st["queens"]]
+    if not owners:
+        return None, []
+    if len(owners) > 1 and not allow_multi:
+        files = ", ".join(str(p) for p, _ in owners)
+        raise QueensError(
+            2,
+            f"queen id {candidate!r} exists in multiple state files ({files}); "
+            f"run `thebees queens leave --id {candidate}` or remove the stale file",
+        )
+    return candidate, owners
+
+
 def save_store(path: Path, data: dict) -> None:
     if not data.get("queens"):
-        path.unlink(missing_ok=True)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise QueensError(1, f"cannot remove queens state {path}: {exc}") from exc
         return
     save_state(path, data)
 
@@ -555,16 +750,24 @@ def _resolve_joined_id(st: dict, explicit_id: str | None, qcfg: dict) -> str | N
 
 
 def save_state(path: Path, state: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".queens-", suffix=".json")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".queens-", suffix=".json")
+    except OSError as exc:
+        raise QueensError(1, f"cannot write queens state {path}: {exc}") from exc
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(state, handle, indent=2)
             handle.write("\n")
         os.replace(tmp, path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise QueensError(1, f"cannot write queens state {path}: {exc}") from exc
     except Exception:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
         raise
 
 
@@ -639,7 +842,7 @@ def _read_send_body(raw_body: str | None) -> str:
     return body
 
 
-def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
+def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
     cwd = _cwd_key()
     joined_gen = uuid.uuid4().hex
     state: dict[str, object] = {
@@ -657,28 +860,31 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
     }
     if args.keepalive:
         state["keepalive_pid"] = os.getpid()
-    sibling = _sibling_state_path(qcfg, st_path)
-    lock_paths = sorted({st_path, sibling} - {None}, key=lambda p: str(p))
-    with contextlib.ExitStack() as stack:
-        for lp in lock_paths:
-            stack.enter_context(_state_lock(lp))
-        st = load_store(st_path)
-        qid = str(state["queen_id"])
-        replace = bool(getattr(args, "replace", False))
-        if sibling is not None and sibling.exists():
-            sibling_existing = load_store(sibling)["queens"].get(qid)
-            if sibling_existing is not None:
-                _check_existing_owner(sibling_existing, qid, cwd, replace=replace)
-        existing = st["queens"].get(qid)
-        if existing is not None:
-            _check_existing_owner(existing, qid, cwd, replace=replace)
+    qid = str(state["queen_id"])
+    replace = bool(getattr(args, "replace", False))
+    with _lock_stores(paths, mode="join") as locked_paths:
+        stores = _load_stores(paths)
+        owners = [(p, st) for p, st in stores if qid in st["queens"]]
+        if len(owners) > 1:
+            files = ", ".join(str(p) for p, _ in owners)
+            raise QueensError(
+                2,
+                f"queen id {qid!r} exists in multiple state files ({files}); "
+                f"run `thebees queens leave --id {qid}` or remove the stale file",
+            )
+        if len(owners) == 1:
+            write_path, target_st = owners[0]
+            _check_existing_owner(target_st["queens"][qid], qid, cwd, replace=replace)
+        else:
+            write_path, target_st = stores[0]
+        _require_writable_owner(write_path, locked_paths)
         rec = _put_queen(client, state)
-        st["queens"][qid] = state
-        cwd_list = list(st["by_cwd"].get(cwd, []))
+        target_st["queens"][qid] = state
+        cwd_list = list(target_st["by_cwd"].get(cwd, []))
         if qid not in cwd_list:
             cwd_list.append(qid)
-        st["by_cwd"][cwd] = cwd_list
-        save_store(st_path, st)
+        target_st["by_cwd"][cwd] = cwd_list
+        save_store(write_path, target_st)
     if getattr(args, "json", False):
         print(json.dumps(rec))
     else:
@@ -691,8 +897,8 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
         try:
             while True:
                 time.sleep(interval)
-                with _state_lock(st_path):
-                    st = load_store(st_path)
+                with _state_lock(write_path):
+                    st = load_store(write_path)
                     current = st["queens"].get(joined_id)
                     if (
                         current is None
@@ -709,37 +915,42 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
         except KeyboardInterrupt:
             return 0
         finally:
-            with _state_lock(st_path):
-                try:
-                    st = load_store(st_path)
-                except QueensError:
-                    st = None
-                if st is not None:
-                    cur = st["queens"].get(joined_id)
-                    if (
-                        isinstance(cur, dict)
-                        and cur.get("generation") == joined_gen
-                        and cur.get("keepalive_pid") == os.getpid()
-                    ):
-                        cur.pop("keepalive_pid", None)
-                        save_store(st_path, st)
+            try:
+                with _state_lock(write_path):
+                    try:
+                        st = load_store(write_path)
+                    except QueensError:
+                        st = None
+                    if st is not None:
+                        cur = st["queens"].get(joined_id)
+                        if (
+                            isinstance(cur, dict)
+                            and cur.get("generation") == joined_gen
+                            and cur.get("keepalive_pid") == os.getpid()
+                        ):
+                            cur.pop("keepalive_pid", None)
+                            save_store(write_path, st)
+            except QueensError:
+                pass
     return 0
 
 
-def _cmd_status(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
-    with _state_lock(st_path):
-        st = load_store(st_path)
+def _cmd_status(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
+    with _lock_stores(paths, mode="mutate") as locked_paths:
+        stores = _load_stores(paths)
         explicit_id = getattr(args, "id", None)
-        resolved = _resolve_joined_id(st, explicit_id, qcfg)
-        if not resolved:
+        resolved, owners = _resolve_queen_across_stores(stores, explicit_id, qcfg, allow_multi=False)
+        if not resolved or not owners:
             raise QueensError(2, "not joined; run `thebees queens join` first")
-        state = dict(st["queens"][resolved])
+        owner_path, owner_st = owners[0]
+        _require_writable_owner(owner_path, locked_paths)
+        state = dict(owner_st["queens"][resolved])
         state["summary"] = args.text
         if getattr(args, "state", None):
             state["status"] = args.state
         rec = _put_queen(client, state)
-        st["queens"][resolved] = state
-        save_store(st_path, st)
+        owner_st["queens"][resolved] = state
+        save_store(owner_path, owner_st)
     if getattr(args, "json", False):
         print(json.dumps(rec))
     else:
@@ -747,7 +958,7 @@ def _cmd_status(client: Client, args: argparse.Namespace, qcfg: dict, st_path: P
     return 0
 
 
-def _cmd_who(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
+def _cmd_who(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
     params = {
         k: v
         for k in ("repo", "env", "owner", "status")
@@ -766,7 +977,7 @@ def _cmd_who(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path
     return 0
 
 
-def _cmd_rooms(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
+def _cmd_rooms(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
     data = client.call("GET", "/v1/rooms")
     rooms = _expect_dict_list(data, "rooms")
     if getattr(args, "json", False):
@@ -784,14 +995,13 @@ def _cmd_rooms(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
     return 0
 
 
-def _cmd_send(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
+def _cmd_send(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
     body = _read_send_body(args.body)
     explicit_id = getattr(args, "id", None)
-    if explicit_id:
-        sender = explicit_id
-    else:
-        st = load_store(st_path)
-        sender = _resolve_joined_id(st, None, qcfg) or default_id(qcfg)
+    with _lock_stores(paths, mode="read"):
+        stores = _load_stores(paths)
+        resolved, _ = _resolve_queen_across_stores(stores, explicit_id, qcfg, allow_multi=False)
+    sender = resolved or explicit_id or default_id(qcfg)
     payload = {
         "from": sender,
         "to": list(args.to),
@@ -819,7 +1029,7 @@ def _cmd_send(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
     return 0
 
 
-def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
+def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
     params: dict[str, object] = {
         "after": args.after,
         "limit": args.limit,
@@ -838,7 +1048,7 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
     return 0
 
 
-def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
+def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
     after = args.after
     to = args.to
     once = args.once
@@ -915,20 +1125,40 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
         return 0
 
 
-def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
-    with _state_lock(st_path):
-        st = load_store(st_path)
+def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
+    with _lock_stores(paths, mode="mutate") as locked_paths:
+        stores = _load_stores(paths)
         explicit_id = getattr(args, "id", None)
-        queen_id = explicit_id or _resolve_joined_id(st, None, qcfg) or default_id(qcfg)
-        client.call("DELETE", queen_path(queen_id))
-        st["queens"].pop(queen_id, None)
-        cleaned_cwds: dict[str, list[str]] = {}
-        for cwd_k, qids in st["by_cwd"].items():
-            rest = [q for q in qids if q != queen_id]
-            if rest:
-                cleaned_cwds[cwd_k] = rest
-        st["by_cwd"] = cleaned_cwds
-        save_store(st_path, st)
+        configured = os.environ.get("QUEENS_ID") or qcfg.get("id")
+        resolved, owners = _resolve_queen_across_stores(
+            stores, explicit_id, qcfg, allow_multi=bool(explicit_id or configured)
+        )
+        queen_id = resolved or explicit_id or configured or default_id(qcfg)
+        for owner_path, _ in owners:
+            _require_writable_owner(owner_path, locked_paths)
+        # Invalidate any running keepalive before DELETE so a failed local cleanup cannot resurrect the queen.
+        for owner_path, owner_st in owners:
+            cur = owner_st["queens"].get(queen_id)
+            if isinstance(cur, dict) and (cur.get("keepalive_pid") is not None or cur.get("generation")):
+                updated = dict(cur)
+                updated.pop("keepalive_pid", None)
+                updated["generation"] = uuid.uuid4().hex
+                owner_st["queens"][queen_id] = updated
+                save_store(owner_path, owner_st)
+        try:
+            client.call("DELETE", queen_path(queen_id))
+        except QueensError as exc:
+            if not (owners and exc.status == 404):
+                raise
+        for owner_path, owner_st in owners:
+            owner_st["queens"].pop(queen_id, None)
+            cleaned_cwds: dict[str, list[str]] = {}
+            for cwd_k, qids in owner_st["by_cwd"].items():
+                rest = [q for q in qids if q != queen_id]
+                if rest:
+                    cleaned_cwds[cwd_k] = rest
+            owner_st["by_cwd"] = cleaned_cwds
+            save_store(owner_path, owner_st)
     if getattr(args, "json", False):
         print(json.dumps({"left": queen_id}))
     else:
@@ -1046,8 +1276,8 @@ def cmd_queens(args: argparse.Namespace) -> int:
     try:
         qcfg = _load_queens_config()
         client = _build_client(args, qcfg)
-        st_path = state_path(qcfg)
-        return handler(client, args, qcfg, st_path)
+        paths = state_paths(qcfg)
+        return handler(client, args, qcfg, paths)
     except QueensError as exc:
         sys.stderr.write(f"thebees queens {action}: {exc}\n")
         return exc.code

@@ -1219,6 +1219,7 @@ class TestQueensCLI(unittest.TestCase):
                 explicit_dir = Path(tmp) / "custom-state"
                 with mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": str(explicit_dir)}, clear=False):
                     self.assertEqual(queens.state_path({}), explicit_dir / "queens.json")
+                    self.assertEqual(queens.state_paths({}), [explicit_dir / "queens.json"])
 
                 primary = Path(tmp) / "thebees" / "queens.json"
                 primary.parent.mkdir(parents=True)
@@ -1227,31 +1228,199 @@ class TestQueensCLI(unittest.TestCase):
                 # Changing Redis THEBEES_KEY_PREFIX never hides a joined queen in thebees/queens.json.
                 with mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "swarm"}, clear=False):
                     self.assertEqual(queens.state_path({}), primary)
+                    self.assertEqual(queens.state_paths({}), [primary, legacy])
 
-                # Even before the legacy file exists, sibling lock path is returned so concurrent first joins serialize.
-                legacy.unlink()
-                self.assertEqual(queens._sibling_state_path({}, primary), legacy)
+    def test_multistore_queens_coexistence_failure_matrix(self) -> None:
+        base_env = {"QUEENS_STATE": None, "THEBEES_STATE_DIR": None, "THEBEES_KEY_PREFIX": None}
 
-                # Even with primary selected under default or swarm prefix, join refuses a live owner in legacy swarm/queens.json.
-                legacy_live = {
-                    "version": 2,
-                    "queens": {
-                        "alice:live": {
-                            "queen_id": "alice:live",
-                            "cwd": "/other/repo",
-                            "keepalive_pid": os.getpid(),
-                        }
-                    },
-                    "by_cwd": {"/other/repo": ["alice:live"]},
-                }
-                legacy.write_text(json.dumps(legacy_live), encoding="utf-8")
-                for prefix in (None, "swarm"):
-                    rc, _, err = self.run_cli(
-                        ["queens", "join", "--id", "alice:live"],
-                        env_extra={"XDG_STATE_HOME": tmp, "QUEENS_STATE": None, "THEBEES_STATE_DIR": None, "THEBEES_KEY_PREFIX": prefix},
-                    )
+        # Rows 1, 2, 3, 4, 5, 12: dual files (thebees/queens.json + swarm/queens.json)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            primary = Path(tmp) / "thebees" / "queens.json"
+            legacy = Path(tmp) / "swarm" / "queens.json"
+            legacy.parent.mkdir(parents=True)
+            cwd_old = "/tmp/repo-old"
+            cwd_new = "/tmp/repo-new"
+            legacy_rec = {
+                "version": 2,
+                "queens": {
+                    "alice:old": {
+                        "queen_id": "alice:old",
+                        "repos": [],
+                        "env": "",
+                        "branch": "",
+                        "summary": "old",
+                        "touching": [],
+                        "status": "working",
+                        "harness": "",
+                        "model": "",
+                        "cwd": cwd_old,
+                        "generation": "g-old",
+                    }
+                },
+                "by_cwd": {cwd_old: ["alice:old"]},
+            }
+            legacy.write_text(json.dumps(legacy_rec), encoding="utf-8")
+
+            # Row 1: live/existing legacy queen refuses duplicate join from another cwd
+            with mock.patch("thebees.queens._cwd_key", return_value=cwd_new):
+                rc, _, err = self.run_cli(["queens", "join", "--id", "alice:old"], env_extra=env)
+                self.assertEqual(rc, 2)
+                self.assertIn("already joined", err)
+
+                # Join distinct new queen -> lands in primary thebees/queens.json
+                rc, _, err = self.run_cli(["queens", "join", "--id", "alice:new", "--summary", "new"], env_extra=env)
+                self.assertEqual(rc, 0, err)
+                self.assertTrue(primary.exists())
+                self.assertIn("alice:new", queens.load_store(primary)["queens"])
+                self.assertNotIn("alice:new", queens.load_store(legacy)["queens"])
+
+            # Rows 2 & 3: both queens accessible to status under default AND THEBEES_KEY_PREFIX=swarm
+            for prefix in (None, "swarm"):
+                p_env = {**env, "THEBEES_KEY_PREFIX": prefix}
+                rc, _, err = self.run_cli(["queens", "status", "--id", "alice:old", f"old-{prefix}"], env_extra=p_env)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(queens.load_store(legacy)["queens"]["alice:old"]["summary"], f"old-{prefix}")
+                rc, _, err = self.run_cli(["queens", "status", "--id", "alice:new", f"new-{prefix}"], env_extra=p_env)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(queens.load_store(primary)["queens"]["alice:new"]["summary"], f"new-{prefix}")
+
+            # Row 5: send without --id resolves legacy queen by cwd
+            with mock.patch("thebees.queens._cwd_key", return_value=cwd_old):
+                self.hub.requests.clear()
+                rc, _, err = self.run_cli(["queens", "send", "--room", "repo:org/app", "hello"], env_extra=env)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(self.hub.requests[-1][3]["from"], "alice:old")
+
+            # Row 12: join --replace on stale same-cwd legacy queen updates IN PLACE (no duplicate in primary)
+            with mock.patch("thebees.queens._cwd_key", return_value=cwd_old):
+                rc, _, err = self.run_cli(["queens", "join", "--id", "alice:old", "--replace", "--summary", "replaced"], env_extra=env)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(queens.load_store(legacy)["queens"]["alice:old"]["summary"], "replaced")
+                self.assertNotIn("alice:old", queens.load_store(primary)["queens"])
+
+            # Row 4: leave --id alice:old removes only from legacy, leaving primary intact
+            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old"], env_extra=env)
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(legacy.exists())
+            self.assertIn("alice:new", queens.load_store(primary)["queens"])
+
+            # Row 4 retry: leave after hub 404 still cleans up stranded local record
+            self.hub.queens.pop("alice:new", None)
+            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:new"], env_extra=env)
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(primary.exists())
+
+        # Row 6: split duplicate across both files fails closed on status/send/join, cleared by leave --id
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            primary = Path(tmp) / "thebees" / "queens.json"
+            legacy = Path(tmp) / "swarm" / "queens.json"
+            primary.parent.mkdir(parents=True)
+            legacy.parent.mkdir(parents=True)
+            dup_store = {
+                "version": 2,
+                "queens": {"alice:dup": {"queen_id": "alice:dup", "cwd": "/tmp/dup", "generation": "g1"}},
+                "by_cwd": {"/tmp/dup": ["alice:dup"]},
+            }
+            primary.write_text(json.dumps(dup_store), encoding="utf-8")
+            legacy.write_text(json.dumps(dup_store), encoding="utf-8")
+            with mock.patch("thebees.queens._cwd_key", return_value="/tmp/dup"):
+                for cmd in (
+                    ["queens", "status", "hi"],
+                    ["queens", "status", "--id", "alice:dup", "hi"],
+                    ["queens", "send", "--room", "repo:org/app", "hi"],
+                    ["queens", "send", "--room", "repo:org/app", "--id", "alice:dup", "hi"],
+                    ["queens", "join", "--id", "alice:dup", "--replace"],
+                ):
+                    rc, _, err = self.run_cli(cmd, env_extra=env)
+                    self.assertEqual(rc, 2, (cmd, err))
+                    self.assertIn("multiple state files", err)
+                self.hub.queens["alice:dup"] = {"queen_id": "alice:dup"}
+                rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:dup"], env_extra=env)
+                self.assertEqual(rc, 0, err)
+                self.assertFalse(primary.exists())
+                self.assertFalse(legacy.exists())
+
+        # Row 7: directory symlink swarm -> thebees works cleanly; file symlink and hardlink fail closed
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            thebees_dir = Path(tmp) / "thebees"
+            thebees_dir.mkdir(parents=True)
+            os.symlink(thebees_dir, Path(tmp) / "swarm")
+            rc, _, err = self.run_cli(["queens", "join", "--id", "alice:symdir"], env_extra=env)
+            self.assertEqual(rc, 0, err)
+            rc, _, err = self.run_cli(["queens", "status", "--id", "alice:symdir", "ok"], env_extra=env)
+            self.assertEqual(rc, 0, err)
+            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:symdir"], env_extra=env)
+            self.assertEqual(rc, 0, err)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            primary = Path(tmp) / "thebees" / "queens.json"
+            legacy = Path(tmp) / "swarm" / "queens.json"
+            primary.parent.mkdir(parents=True)
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text('{"version": 2, "queens": {}, "by_cwd": {}}\n', encoding="utf-8")
+            os.symlink(legacy, primary)
+            rc, _, err = self.run_cli(["queens", "join", "--id", "alice:symfile"], env_extra=env)
+            self.assertEqual(rc, 1)
+            self.assertIn("symlink", err)
+            primary.unlink()
+            os.link(legacy, primary)
+            rc, _, err = self.run_cli(["queens", "join", "--id", "alice:hardlink"], env_extra=env)
+            self.assertEqual(rc, 1)
+            self.assertIn("hardlinked", err)
+
+        # Rows 8 & 9: absent swarm/ not created; read-only empty swarm/ skipped cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            rc, _, err = self.run_cli(["queens", "join", "--id", "alice:fresh"], env_extra=env)
+            self.assertEqual(rc, 0, err)
+            self.assertFalse((Path(tmp) / "swarm").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            ro_swarm = Path(tmp) / "swarm"
+            ro_swarm.mkdir(parents=True)
+            os.chmod(ro_swarm, 0o555)
+            try:
+                rc, _, err = self.run_cli(["queens", "join", "--id", "alice:roempty"], env_extra=env)
+                self.assertEqual(rc, 0, err)
+            finally:
+                os.chmod(ro_swarm, 0o755)
+
+        # Row 10: read-only swarm/ with existing queens.json AND writable 0600 lock fails closed with ZERO hub calls
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            ro_swarm = Path(tmp) / "swarm"
+            ro_swarm.mkdir(parents=True)
+            legacy = ro_swarm / "queens.json"
+            lock_file = ro_swarm / "queens.json.lock"
+            legacy.write_text(
+                json.dumps({"version": 2, "queens": {"alice:ro": {"queen_id": "alice:ro", "cwd": "/tmp/ro"}}, "by_cwd": {"/tmp/ro": ["alice:ro"]}}),
+                encoding="utf-8",
+            )
+            lock_file.write_text("", encoding="utf-8")
+            os.chmod(lock_file, 0o600)
+            os.chmod(ro_swarm, 0o555)
+            try:
+                self.hub.requests.clear()
+                with mock.patch("thebees.queens._cwd_key", return_value="/tmp/ro"):
+                    rc, _, err = self.run_cli(["queens", "join", "--id", "alice:ro"], env_extra=env)
                     self.assertEqual(rc, 2)
-                    self.assertIn("already joined", err)
+                    rc, _, err = self.run_cli(["queens", "join", "--id", "alice:ro", "--replace"], env_extra=env)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("not writable", err)
+                    rc, _, err = self.run_cli(["queens", "status", "--id", "alice:ro", "bump"], env_extra=env)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("not writable", err)
+                    rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:ro"], env_extra=env)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("not writable", err)
+                self.assertEqual(self.hub.requests, [])
+            finally:
+                os.chmod(ro_swarm, 0o755)
 
 
 if __name__ == "__main__":
