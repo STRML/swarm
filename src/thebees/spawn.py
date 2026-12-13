@@ -686,7 +686,7 @@ def _program_and_start(tokens):
     i = 1
     while i < len(tokens):
         tok = tokens[i]
-        if tok == "-c":
+        if tok.startswith("-c"):
             return None, 0
         if tok == "-m" or tok.startswith("-m"):
             module = tokens[i + 1] if tok == "-m" and i + 1 < len(tokens) else tok[2:]
@@ -828,14 +828,22 @@ def _process_effective_prefix(pid, *, is_legacy):
     return True, env.get("THEBEES_KEY_PREFIX") or "thebees"
 
 
-def _worker_at(pid_path, room, agent, *, r=None):
-    """`(pid, program, known, prefix)` for a live worker recorded at `pid_path`, or None."""
+def _read_live_pid(pid_path):
+    """The pid in `pid_path` when it names a live process, else None."""
     try:
         with open(pid_path, encoding="utf-8") as handle:
             pid = int(handle.read().strip())
     except (FileNotFoundError, OSError, ValueError):
         return None
     if pid <= 1 or not _pid_alive(pid):
+        return None
+    return pid
+
+
+def _worker_at(pid_path, room, agent, *, r=None):
+    """`(pid, program, known, prefix)` for a live worker recorded at `pid_path`, or None."""
+    pid = _read_live_pid(pid_path)
+    if pid is None:
         return None
     cmd = _process_command(pid)
     if cmd is None:
@@ -890,9 +898,17 @@ def write_stop_sentinels(room, agent, reason, *, r=None):
     paths = []
     if store.legacy_state_root() is None and not os.environ.get("THEBEES_STATE_DIR"):
         shared_pid = os.path.join(os.path.dirname(primary), f"{agent}.pid")
-        worker = _worker_at(shared_pid, room, agent, r=r)
-        if worker is None or not worker[2] or worker[3] == target_prefix:
+        pid = _read_live_pid(shared_pid)
+        if pid is None:
             paths.append(primary)
+        else:
+            worker = _worker_at(shared_pid, room, agent, r=r)
+            if worker is not None and worker[2] and worker[3] == target_prefix:
+                paths.append(primary)
+            elif worker is None or not worker[2]:
+                recorded_pid = r.hget(store.k_member(room, agent), "worker_pid") if r is not None else None
+                if recorded_pid == str(pid):
+                    paths.append(primary)
     else:
         paths.append(primary)
         legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, target_prefix, r=r)

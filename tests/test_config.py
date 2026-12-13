@@ -1539,6 +1539,7 @@ class LegacyMigrationTest(unittest.TestCase):
                 "mytool --dir /work/swarm --room r worker w",
                 "git -C /work/swarm --room r worker w",
                 "python3 -c 'import foo' /work/swarm --room r worker w",
+                "python3 -c'import x' /work/swarm --room r worker w",
             ):
                 self.assertIsNone(spawn._parse_worker_cmd(cmd), cmd)
             with mock.patch.object(spawn, "_process_env", return_value={"SWARM_KEY_PREFIX": "swarm", "THEBEES_KEY_PREFIX": "bus"}):
@@ -1632,6 +1633,20 @@ class LegacyMigrationTest(unittest.TestCase):
             self.assertEqual(env_out["SWARM_AGENT"], "w1")
             self.assertEqual(env_out["SWARM_ROOM"], "r")
             self.assertEqual(env_out["SWARM_SESSION"], "sid-1")
+
+    def test_custom_prefix_state_root_fits_name_max(self):
+        from thebees import store
+
+        prefix = "p" * 250
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": prefix}, clear=False):
+            os.environ.pop("THEBEES_STATE_DIR", None)
+            root = store.state_root()
+            digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:12]
+            self.assertEqual(os.path.basename(root), f"{prefix[:64]}-{digest}")
+            self.assertLessEqual(len(os.path.basename(root)), 77)
+            os.makedirs(root, exist_ok=True)
+            self.assertTrue(os.path.isdir(root))
 
     def test_ratings_lenses_and_settings_fall_back_to_legacy_swarm_config(self):
         from thebees import lenses, ratings, settings

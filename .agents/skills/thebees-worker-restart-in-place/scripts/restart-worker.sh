@@ -49,7 +49,7 @@ else
     thebees) state_root=$xdg/thebees ;;
     swarm) state_root=$xdg/swarm ;;
     *)
-      lower=$(printf '%s' "$prefix" | tr '[:upper:]' '[:lower:]')
+      lower=$(printf '%s' "$prefix" | tr '[:upper:]' '[:lower:]' | cut -c1-64)
       hash=$(printf '%s' "$prefix" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-12)
       state_root=$xdg/thebees-prefixes/$lower-$hash
       ;;
@@ -90,8 +90,9 @@ cmd=$(ps -ww -p "$old" -o command=) || die "pid $old is not running (stale pid f
 read -r -a toks <<< "$cmd"
 [ "${#toks[@]}" -ge 1 ] || die "pid $old is not a thebees/swarm worker: $cmd"
 is_python() {
-  case ${1##*/} in
-    python|python[0-9]*|pypy[0-9]*) return 0 ;;
+  base=$(printf '%s' "${1##*/}" | tr '[:upper:]' '[:lower:]')
+  case $base in
+    python|python[0-9]*|pypy|pypy[0-9]*) return 0 ;;
     *) return 1 ;;
   esac
 }

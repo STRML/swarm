@@ -86,15 +86,16 @@ class RestartNamespaceTests(unittest.TestCase):
                 proc.kill()
             proc.wait(timeout=5)
 
-    def _stub(self, script_name=None, *argv, env=None):
+    def _stub(self, script_name=None, *argv, env=None, interpreter=None):
+        interpreter = interpreter or sys.executable
         if script_name:
             path = os.path.join(self.tmp, "bin", script_name)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as handle:
                 handle.write("import time\ntime.sleep(60)\n")
-            cmd = [sys.executable, path, *argv]
+            cmd = [interpreter, path, *argv]
         else:
-            cmd = [sys.executable, "-c", "import time; time.sleep(60)", *argv]
+            cmd = [interpreter, "-c", "import time; time.sleep(60)", *argv]
         proc = subprocess.Popen(
             cmd, env=env or dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -195,6 +196,33 @@ class RestartNamespaceTests(unittest.TestCase):
                 stub.kill()
                 stub.wait(timeout=5)
                 self.stubs.remove(stub)
+
+    def test_stop_fails_closed_when_the_shared_pid_is_unreadable(self):
+        shared = os.path.join(self.tmp, "swarm")
+        stub = self._stub(
+            "swarm", "--room", "r", "worker", "w", "cmd",
+            env=dict(os.environ, SWARM_KEY_PREFIX="team"),
+        )
+        self._pid_file(shared, "r", "w", stub.pid)
+        r = fakeredis.FakeRedis(decode_responses=True)
+
+        def stop(unreadable):
+            command_patch = (
+                mock.patch.object(spawn, "_process_command", return_value=None)
+                if unreadable == "command" else contextlib.nullcontext()
+            )
+            with mock.patch.object(spawn, "_process_env", return_value=None), command_patch:
+                self._stop(r, "swarm")
+
+        for unreadable in ("env", "command"):
+            with self.subTest(unreadable=unreadable):
+                stop(unreadable)
+                self.assertFalse(os.path.exists(os.path.join(shared, "r", "stop-w")), unreadable)
+                r.hset(store.k_member("r", "w", prefix="swarm"), "worker_pid", str(stub.pid))
+                stop(unreadable)
+                self.assertTrue(os.path.exists(os.path.join(shared, "r", "stop-w")), unreadable)
+                os.remove(os.path.join(shared, "r", "stop-w"))
+                r.hdel(store.k_member("r", "w", prefix="swarm"), "worker_pid")
 
     def test_board_writes_the_legacy_sentinel_for_a_matching_worker(self):
         legacy = os.path.join(self.tmp, "swarm")
@@ -317,6 +345,46 @@ class RestartNamespaceTests(unittest.TestCase):
         res = self._run_script("worker", "alice", env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("respawn:", res.stdout)
+
+    def test_restart_worker_script_truncates_a_long_custom_prefix(self):
+        prefix = "p" * 250
+        fakebin = self._fake_redis_cli()
+        stub = self._stub(
+            "thebees", "--room", "r", "worker", "w", "cmd",
+            env=dict(os.environ, THEBEES_KEY_PREFIX=prefix),
+        )
+        digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:12]
+        root = os.path.join(self.tmp, "thebees-prefixes", f"{prefix[:64]}-{digest}")
+        self.assertLessEqual(len(os.path.basename(root)), 77)
+        self._pid_file(root, "r", "w", stub.pid)
+        env = self._script_env(THEBEES_KEY_PREFIX=prefix, PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
+        res = self._run_script("r", "w", env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("respawn:", res.stdout)
+
+    def test_restart_worker_script_accepts_case_variant_python_and_bare_pypy(self):
+        fakebin = self._fake_redis_cli()
+        for name in ("Python", "pypy"):
+            with self.subTest(interpreter=name):
+                link = os.path.join(self.tmp, "interp", name)
+                os.makedirs(os.path.dirname(link), exist_ok=True)
+                if not os.path.exists(link):
+                    os.symlink(sys.executable, link)
+                stub = self._stub(
+                    "thebees", "--room", "r", "worker", "w", "cmd",
+                    env=dict(os.environ, THEBEES_KEY_PREFIX="thebees"),
+                    interpreter=link,
+                )
+                self._pid_file(os.path.join(self.tmp, "thebees"), "r", "w", stub.pid)
+                env = self._script_env(
+                    THEBEES_KEY_PREFIX="thebees", PATH=fakebin + os.pathsep + os.environ.get("PATH", ""),
+                )
+                res = self._run_script("r", "w", env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("respawn:", res.stdout)
+                stub.kill()
+                stub.wait(timeout=5)
+                self.stubs.remove(stub)
 
     def test_restart_worker_script_refuses_a_legacy_worker_on_another_prefix(self):
         stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",

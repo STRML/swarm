@@ -3012,7 +3012,7 @@ class BoardScreen(Screen):
         if not self.publish(store.make_fields(sender, target, store.SHUTDOWN)):
             return
         try:
-            write_stop_file(self.state.room, target, "Stopped from board.")
+            write_stop_file(self.state.room, target, "Stopped from board.", r=self.r)
         except OSError as exc:
             self.say(f"sent shutdown to {target}, but stop file failed: {exc}", ERROR_STYLE)
             self.poll()
@@ -3219,13 +3219,13 @@ class ThebeesBoard(App):
         await super().on_event(event)
 
 
-def write_stop_file(room, agent, reason=""):
+def write_stop_file(room, agent, reason="", *, r=None):
     if room in (".", "..") or agent in (".", ".."):
         raise OSError("invalid room or agent name")
     store.ident(room)
     store.ident(agent)
     from thebees import spawn
-    spawn.write_stop_sentinels(room, agent, reason)
+    spawn.write_stop_sentinels(room, agent, reason, r=r)
 
 
 def copy_to_clipboard(text):
