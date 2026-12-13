@@ -266,7 +266,6 @@ class Client:
             first_line = True
             dropping_line = False
             dropping_event = False
-            oversize_reason = ""
             deadline = time.monotonic() + self.sse_timeout
 
             while True:
@@ -291,9 +290,10 @@ class Client:
                             if len(pending) > MAX_SSE_LINE_BYTES:
                                 if on_malformed is None:
                                     raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
+                                if not dropping_event:
+                                    on_malformed("SSE line exceeds size limit", event_id)
                                 dropping_line = True
                                 dropping_event = True
-                                oversize_reason = "SSE line exceeds size limit"
                                 pending = b""
                                 buf = []
                                 buf_bytes = 0
@@ -321,8 +321,9 @@ class Client:
                     if len(raw_line) > MAX_SSE_LINE_BYTES:
                         if on_malformed is None:
                             raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
+                        if not dropping_event:
+                            on_malformed("SSE line exceeds size limit", event_id)
                         dropping_event = True
-                        oversize_reason = "SSE line exceeds size limit"
                         buf = []
                         buf_bytes = 0
                         continue
@@ -332,9 +333,7 @@ class Client:
                         first_line = False
                     if dropping_event:
                         if not line:
-                            on_malformed(oversize_reason, event_id)
                             dropping_event = False
-                            oversize_reason = ""
                             event_id = None
                             buf = []
                             buf_bytes = 0
@@ -348,8 +347,9 @@ class Client:
                         if buf_bytes > MAX_SSE_EVENT_BYTES:
                             if on_malformed is None:
                                 raise MalformedEventError("SSE event exceeds size limit", event_id=event_id)
+                            if not dropping_event:
+                                on_malformed("SSE event exceeds size limit", event_id)
                             dropping_event = True
-                            oversize_reason = "SSE event exceeds size limit"
                             buf = []
                             buf_bytes = 0
                             continue
@@ -385,11 +385,6 @@ class Client:
                             raise MalformedEventError(err_msg, event_id=cur_id)
                         deadline = time.monotonic() + self.sse_timeout
                         yield parsed
-            if dropping_event:
-                if on_malformed is not None:
-                    on_malformed(oversize_reason, event_id)
-                else:
-                    raise MalformedEventError(oversize_reason, event_id=event_id)
 
 
 def _load_queens_config() -> dict:
@@ -463,10 +458,45 @@ def _validate_queen_record(rec: object, path: Path) -> dict:
     return rec
 
 
+def _legacy_per_id_dir(path: Path) -> Path | None:
+    if path.name != "queens.json":
+        return None
+    candidate = path.parent / "queens"
+    return candidate if candidate.is_dir() else None
+
+
+def _normalize_by_cwd(raw_cwds: object, queens_map: dict[str, dict]) -> dict[str, list[str]]:
+    if not isinstance(raw_cwds, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for k, v in raw_cwds.items():
+        if not isinstance(k, str):
+            continue
+        vals = [v] if isinstance(v, str) else (v if isinstance(v, list) else [])
+        kept: list[str] = []
+        for qid in vals:
+            if isinstance(qid, str) and qid in queens_map and qid not in kept:
+                kept.append(qid)
+        if kept:
+            out[k] = kept
+    return out
+
+
 def load_store(path: Path) -> dict:
-    """Load the multi-queen state store (`{version: 2, queens: {id: rec}, by_cwd: {cwd: id}}`)."""
+    """Load the multi-queen state store (`{version: 2, queens: {id: rec}, by_cwd: {cwd: [ids]}}`)."""
+    queens_map: dict[str, dict] = {}
+    by_cwd: dict[str, list[str]] = {}
+    legacy_dir = _legacy_per_id_dir(path)
+    if legacy_dir is not None:
+        for item in sorted(legacy_dir.glob("*.json")):
+            try:
+                raw_item = json.loads(item.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(raw_item, dict) and isinstance(raw_item.get("queen_id"), str) and raw_item["queen_id"].strip():
+                queens_map[raw_item["queen_id"]] = raw_item
     if not path.exists():
-        return {"version": 2, "queens": {}, "by_cwd": {}}
+        return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -474,29 +504,28 @@ def load_store(path: Path) -> dict:
     if not isinstance(data, dict):
         raise QueensError(1, f"invalid queens state {path}: expected JSON object")
     if data.get("version") == 2 and isinstance(data.get("queens"), dict):
-        queens_map: dict[str, dict] = {}
         for key, rec in data["queens"].items():
             validated = _validate_queen_record(rec, path)
             queens_map[str(key)] = validated
-        raw_cwds = data.get("by_cwd")
-        by_cwd = (
-            {str(k): str(v) for k, v in raw_cwds.items() if isinstance(k, str) and isinstance(v, str) and v in queens_map}
-            if isinstance(raw_cwds, dict)
-            else {}
-        )
+        by_cwd = _normalize_by_cwd(data.get("by_cwd"), queens_map)
         return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
     # Legacy v1 single-queen dict
     if not data:
-        return {"version": 2, "queens": {}, "by_cwd": {}}
+        return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
     validated = _validate_queen_record(data, path)
-    return {"version": 2, "queens": {validated["queen_id"]: validated}, "by_cwd": {}}
+    queens_map[validated["queen_id"]] = validated
+    return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
 
 
 def save_store(path: Path, data: dict) -> None:
     if not data.get("queens"):
         path.unlink(missing_ok=True)
-        return
-    save_state(path, data)
+    else:
+        save_state(path, data)
+    legacy_dir = _legacy_per_id_dir(path)
+    if legacy_dir is not None:
+        for item in legacy_dir.glob("*.json"):
+            item.unlink(missing_ok=True)
 
 
 def load_state(path: Path, queen_id: str | None = None) -> dict:
@@ -505,10 +534,10 @@ def load_state(path: Path, queen_id: str | None = None) -> dict:
     queens_map = st["queens"]
     if queen_id:
         return dict(queens_map[queen_id]) if queen_id in queens_map else {}
-    cwd_id = st["by_cwd"].get(_cwd_key())
-    if cwd_id and cwd_id in queens_map:
-        return dict(queens_map[cwd_id])
-    if len(queens_map) == 1:
+    cwd_ids = [q for q in st["by_cwd"].get(_cwd_key(), []) if q in queens_map]
+    if len(cwd_ids) == 1:
+        return dict(queens_map[cwd_ids[0]])
+    if len(cwd_ids) == 0 and len(queens_map) == 1:
         return dict(next(iter(queens_map.values())))
     return {}
 
@@ -518,16 +547,19 @@ def _resolve_joined_id(st: dict, explicit_id: str | None, qcfg: dict) -> str | N
     queens_map = st["queens"]
     if explicit_id:
         return explicit_id if explicit_id in queens_map else None
-    cwd_id = st["by_cwd"].get(_cwd_key())
-    if cwd_id and cwd_id in queens_map:
-        return cwd_id
     configured = os.environ.get("QUEENS_ID") or qcfg.get("id")
-    if configured and configured in queens_map:
-        return configured
+    if configured:
+        return configured if configured in queens_map else None
+    cwd_ids = [q for q in st["by_cwd"].get(_cwd_key(), []) if q in queens_map]
+    if len(cwd_ids) == 1:
+        return cwd_ids[0]
+    if len(cwd_ids) > 1:
+        joined = ", ".join(cwd_ids)
+        raise QueensError(2, f"multiple queens are joined in this directory ({joined}); pass --id or set QUEENS_ID")
     if len(queens_map) == 1:
         return next(iter(queens_map))
     if len(queens_map) > 1:
-        raise QueensError(2, "multiple queens are joined in this state file; pass --id")
+        raise QueensError(2, "multiple queens are joined in this state file; pass --id or set QUEENS_ID")
     return None
 
 
@@ -601,8 +633,13 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
     with _state_lock(st_path):
         st = load_store(st_path)
         rec = _put_queen(client, state)
-        st["queens"][state["queen_id"]] = state
-        st["by_cwd"][_cwd_key()] = state["queen_id"]
+        qid = state["queen_id"]
+        st["queens"][qid] = state
+        cwd = _cwd_key()
+        cwd_list = list(st["by_cwd"].get(cwd, []))
+        if qid not in cwd_list:
+            cwd_list.append(qid)
+        st["by_cwd"][cwd] = cwd_list
         save_store(st_path, st)
     if getattr(args, "json", False):
         print(json.dumps(rec))
@@ -617,8 +654,6 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
             while True:
                 time.sleep(interval)
                 with _state_lock(st_path):
-                    if not st_path.exists():
-                        return 0
                     st = load_store(st_path)
                     current = st["queens"].get(joined_id)
                     if current is None:
@@ -822,7 +857,12 @@ def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
         queen_id = explicit_id or _resolve_joined_id(st, None, qcfg) or default_id(qcfg)
         client.call("DELETE", queen_path(queen_id))
         st["queens"].pop(queen_id, None)
-        st["by_cwd"] = {k: v for k, v in st["by_cwd"].items() if v != queen_id}
+        cleaned_cwds: dict[str, list[str]] = {}
+        for cwd_k, qids in st["by_cwd"].items():
+            rest = [q for q in qids if q != queen_id]
+            if rest:
+                cleaned_cwds[cwd_k] = rest
+        st["by_cwd"] = cleaned_cwds
         save_store(st_path, st)
     if getattr(args, "json", False):
         print(json.dumps({"left": queen_id}))

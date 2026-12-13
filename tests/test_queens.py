@@ -914,6 +914,32 @@ class TestQueensCLI(unittest.TestCase):
         self.assertEqual(len(stream_reqs), 1)
         self.assertNotIn("999", stream_reqs[0])
 
+        # Mid-drain connection reset on an oversized event without SSE id also fails fast (exit 1)
+        class _ResetMidDrainResp:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __init__(self) -> None:
+                self._n = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def readline(self, limit=-1):
+                self._n += 1
+                if self._n == 1:
+                    return b"data: " + b"x" * 100
+                raise ConnectionResetError("reset mid-drain")
+
+        with mock.patch.object(queens, "MAX_SSE_LINE_BYTES", 64), \
+             mock.patch.object(queens.Client, "open", return_value=_ResetMidDrainResp()), \
+             mock.patch("swarm.queens.time.sleep", side_effect=AssertionError("must not reconnect forever")):
+            rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("without advancing cursor", err)
+
     def test_discovery_fails_closed_on_empty_or_missing_collection(self):
         for cmd, body in (
             (["queens", "who"], b""),
@@ -972,7 +998,8 @@ class TestQueensCLI(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads(out), {"left": "alice:two"})
 
-        # 3. Same cwd with two explicit --id joins: explicit --id targets each cleanly without conflation
+        # 3. Same cwd with two explicit --id joins: unqualified commands fail closed (exit 2),
+        # QUEENS_ID selects the right queen over by_cwd, and explicit --id targets each cleanly.
         rc, _, err = self.run_cli(
             ["queens", "join", "--id", "alice:one", "--repo", "org/one"],
             env_extra={"QUEENS_STATE": None},
@@ -983,6 +1010,22 @@ class TestQueensCLI(unittest.TestCase):
             env_extra={"QUEENS_STATE": None},
         )
         self.assertEqual(rc, 0, err)
+        # Unqualified status/send/leave in same cwd must fail closed instead of picking alice:two
+        for unqualified in (
+            ["queens", "status", "ambiguous"],
+            ["queens", "send", "--room", "repo:org/one", "ambiguous"],
+            ["queens", "leave"],
+        ):
+            rc, _, err = self.run_cli(unqualified, env_extra={"QUEENS_STATE": None})
+            self.assertEqual(rc, 2, (unqualified, err))
+            self.assertIn("multiple queens are joined", err)
+        # QUEENS_ID takes precedence over by_cwd
+        rc, out, err = self.run_cli(
+            ["queens", "status", "via env id", "--json"],
+            env_extra={"QUEENS_STATE": None, "QUEENS_ID": "alice:one"},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["queen_id"], "alice:one")
         rc, _, err = self.run_cli(
             ["queens", "leave", "--id", "alice:one"],
             env_extra={"QUEENS_STATE": None},
@@ -994,6 +1037,23 @@ class TestQueensCLI(unittest.TestCase):
         )
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out)["queen_id"], "alice:two")
+
+        # 4. Legacy per-ID files under <state_dir>/queens/*.json are migrated seamlessly into queens.json
+        legacy_dir = Path(self.tmp.name) / "queens"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        Path(self.tmp.name, "queens.json").unlink(missing_ok=True)
+        legacy_file = legacy_dir / "alice_legacy-deadbeef.json"
+        legacy_file.write_text(
+            json.dumps({"queen_id": "alice:legacy", "repos": ["org/leg"], "status": "working", "summary": "old"}),
+            encoding="utf-8",
+        )
+        rc, out, err = self.run_cli(
+            ["queens", "status", "migrated ok", "--json"],
+            env_extra={"QUEENS_STATE": None},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["queen_id"], "alice:legacy")
+        self.assertFalse(legacy_file.exists())
 
     def test_watch_rejects_non_sse_content_type(self):
         self.hub.raw_response = (200, b"<html>login</html>", "OK")
