@@ -36,7 +36,7 @@ queens:
 | `QUEENS_KEY` | `queens.key` | `--key` | Client TLS private key PEM file (mTLS) |
 | `QUEENS_CA` | `queens.ca` | `--ca` | Custom CA bundle PEM file |
 | `QUEENS_ID` | `queens.id` | `--id` | Queen id (`<owner>:<name>`) |
-| `QUEENS_STATE` | `queens.state` | — | Local state file override (default: `<state_dir>/queens/<id-slug>-<hash>.json`, mode `0600`, scoped per queen id) |
+| `QUEENS_STATE` | `queens.state` | — | Local multi-queen state store (default: `<state_dir>/queens.json`, mode `0600`, keyed per queen id and cwd) |
 
 ## Commands
 

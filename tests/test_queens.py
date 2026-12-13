@@ -308,7 +308,7 @@ class TestQueensCLI(unittest.TestCase):
         self.assertEqual(updated["summary"], "tests passing")
         self.assertEqual(updated["status"], "waiting")
         # Status must persist updated summary & status to state file on disk
-        persisted = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+        persisted = queens.load_state(Path(self.state_file), "alice:payments")
         self.assertEqual(persisted["summary"], "tests passing")
         self.assertEqual(persisted["status"], "waiting")
 
@@ -736,13 +736,15 @@ class TestQueensCLI(unittest.TestCase):
             ticks["n"] += 1
             if ticks["n"] == 1:
                 # Simulate `swarm queens status` updating the state file on disk
-                st = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
-                st["summary"] = "updated via status"
-                st["status"] = "waiting"
-                queens.save_state(Path(self.state_file), st)
+                st = queens.load_store(Path(self.state_file))
+                st["queens"]["alice:ka"]["summary"] = "updated via status"
+                st["queens"]["alice:ka"]["status"] = "waiting"
+                queens.save_store(Path(self.state_file), st)
             elif ticks["n"] == 2:
-                # Simulate `swarm queens leave` removing the state file
-                Path(self.state_file).unlink()
+                # Simulate `swarm queens leave` removing this queen from the state file
+                st = queens.load_store(Path(self.state_file))
+                st["queens"].pop("alice:ka", None)
+                queens.save_store(Path(self.state_file), st)
 
         with mock.patch("swarm.queens.time.sleep", side_effect=fake_sleep):
             rc, _, err = self.run_cli([
@@ -897,6 +899,21 @@ class TestQueensCLI(unittest.TestCase):
         stream_reqs = [p for m, p, _, _ in self.hub.requests if m == "GET" and "/stream" in p]
         self.assertIn("after=6", stream_reqs[1])
 
+        # Oversized event containing nested {"refs":{"id":999}} followed by EOF must NOT advance after=999
+        # and must fail fast (exit 1) instead of reconnecting forever at after=0.
+        self.hub.requests.clear()
+        self.hub.sse_raw_queue = [
+            (200, [b'data: {"refs":{"id":999},"body":"' + b"z" * 200 + b'","id":5}\n\n']),
+        ]
+        with mock.patch.object(queens, "MAX_SSE_LINE_BYTES", 64), \
+             mock.patch("swarm.queens.time.sleep", side_effect=AssertionError("must fail fast, not spin")):
+            rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("without advancing cursor", err)
+        stream_reqs = [p for m, p, _, _ in self.hub.requests if m == "GET" and "/stream" in p]
+        self.assertEqual(len(stream_reqs), 1)
+        self.assertNotIn("999", stream_reqs[0])
+
     def test_discovery_fails_closed_on_empty_or_missing_collection(self):
         for cmd, body in (
             (["queens", "who"], b""),
@@ -916,6 +933,46 @@ class TestQueensCLI(unittest.TestCase):
         self.hub.raw_response = None
 
     def test_simultaneous_coordinators_have_isolated_default_state_files(self):
+        # 1. Single coordinator joining with --id can run status/send/leave without repeating --id
+        rc, _, err = self.run_cli(["queens", "join", "--id", "alice:solo", "--repo", "org/solo"])
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.run_cli(["queens", "status", "working solo", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["queen_id"], "alice:solo")
+        rc, out, err = self.run_cli(["queens", "send", "--room", "repo:org/solo", "--json", "hello"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["from"], "alice:solo")
+        rc, out, err = self.run_cli(["queens", "leave", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"left": "alice:solo"})
+
+        # 2. Simultaneous coordinators sharing an explicit QUEENS_STATE across two cwds stay isolated without --id
+        dir_a = Path(self.tmp.name) / "repo-a"
+        dir_b = Path(self.tmp.name) / "repo-b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_a)):
+            rc, _, err = self.run_cli(["queens", "join", "--id", "alice:one", "--repo", "org/one"])
+            self.assertEqual(rc, 0, err)
+        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_b)):
+            rc, _, err = self.run_cli(["queens", "join", "--id", "alice:two", "--repo", "org/two"])
+            self.assertEqual(rc, 0, err)
+        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_a)):
+            rc, out, err = self.run_cli(["queens", "send", "--room", "repo:org/one", "--json", "from a"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["from"], "alice:one")
+            rc, out, err = self.run_cli(["queens", "leave", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out), {"left": "alice:one"})
+        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_b)):
+            rc, out, err = self.run_cli(["queens", "status", "still two", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["queen_id"], "alice:two")
+            rc, out, err = self.run_cli(["queens", "leave", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out), {"left": "alice:two"})
+
+        # 3. Same cwd with two explicit --id joins: explicit --id targets each cleanly without conflation
         rc, _, err = self.run_cli(
             ["queens", "join", "--id", "alice:one", "--repo", "org/one"],
             env_extra={"QUEENS_STATE": None},
@@ -923,13 +980,6 @@ class TestQueensCLI(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         rc, _, err = self.run_cli(
             ["queens", "join", "--id", "alice:two", "--repo", "org/two"],
-            env_extra={"QUEENS_STATE": None},
-        )
-        self.assertEqual(rc, 0, err)
-
-        # Updating and leaving alice:one leaves alice:two intact
-        rc, _, err = self.run_cli(
-            ["queens", "status", "--id", "alice:one", "still one"],
             env_extra={"QUEENS_STATE": None},
         )
         self.assertEqual(rc, 0, err)

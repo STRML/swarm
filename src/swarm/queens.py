@@ -15,7 +15,6 @@ import argparse
 import contextlib
 import fcntl
 import getpass
-import hashlib
 import html
 import http.client
 import json
@@ -57,7 +56,6 @@ MAX_RESPONSE_BYTES = 1_048_576  # 1 MiB
 MAX_SEND_BODY_BYTES = 131_072   # 128 KiB
 MAX_SSE_LINE_BYTES = 262_144    # 256 KiB
 MAX_SSE_EVENT_BYTES = 524_304   # 512 KiB
-JSON_ID_PREFIX_RE = re.compile(r'"id"\s*:\s*(\d+)')
 
 
 class QueensError(Exception):
@@ -180,12 +178,6 @@ def _expect_dict_list(data: dict | None, key: str) -> list[dict]:
     return items
 
 
-def _extract_prefix_id(raw: bytes | str) -> int | None:
-    text = raw[:256].decode("utf-8", errors="ignore") if isinstance(raw, bytes) else raw[:256]
-    match = JSON_ID_PREFIX_RE.search(text)
-    return int(match.group(1)) if match else None
-
-
 class Client:
     """Minimal stdlib HTTP + SSE client for the Queens v1 API."""
 
@@ -297,8 +289,6 @@ class Client:
                         if not dropping_line:
                             pending += chunk[pos:]
                             if len(pending) > MAX_SSE_LINE_BYTES:
-                                if event_id is None:
-                                    event_id = _extract_prefix_id(pending)
                                 if on_malformed is None:
                                     raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
                                 dropping_line = True
@@ -329,8 +319,6 @@ class Client:
                     raw_line = pending + chunk[pos_start:end]
                     pending = b""
                     if len(raw_line) > MAX_SSE_LINE_BYTES:
-                        if event_id is None:
-                            event_id = _extract_prefix_id(raw_line)
                         if on_malformed is None:
                             raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
                         dropping_event = True
@@ -358,8 +346,6 @@ class Client:
                             val = val[1:]
                         buf_bytes += len(val.encode("utf-8")) + (1 if buf else 0)
                         if buf_bytes > MAX_SSE_EVENT_BYTES:
-                            if event_id is None:
-                                event_id = _extract_prefix_id(buf[0] if buf else val)
                             if on_malformed is None:
                                 raise MalformedEventError("SSE event exceeds size limit", event_id=event_id)
                             dropping_event = True
@@ -439,14 +425,11 @@ def _resolve_token(qcfg: dict) -> str:
     return _validate_token(tok, "queens.token_command output")
 
 
-def state_path(qcfg: dict, queen_id: str | None = None) -> Path:
+def state_path(qcfg: dict) -> Path:
     raw = os.environ.get("QUEENS_STATE") or qcfg.get("state")
     if raw:
         return Path(os.path.expanduser(raw))
-    qid = queen_id or default_id(qcfg)
-    slug = re.sub(r"[^A-Za-z0-9._-]", "_", qid)[:48].strip("._-") or "queen"
-    digest = hashlib.sha256(qid.encode("utf-8")).hexdigest()[:12]
-    return Path(store.state_root()) / "queens" / f"{slug}-{digest}.json"
+    return Path(store.state_root()) / "queens.json"
 
 
 @contextlib.contextmanager
@@ -464,20 +447,88 @@ def _state_lock(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def load_state(path: Path) -> dict:
+def _cwd_key() -> str:
+    try:
+        return str(Path.cwd().resolve())
+    except OSError:
+        return os.getcwd()
+
+
+def _validate_queen_record(rec: object, path: Path) -> dict:
+    if not isinstance(rec, dict):
+        raise QueensError(1, f"invalid queens state {path}: expected JSON object")
+    qid = rec.get("queen_id")
+    if not isinstance(qid, str) or not qid.strip():
+        raise QueensError(1, f"invalid queens state {path}: queen_id must be a non-empty string")
+    return rec
+
+
+def load_store(path: Path) -> dict:
+    """Load the multi-queen state store (`{version: 2, queens: {id: rec}, by_cwd: {cwd: id}}`)."""
     if not path.exists():
-        return {}
+        return {"version": 2, "queens": {}, "by_cwd": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise QueensError(1, f"cannot read queens state {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise QueensError(1, f"invalid queens state {path}: expected JSON object")
-    if "queen_id" in data:
-        qid = data["queen_id"]
-        if not isinstance(qid, str) or not qid.strip():
-            raise QueensError(1, f"invalid queens state {path}: queen_id must be a non-empty string")
-    return data
+    if data.get("version") == 2 and isinstance(data.get("queens"), dict):
+        queens_map: dict[str, dict] = {}
+        for key, rec in data["queens"].items():
+            validated = _validate_queen_record(rec, path)
+            queens_map[str(key)] = validated
+        raw_cwds = data.get("by_cwd")
+        by_cwd = (
+            {str(k): str(v) for k, v in raw_cwds.items() if isinstance(k, str) and isinstance(v, str) and v in queens_map}
+            if isinstance(raw_cwds, dict)
+            else {}
+        )
+        return {"version": 2, "queens": queens_map, "by_cwd": by_cwd}
+    # Legacy v1 single-queen dict
+    if not data:
+        return {"version": 2, "queens": {}, "by_cwd": {}}
+    validated = _validate_queen_record(data, path)
+    return {"version": 2, "queens": {validated["queen_id"]: validated}, "by_cwd": {}}
+
+
+def save_store(path: Path, data: dict) -> None:
+    if not data.get("queens"):
+        path.unlink(missing_ok=True)
+        return
+    save_state(path, data)
+
+
+def load_state(path: Path, queen_id: str | None = None) -> dict:
+    """Resolve one joined queen's record from `path`, or `{}` if not joined."""
+    st = load_store(path)
+    queens_map = st["queens"]
+    if queen_id:
+        return dict(queens_map[queen_id]) if queen_id in queens_map else {}
+    cwd_id = st["by_cwd"].get(_cwd_key())
+    if cwd_id and cwd_id in queens_map:
+        return dict(queens_map[cwd_id])
+    if len(queens_map) == 1:
+        return dict(next(iter(queens_map.values())))
+    return {}
+
+
+def _resolve_joined_id(st: dict, explicit_id: str | None, qcfg: dict) -> str | None:
+    """Resolve an existing joined queen_id for status/send/leave without conflating simultaneous sessions."""
+    queens_map = st["queens"]
+    if explicit_id:
+        return explicit_id if explicit_id in queens_map else None
+    cwd_id = st["by_cwd"].get(_cwd_key())
+    if cwd_id and cwd_id in queens_map:
+        return cwd_id
+    configured = os.environ.get("QUEENS_ID") or qcfg.get("id")
+    if configured and configured in queens_map:
+        return configured
+    if len(queens_map) == 1:
+        return next(iter(queens_map))
+    if len(queens_map) > 1:
+        raise QueensError(2, "multiple queens are joined in this state file; pass --id")
+    return None
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -548,8 +599,11 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
         "model": args.model,
     }
     with _state_lock(st_path):
+        st = load_store(st_path)
         rec = _put_queen(client, state)
-        save_state(st_path, state)
+        st["queens"][state["queen_id"]] = state
+        st["by_cwd"][_cwd_key()] = state["queen_id"]
+        save_store(st_path, st)
     if getattr(args, "json", False):
         print(json.dumps(rec))
     else:
@@ -565,8 +619,9 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
                 with _state_lock(st_path):
                     if not st_path.exists():
                         return 0
-                    current = load_state(st_path)
-                    if current.get("queen_id") != joined_id:
+                    st = load_store(st_path)
+                    current = st["queens"].get(joined_id)
+                    if current is None:
                         return 0
                     try:
                         _put_queen(client, current)
@@ -581,16 +636,18 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
 
 def _cmd_status(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
     with _state_lock(st_path):
-        state = load_state(st_path)
-        if not state.get("queen_id"):
+        st = load_store(st_path)
+        explicit_id = getattr(args, "id", None)
+        resolved = _resolve_joined_id(st, explicit_id, qcfg)
+        if not resolved:
             raise QueensError(2, "not joined; run `swarm queens join` first")
-        if getattr(args, "id", None):
-            state["queen_id"] = args.id
+        state = dict(st["queens"][resolved])
         state["summary"] = args.text
         if getattr(args, "state", None):
             state["status"] = args.state
         rec = _put_queen(client, state)
-        save_state(st_path, state)
+        st["queens"][resolved] = state
+        save_store(st_path, st)
     if getattr(args, "json", False):
         print(json.dumps(rec))
     else:
@@ -637,7 +694,12 @@ def _cmd_rooms(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
 
 def _cmd_send(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
     body = _read_send_body(args.body)
-    sender = getattr(args, "id", None) or load_state(st_path).get("queen_id") or default_id(qcfg)
+    explicit_id = getattr(args, "id", None)
+    if explicit_id:
+        sender = explicit_id
+    else:
+        st = load_store(st_path)
+        sender = _resolve_joined_id(st, None, qcfg) or default_id(qcfg)
     payload = {
         "from": sender,
         "to": list(args.to),
@@ -688,12 +750,21 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
         if msg_id is not None and msg_id > after:
             after = msg_id
 
+    malformed_no_id = 0
+
     def on_malformed(reason: str, event_id: int | None) -> None:
+        nonlocal malformed_no_id
+        before = after
         advance(event_id)
+        if after == before:
+            malformed_no_id += 1
         sys.stderr.write(f"swarm queens watch: skipping malformed event: {field(reason)}\n")
 
     try:
         while True:
+            start_after = after
+            yielded = 0
+            malformed_no_id = 0
             try:
                 for message in client.events(
                     args.room,
@@ -701,6 +772,7 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
                     to=to,
                     on_malformed=None if once else on_malformed,
                 ):
+                    yielded += 1
                     advance(message.get("id"))
                     if as_json:
                         print(json.dumps(message), flush=True)
@@ -714,7 +786,13 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
             except MalformedEventError as exc:
                 if once:
                     raise QueensError(1, str(exc)) from exc
+                before = after
                 advance(exc.event_id)
+                if after == before:
+                    raise QueensError(
+                        1,
+                        f"stream stuck on malformed event without SSE id ({field(str(exc))}); pass --after to skip",
+                    ) from exc
                 sys.stderr.write(
                     f"swarm queens watch: skipping malformed event: {field(str(exc))}; reconnecting\n"
                 )
@@ -727,6 +805,11 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
                 sys.stderr.write(f"swarm queens watch: {field(reason)}; reconnecting\n")
             if once:
                 return 0
+            if malformed_no_id > 0 and yielded == 0 and after == start_after:
+                raise QueensError(
+                    1,
+                    "stream closed after malformed/oversized event without advancing cursor; pass --after to skip",
+                )
             time.sleep(2)
     except KeyboardInterrupt:
         return 0
@@ -734,9 +817,13 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
 
 def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
     with _state_lock(st_path):
-        queen_id = getattr(args, "id", None) or load_state(st_path).get("queen_id") or default_id(qcfg)
+        st = load_store(st_path)
+        explicit_id = getattr(args, "id", None)
+        queen_id = explicit_id or _resolve_joined_id(st, None, qcfg) or default_id(qcfg)
         client.call("DELETE", queen_path(queen_id))
-        st_path.unlink(missing_ok=True)
+        st["queens"].pop(queen_id, None)
+        st["by_cwd"] = {k: v for k, v in st["by_cwd"].items() if v != queen_id}
+        save_store(st_path, st)
     if getattr(args, "json", False):
         print(json.dumps({"left": queen_id}))
     else:
@@ -853,7 +940,7 @@ def cmd_queens(args: argparse.Namespace) -> int:
     try:
         qcfg = _load_queens_config()
         client = _build_client(args, qcfg)
-        st_path = state_path(qcfg, getattr(args, "id", None))
+        st_path = state_path(qcfg)
         return handler(client, args, qcfg, st_path)
     except QueensError as exc:
         sys.stderr.write(f"swarm queens {action}: {exc}\n")
