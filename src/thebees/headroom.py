@@ -161,7 +161,7 @@ def weighted(value, weight):
 # ---- meters: each returns {"windows": [...], "age_s": n, "note": "", "limit_reached": x} -------------------------
 
 def cache_dir():
-    return os.path.join(store.state_root(), ".headroom")
+    return os.path.join(store.account_state_root(), ".headroom")
 
 
 def normalize_account(name):

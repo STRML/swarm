@@ -1305,8 +1305,20 @@ class TestQueensCLI(unittest.TestCase):
             self.assertFalse(legacy.exists())
             self.assertIn("alice:new", queens.load_store(primary)["queens"])
 
-            # Row 4 retry: leave after hub 404 still cleans up stranded local record
+            # Row 4 retry: leave after hub 404 on the SAME hub cleans up stranded local record,
+            # while a 404 from a DIFFERENT --hub refuses without deleting the local registration.
             self.hub.queens.pop("alice:new", None)
+            wrong_hub_client = queens.Client("http://127.0.0.1:9999")
+            with mock.patch.object(
+                wrong_hub_client,
+                "call",
+                side_effect=queens.QueensError(1, "HTTP 404: not found", status=404),
+            ):
+                with mock.patch("thebees.queens._build_client", return_value=wrong_hub_client):
+                    rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:new"], env_extra=env)
+            self.assertEqual(rc, 1)
+            self.assertIn("alice:new", queens.load_store(primary)["queens"])
+
             rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:new"], env_extra=env)
             self.assertEqual(rc, 0, err)
             self.assertFalse(primary.exists())
@@ -1403,24 +1415,70 @@ class TestQueensCLI(unittest.TestCase):
             )
             lock_file.write_text("", encoding="utf-8")
             os.chmod(lock_file, 0o600)
-            os.chmod(ro_swarm, 0o555)
-            try:
-                self.hub.requests.clear()
-                with mock.patch("thebees.queens._cwd_key", return_value="/tmp/ro"):
-                    rc, _, err = self.run_cli(["queens", "join", "--id", "alice:ro"], env_extra=env)
-                    self.assertEqual(rc, 2)
-                    rc, _, err = self.run_cli(["queens", "join", "--id", "alice:ro", "--replace"], env_extra=env)
-                    self.assertEqual(rc, 1)
-                    self.assertIn("not writable", err)
-                    rc, _, err = self.run_cli(["queens", "status", "--id", "alice:ro", "bump"], env_extra=env)
-                    self.assertEqual(rc, 1)
-                    self.assertIn("not writable", err)
-                    rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:ro"], env_extra=env)
-                    self.assertEqual(rc, 1)
-                    self.assertIn("not writable", err)
-                self.assertEqual(self.hub.requests, [])
-            finally:
-                os.chmod(ro_swarm, 0o755)
+            real_access = os.access
+
+            def deny_ro_swarm_write(p, mode, *a, **kw):
+                if os.path.realpath(str(p)) == os.path.realpath(str(ro_swarm)) and (mode & os.W_OK):
+                    return False
+                return real_access(p, mode, *a, **kw)
+
+            self.hub.requests.clear()
+            with mock.patch("thebees.queens._cwd_key", return_value="/tmp/ro"), mock.patch("os.access", side_effect=deny_ro_swarm_write):
+                rc, _, err = self.run_cli(["queens", "join", "--id", "alice:ro"], env_extra=env)
+                self.assertEqual(rc, 2)
+                rc, _, err = self.run_cli(["queens", "join", "--id", "alice:ro", "--replace"], env_extra=env)
+                self.assertEqual(rc, 1)
+                self.assertIn("not writable", err)
+                rc, _, err = self.run_cli(["queens", "status", "--id", "alice:ro", "bump"], env_extra=env)
+                self.assertEqual(rc, 1)
+                self.assertIn("not writable", err)
+                rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:ro"], env_extra=env)
+                self.assertEqual(rc, 1)
+                self.assertIn("not writable", err)
+            self.assertEqual(self.hub.requests, [])
+
+        # Synchronization check: holding legacy swarm/queens.json.lock blocks a concurrent join until released,
+        # and a legacy room directory named `queens.json.lock/` does not block primary Queens operations.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            swarm_dir = Path(tmp) / "swarm"
+            swarm_dir.mkdir(parents=True)
+            legacy_file = swarm_dir / "queens.json"
+            legacy_lock = swarm_dir / "queens.json.lock"
+            fd = os.open(legacy_lock, os.O_CREAT | os.O_RDWR, 0o600)
+            import fcntl as _fcntl
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            done_event = threading.Event()
+            result: dict[str, object] = {}
+
+            def run_join() -> None:
+                with mock.patch("thebees.queens._cwd_key", return_value="/tmp/sync"):
+                    result["rc"], _, result["err"] = self.run_cli(["queens", "join", "--id", "alice:sync"], env_extra=env)
+                done_event.set()
+
+            t = threading.Thread(target=run_join)
+            t.start()
+            self.assertFalse(done_event.wait(0.15))
+            legacy_file.write_text(
+                json.dumps({
+                    "version": 2,
+                    "queens": {"alice:sync": {"queen_id": "alice:sync", "cwd": "/tmp/sync", "keepalive_pid": os.getppid()}},
+                    "by_cwd": {"/tmp/sync": ["alice:sync"]},
+                }),
+                encoding="utf-8",
+            )
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            os.close(fd)
+            t.join(timeout=5)
+            self.assertTrue(done_event.is_set())
+            self.assertEqual(result["rc"], 2)
+            self.assertIn("already has an active keepalive", str(result["err"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            (Path(tmp) / "swarm" / "queens.json.lock").mkdir(parents=True)
+            rc, _, err = self.run_cli(["queens", "join", "--id", "alice:roomlock"], env_extra=env)
+            self.assertEqual(rc, 0, err)
 
 
 if __name__ == "__main__":

@@ -429,7 +429,7 @@ def run(args):
     check_only = bool(getattr(args, "check", False))
     repo_override = getattr(args, "repo", None)
 
-    if os.environ.get("THEBEES_AGENT"):
+    if os.environ.get("THEBEES_AGENT") or os.environ.get("SWARM_AGENT"):
         return _fail("workers cannot self-update the host installation", as_json=as_json, code=2)
 
     if repo_override is not None and not repo_override.strip():

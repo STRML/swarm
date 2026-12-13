@@ -1411,12 +1411,23 @@ class LegacyMigrationTest(unittest.TestCase):
         nested_paren = ["--allowed-tools", "Bash(echo Bash(swarm:*) example)"]
         self.assertEqual(cfg_mod.migrate_legacy_claude_flags(nested_paren), nested_paren)
 
+        unquoted_nested = ["--allowedTools", "Bash(echo", "Bash(swarm:*)", "example)"]
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(unquoted_nested), unquoted_nested)
+
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = os.path.join(tmp, "swarm.yaml")
             with open(cfg_path, "w") as f:
                 f.write('claude_flags: \'--allowed-tools "Read Bash(swarm:*)"\'\nseats:\n  c: {kind: claude}\n')
             loaded = cfg_mod.load(cfg_path)
             self.assertEqual(loaded["claude_flags"], ["--allowed-tools", "Read Bash(swarm:*) Bash(thebees:*)"])
+
+            nested_cfg = os.path.join(tmp, "nested.yaml")
+            with open(nested_cfg, "w") as f:
+                f.write('claude_flags: "--allowedTools Bash(echo Bash(swarm:*) example)"\nseats:\n  c: {kind: claude}\n')
+            self.assertEqual(
+                cfg_mod.load(nested_cfg)["claude_flags"],
+                ["--allowedTools", "Bash(echo", "Bash(swarm:*)", "example)"],
+            )
 
             w = types.SimpleNamespace(
                 seat={"kind": "claude"}, model="claude-sonnet-5-5", effort="high",
@@ -1428,21 +1439,47 @@ class LegacyMigrationTest(unittest.TestCase):
             self.assertIn("Read Bash(swarm:*) Bash(thebees:*)", argv)
 
     def test_state_root_uses_legacy_swarm_dir_for_swarm_prefix(self):
-        from thebees import store
+        from pathlib import Path
+        from thebees import blocks, headroom, spawn, store, worker
 
         with tempfile.TemporaryDirectory() as tmp:
             legacy = os.path.join(tmp, "swarm")
-            env = {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": "swarm"}
-            with mock.patch.dict(os.environ, env, clear=False):
+            for legacy_prefix in ("swarm", "bus"):
+                env = {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": legacy_prefix}
+                with mock.patch.dict(os.environ, env, clear=False):
+                    os.environ.pop("THEBEES_STATE_DIR", None)
+                    # Stable even before legacy dir is created (no mid-run flip after mkdir).
+                    self.assertEqual(store.state_root(), legacy)
+                    # Account-wide blocks and headroom caches stay shared across Redis prefixes.
+                    self.assertEqual(store.account_state_root(), os.path.join(tmp, "thebees"))
+                    self.assertEqual(headroom.cache_dir(), os.path.join(tmp, "thebees", ".headroom"))
+                    self.assertEqual(blocks.Key("seat", "c").path, Path(tmp) / "thebees" / "blocked" / "seat-c.json")
+            os.makedirs(legacy, exist_ok=True)
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": "swarm"}, clear=False):
                 os.environ.pop("THEBEES_STATE_DIR", None)
-                # Stable even before legacy dir is created (no mid-run flip after mkdir).
                 self.assertEqual(store.state_root(), legacy)
-                os.makedirs(legacy)
-                self.assertEqual(store.state_root(), legacy)
+            # Invalid Redis prefix never breaks headroom tee's best-effort cache save.
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": "bad:value"}, clear=False):
+                os.environ.pop("THEBEES_STATE_DIR", None)
+                headroom.save_status_line("acct", '{"rate_limits": {"five_hour": {"used_percentage": 10}}}')
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=False):
                 os.environ.pop("THEBEES_STATE_DIR", None)
                 os.environ.pop("THEBEES_KEY_PREFIX", None)
                 self.assertEqual(store.state_root(), os.path.join(tmp, "thebees"))
+            # Restart command parser recognizes legacy swarm workers as well as thebees workers.
+            self.assertEqual(spawn._parse_worker_cmd("python -m swarm --room r worker w claude")["agent"], "w")
+            self.assertEqual(spawn._parse_worker_cmd("/opt/bin/swarm --room r worker w claude")["agent"], "w")
+            # Legacy SWARM_AGENT is honored for worker scoping, and base_env exports both THEBEES_* and SWARM_*.
+            with mock.patch.dict(os.environ, {"SWARM_AGENT": "w-old"}, clear=False):
+                os.environ.pop("THEBEES_AGENT", None)
+                self.assertEqual(store.worker_agent_env(), "w-old")
+                self.assertEqual(spawn.refuse_if_worker("restart"), 2)
+            w = types.SimpleNamespace(seat={"kind": "cmd"}, agent="w1", room="r", url="redis://127.0.0.1:6379/0")
+            env_out = worker.base_env(w, "sid-1")
+            self.assertEqual(env_out["THEBEES_AGENT"], "w1")
+            self.assertEqual(env_out["SWARM_AGENT"], "w1")
+            self.assertEqual(env_out["SWARM_ROOM"], "r")
+            self.assertEqual(env_out["SWARM_SESSION"], "sid-1")
 
     def test_ratings_lenses_and_settings_fall_back_to_legacy_swarm_config(self):
         from thebees import lenses, ratings, settings
@@ -1504,16 +1541,37 @@ class LegacyMigrationTest(unittest.TestCase):
                 self.assertIn(os.path.realpath(os.path.join(primary_cfg, "lenses", "shared.md")), listed["shared"]["description"])
                 self.assertNotIn("broken", listed)
 
+                # Empty primary lens body fails closed instead of falling back or injecting an empty prompt.
+                with open(os.path.join(legacy_cfg, "lenses", "empty-body.md"), "w") as f:
+                    f.write("---\nneeds_tools: false\nmin_role: verifier-lite\nphase: diff\n---\nLegacy body\n")
+                with open(os.path.join(primary_cfg, "lenses", "empty-body.md"), "w") as f:
+                    f.write("---\nneeds_tools: false\n---\n")
+                with self.assertRaises(lenses.LensError):
+                    lenses.resolve_lens("empty-body")
+                self.assertNotIn("empty-body", {row["name"] for row in lenses.list_lenses()})
+
+                # Inaccessible config/ratings/settings are returned (not silently treated as absent).
+                real_stat = os.stat
+                def deny_legacy(p, *a, **kw):
+                    if str(p) == legacy_ratings:
+                        raise PermissionError(13, "denied", str(p))
+                    return real_stat(p, *a, **kw)
+                os.unlink(primary_ratings)
+                with mock.patch("os.stat", side_effect=deny_legacy):
+                    self.assertEqual(ratings.default_path(), legacy_ratings)
+
                 # Unreadable primary lenses directory fails closed instead of falling back to legacy.
                 primary_lenses = os.path.join(primary_cfg, "lenses")
-                os.chmod(primary_lenses, 0o000)
-                try:
+                real_open = os.open
+                def deny_lenses_dir(p, *a, **kw):
+                    if os.path.realpath(str(p)) == os.path.realpath(primary_lenses):
+                        raise PermissionError(13, "denied", str(p))
+                    return real_open(p, *a, **kw)
+                with mock.patch("os.open", side_effect=deny_lenses_dir):
                     with self.assertRaises(lenses.LensError):
                         lenses.resolve_lens("legacy-only")
                     with self.assertRaises(lenses.LensError):
                         lenses.list_lenses()
-                finally:
-                    os.chmod(primary_lenses, 0o755)
 
 
 if __name__ == "__main__":

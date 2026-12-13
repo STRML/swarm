@@ -23,6 +23,16 @@ class Ratings(NamedTuple):
     models: dict = {}
 
 
+def _path_present(path):
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def write_path():
     return os.environ.get("THEBEES_RATINGS") or os.path.expanduser("~/.config/thebees/ratings.json")
 
@@ -31,10 +41,10 @@ def default_path():
     if os.environ.get("THEBEES_RATINGS"):
         return os.environ["THEBEES_RATINGS"]
     primary = os.path.expanduser("~/.config/thebees/ratings.json")
-    if os.path.exists(primary):
+    if _path_present(primary):
         return primary
     legacy = os.path.expanduser("~/.config/swarm/ratings.json")
-    if os.path.exists(legacy):
+    if _path_present(legacy):
         return legacy
     return primary
 

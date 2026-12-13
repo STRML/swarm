@@ -791,7 +791,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
     def test_install_without_bundled_skills_prints_a_note(self):
         lib = os.path.join(self.tmp, "wheel", "lib")
         shutil.copytree(os.path.join(SRC, "thebees"), os.path.join(lib, "thebees"))
-        report = self.report("--link-skills", PYTHONPATH=lib)
+        report = self.report("--link-skills", rc=1, PYTHONPATH=lib)
         self.assertEqual(report["skills"], [])
         self.assertIn("no bundled skills", " ".join(report["notes"]))
         self.assertEqual(os.listdir(self.home), [])

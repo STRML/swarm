@@ -117,7 +117,7 @@ def cmd_send(r, args):
     topic = args.topic or ""
     if topic.startswith(store.PANEL_REVIEW_PREFIX):
         sender_role = r.hget(store.k_member(args.room, args.frm), "role")
-        if os.environ.get("THEBEES_AGENT") or sender_role != "coordinator":
+        if store.worker_agent_env() or sender_role != "coordinator":
             print(
                 f"thebees send: --topic {store.PANEL_REVIEW_PREFIX}* is reserved for the coordinator",
                 file=sys.stderr,
@@ -187,7 +187,7 @@ def cmd_done(r, args):
     receipt = store.finish_room(r, args.room, store.finish_fields(args.frm, body or DONE_SUMMARY))
     store.touch_presence(r, args.room, args.frm)
     session_model.sync_caller_session(r, args.room, args.frm)
-    if not os.environ.get("THEBEES_AGENT"):
+    if not store.worker_agent_env():
         from thebees import panel_cmd
         panel_cmd.cleanup_room_panel_worktrees(r, args.room, allow_present=True)
     print(
@@ -1698,7 +1698,7 @@ def main(argv=None):
             args.cmd = "rooms"
             args.archived = False
 
-    args.worker_agent = os.environ.get("THEBEES_AGENT")
+    args.worker_agent = store.worker_agent_env() or None
     if error := _worker_scope_error(args):
         print(f"thebees {args.cmd}: {error}", file=sys.stderr)
         return 2

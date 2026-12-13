@@ -341,6 +341,8 @@ def _load_user_lens(name: str, lenses_dir: str | None) -> Lens:
             os.close(dir_fd)
 
         needs_tools, min_role, phase, body = _parse_frontmatter(raw_text, f"user:{name}")
+        if not body.strip():
+            raise LensError(f"Lens user:{name} has an empty body")
         return Lens(
             name=name,
             label=f"user:{name}",
@@ -400,31 +402,52 @@ def list_lenses(*, lenses_dir: str | None = None) -> list[dict]:
 
     seen_names: set[str] = set(BUILTIN_LENSES)
     seen_dirs: set[str] = set()
-    for raw_dir in _user_lenses_dirs(lenses_dir):
-        user_dir = os.path.realpath(raw_dir)
-        if user_dir in seen_dirs:
-            continue
-        seen_dirs.add(user_dir)
-        try:
-            dir_fd = os.open(user_dir, os.O_RDONLY | os.O_DIRECTORY)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise LensError(f"Cannot open lenses directory {user_dir}: {exc}") from exc
+    prev_fds: list[int] = []
+    try:
+        for raw_dir in _user_lenses_dirs(lenses_dir):
+            user_dir = os.path.realpath(raw_dir)
+            if user_dir in seen_dirs:
+                continue
+            seen_dirs.add(user_dir)
+            try:
+                dir_fd = os.open(user_dir, os.O_RDONLY | os.O_DIRECTORY)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise LensError(f"Cannot open lenses directory {user_dir}: {exc}") from exc
 
-        try:
-            with os.scandir(dir_fd) as entries:
-                candidates = sorted(entries, key=lambda e: e.name)
+            try:
+                with os.scandir(dir_fd) as entries:
+                    candidates = sorted(entries, key=lambda e: e.name)
+            except OSError as exc:
+                os.close(dir_fd)
+                raise LensError(f"Cannot scan lenses directory {user_dir}: {exc}") from exc
+
             for entry in candidates:
                 if not entry.name.endswith(".md"):
                     continue
                 stem = entry.name[:-3]
                 if not VALID_NAME_RE.fullmatch(stem) or stem in seen_names:
                     continue
+                # On case-insensitive filesystems, skip secondary entries shadowed by an earlier directory.
+                shadowed = False
+                for earlier_fd in prev_fds:
+                    try:
+                        os.lstat(entry.name, dir_fd=earlier_fd)
+                        shadowed = True
+                        break
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        continue
+                if shadowed:
+                    continue
                 seen_names.add(stem)
                 try:
                     raw_text = _read_lens_fd(dir_fd, entry.name, f"user:{stem}")
-                    needs_tools, min_role, phase, _ = _parse_frontmatter(raw_text, f"user:{stem}")
+                    needs_tools, min_role, phase, body = _parse_frontmatter(raw_text, f"user:{stem}")
+                    if not body.strip():
+                        continue
                 except LensError:
                     continue
                 rows.append(
@@ -438,8 +461,10 @@ def list_lenses(*, lenses_dir: str | None = None) -> list[dict]:
                         "description": f"User lens ({os.path.join(user_dir, entry.name)})",
                     }
                 )
-        finally:
-            os.close(dir_fd)
+            prev_fds.append(dir_fd)
+    finally:
+        for fd in prev_fds:
+            os.close(fd)
 
     return rows
 

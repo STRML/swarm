@@ -507,7 +507,8 @@ def _lock_stores(paths: list[Path], *, mode: str) -> Iterator[set[Path]]:
         try:
             paths[0].parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            raise QueensError(1, f"cannot create queens state directory {paths[0].parent}: {exc}") from exc
+            if not (len(paths) > 1 and exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM)):
+                raise QueensError(1, f"cannot create queens state directory {paths[0].parent}: {exc}") from exc
 
     opened_by_inode: dict[tuple[int, int], tuple[int, list[Path]]] = {}
     locked_fds: list[int] = []
@@ -520,13 +521,17 @@ def _lock_stores(paths: list[Path], *, mode: str) -> Iterator[set[Path]]:
                 try:
                     fd = os.open(lock_path, os.O_RDWR)
                 except OSError as exc:
-                    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EROFS, errno.EPERM):
+                    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.EACCES, errno.EROFS, errno.EPERM):
                         continue
                     raise QueensError(1, f"cannot open queens lock {lock_path}: {exc}") from exc
             elif mode == "join" and idx == 0:
                 try:
                     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
                 except OSError as exc:
+                    if len(paths) > 1 and exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+                        continue
+                    if not exists and exc.errno == errno.EISDIR:
+                        continue
                     raise QueensError(1, f"cannot open queens lock {lock_path}: {exc}") from exc
             else:
                 try:
@@ -538,7 +543,10 @@ def _lock_stores(paths: list[Path], *, mode: str) -> Iterator[set[Path]]:
                 try:
                     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
                 except OSError as exc:
-                    if exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM, errno.ENOENT, errno.ENOTDIR):
+                    skip_errnos = (errno.EACCES, errno.EROFS, errno.EPERM, errno.ENOENT, errno.ENOTDIR)
+                    if not exists:
+                        skip_errnos = (*skip_errnos, errno.EISDIR)
+                    if exc.errno in skip_errnos:
                         continue
                     raise QueensError(1, f"cannot open queens lock {lock_path}: {exc}") from exc
 
@@ -813,7 +821,7 @@ def _build_client(args: argparse.Namespace, qcfg: dict) -> Client:
     )
 
 
-LOCAL_STATE_FIELDS = frozenset({"queen_id", "cwd", "keepalive_pid", "generation"})
+LOCAL_STATE_FIELDS = frozenset({"queen_id", "cwd", "keepalive_pid", "generation", "hub"})
 
 
 def _put_queen(client: Client, state: dict) -> dict:
@@ -857,6 +865,7 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
         "model": args.model,
         "cwd": cwd,
         "generation": joined_gen,
+        "hub": client.url,
     }
     if args.keepalive:
         state["keepalive_pid"] = os.getpid()
@@ -930,8 +939,8 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
                         ):
                             cur.pop("keepalive_pid", None)
                             save_store(write_path, st)
-            except QueensError:
-                pass
+            except QueensError as exc:
+                sys.stderr.write(f"thebees queens join: failed to clear keepalive pid: {field(str(exc))}\n")
     return 0
 
 
@@ -1126,7 +1135,7 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
 
 
 def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
-    with _lock_stores(paths, mode="mutate") as locked_paths:
+    with _lock_stores(paths, mode="join") as locked_paths:
         stores = _load_stores(paths)
         explicit_id = getattr(args, "id", None)
         configured = os.environ.get("QUEENS_ID") or qcfg.get("id")
@@ -1139,16 +1148,17 @@ def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
         # Invalidate any running keepalive before DELETE so a failed local cleanup cannot resurrect the queen.
         for owner_path, owner_st in owners:
             cur = owner_st["queens"].get(queen_id)
-            if isinstance(cur, dict) and (cur.get("keepalive_pid") is not None or cur.get("generation")):
+            if isinstance(cur, dict) and cur.get("keepalive_pid") is not None:
                 updated = dict(cur)
                 updated.pop("keepalive_pid", None)
                 updated["generation"] = uuid.uuid4().hex
                 owner_st["queens"][queen_id] = updated
                 save_store(owner_path, owner_st)
+        same_hub = bool(owners) and all(owner_st["queens"][queen_id].get("hub") == client.url for _, owner_st in owners)
         try:
             client.call("DELETE", queen_path(queen_id))
         except QueensError as exc:
-            if not (owners and exc.status == 404):
+            if not (same_hub and exc.status == 404):
                 raise
         for owner_path, owner_st in owners:
             owner_st["queens"].pop(queen_id, None)

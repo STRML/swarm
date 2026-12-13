@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote
 
-from thebees.store import state_root
+from thebees.store import account_state_root
 
 INITIAL_DELAY = 15 * 60
 MAX_DELAY = 2 * 60 * 60
@@ -153,7 +153,7 @@ class Key:
     def path(self):
         name = path_component(self.name)
         partition = f"~{path_component(self.partition)}" if self.partition or self.scope == "plan" else ""
-        return Path(state_root()) / "blocked" / f"{self.scope}-{name}{partition}.json"
+        return Path(account_state_root()) / "blocked" / f"{self.scope}-{name}{partition}.json"
 
     @property
     def description(self):
@@ -168,7 +168,7 @@ def path_component(value):
 
 def plan_keys(seat):
     prefix = f"plan-{path_component(seat)}~"
-    root = Path(state_root()) / "blocked"
+    root = Path(account_state_root()) / "blocked"
     return tuple(Key("plan", seat, unquote(path.stem[len(prefix):])) for path in root.glob(f"{prefix}*.json"))
 
 
@@ -262,7 +262,7 @@ def write(key, mark):
 
 
 def recovery_path(key):
-    return Path(state_root()) / ".headroom" / "codex-recovery" / key.path.name
+    return Path(account_state_root()) / ".headroom" / "codex-recovery" / key.path.name
 
 
 def codex_recovered_at(key):

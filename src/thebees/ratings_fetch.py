@@ -108,24 +108,38 @@ def collect(url, key):
     return models, version
 
 
+class _PrimaryExistsError(OSError):
+    """Raised only when atomic exclusive publication detects that the target file appeared concurrently."""
+
+
 def save(path, data, *, exclusive=False):
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
     handle, temp = tempfile.mkstemp(dir=folder, prefix=".ratings-", suffix=".json")  # mkstemp makes it 0600
+    published = False
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=1, sort_keys=True)
             f.write("\n")
         if exclusive:
-            os.link(temp, path)
-            os.unlink(temp)
+            try:
+                os.link(temp, path)
+            except FileExistsError as exc:
+                raise _PrimaryExistsError(exc.errno, exc.strerror, path) from exc
+            published = True
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
         else:
             os.replace(temp, path)
+            published = True
     except OSError:
-        try:
-            os.unlink(temp)
-        except OSError:
-            pass
+        if not published:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
         raise
 
 
@@ -151,7 +165,7 @@ def run(cfg):
             save(target_path, data, exclusive=True)
         else:
             save(target_path, data)
-    except FileExistsError:
+    except _PrimaryExistsError:
         raise SystemExit(
             f"thebees ratings: {target_path} appeared during fetch; re-run to update it without overwriting concurrent edits"
         )

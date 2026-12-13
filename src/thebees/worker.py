@@ -1701,7 +1701,7 @@ class Worker:
 
     def send_stall_alert(self, message):
         command = self.alert_command
-        env = dict(os.environ, THEBEES_ALERT_TEXT=message)
+        env = dict(os.environ, THEBEES_ALERT_TEXT=message, SWARM_ALERT_TEXT=message)
         argv = (*command, message) if command is MACOS_STALL_ALERT else command
         try:
             with isolated_process(
@@ -2118,11 +2118,16 @@ def base_env(w, sid):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CMUX_", "QUEENS_"))}
     if isolated(w.seat):
         env = isolate.clean_env(env, w.seat["kind"])
+    redis_url = getattr(w, "url", store.default_url())
     env.update(
         THEBEES_AGENT=w.agent,
         THEBEES_SESSION=sid,
         THEBEES_ROOM=w.room,
-        THEBEES_REDIS_URL=getattr(w, "url", store.default_url()),
+        THEBEES_REDIS_URL=redis_url,
+        SWARM_AGENT=w.agent,
+        SWARM_SESSION=sid,
+        SWARM_ROOM=w.room,
+        SWARM_REDIS_URL=redis_url,
         PATH=path,
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",

@@ -21,6 +21,7 @@ EXECUTABLE_AGENT_PREFIXES = (
     "docs/adr/",
     "skills/",
     "src/thebees/prompts/",
+    "src/swarm/prompts/",
     ".github/workflows/",
 )
 EXECUTABLE_AGENT_EXACT = frozenset({"examples/global-rules.md", ".mcp.json"})

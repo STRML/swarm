@@ -38,10 +38,11 @@ done
 
 if [ -n "${THEBEES_STATE_DIR:-}" ]; then
   state_root=$THEBEES_STATE_DIR
-elif [ "${THEBEES_KEY_PREFIX:-thebees}" = "swarm" ]; then
-  state_root=${XDG_STATE_HOME:-$HOME/.local/state}/swarm
 else
-  state_root=${XDG_STATE_HOME:-$HOME/.local/state}/thebees
+  case "${THEBEES_KEY_PREFIX:-thebees}" in
+    swarm|bus) state_root=${XDG_STATE_HOME:-$HOME/.local/state}/swarm ;;
+    *) state_root=${XDG_STATE_HOME:-$HOME/.local/state}/thebees ;;
+  esac
 fi
 case $state_root in /*) ;; *) state_root=$PWD/$state_root ;; esac
 pidfile="$state_root/$room/$seat.pid"
@@ -59,8 +60,8 @@ read_pid() { tr -d '[:space:]' < "$pidfile"; }
 old=$(read_pid)
 case $old in ''|0|1|*[!0-9]*) die "bad pid in $pidfile: '$old'" ;; esac
 cmd=$(ps -p "$old" -o command=) || die "pid $old is not running (stale pid file)"
-# spawn starts workers as: python -m thebees --url U --room R worker SEAT HARNESS ...
-case " $cmd " in *" -m thebees "*) ;; *) die "pid $old is not a thebees worker: $cmd" ;; esac
+# spawn starts workers as: python -m thebees (or legacy swarm) --url U --room R worker SEAT HARNESS ...
+case " $cmd " in *" -m thebees "*|*" -m swarm "*) ;; *) die "pid $old is not a thebees/swarm worker: $cmd" ;; esac
 case " $cmd " in *" --room $room "*) ;; *) die "pid $old is not in room $room (moved or reused pid): $cmd" ;; esac
 case " $cmd " in *" worker $seat "*) ;; *) die "pid $old is not seat $seat: $cmd" ;; esac
 worker_url=$(printf '%s\n' "$cmd" | sed -n 's/.* --url \([^ ]*\).*/\1/p')

@@ -450,7 +450,7 @@ def detect_caller_session(preferred_harness=None):
 
     When both `CODEX_THREAD_ID` and `CLAUDECODE` are present (e.g., Codex invoked inside Claude Code),
     Codex wins unless `preferred_harness` explicitly names Claude."""
-    if os.environ.get("THEBEES_AGENT"):
+    if os.environ.get("THEBEES_AGENT") or os.environ.get("SWARM_AGENT"):
         return None
     low = (preferred_harness or "").lower()
     order = (_detect_claude_session, _detect_codex_session) if "claude" in low else (_detect_codex_session, _detect_claude_session)

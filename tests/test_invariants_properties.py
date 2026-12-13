@@ -640,7 +640,7 @@ AGENT_FILES = (
     "CONTRIBUTING.md", ".claude/commands/go.md", "pkg/.claude/commands/go.md", ".gemini/notes.md",
     "sub/.gemini/notes.md", ".agents/skills/a.md", "apps/web/.agents/skills/a.md", ".codex/rules.md",
     ".swarm/plan.md", ".thebees/plan.md", "skills/x/SKILL.md", "docs/adr/0001.md", "src/thebees/prompts/worker.md",
-    "examples/global-rules.md", ".github/workflows/ci.yml", ".mcp.json",
+    "src/swarm/prompts/worker.md", "examples/global-rules.md", ".github/workflows/ci.yml", ".mcp.json",
 )
 STANDING_RULES = ("CLAUDE.md", "docs/adr/0002.md", "skills/y/SKILL.md", ".claude/agents/reviewer.md")
 TRACKED_LINKS = ("symlink added", "symlink deleted", "symlink retargeted", "gitlink added", "file became symlink", "file became gitlink")

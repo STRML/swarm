@@ -272,7 +272,7 @@ def refuse_if_worker(cmd_name):
 
     Spawning, restarting and panel orchestration belong to the coordinator: a seat that could run them could
     replace its own verifiers."""
-    agent = os.environ.get("THEBEES_AGENT")
+    agent = store.worker_agent_env()
     if not agent:
         return None
     sys.stderr.write(
@@ -669,10 +669,10 @@ def _parse_worker_cmd(cmd):
         tokens = cmd.split()
     is_thebees = False
     for i, tok in enumerate(tokens):
-        if tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "thebees":
+        if tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] in ("thebees", "swarm"):
             is_thebees = True
             break
-        if os.path.basename(tok) == "thebees":
+        if os.path.basename(tok) in ("thebees", "swarm"):
             is_thebees = True
             break
     if not is_thebees or "worker" not in tokens:

@@ -621,7 +621,12 @@ def _child_env(run_dir: str, run_tmp: str, nonce: str) -> dict[str, str]:
     source_dir = os.path.join(run_dir, "src")
     search = [source_dir] if os.path.isdir(source_dir) else []
     search += [run_dir, *filter(None, [os.environ.get("PYTHONPATH")])]
-    env.update(PYTHONPATH=os.pathsep.join(search), TMPDIR=run_tmp, THEBEES_AGENT=f"mutate-{nonce}")
+    env.update(
+        PYTHONPATH=os.pathsep.join(search),
+        TMPDIR=run_tmp,
+        THEBEES_AGENT=f"mutate-{nonce}",
+        SWARM_AGENT=f"mutate-{nonce}",
+    )
     return env
 
 
@@ -851,7 +856,7 @@ def _table(report: dict) -> str:
 
 def cmd_mutate(args) -> int:
     """CLI handler for `thebees mutate [options] -- TEST_CMD [ARGS...]` (no Redis required)."""
-    if os.environ.get("THEBEES_AGENT"):
+    if os.environ.get("THEBEES_AGENT") or os.environ.get("SWARM_AGENT"):
         print(
             "thebees mutate: refused inside a thebees worker (THEBEES_AGENT is set); the coordinator runs it",
             file=sys.stderr,

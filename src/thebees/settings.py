@@ -12,14 +12,24 @@ OPTIONS = {
 }
 
 
+def _path_present(path):
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def default_path():
     if os.environ.get("THEBEES_BOARD_SETTINGS"):
         return os.environ["THEBEES_BOARD_SETTINGS"]
     primary = os.path.expanduser("~/.config/thebees/board.json")
-    if os.path.exists(primary):
+    if _path_present(primary):
         return primary
     legacy = os.path.expanduser("~/.config/swarm/board.json")
-    if os.path.exists(legacy):
+    if _path_present(legacy):
         return legacy
     return primary
 

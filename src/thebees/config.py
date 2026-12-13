@@ -36,15 +36,26 @@ DEFAULT_SEATS = {
 }
 
 
+def _path_present(path):
+    """True if `path` exists OR cannot be statted (e.g. PermissionError), so errors surface instead of falling back."""
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def config_path():
     if os.environ.get("THEBEES_CONFIG"):
         return os.environ["THEBEES_CONFIG"]
     primary = os.path.expanduser("~/.config/thebees/config.yaml")
-    if os.path.exists(primary):
+    if _path_present(primary):
         return primary
     for legacy in ("~/.config/swarm/config.yaml", "~/.config/messagebus/swarm.yaml"):
         candidate = os.path.expanduser(legacy)
-        if os.path.exists(candidate):
+        if _path_present(candidate):
             return candidate
     return primary
 
@@ -363,25 +374,32 @@ def parse_local(raw):
 _ALLOWED_TOOLS_FLAGS = ("--allowedTools", "--allowed-tools")
 
 
-def _split_allowed_tools(text):
-    """Split a Claude `--allowedTools` value on top-level commas or whitespace (outside parentheses)."""
-    parts, buf, depth = [], [], 0
+def _scan_allowed_tools(text, depth=0):
+    """Return `(top_level_parts, end_depth)` scanning `text` while carrying open-paren `depth` across tokens."""
+    parts, buf = [], []
+    in_nested = depth > 0
     for ch in text:
         if ch == "(":
             depth += 1
-            buf.append(ch)
+            if not in_nested:
+                buf.append(ch)
         elif ch == ")":
             depth = max(0, depth - 1)
-            buf.append(ch)
+            if in_nested:
+                if depth == 0:
+                    in_nested = False
+            else:
+                buf.append(ch)
         elif depth == 0 and (ch == "," or ch.isspace()):
             if buf:
                 parts.append("".join(buf))
                 buf = []
         else:
-            buf.append(ch)
-    if buf:
+            if not in_nested:
+                buf.append(ch)
+    if buf and depth == 0:
         parts.append("".join(buf))
-    return parts
+    return parts, depth
 
 
 def _allowed_tools_eq_prefix(arg):
@@ -398,14 +416,17 @@ def _has_allowed_tool(flags, target):
         arg = flags[i]
         prefix = _allowed_tools_eq_prefix(arg)
         if prefix:
-            if target in _split_allowed_tools(arg[len(prefix):]):
+            parts, _ = _scan_allowed_tools(arg[len(prefix):], 0)
+            if target in parts:
                 return True
             i += 1
             continue
         if arg in _ALLOWED_TOOLS_FLAGS:
             j = i + 1
-            while j < len(flags) and not flags[j].startswith("-"):
-                if target in _split_allowed_tools(flags[j]):
+            depth = 0
+            while j < len(flags) and not (depth == 0 and flags[j].startswith("-")):
+                parts, depth = _scan_allowed_tools(flags[j], depth)
+                if target in parts:
                     return True
                 j += 1
             i = j
@@ -431,7 +452,8 @@ def migrate_legacy_claude_flags(flags):
         prefix = _allowed_tools_eq_prefix(arg)
         if not added and prefix:
             val = arg[len(prefix):]
-            if "Bash(swarm:*)" in _split_allowed_tools(val):
+            parts, _ = _scan_allowed_tools(val, 0)
+            if "Bash(swarm:*)" in parts:
                 out.append(f"{prefix}{_append_allowed_tool(val, 'Bash(thebees:*)')}")
                 added = True
                 i += 1
@@ -440,8 +462,9 @@ def migrate_legacy_claude_flags(flags):
             out.append(arg)
             j = i + 1
             saw_legacy = False
-            while j < len(flags) and not flags[j].startswith("-"):
-                parts = _split_allowed_tools(flags[j])
+            depth = 0
+            while j < len(flags) and not (depth == 0 and flags[j].startswith("-")):
+                parts, depth = _scan_allowed_tools(flags[j], depth)
                 if not added and "Bash(swarm:*)" in parts:
                     if len(parts) > 1 or "," in flags[j] or any(ch.isspace() for ch in flags[j]):
                         out.append(_append_allowed_tool(flags[j], "Bash(thebees:*)"))

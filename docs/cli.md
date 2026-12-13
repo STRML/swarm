@@ -154,7 +154,7 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | `THEBEES_BOARD_SETTINGS` | `~/.config/thebees/board.json` | Board preferences set in the settings pane (falls back to `~/.config/swarm/board.json`) |
 | `AA_API_KEY` | *(unset)* | Key for `thebees ratings fetch`. `ratings_key_command` in the config is used when it is unset |
 | `THEBEES_RATINGS` | `~/.config/thebees/ratings.json` | Your private benchmark ratings (falls back to `~/.config/swarm/ratings.json` on read) |
-| `THEBEES_STATE_DIR` | `~/.local/state/thebees` | Worker PID locks, session ids, logs, and stop sentinels (uses `~/.local/state/swarm` when `THEBEES_KEY_PREFIX=swarm`; `queens` falls back to `~/.local/state/swarm/queens.json` when present) |
+| `THEBEES_STATE_DIR` | `~/.local/state/thebees` | Worker PID locks, session ids, logs, and stop sentinels (uses `~/.local/state/swarm` when `THEBEES_KEY_PREFIX` is `swarm` or `bus`; account-wide blocks and headroom caches always live in `~/.local/state/thebees` unless `THEBEES_STATE_DIR` is set) |
 | `THEBEES_ARCHIVE_IDLE_HOURS` | `6` | Idle cutoff for auto-archive sweep (`0` disables) |
 | `THEBEES_ARCHIVE_RETAIN_DAYS` | `7` | Archive retention TTL before Redis expires it |
 | `THEBEES_COORDINATOR` | `coordinator` | Recipient for worker crash notifications |
@@ -171,4 +171,4 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | `QUEENS_KEY` | *(from config)* | Client TLS private key PEM path for mTLS on `thebees queens` (overridden by `--key`) |
 | `QUEENS_CA` | *(from config)* | Custom CA bundle PEM path for `thebees queens` (overridden by `--ca`) |
 | `QUEENS_ID` | `<user>:<cwd>` | Default coordinator queen id for `thebees queens` (`<owner>:<name>`) |
-| `QUEENS_STATE` | `<state_dir>/queens.json` | Local state file storing joined coordinator metadata (mode `0600`) |
+| `QUEENS_STATE` | `~/.local/state/thebees/queens.json` (+ legacy `~/.local/state/swarm/queens.json`) | Local state store for joined coordinator metadata (mode `0600`); under default XDG state, searches both `thebees` and legacy `swarm` files independently of `THEBEES_KEY_PREFIX`, updates each queen in place, and fails closed on duplicate IDs until cleared with `leave --id` |

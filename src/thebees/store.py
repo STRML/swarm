@@ -86,11 +86,27 @@ def key_prefix():
     return raw
 
 
+LEGACY_PREFIXES = frozenset({"swarm", "bus"})
+
+
+def worker_agent_env():
+    """Return the active worker identity from THEBEES_AGENT or legacy SWARM_AGENT, or empty string."""
+    return os.environ.get("THEBEES_AGENT") or os.environ.get("SWARM_AGENT") or ""
+
+
+def account_state_root():
+    """Account-wide state directory (blocks, headroom caches) independent of Redis THEBEES_KEY_PREFIX."""
+    if os.environ.get("THEBEES_STATE_DIR"):
+        return os.path.abspath(os.environ["THEBEES_STATE_DIR"])
+    xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(xdg, "thebees")
+
+
 def state_root():
     if os.environ.get("THEBEES_STATE_DIR"):
         return os.path.abspath(os.environ["THEBEES_STATE_DIR"])
     xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    if key_prefix() == "swarm":
+    if key_prefix() in LEGACY_PREFIXES:
         return os.path.join(xdg, "swarm")
     return os.path.join(xdg, "thebees")
 

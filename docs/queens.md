@@ -36,7 +36,7 @@ queens:
 | `QUEENS_KEY` | `queens.key` | `--key` | Client TLS private key PEM file (mTLS) |
 | `QUEENS_CA` | `queens.ca` | `--ca` | Custom CA bundle PEM file |
 | `QUEENS_ID` | `queens.id` | `--id` | Queen id (`<owner>:<name>`) |
-| `QUEENS_STATE` | `queens.state` | — | Local multi-queen state store (default: `<state_dir>/queens.json`, mode `0600`, keyed per queen id and cwd) |
+| `QUEENS_STATE` | `queens.state` | — | Local multi-queen state store (default: `~/.local/state/thebees/queens.json`, also inspecting legacy `~/.local/state/swarm/queens.json` independently of `THEBEES_KEY_PREFIX`; updates each queen in place and fails closed on duplicate IDs until cleared with `leave --id`) |
 
 ## Commands
 

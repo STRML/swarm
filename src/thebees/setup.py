@@ -265,11 +265,13 @@ def run_init(args):
     if existing != path:
         notes.insert(0, f"{existing} is left untouched; {path} now takes precedence")
     skills = []
+    missing_skills = False
     if args.link_skills:
         root = bundled_skills()
         if root:
             skills = link_skills(root, detected, args.force)
         else:
+            missing_skills = True
             notes.append("this install has no bundled skills; clone the repo and re-run from the checkout")
     report = {
         "config": path,
@@ -284,4 +286,4 @@ def run_init(args):
         print(json.dumps(report, indent=2))
     else:
         print_summary(report)
-    return 1 if any(s["status"].startswith("failed") for s in skills) else 0
+    return 1 if missing_skills or any(s["status"].startswith("failed") for s in skills) else 0
