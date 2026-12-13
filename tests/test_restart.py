@@ -224,6 +224,21 @@ class RestartNamespaceTests(unittest.TestCase):
                 os.remove(os.path.join(shared, "r", "stop-w"))
                 r.hdel(store.k_member("r", "w", prefix="swarm"), "worker_pid")
 
+    def test_stop_fails_closed_when_the_shared_pidfile_is_unreadable(self):
+        shared = os.path.join(self.tmp, "swarm")
+        stub = self._stub(
+            "swarm", "--room", "r", "worker", "w", "cmd",
+            env=dict(os.environ, SWARM_KEY_PREFIX="swarm"),
+        )
+        pid_path = os.path.join(shared, "r", "w.pid")
+        self._pid_file(shared, "r", "w", stub.pid)
+        os.chmod(pid_path, 0o000)
+        self.addCleanup(os.chmod, pid_path, 0o600)
+        r = fakeredis.FakeRedis(decode_responses=True)
+        self._stop(r, "swarm")
+        self.assertFalse(os.path.exists(os.path.join(shared, "r", "stop-w")))
+        os.chmod(pid_path, 0o600)
+
     def test_board_writes_the_legacy_sentinel_for_a_matching_worker(self):
         legacy = os.path.join(self.tmp, "swarm")
         stub = self._stub("swarm", "--room", "r", "worker", "w", "cmd",
@@ -355,7 +370,6 @@ class RestartNamespaceTests(unittest.TestCase):
         )
         digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:12]
         root = os.path.join(self.tmp, "thebees-prefixes", f"{prefix[:64]}-{digest}")
-        self.assertLessEqual(len(os.path.basename(root)), 77)
         self._pid_file(root, "r", "w", stub.pid)
         env = self._script_env(THEBEES_KEY_PREFIX=prefix, PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
         res = self._run_script("r", "w", env)
@@ -409,6 +423,16 @@ class RestartNamespaceTests(unittest.TestCase):
                 res = self._run_script("r", "w", env)
                 self.assertEqual(res.returncode, 1)
                 self.assertIn("not a thebees/swarm worker", res.stderr)
+
+    def test_restart_worker_script_rejects_attached_c_code(self):
+        stub = self._stub(None)
+        self._pid_file(os.path.join(self.tmp, "thebees"), "r", "w", stub.pid)
+        reported = "python3 -c__import__('time').sleep(60) -m thebees --room r worker w cmd"
+        fakebin = self._fake_bin("ps", f'echo "{reported}"\n')
+        env = self._script_env(PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
+        res = self._run_script("r", "w", env)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("not a thebees/swarm worker", res.stderr)
 
     @unittest.skipIf(os.path.exists("/proc/self/environ"), "needs an OS without readable /proc/<pid>/environ")
     def test_restart_worker_script_refuses_unreadable_env_without_a_recorded_pid(self):

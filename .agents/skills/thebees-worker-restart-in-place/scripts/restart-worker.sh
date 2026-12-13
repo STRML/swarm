@@ -85,10 +85,11 @@ for candidate in "$primary_pidfile" "$legacy_pidfile"; do
 done
 [ -n "$pidfile" ] || die "no live pid file: $primary_pidfile${legacy_pidfile:+ (also checked $legacy_pidfile)}"
 cmd=$(ps -ww -p "$old" -o command=) || die "pid $old is not running (stale pid file)"
+bad_worker="pid $old is not a thebees/swarm worker: $cmd"
 # spawn starts workers as: python -m thebees (or legacy swarm) --url U --room R worker SEAT HARNESS ...
 # or via the executable directly (/path/to/thebees or /path/to/swarm), or a Python interpreter running that script.
 read -r -a toks <<< "$cmd"
-[ "${#toks[@]}" -ge 1 ] || die "pid $old is not a thebees/swarm worker: $cmd"
+[ "${#toks[@]}" -ge 1 ] || die "$bad_worker"
 is_python() {
   base=$(printf '%s' "${1##*/}" | tr '[:upper:]' '[:lower:]')
   case $base in
@@ -101,37 +102,37 @@ start=1
 case ${toks[0]##*/} in
   thebees|swarm) program=${toks[0]##*/} ;;
   *)
-    is_python "${toks[0]}" || die "pid $old is not a thebees/swarm worker: $cmd"
+    is_python "${toks[0]}" || die "$bad_worker"
     i=1
     while [ "$i" -lt "${#toks[@]}" ]; do
       tok=${toks[$i]}
       case $tok in
-        -c) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+        -c|-c*) die "$bad_worker" ;;
         -m)
-          [ $((i + 1)) -lt "${#toks[@]}" ] || die "pid $old is not a thebees/swarm worker: $cmd"
+          [ $((i + 1)) -lt "${#toks[@]}" ] || die "$bad_worker"
           case ${toks[$((i + 1))]} in
             thebees|swarm) program=${toks[$((i + 1))]}; start=$((i + 2)) ;;
-            *) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+            *) die "$bad_worker" ;;
           esac
           break ;;
         -m*)
           case ${tok#-m} in
             thebees|swarm) program=${tok#-m}; start=$((i + 1)) ;;
-            *) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+            *) die "$bad_worker" ;;
           esac
           break ;;
         -X|-W|-Q) i=$((i + 2)); continue ;;
         -X*|-W*|-Q*) i=$((i + 1)); continue ;;
-        -) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+        -) die "$bad_worker" ;;
         -*) i=$((i + 1)); continue ;;
       esac
       case ${tok##*/} in
         thebees|swarm) program=${tok##*/}; start=$((i + 1)) ;;
-        *) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+        *) die "$bad_worker" ;;
       esac
       break
     done
-    [ -n "$program" ] || die "pid $old is not a thebees/swarm worker: $cmd"
+    [ -n "$program" ] || die "$bad_worker"
     ;;
 esac
 is_legacy=0
@@ -142,14 +143,13 @@ while [ "$i" -lt "${#toks[@]}" ]; do
   tok=${toks[$i]}
   case $tok in
     --url|--room|--model|--effort|--workspace) i=$((i + 2)); continue ;;
-    --*=*) i=$((i + 1)); continue ;;
     -*) i=$((i + 1)); continue ;;
   esac
   if [ "$tok" = worker ]; then w_idx=$i; fi
   break
 done
-[ "$w_idx" -ge 0 ] || die "pid $old is not a thebees/swarm worker: $cmd"
-[ $((w_idx + 1)) -lt "${#toks[@]}" ] || die "pid $old is not a thebees/swarm worker: $cmd"
+[ "$w_idx" -ge 0 ] || die "$bad_worker"
+[ $((w_idx + 1)) -lt "${#toks[@]}" ] || die "$bad_worker"
 worker_agent=${toks[$((w_idx + 1))]}
 room_opt=""
 i=0

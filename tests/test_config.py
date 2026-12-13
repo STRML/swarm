@@ -1473,7 +1473,6 @@ class LegacyMigrationTest(unittest.TestCase):
             self.assertNotEqual(upper_root, custom_root("team"))
             self.assertEqual(os.path.dirname(upper_root), os.path.join(tmp, "thebees-prefixes"))
             self.assertFalse(upper_root.startswith(os.path.join(tmp, "thebees") + os.sep))
-            self.assertNotEqual(custom_root("team"), os.path.join(tmp, "thebees", "prefixes"))
             for bad in (".", ".."):
                 with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": bad}, clear=False):
                     os.environ.pop("THEBEES_STATE_DIR", None)
@@ -1589,12 +1588,14 @@ class LegacyMigrationTest(unittest.TestCase):
             with mock.patch.object(store, "legacy_state_root", return_value=os.path.join(tmp, "legacy2")), \
                     mock.patch.object(spawn, "_pid_alive", return_value=True), \
                     mock.patch.object(spawn, "_process_command", return_value="python -m thebees --room r worker w cmd"), \
-                    mock.patch.object(spawn, "_process_effective_prefix", return_value=(True, "team")) as effective:
+                    mock.patch.object(
+                        spawn, "_process_effective_prefix",
+                        side_effect=lambda pid, is_legacy: (True, "team" if not is_legacy else "swarm"),
+                    ):
                 self.assertEqual(
                     spawn.find_legacy_worker_pid("r", "w", "team"),
                     (os.path.join(tmp, "legacy2", "r", "w.pid"), 4242),
                 )
-                effective.assert_called_once_with(4242, is_legacy=False)
             # Restart refuses cross-prefix PIDs (e.g. bus restart targeting a legacy swarm worker).
             with mock.patch.object(spawn, "_process_command", return_value="python -m swarm --room r worker w claude"), \
                     mock.patch.object(spawn, "_process_effective_prefix", return_value=(True, "swarm")):

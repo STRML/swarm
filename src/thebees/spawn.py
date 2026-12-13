@@ -289,12 +289,10 @@ def refuse_if_running(room, agent, *, r=None):
         os.kill(pid, 0)
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
         pid = None
+    if pid is None:
+        _legacy_path, pid = find_legacy_worker_pid(room, agent, store.key_prefix(), r=r)
     if pid is not None:
         sys.stderr.write(f"thebees spawn: {agent} is already running in room={room} (pid {pid})\n")
-        sys.exit(3)
-    _legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, store.key_prefix(), r=r)
-    if legacy_pid is not None:
-        sys.stderr.write(f"thebees spawn: {agent} is already running in room={room} (pid {legacy_pid})\n")
         sys.exit(3)
 
 
@@ -719,9 +717,6 @@ def _worker_index(tokens, start):
         if tok in _VALUE_FLAGS:
             i += 2
             continue
-        if tok.startswith("--") and "=" in tok:
-            i += 1
-            continue
         if tok.startswith("-"):
             i += 1
             continue
@@ -828,21 +823,27 @@ def _process_effective_prefix(pid, *, is_legacy):
     return True, env.get("THEBEES_KEY_PREFIX") or "thebees"
 
 
-def _read_live_pid(pid_path):
-    """The pid in `pid_path` when it names a live process, else None."""
+def _read_pid(pid_path):
+    """`(pid, unreadable)` from `pid_path`; pid is None when the file is absent, invalid or stale."""
     try:
         with open(pid_path, encoding="utf-8") as handle:
-            pid = int(handle.read().strip())
-    except (FileNotFoundError, OSError, ValueError):
-        return None
+            raw = handle.read().strip()
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None, False
     if pid <= 1 or not _pid_alive(pid):
-        return None
-    return pid
+        return None, False
+    return pid, False
 
 
 def _worker_at(pid_path, room, agent, *, r=None):
     """`(pid, program, known, prefix)` for a live worker recorded at `pid_path`, or None."""
-    pid = _read_live_pid(pid_path)
+    pid, _unreadable = _read_pid(pid_path)
     if pid is None:
         return None
     cmd = _process_command(pid)
@@ -891,24 +892,26 @@ def write_stop_sentinels(room, agent, reason, *, r=None):
     """Write the stop sentinel(s) that reach a worker for `(room, agent)` in the current Redis namespace.
 
     When the primary root is the shared `<xdg>/swarm` (the `swarm` prefix), a live worker there that verifiably
-    belongs to another prefix keeps the file: writing it would stop that worker instead. Otherwise the primary
-    file is always written, and the shared `<xdg>/swarm` file too when a matching legacy worker owns it."""
+    belongs to another prefix keeps the file: writing it would stop that worker instead. An existing pid file that
+    cannot be read is treated the same way (fail closed, no ownership evidence). Otherwise the primary file is
+    always written, and the shared `<xdg>/swarm` file too when a matching legacy worker owns it."""
     target_prefix = store.key_prefix()
     primary = store.room_file(room, f"stop-{agent}")
     paths = []
     if store.legacy_state_root() is None and not os.environ.get("THEBEES_STATE_DIR"):
         shared_pid = os.path.join(os.path.dirname(primary), f"{agent}.pid")
-        pid = _read_live_pid(shared_pid)
-        if pid is None:
-            paths.append(primary)
-        else:
-            worker = _worker_at(shared_pid, room, agent, r=r)
-            if worker is not None and worker[2] and worker[3] == target_prefix:
+        pid, unreadable = _read_pid(shared_pid)
+        if not unreadable:
+            if pid is None:
                 paths.append(primary)
-            elif worker is None or not worker[2]:
-                recorded_pid = r.hget(store.k_member(room, agent), "worker_pid") if r is not None else None
-                if recorded_pid == str(pid):
+            else:
+                worker = _worker_at(shared_pid, room, agent, r=r)
+                if worker is not None and worker[2] and worker[3] == target_prefix:
                     paths.append(primary)
+                elif worker is None or not worker[2]:
+                    recorded_pid = r.hget(store.k_member(room, agent), "worker_pid") if r is not None else None
+                    if recorded_pid == str(pid):
+                        paths.append(primary)
     else:
         paths.append(primary)
         legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, target_prefix, r=r)
