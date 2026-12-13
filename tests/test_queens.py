@@ -1224,11 +1224,15 @@ class TestQueensCLI(unittest.TestCase):
                 primary.parent.mkdir(parents=True)
                 primary.write_text('{"version": 2, "queens": {}, "by_cwd": {}}\n', encoding="utf-8")
                 self.assertEqual(queens.state_path({}), primary)
-                # THEBEES_KEY_PREFIX=swarm shares the legacy swarm queens state and lock.
+                # Changing Redis THEBEES_KEY_PREFIX never hides a joined queen in thebees/queens.json.
                 with mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "swarm"}, clear=False):
-                    self.assertEqual(queens.state_path({}), legacy)
+                    self.assertEqual(queens.state_path({}), primary)
 
-                # Even with primary selected under the default prefix, join refuses a live owner in legacy swarm/queens.json.
+                # Even before the legacy file exists, sibling lock path is returned so concurrent first joins serialize.
+                legacy.unlink()
+                self.assertEqual(queens._sibling_state_path({}, primary), legacy)
+
+                # Even with primary selected under default or swarm prefix, join refuses a live owner in legacy swarm/queens.json.
                 legacy_live = {
                     "version": 2,
                     "queens": {
@@ -1241,12 +1245,13 @@ class TestQueensCLI(unittest.TestCase):
                     "by_cwd": {"/other/repo": ["alice:live"]},
                 }
                 legacy.write_text(json.dumps(legacy_live), encoding="utf-8")
-                rc, _, err = self.run_cli(
-                    ["queens", "join", "--id", "alice:live"],
-                    env_extra={"XDG_STATE_HOME": tmp, "QUEENS_STATE": None, "THEBEES_STATE_DIR": None, "THEBEES_KEY_PREFIX": None},
-                )
-                self.assertEqual(rc, 2)
-                self.assertIn("already joined", err)
+                for prefix in (None, "swarm"):
+                    rc, _, err = self.run_cli(
+                        ["queens", "join", "--id", "alice:live"],
+                        env_extra={"XDG_STATE_HOME": tmp, "QUEENS_STATE": None, "THEBEES_STATE_DIR": None, "THEBEES_KEY_PREFIX": prefix},
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertIn("already joined", err)
 
 
 if __name__ == "__main__":

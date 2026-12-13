@@ -397,26 +397,26 @@ def state_path(qcfg: dict) -> Path:
     if os.environ.get("THEBEES_STATE_DIR"):
         return Path(os.path.abspath(os.environ["THEBEES_STATE_DIR"])) / "queens.json"
     xdg = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
-    swarm_state = xdg / "swarm" / "queens.json"
     thebees_state = xdg / "thebees" / "queens.json"
-    if store.key_prefix() == "swarm":
-        return swarm_state
     if thebees_state.exists():
         return thebees_state
+    swarm_state = xdg / "swarm" / "queens.json"
     if swarm_state.exists():
         return swarm_state
     return thebees_state
 
 
 def _sibling_state_path(qcfg: dict, st_path: Path) -> Path | None:
-    """Return the companion `swarm`/`thebees` queens state file when both namespaces can coexist on disk."""
+    """Return the companion `swarm`/`thebees` queens state file so concurrent joins serialize on both locks."""
     if os.environ.get("QUEENS_STATE") or qcfg.get("state") or os.environ.get("THEBEES_STATE_DIR"):
         return None
     xdg = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
-    candidates = (xdg / "thebees" / "queens.json", xdg / "swarm" / "queens.json")
-    for candidate in candidates:
-        if candidate != st_path and candidate.exists():
-            return candidate
+    thebees_state = xdg / "thebees" / "queens.json"
+    swarm_state = xdg / "swarm" / "queens.json"
+    if st_path == thebees_state:
+        return swarm_state
+    if st_path == swarm_state:
+        return thebees_state
     return None
 
 
