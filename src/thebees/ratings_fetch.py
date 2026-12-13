@@ -108,7 +108,7 @@ def collect(url, key):
     return models, version
 
 
-def save(path, data):
+def save(path, data, *, exclusive=False):
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
     handle, temp = tempfile.mkstemp(dir=folder, prefix=".ratings-", suffix=".json")  # mkstemp makes it 0600
@@ -116,9 +116,16 @@ def save(path, data):
         with os.fdopen(handle, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=1, sort_keys=True)
             f.write("\n")
-        os.replace(temp, path)
+        if exclusive:
+            os.link(temp, path)
+            os.unlink(temp)
+        else:
+            os.replace(temp, path)
     except OSError:
-        os.unlink(temp)
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
         raise
 
 
@@ -140,7 +147,15 @@ def run(cfg):
         "models": {**kept_models(source_path, models), **models},
     }
     try:
-        save(target_path, data)
+        if source_path != target_path:
+            try:
+                save(target_path, data, exclusive=True)
+            except FileExistsError:
+                ratings.load(target_path)  # refuse to clobber a broken concurrently-created primary
+                data["models"] = {**kept_models(source_path, models), **kept_models(target_path, models), **models}
+                save(target_path, data)
+        else:
+            save(target_path, data)
     except OSError as exc:
         raise SystemExit(f"thebees ratings: cannot write {target_path}: {exc.strerror}")
     print(f"wrote {sum(map(len, models.values()))} ratings of {len(models)} models to {target_path}")

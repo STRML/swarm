@@ -91,9 +91,7 @@ def state_root():
         return os.path.abspath(os.environ["THEBEES_STATE_DIR"])
     xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     if key_prefix() == "swarm":
-        legacy = os.path.join(xdg, "swarm")
-        if os.path.isdir(legacy):
-            return legacy
+        return os.path.join(xdg, "swarm")
     return os.path.join(xdg, "thebees")
 
 

@@ -1214,10 +1214,19 @@ class TestQueensCLI(unittest.TestCase):
                 os.environ.pop("THEBEES_STATE_DIR", None)
                 os.environ.pop("THEBEES_KEY_PREFIX", None)
                 self.assertEqual(queens.state_path({}), legacy)
+
+                # Explicit THEBEES_STATE_DIR never falls back to legacy even when the target file does not exist yet.
+                explicit_dir = Path(tmp) / "custom-state"
+                with mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": str(explicit_dir)}, clear=False):
+                    self.assertEqual(queens.state_path({}), explicit_dir / "queens.json")
+
                 primary = Path(tmp) / "thebees" / "queens.json"
                 primary.parent.mkdir(parents=True)
                 primary.write_text('{"version": 2, "queens": {}, "by_cwd": {}}\n', encoding="utf-8")
                 self.assertEqual(queens.state_path({}), primary)
+                # THEBEES_KEY_PREFIX=swarm does not flip an existing primary Queens file back to legacy.
+                with mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "swarm"}, clear=False):
+                    self.assertEqual(queens.state_path({}), primary)
 
 
 if __name__ == "__main__":

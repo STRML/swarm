@@ -360,19 +360,52 @@ def parse_local(raw):
     }
 
 
+_ALLOWED_TOOLS_FLAGS = ("--allowedTools", "--allowed-tools")
+
+
+def _split_allowed_tools(text):
+    """Split a Claude `--allowedTools` value on top-level commas or whitespace (outside parentheses)."""
+    parts, buf, depth = [], [], 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif depth == 0 and (ch == "," or ch.isspace()):
+            if buf:
+                parts.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def _allowed_tools_eq_prefix(arg):
+    for flag in _ALLOWED_TOOLS_FLAGS:
+        prefix = f"{flag}="
+        if arg.startswith(prefix):
+            return prefix
+    return None
+
+
 def _has_allowed_tool(flags, target):
     i = 0
     while i < len(flags):
         arg = flags[i]
-        if arg.startswith("--allowedTools="):
-            if target in (t for t in arg.split("=", 1)[1].split(",") if t):
+        prefix = _allowed_tools_eq_prefix(arg)
+        if prefix:
+            if target in _split_allowed_tools(arg[len(prefix):]):
                 return True
             i += 1
             continue
-        if arg == "--allowedTools":
+        if arg in _ALLOWED_TOOLS_FLAGS:
             j = i + 1
             while j < len(flags) and not flags[j].startswith("-"):
-                if target in (t for t in flags[j].split(",") if t):
+                if target in _split_allowed_tools(flags[j]):
                     return True
                 j += 1
             i = j
@@ -381,8 +414,13 @@ def _has_allowed_tool(flags, target):
     return False
 
 
+def _append_allowed_tool(value, tool):
+    sep = "," if "," in value else (" " if any(ch.isspace() for ch in value) else ",")
+    return f"{value}{sep}{tool}"
+
+
 def migrate_legacy_claude_flags(flags):
-    """Add `Bash(thebees:*)` alongside legacy `Bash(swarm:*)` in `--allowedTools` so migrated configs keep working."""
+    """Add `Bash(thebees:*)` alongside legacy `Bash(swarm:*)` in `--allowedTools`/`--allowed-tools`."""
     if not _has_allowed_tool(flags, "Bash(swarm:*)") or _has_allowed_tool(flags, "Bash(thebees:*)"):
         return list(flags)
     out = []
@@ -390,23 +428,23 @@ def migrate_legacy_claude_flags(flags):
     i = 0
     while i < len(flags):
         arg = flags[i]
-        if not added and arg.startswith("--allowedTools="):
-            parts = [t for t in arg.split("=", 1)[1].split(",") if t]
-            if "Bash(swarm:*)" in parts:
-                parts.append("Bash(thebees:*)")
-                out.append(f"--allowedTools={','.join(parts)}")
+        prefix = _allowed_tools_eq_prefix(arg)
+        if not added and prefix:
+            val = arg[len(prefix):]
+            if "Bash(swarm:*)" in _split_allowed_tools(val):
+                out.append(f"{prefix}{_append_allowed_tool(val, 'Bash(thebees:*)')}")
                 added = True
                 i += 1
                 continue
-        if not added and arg == "--allowedTools":
+        if not added and arg in _ALLOWED_TOOLS_FLAGS:
             out.append(arg)
             j = i + 1
             saw_legacy = False
             while j < len(flags) and not flags[j].startswith("-"):
-                parts = [t for t in flags[j].split(",") if t]
+                parts = _split_allowed_tools(flags[j])
                 if not added and "Bash(swarm:*)" in parts:
-                    if "," in flags[j]:
-                        out.append(flags[j] + ",Bash(thebees:*)")
+                    if len(parts) > 1 or "," in flags[j] or any(ch.isspace() for ch in flags[j]):
+                        out.append(_append_allowed_tool(flags[j], "Bash(thebees:*)"))
                         added = True
                     else:
                         out.append(flags[j])

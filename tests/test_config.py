@@ -1396,34 +1396,45 @@ class LegacyMigrationTest(unittest.TestCase):
         comma_arg = ["--allowedTools", "Bash(git:*),Bash(swarm:*)"]
         self.assertEqual(cfg_mod.migrate_legacy_claude_flags(comma_arg), ["--allowedTools", "Bash(git:*),Bash(swarm:*),Bash(thebees:*)"])
 
+        space_arg = ["--allowedTools", "Read Bash(swarm:*)"]
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(space_arg), ["--allowedTools", "Read Bash(swarm:*) Bash(thebees:*)"])
+
+        kebab = ["--allowed-tools", "Bash(swarm:*)"]
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(kebab), ["--allowed-tools", "Bash(swarm:*)", "Bash(thebees:*)"])
+
+        kebab_eq = ["--allowed-tools=Read Bash(swarm:*)"]
+        self.assertEqual(cfg_mod.migrate_legacy_claude_flags(kebab_eq), ["--allowed-tools=Read Bash(swarm:*) Bash(thebees:*)"])
+
         disallowed = ["--disallowedTools", "Bash(swarm:*)"]
         self.assertEqual(cfg_mod.migrate_legacy_claude_flags(disallowed), disallowed)
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = os.path.join(tmp, "swarm.yaml")
             with open(cfg_path, "w") as f:
-                f.write('claude_flags: "--allowedTools Bash(git:*) Bash(swarm:*)"\nseats:\n  c: {kind: claude}\n')
+                f.write('claude_flags: \'--allowed-tools "Read Bash(swarm:*)"\'\nseats:\n  c: {kind: claude}\n')
             loaded = cfg_mod.load(cfg_path)
-            self.assertIn("Bash(thebees:*)", loaded["claude_flags"])
+            self.assertEqual(loaded["claude_flags"], ["--allowed-tools", "Read Bash(swarm:*) Bash(thebees:*)"])
 
             w = types.SimpleNamespace(
                 seat={"kind": "claude"}, model="claude-sonnet-5-5", effort="high",
                 claude_flags=[], agent="w1", room="r", url="redis://x", key="k",
                 compact_tokens=0, system_prompt=lambda: "SYS",
             )
-            with mock.patch.dict(os.environ, {"THEBEES_CLAUDE_FLAGS": "--allowedTools Bash(swarm:*)"}):
+            with mock.patch.dict(os.environ, {"THEBEES_CLAUDE_FLAGS": '--allowed-tools "Read Bash(swarm:*)"'}):
                 argv, _, _ = worker.claude_seat(w, "hi", "")
-            self.assertIn("Bash(thebees:*)", argv)
+            self.assertIn("Read Bash(swarm:*) Bash(thebees:*)", argv)
 
     def test_state_root_uses_legacy_swarm_dir_for_swarm_prefix(self):
         from thebees import store
 
         with tempfile.TemporaryDirectory() as tmp:
             legacy = os.path.join(tmp, "swarm")
-            os.makedirs(legacy)
             env = {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": "swarm"}
             with mock.patch.dict(os.environ, env, clear=False):
                 os.environ.pop("THEBEES_STATE_DIR", None)
+                # Stable even before legacy dir is created (no mid-run flip after mkdir).
+                self.assertEqual(store.state_root(), legacy)
+                os.makedirs(legacy)
                 self.assertEqual(store.state_root(), legacy)
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=False):
                 os.environ.pop("THEBEES_STATE_DIR", None)
