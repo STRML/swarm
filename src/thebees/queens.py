@@ -1155,7 +1155,8 @@ def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
             for _, owner_st in owners
         )
         # Invalidate any running keepalive before DELETE so a failed local cleanup cannot resurrect the queen,
-        # and stamp legacy records (no hub) with the hub we are deleting from so an interrupted leave can retry.
+        # and stamp legacy records (no hub) before DELETE so a leave interrupted after a successful DELETE can
+        # retry against the same hub. Any DELETE failure rolls the stamp back: only success proves the remote gone.
         stamped_leaving: list[tuple[Path, dict]] = []
         for owner_path, owner_st in owners:
             cur = owner_st["queens"].get(queen_id)
@@ -1180,11 +1181,12 @@ def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
             if can_clear_404 and exc.status == 404:
                 pass  # interrupted leave retried against the same hub: remote is already gone
             else:
-                if exc.status is not None and 400 <= exc.status < 500:
-                    # Definitive client rejection: this call did not delete the remote, so drop the stamp.
-                    for owner_path, owner_st in stamped_leaving:
-                        owner_st["queens"][queen_id].pop("leaving_hub", None)
-                        save_store(owner_path, owner_st)
+                # Only a DELETE that returned success proves the remote was deleted. Drop the stamp on every
+                # failure (4xx, 5xx, redirect, unreachable) so a hub that never confirmed cannot clear the
+                # record through a later 404.
+                for owner_path, owner_st in stamped_leaving:
+                    owner_st["queens"][queen_id].pop("leaving_hub", None)
+                    save_store(owner_path, owner_st)
                 raise
         for owner_path, owner_st in owners:
             owner_st["queens"].pop(queen_id, None)

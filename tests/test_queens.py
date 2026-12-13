@@ -1607,6 +1607,37 @@ class TestQueensCLI(unittest.TestCase):
         self.assertEqual(rc, 1, err)
         self.assertEqual(stored_record()["leaving_hub"], self.base_url)
 
+        # 5. A DELETE that never returned success (unreachable, 503, refused redirect) must not leave a stamp:
+        # a later 404 from that same wrong hub must still refuse and keep the local record.
+        for label, first, first_rc in (
+            ("unreachable", queens.QueensError(3, "cannot reach hub", status=None), 3),
+            ("503", queens.QueensError(1, "HTTP 503: unavailable", transient=True, status=503), 1),
+            ("301", queens.QueensError(1, "HTTP 301: redirect refused", status=301), 1),
+        ):
+            with self.subTest(label):
+                seed_legacy()
+                client = queens.Client("http://127.0.0.1:9999")
+                patcher = mock.patch.object(
+                    client,
+                    "call",
+                    side_effect=[first, queens.QueensError(1, "HTTP 404: no such queen", status=404)],
+                )
+                patcher.start()
+                self.addCleanup(patcher.stop)
+                with mock.patch("thebees.queens._build_client", return_value=client):
+                    rc, _, err = self.run_cli(
+                        ["queens", "leave", "--id", "alice:old", "--hub", "http://127.0.0.1:9999"]
+                    )
+                    self.assertEqual(rc, first_rc, err)
+                    self.assertTrue(Path(self.state_file).exists())
+                    self.assertNotIn("leaving_hub", stored_record())
+                    rc, _, err = self.run_cli(
+                        ["queens", "leave", "--id", "alice:old", "--hub", "http://127.0.0.1:9999"]
+                    )
+                    self.assertEqual(rc, 1, err)
+                    self.assertTrue(Path(self.state_file).exists())
+                    self.assertNotIn("leaving_hub", stored_record())
+
 
 if __name__ == "__main__":
     unittest.main()
