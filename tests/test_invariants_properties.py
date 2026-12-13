@@ -38,9 +38,10 @@ ONLY_CASE = os.environ.get("THEBEES_PROPERTY_CASE")
 class PropertyCase(unittest.TestCase):
     def setUp(self):
         super().setUp()
-        saved = os.environ.pop("THEBEES_AGENT", None)
-        if saved is not None:
-            self.addCleanup(os.environ.__setitem__, "THEBEES_AGENT", saved)
+        for var in ("THEBEES_AGENT", "SWARM_AGENT"):
+            saved = os.environ.pop(var, None)
+            if saved is not None:
+                self.addCleanup(os.environ.__setitem__, var, saved)
 
     def forall(self, count, check):
         """Run `check(rng)` once per case; the first failure names the seed and case that replay it."""
@@ -1182,7 +1183,7 @@ CHILD_WORDS = ("pytest", "-q", "--", "--room", "mutate", "tee", "-x", "tests/", 
 
 def coordinator_env(**extra):
     """os.environ without a worker identity, so a run from inside a seat tests the coordinator's path."""
-    env = {key: value for key, value in os.environ.items() if key != "THEBEES_AGENT"}
+    env = {key: value for key, value in os.environ.items() if key not in ("THEBEES_AGENT", "SWARM_AGENT")}
     return mock.patch.dict(os.environ, {**env, **extra}, clear=True)
 
 
@@ -1390,7 +1391,7 @@ class GuardProperties(TempDirCase):
         self.forall(2, check)
         with coordinator_env():
             self.assertIsNone(spawn.refuse_if_worker("spawn"))
-        with coordinator_env(THEBEES_AGENT=""):
+        with coordinator_env(THEBEES_AGENT="", SWARM_AGENT=""):
             self.assertIsNone(spawn.refuse_if_worker("spawn"))
 
     def test_split_tail_command_cuts_only_tail_verbs_at_the_first_double_dash(self):

@@ -61,10 +61,13 @@ def config_path():
 
 
 def read_file(path):
-    if not os.path.exists(path):
+    try:
+        with open(path) as f:
+            return yaml.safe_load(f) or {}
+    except FileNotFoundError:
         return {}
-    with open(path) as f:
-        return yaml.safe_load(f) or {}
+    except OSError as exc:
+        raise SystemExit(f"thebees config: cannot read {path}: {exc}")
 
 
 def check_seat(name, entry):
@@ -452,8 +455,8 @@ def migrate_legacy_claude_flags(flags):
         prefix = _allowed_tools_eq_prefix(arg)
         if not added and prefix:
             val = arg[len(prefix):]
-            parts, _ = _scan_allowed_tools(val, 0)
-            if "Bash(swarm:*)" in parts:
+            parts, eq_depth = _scan_allowed_tools(val, 0)
+            if eq_depth == 0 and "Bash(swarm:*)" in parts:
                 out.append(f"{prefix}{_append_allowed_tool(val, 'Bash(thebees:*)')}")
                 added = True
                 i += 1
@@ -466,7 +469,7 @@ def migrate_legacy_claude_flags(flags):
             while j < len(flags) and not (depth == 0 and flags[j].startswith("-")):
                 parts, depth = _scan_allowed_tools(flags[j], depth)
                 if not added and "Bash(swarm:*)" in parts:
-                    if len(parts) > 1 or "," in flags[j] or any(ch.isspace() for ch in flags[j]):
+                    if depth == 0 and (len(parts) > 1 or "," in flags[j] or any(ch.isspace() for ch in flags[j])):
                         out.append(_append_allowed_tool(flags[j], "Bash(thebees:*)"))
                         added = True
                     else:
@@ -475,7 +478,7 @@ def migrate_legacy_claude_flags(flags):
                 else:
                     out.append(flags[j])
                 j += 1
-            if saw_legacy and not added:
+            if saw_legacy and not added and depth == 0:
                 out.append("Bash(thebees:*)")
                 added = True
             i = j

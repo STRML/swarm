@@ -733,6 +733,7 @@ class PristineRunTest(ScratchCase):
         }
         with mock.patch.dict(os.environ, hostile):
             os.environ.pop("THEBEES_AGENT", None)
+            os.environ.pop("SWARM_AGENT", None)
             code, report = self.run_mutations(repo, [sys.executable, "-c", dump, seen])
         self.assertEqual(code, 2, "a command that ignores the code cannot kill the canary")
         self.assertEqual(report["status"], "unverified")
@@ -742,6 +743,7 @@ class PristineRunTest(ScratchCase):
         thebees_vars = {k: v for k, v in env.items() if k.startswith("THEBEES_")}
         self.assertEqual(list(thebees_vars), ["THEBEES_AGENT"])
         self.assertRegex(thebees_vars["THEBEES_AGENT"], r"^mutate-[0-9a-f]{8}$")
+        self.assertEqual(env.get("SWARM_AGENT"), thebees_vars["THEBEES_AGENT"])
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertNotIn("GITHUB_TOKEN", env)
         self.assertEqual(env["LANG"], "C.UTF-8")
@@ -1260,6 +1262,7 @@ class CommandTest(ScratchCase):
         super().setUp()
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("THEBEES_AGENT", None)
+        os.environ.pop("SWARM_AGENT", None)
 
     def run_cmd(self, args):
         stdout, stderr = io.StringIO(), io.StringIO()

@@ -219,7 +219,7 @@ def refuse(message):
 
 def run_init(args):
     existing = thebees_config.config_path()
-    keep_config = os.path.exists(existing) and not args.force
+    keep_config = thebees_config._path_present(existing) and not args.force
     detected = detected_harnesses()
     notes = []
     if not args.codex_rule and "codex" in detected and codex_rule.status(None) == codex_rule.MISSING:

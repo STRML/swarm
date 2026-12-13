@@ -25,6 +25,6 @@ PYTHONPATH=src:tests:. python -m unittest tests/test_store.py tests/test_panel.p
 - **Redis member privacy:** Any internal metadata added to `thebees:member:<room>:<agent>` must be listed in `src/thebees/store.py::PRIVATE_FIELDS` so `thebees roster` and board views stay clean.
 - **State paths & env:** Resolve room state files through `store.room_file()` (honoring `THEBEES_STATE_DIR` / `XDG_STATE_HOME`), Redis URL through `store.default_url()` (`THEBEES_REDIS_URL`), and prefix through `store.key_prefix()` (`THEBEES_KEY_PREFIX`).
 - **macOS sandbox:** `thebees spawn`, `thebees restart`, `thebees panel spawn`, and `thebees panel reverify` exit `4` inside a Seatbelt sandbox because children inherit it and cannot drop it. Run them outside the sandbox.
-- **Mutation test isolation:** `thebees mutate` sets `THEBEES_AGENT=mutate-<nonce>` in test subprocesses so mutated code cannot spawn workers; tests exercising coordinator-only paths must scrub `THEBEES_AGENT` in `setUp`.
+- **Mutation test isolation:** `thebees mutate` sets `THEBEES_AGENT=mutate-<nonce>` and `SWARM_AGENT=mutate-<nonce>` in test subprocesses so mutated code cannot spawn workers; tests exercising coordinator-only paths must scrub both `THEBEES_AGENT` and `SWARM_AGENT` in `setUp`.
 - **TUI safety:** Sanitize untrusted Redis text (`store.terminal_line` / `clean`) in all `board.py` render paths, and keep `PICKER_HINTS` / `ARCHIVE_PICKER_HINTS` slot parity.
 - **Codemaps:** Refresh `codemaps/` whenever modules, CLI verbs, or Redis/worker invariants change.

@@ -661,26 +661,44 @@ def _process_command(pid):
     return cmd or None
 
 
+def _worker_cmd_program(tokens, w_idx):
+    """Return `'thebees'` or `'swarm'` if `tokens[:w_idx]` invokes the CLI directly or via `-m`, else None."""
+    exe_base = os.path.basename(tokens[0])
+    if exe_base in ("thebees", "swarm"):
+        return exe_base
+    i = 1
+    while i < w_idx:
+        tok = tokens[i]
+        if tok in ("--url", "--room", "--model", "--effort", "--workspace"):
+            i += 2
+            continue
+        if tok == "-m" and i + 1 < w_idx and tokens[i + 1] in ("thebees", "swarm"):
+            return tokens[i + 1]
+        i += 1
+    return None
+
+
 def _parse_worker_cmd(cmd):
-    """Parse a running `thebees worker` command line; returns a dict or None if it is not a thebees worker."""
+    """Parse a running `thebees worker` (or legacy `swarm worker`) command line; returns a dict or None."""
     try:
         tokens = shlex.split(cmd)
     except ValueError:
         tokens = cmd.split()
-    is_thebees = False
-    for i, tok in enumerate(tokens):
-        if tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] in ("thebees", "swarm"):
-            is_thebees = True
-            break
-        if os.path.basename(tok) in ("thebees", "swarm"):
-            is_thebees = True
-            break
-    if not is_thebees or "worker" not in tokens:
+    if not tokens or "worker" not in tokens:
         return None
     w_idx = tokens.index("worker")
     if w_idx + 1 >= len(tokens):
         return None
-    info = {"agent": tokens[w_idx + 1], "harness": None, "room": None, "model": None, "effort": None, "workspace": None}
+    if not _worker_cmd_program(tokens, w_idx):
+        return None
+    info = {
+        "agent": tokens[w_idx + 1],
+        "harness": None,
+        "room": None,
+        "model": None,
+        "effort": None,
+        "workspace": None,
+    }
     if w_idx + 2 < len(tokens) and not tokens[w_idx + 2].startswith("-"):
         info["harness"] = tokens[w_idx + 2]
     i = 0
@@ -698,8 +716,36 @@ def _parse_worker_cmd(cmd):
     return info
 
 
+def _process_key_prefix(pid):
+    """Best-effort lookup of a running worker's Redis key prefix from its process environment, or None."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as handle:
+            items = handle.read().split(b"\x00")
+        env = {}
+        for item in items:
+            if b"=" in item:
+                k, v = item.split(b"=", 1)
+                env[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+        return env.get("THEBEES_KEY_PREFIX") or env.get("SWARM_KEY_PREFIX") or None
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(["ps", "eww", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    found = {}
+    for tok in res.stdout.strip().split():
+        if tok.startswith(("THEBEES_KEY_PREFIX=", "SWARM_KEY_PREFIX=")):
+            k, v = tok.split("=", 1)
+            if v:
+                found[k] = v
+    return found.get("THEBEES_KEY_PREFIX") or found.get("SWARM_KEY_PREFIX") or None
+
+
 def _verify_worker_pid(r, pid, room, agent):
-    """Confirm `pid` belongs to a `thebees worker` for `(room, agent)` (allowing rolled rooms)."""
+    """Confirm `pid` belongs to a `thebees worker` for `(room, agent)` and current Redis prefix (allowing rolled rooms)."""
     cmd = _process_command(pid)
     if cmd is None:
         return False, {}, f"pid {pid} is not running"
@@ -711,6 +757,20 @@ def _verify_worker_pid(r, pid, room, agent):
     cmd_room = info.get("room")
     if cmd_room and cmd_room != room and store.moved_to(r, cmd_room) != room:
         return False, {}, f"pid {pid} belongs to room {cmd_room!r}, not {room!r}"
+    target_prefix = store.key_prefix()
+    recorded_pid = r.hget(store.k_member(room, agent), "worker_pid")
+    if recorded_pid and recorded_pid != str(pid):
+        return False, {}, f"pid {pid} does not match recorded worker pid {recorded_pid} for prefix {target_prefix!r}"
+    proc_prefix = _process_key_prefix(pid)
+    if proc_prefix is not None and proc_prefix != target_prefix:
+        return False, {}, f"pid {pid} belongs to key prefix {proc_prefix!r}, not {target_prefix!r}"
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    is_legacy = _worker_cmd_program(tokens, tokens.index("worker")) == "swarm"
+    if proc_prefix is None and is_legacy and target_prefix != "swarm" and recorded_pid != str(pid):
+        return False, {}, f"cannot confirm legacy swarm worker pid {pid} belongs to key prefix {target_prefix!r}"
     return True, info, None
 
 

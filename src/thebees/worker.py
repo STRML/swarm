@@ -304,6 +304,10 @@ class Worker:
         except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
             pass
         write_atomic(pid_file, str(os.getpid()))
+        r = getattr(self, "r", None)
+        if r is not None:
+            with contextlib.suppress(Exception):
+                r.hset(store.k_member(self.room, self.agent), "worker_pid", str(os.getpid()))
 
     def unlock(self):
         pid_file = self.path("pid")

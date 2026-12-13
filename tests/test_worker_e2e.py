@@ -161,6 +161,8 @@ class ThebeesE2E(unittest.TestCase):
             THEBEES_SEAT_CMD=f"{sys.executable} {seat}",
         )
         self.env.pop("THEBEES_AGENT", None)
+        self.env.pop("SWARM_AGENT", None)
+        self.env.pop("SWARM_ROOM", None)
         self.env.pop("CLAUDECODE", None)
         self.env.pop("CODEX_THREAD_ID", None)
         self.procs = []
@@ -401,6 +403,8 @@ class TimedOutCodexE2E(ThebeesE2E):
             if "filter-room" in prompt:
                 env.pop("THEBEES_ROOM")
                 env.pop("THEBEES_AGENT")
+                env.pop("SWARM_ROOM", None)
+                env.pop("SWARM_AGENT", None)
             result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True, timeout=15)
             with open(os.environ["FAKE_LOG"], "a") as f:
                 f.write(json.dumps({"prompt": prompt, "rc": result.returncode, "err": result.stderr}) + "\\n")

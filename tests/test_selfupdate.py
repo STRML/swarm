@@ -161,7 +161,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
         with mock.patch.object(selfupdate, "detect_install", return_value=info), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
                 mock.patch.object(selfupdate, "_run_cmd", side_effect=fake_run), \
-                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "THEBEES_AGENT"}, clear=True), \
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}, clear=True), \
                 contextlib.redirect_stdout(out):
             rc = cli.main(["--json", "selfupdate", "--check"])
         self.assertEqual(rc, 0)
@@ -183,7 +183,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
         with mock.patch.object(selfupdate, "detect_install", return_value=pinned), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
                 mock.patch.object(selfupdate, "_run_cmd", side_effect=fake_run), \
-                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "THEBEES_AGENT"}, clear=True), \
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}, clear=True), \
                 contextlib.redirect_stdout(out):
             rc = cli.main(["selfupdate"])
         self.assertEqual(rc, 0)
@@ -194,7 +194,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
         with mock.patch.object(selfupdate, "detect_install", return_value=info), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
                 mock.patch.object(selfupdate, "_run_cmd", side_effect=fake_run), \
-                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "THEBEES_AGENT"}, clear=True), \
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}, clear=True), \
                 contextlib.redirect_stdout(out):
             rc = cli.main(["selfupdate"])
         self.assertEqual(rc, 0)
@@ -270,7 +270,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
             return real_run_cmd(cmd, cwd=cwd, timeout=timeout, env=env)
 
         out, err = io.StringIO(), io.StringIO()
-        env = {k: v for k, v in os.environ.items() if k != "THEBEES_AGENT"}
+        env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}
         if env_extra:
             env.update(env_extra)
         with mock.patch.dict(os.environ, env, clear=True), \
@@ -390,7 +390,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
             return real_git(repo, *args)
 
         out, err = io.StringIO(), io.StringIO()
-        env = {k: v for k, v in os.environ.items() if k != "THEBEES_AGENT"}
+        env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(selfupdate, "_git", side_effect=failing_rev_list), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -409,7 +409,7 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         # 2. `--check` succeeds even when neither `uv` nor `pip` is available (it never rebuilds).
         out = io.StringIO()
         real_which = shutil.which
-        env = {k: v for k, v in os.environ.items() if k != "THEBEES_AGENT"}
+        env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(selfupdate, "_has_pip_module", return_value=False), \
                 mock.patch.object(selfupdate.shutil, "which", side_effect=lambda n: real_which(n) if n == "git" else None), \

@@ -1439,25 +1439,53 @@ class LegacyMigrationTest(unittest.TestCase):
             self.assertIn("Read Bash(swarm:*) Bash(thebees:*)", argv)
 
     def test_state_root_uses_legacy_swarm_dir_for_swarm_prefix(self):
+        import time
         from pathlib import Path
         from thebees import blocks, headroom, spawn, store, worker
 
         with tempfile.TemporaryDirectory() as tmp:
             legacy = os.path.join(tmp, "swarm")
-            for legacy_prefix in ("swarm", "bus"):
+            for legacy_prefix in ("swarm", "bus", "team"):
                 env = {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": legacy_prefix}
                 with mock.patch.dict(os.environ, env, clear=False):
                     os.environ.pop("THEBEES_STATE_DIR", None)
                     # Stable even before legacy dir is created (no mid-run flip after mkdir).
                     self.assertEqual(store.state_root(), legacy)
-                    # Account-wide blocks and headroom caches stay shared across Redis prefixes.
+                    # Account-wide blocks and headroom caches write to primary and read both primary + legacy.
                     self.assertEqual(store.account_state_root(), os.path.join(tmp, "thebees"))
+                    self.assertEqual(store.account_state_roots(), (os.path.join(tmp, "thebees"), legacy))
                     self.assertEqual(headroom.cache_dir(), os.path.join(tmp, "thebees", ".headroom"))
                     self.assertEqual(blocks.Key("seat", "c").path, Path(tmp) / "thebees" / "blocked" / "seat-c.json")
             os.makedirs(legacy, exist_ok=True)
+            # Pre-upgrade account blocks and headroom caches under <xdg>/swarm stay visible regardless of prefix.
+            now = time.time()
+            legacy_block = Path(legacy) / "blocked" / "seat-claude.json"
+            legacy_block.parent.mkdir(parents=True, exist_ok=True)
+            legacy_block.write_text(
+                json.dumps({"code": "billing", "reason": "credit", "created_at": now - 10, "next_probe_at": now + 900, "delay": 900}),
+                encoding="utf-8",
+            )
+            legacy_hr = Path(legacy) / ".headroom" / "claude" / "claude.json"
+            legacy_hr.parent.mkdir(parents=True, exist_ok=True)
+            legacy_hr.write_text(
+                json.dumps({"rate_limits": {"five_hour": {"used_percentage": 83, "resets_at": now + 3600}}}),
+                encoding="utf-8",
+            )
+            for pfx in ("swarm", "thebees"):
+                with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": pfx}, clear=False):
+                    os.environ.pop("THEBEES_STATE_DIR", None)
+                    found = blocks.find([blocks.Key("seat", "claude")])
+                    self.assertIsNotNone(found)
+                    self.assertEqual(found[1].code, "billing")
+                    reading = headroom.read_claude({"kind": "claude"}, now=now, allow_live=False)
+                    self.assertTrue(reading["windows"])
+                    self.assertEqual(reading["windows"][0]["used"], 83.0)
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": "swarm"}, clear=False):
                 os.environ.pop("THEBEES_STATE_DIR", None)
                 self.assertEqual(store.state_root(), legacy)
+                self.assertTrue(blocks.remove(blocks.Key("seat", "claude")))
+                self.assertFalse(legacy_block.exists())
+                self.assertIsNone(blocks.find([blocks.Key("seat", "claude")]))
             # Invalid Redis prefix never breaks headroom tee's best-effort cache save.
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": "bad:value"}, clear=False):
                 os.environ.pop("THEBEES_STATE_DIR", None)
@@ -1466,9 +1494,28 @@ class LegacyMigrationTest(unittest.TestCase):
                 os.environ.pop("THEBEES_STATE_DIR", None)
                 os.environ.pop("THEBEES_KEY_PREFIX", None)
                 self.assertEqual(store.state_root(), os.path.join(tmp, "thebees"))
-            # Restart command parser recognizes legacy swarm workers as well as thebees workers.
+            # Restart command parser recognizes legacy swarm workers, rejects unrelated commands with swarm in args.
             self.assertEqual(spawn._parse_worker_cmd("python -m swarm --room r worker w claude")["agent"], "w")
             self.assertEqual(spawn._parse_worker_cmd("/opt/bin/swarm --room r worker w claude")["agent"], "w")
+            self.assertIsNone(spawn._parse_worker_cmd("python /repo/runner.py --workspace /work/swarm --room r worker w"))
+            # Restart refuses cross-prefix PIDs (e.g. bus restart targeting a legacy swarm worker).
+            fake_r = mock.Mock()
+            fake_r.hget.return_value = None
+            with mock.patch.object(spawn, "_process_command", return_value="python -m swarm --room r worker w claude"), \
+                    mock.patch.object(spawn, "_process_key_prefix", return_value=None):
+                with mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "bus"}, clear=False):
+                    ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
+                    self.assertFalse(ok)
+                    self.assertIn("key prefix 'bus'", err)
+                with mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "swarm"}, clear=False):
+                    ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
+                    self.assertTrue(ok, err)
+            with mock.patch.object(spawn, "_process_command", return_value="/opt/bin/thebees --room r worker w claude"), \
+                    mock.patch.object(spawn, "_process_key_prefix", return_value="team"), \
+                    mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "bus"}, clear=False):
+                ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
+                self.assertFalse(ok)
+                self.assertIn("key prefix 'team'", err)
             # Legacy SWARM_AGENT is honored for worker scoping, and base_env exports both THEBEES_* and SWARM_*.
             with mock.patch.dict(os.environ, {"SWARM_AGENT": "w-old"}, clear=False):
                 os.environ.pop("THEBEES_AGENT", None)
@@ -1572,6 +1619,101 @@ class LegacyMigrationTest(unittest.TestCase):
                         lenses.resolve_lens("legacy-only")
                     with self.assertRaises(lenses.LensError):
                         lenses.list_lenses()
+
+                # Unexpected parse error (e.g. non-string YAML key) closes the opened directory fd without leaking.
+                bad_dir = os.path.join(tmp, "bad-lenses")
+                os.makedirs(bad_dir)
+                with open(os.path.join(bad_dir, "bad.md"), "w") as f:
+                    f.write("---\n1: bad\n---\nbody\n")
+                opened_fds, closed_fds = [], []
+                orig_open, orig_close = os.open, os.close
+
+                def track_open(path, flags, *a, **kw):
+                    fd = orig_open(path, flags, *a, **kw)
+                    if flags & os.O_DIRECTORY:
+                        opened_fds.append(fd)
+                    return fd
+
+                def track_close(fd):
+                    closed_fds.append(fd)
+                    return orig_close(fd)
+
+                with mock.patch("os.open", side_effect=track_open), mock.patch("os.close", side_effect=track_close):
+                    with self.assertRaises(TypeError):
+                        lenses.list_lenses(lenses_dir=bad_dir)
+                self.assertTrue(opened_fds)
+                self.assertEqual(set(opened_fds), set(closed_fds))
+
+    def test_inaccessible_config_and_nested_claude_flag_migration(self):
+        import io
+        import shlex
+        from thebees import cli, setup as thebees_setup
+
+        # Nested Bash(...) expressions spanning tokens must not receive inline insertions; idempotent across passes.
+        nested = shlex.split("--allowedTools Bash(echo -n hello),Bash(swarm:*),Bash(git status) --allowedTools Bash(swarm:*)")
+        pass1 = thebees_config.migrate_legacy_claude_flags(nested)
+        pass2 = thebees_config.migrate_legacy_claude_flags(pass1)
+        self.assertEqual(pass1, pass2)
+        self.assertIn("Bash(thebees:*)", pass1)
+        self.assertIn("hello),Bash(swarm:*),Bash(git", pass1)
+
+        # Inaccessible config raises SystemExit in read_file, fails doctor with exists=True, and blocks init overwrite.
+        with tempfile.TemporaryDirectory() as tmp:
+            primary_cfg = os.path.join(tmp, ".config", "thebees", "config.yaml")
+            legacy_cfg = os.path.join(tmp, ".config", "swarm", "config.yaml")
+            os.makedirs(os.path.dirname(legacy_cfg), exist_ok=True)
+            with open(legacy_cfg, "w") as f:
+                f.write("seats:\n  cmd: {kind: cmd}\n")
+
+            real_stat = os.stat
+            real_open = open
+
+            def deny_primary_stat(p, *a, **kw):
+                if str(p) == primary_cfg:
+                    raise PermissionError(13, "denied", str(p))
+                return real_stat(p, *a, **kw)
+
+            def deny_primary_open(p, *a, **kw):
+                if str(p) == primary_cfg:
+                    raise PermissionError(13, "denied", str(p))
+                return real_open(p, *a, **kw)
+
+            with mock.patch.dict(os.environ, {"HOME": tmp}, clear=False):
+                os.environ.pop("THEBEES_CONFIG", None)
+                with mock.patch("os.stat", side_effect=deny_primary_stat), \
+                        mock.patch("builtins.open", side_effect=deny_primary_open):
+                    self.assertEqual(thebees_config.config_path(), primary_cfg)
+                    with self.assertRaises(SystemExit):
+                        thebees_config.read_file(primary_cfg)
+                    out = io.StringIO()
+                    with mock.patch.object(cli.store, "connect", side_effect=OSError("no redis")), \
+                            mock.patch("sys.stdout", out):
+                        rc = cli.cmd_doctor(types.SimpleNamespace(url="redis://127.0.0.1:1/0", json=True))
+                    self.assertEqual(rc, 1)
+                    report = json.loads(out.getvalue())
+                    self.assertTrue(report["config"]["exists"])
+                    self.assertFalse(report["config"]["ok"])
+
+                # With primary absent and legacy stat denied, init treats legacy as existing (does not overwrite).
+                def deny_legacy_stat(p, *a, **kw):
+                    if str(p) == legacy_cfg:
+                        raise PermissionError(13, "denied", str(p))
+                    return real_stat(p, *a, **kw)
+
+                with mock.patch("os.stat", side_effect=deny_legacy_stat):
+                    self.assertEqual(thebees_config.config_path(), legacy_cfg)
+                    self.assertTrue(thebees_config._path_present(legacy_cfg))
+                    args = types.SimpleNamespace(
+                        force=False, link_skills=False, codex_rule=False,
+                        skills_dir=None, uninstall_codex_rule=False,
+                    )
+                    err = io.StringIO()
+                    with mock.patch.object(thebees_setup, "detected_harnesses", return_value=[]), \
+                            mock.patch("sys.stderr", err):
+                        rc = thebees_setup.run_init(args)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("already exists", err.getvalue())
+                    self.assertFalse(os.path.exists(primary_cfg))
 
 
 if __name__ == "__main__":

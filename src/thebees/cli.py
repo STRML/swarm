@@ -1181,7 +1181,7 @@ def cmd_doctor(args):
         report["redis"]["error"] = str(exc)
 
     cfg_path = thebees_config.config_path()
-    report["config"]["exists"] = os.path.exists(cfg_path)
+    report["config"]["exists"] = thebees_config._path_present(cfg_path)
     try:
         cfg = thebees_config.load(cfg_path)
         report["config"]["ok"] = True

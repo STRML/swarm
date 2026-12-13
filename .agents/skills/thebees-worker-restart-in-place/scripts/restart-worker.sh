@@ -40,8 +40,8 @@ if [ -n "${THEBEES_STATE_DIR:-}" ]; then
   state_root=$THEBEES_STATE_DIR
 else
   case "${THEBEES_KEY_PREFIX:-thebees}" in
-    swarm|bus) state_root=${XDG_STATE_HOME:-$HOME/.local/state}/swarm ;;
-    *) state_root=${XDG_STATE_HOME:-$HOME/.local/state}/thebees ;;
+    thebees) state_root=${XDG_STATE_HOME:-$HOME/.local/state}/thebees ;;
+    *) state_root=${XDG_STATE_HOME:-$HOME/.local/state}/swarm ;;
   esac
 fi
 case $state_root in /*) ;; *) state_root=$PWD/$state_root ;; esac
@@ -61,11 +61,54 @@ old=$(read_pid)
 case $old in ''|0|1|*[!0-9]*) die "bad pid in $pidfile: '$old'" ;; esac
 cmd=$(ps -p "$old" -o command=) || die "pid $old is not running (stale pid file)"
 # spawn starts workers as: python -m thebees (or legacy swarm) --url U --room R worker SEAT HARNESS ...
-case " $cmd " in *" -m thebees "*|*" -m swarm "*) ;; *) die "pid $old is not a thebees/swarm worker: $cmd" ;; esac
+# or via the executable directly (/path/to/thebees or /path/to/swarm).
+first=${cmd%% *}
+first_base=${first##*/}
+is_legacy=0
+case "$first_base" in
+  thebees) ;;
+  swarm) is_legacy=1 ;;
+  *)
+    case " $cmd " in
+      *" -m thebees "*) ;;
+      *" -m swarm "*) is_legacy=1 ;;
+      *) die "pid $old is not a thebees/swarm worker: $cmd" ;;
+    esac
+    ;;
+esac
 case " $cmd " in *" --room $room "*) ;; *) die "pid $old is not in room $room (moved or reused pid): $cmd" ;; esac
 case " $cmd " in *" worker $seat "*) ;; *) die "pid $old is not seat $seat: $cmd" ;; esac
 worker_url=$(printf '%s\n' "$cmd" | sed -n 's/.* --url \([^ ]*\).*/\1/p')
 [ -n "$worker_url" ] && url=$worker_url
+
+target_prefix=${THEBEES_KEY_PREFIX:-thebees}
+recorded_pid=$(rcli hget "$key" worker_pid 2>/dev/null || true)
+if [ -n "$recorded_pid" ] && [ "$recorded_pid" != "$old" ]; then
+  die "pid $old does not match recorded worker pid $recorded_pid for prefix $target_prefix"
+fi
+proc_prefix=""
+if [ -r "/proc/$old/environ" ]; then
+  while IFS= read -r -d '' kv || [ -n "$kv" ]; do
+    case $kv in
+      THEBEES_KEY_PREFIX=?*) proc_prefix=${kv#THEBEES_KEY_PREFIX=} ;;
+      SWARM_KEY_PREFIX=?*) [ -z "$proc_prefix" ] && proc_prefix=${kv#SWARM_KEY_PREFIX=} ;;
+    esac
+  done < "/proc/$old/environ"
+else
+  proc_env=$(ps eww -p "$old" -o command= 2>/dev/null || true)
+  for tok in $proc_env; do
+    case $tok in
+      THEBEES_KEY_PREFIX=?*) proc_prefix=${tok#THEBEES_KEY_PREFIX=} ;;
+      SWARM_KEY_PREFIX=?*) [ -z "$proc_prefix" ] && proc_prefix=${tok#SWARM_KEY_PREFIX=} ;;
+    esac
+  done
+fi
+if [ -n "$proc_prefix" ] && [ "$proc_prefix" != "$target_prefix" ]; then
+  die "pid $old belongs to key prefix '$proc_prefix', not '$target_prefix'"
+fi
+if [ -z "$proc_prefix" ] && [ "$is_legacy" = 1 ] && [ "$target_prefix" != "swarm" ] && [ "$recorded_pid" != "$old" ]; then
+  die "cannot confirm legacy swarm worker pid $old belongs to key prefix '$target_prefix'"
+fi
 
 s=$(state) || die "cannot read $key from redis"
 [ "$s" = waiting ] || die "seat state is '$s', not 'waiting'; nothing stopped"

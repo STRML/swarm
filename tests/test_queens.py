@@ -278,7 +278,7 @@ class TestQueensCLI(unittest.TestCase):
         clean_env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("QUEENS_", "THEBEES_")) and not k.upper().endswith("_PROXY")
+            if not k.startswith(("QUEENS_", "THEBEES_", "SWARM_")) and not k.upper().endswith("_PROXY")
         }
         clean_env.update(env)
         stdin_obj = io.StringIO(stdin_text) if stdin_text is not None else io.StringIO("")
@@ -1479,6 +1479,50 @@ class TestQueensCLI(unittest.TestCase):
             (Path(tmp) / "swarm" / "queens.json.lock").mkdir(parents=True)
             rc, _, err = self.run_cli(["queens", "join", "--id", "alice:roomlock"], env_extra=env)
             self.assertEqual(rc, 0, err)
+
+        # Interrupted leave retry (404) on legacy record without `hub`: succeeds without `--hub`, fails with explicit `--hub`.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            legacy = Path(tmp) / "swarm" / "queens.json"
+            legacy.parent.mkdir(parents=True, exist_ok=True)
+            legacy_payload = json.dumps({
+                "version": 2,
+                "queens": {"alice:old": {"queen_id": "alice:old", "cwd": "/tmp/old-retry"}},
+                "by_cwd": {"/tmp/old-retry": ["alice:old"]},
+            })
+            legacy.write_text(legacy_payload, encoding="utf-8")
+            # Explicit --hub override against 404 refuses to drop a legacy record whose hub is unknown.
+            rc, _, err = self.run_cli(
+                ["queens", "leave", "--id", "alice:old", "--hub", self.base_url], env_extra=env,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("alice:old", json.loads(legacy.read_text(encoding="utf-8"))["queens"])
+            # Retrying without --hub clears the already-deleted legacy record cleanly.
+            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old"], env_extra=env)
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(legacy.exists())
+
+        # Leave on writable legacy swarm/queens.json succeeds when unused primary thebees/ cannot be created.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base_env, "XDG_STATE_HOME": tmp}
+            swarm_dir = Path(tmp) / "swarm"
+            swarm_dir.mkdir(parents=True)
+            legacy = swarm_dir / "queens.json"
+            legacy.write_text(
+                json.dumps({
+                    "version": 2,
+                    "queens": {"alice:ro-parent": {"queen_id": "alice:ro-parent", "cwd": "/tmp/ro-p", "hub": self.base_url}},
+                    "by_cwd": {"/tmp/ro-p": ["alice:ro-parent"]},
+                }),
+                encoding="utf-8",
+            )
+            os.chmod(tmp, 0o555)
+            try:
+                rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:ro-parent"], env_extra=env)
+                self.assertEqual(rc, 0, err)
+                self.assertFalse(legacy.exists())
+            finally:
+                os.chmod(tmp, 0o755)
 
 
 if __name__ == "__main__":

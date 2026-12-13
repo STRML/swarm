@@ -32,7 +32,7 @@ Restarting workers in a room this session does not coordinate needs the user's a
 
 1. Run `thebees spawn --help` to confirm the flag names, including how group membership is set. The flags and the redis key below can change between versions.
 2. Record the roster line for the seat: role, model, group, workspace.
-3. Read the pid from `<state>/<room>/<seat>.pid`, where `<state>` is `$THEBEES_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/swarm` when `THEBEES_KEY_PREFIX` is `swarm` or `bus`, else `${XDG_STATE_HOME:-~/.local/state}/thebees` (`thebees doctor` prints it).
+3. Read the pid from `<state>/<room>/<seat>.pid`, where `<state>` is `$THEBEES_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/thebees` when `THEBEES_KEY_PREFIX` is `thebees` (or unset), else `${XDG_STATE_HOME:-~/.local/state}/swarm` (`thebees doctor` prints it).
 4. Read the state with `redis-cli hget <prefix>:member:<room>:<seat> state` against the room's redis (`$THEBEES_REDIS_URL`; `<prefix>` is `$THEBEES_KEY_PREFIX`, default `thebees`).
 5. Continue only if the state is `waiting`. Never stop a worker in the middle of a turn. A `blocked` seat has an account or billing problem that a restart does not fix.
 6. Run the helper without `--go` and read the plan.

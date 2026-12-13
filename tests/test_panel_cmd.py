@@ -102,7 +102,7 @@ def run_panel(*argv):
 
 def coordinator_env(state_dir, **extra):
     """os.environ as a coordinator has it: no worker identity, state and config inside the test's directory."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("THEBEES_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("THEBEES_", "SWARM_"))}
     env.update(THEBEES_STATE_DIR=state_dir, THEBEES_CONFIG=os.path.join(state_dir, "no-config.yaml"), **extra)
     return mock.patch.dict(os.environ, env, clear=True)
 
@@ -1433,6 +1433,7 @@ class StaleReviewFilterTests(unittest.TestCase):
         # Non-coordinator role rejected even without THEBEES_AGENT.
         with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stderr(io.StringIO()) as err:
             os.environ.pop("THEBEES_AGENT", None)
+            os.environ.pop("SWARM_AGENT", None)
             rc = cli.cmd_send(r, SimpleNamespace(frm="b-worker", **base_args))
         self.assertEqual(rc, 2)
         self.assertIn("reserved for the coordinator", err.getvalue())
@@ -1446,6 +1447,7 @@ class StaleReviewFilterTests(unittest.TestCase):
         # Real coordinator without THEBEES_AGENT succeeds.
         with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(io.StringIO()):
             os.environ.pop("THEBEES_AGENT", None)
+            os.environ.pop("SWARM_AGENT", None)
             rc = cli.cmd_send(r, SimpleNamespace(frm="coord", **base_args))
         self.assertEqual(rc, 0)
 
@@ -1461,7 +1463,7 @@ class WorkerGuardTests(unittest.TestCase):
         self.assertIn("thebees panel spawn: refused for worker v-executor", err.getvalue())
         with coordinator_env("/tmp/unused"):
             self.assertIsNone(spawn.refuse_if_worker("spawn"))
-        with mock.patch.dict(os.environ, {"THEBEES_AGENT": ""}):
+        with mock.patch.dict(os.environ, {"THEBEES_AGENT": "", "SWARM_AGENT": ""}):
             self.assertIsNone(spawn.refuse_if_worker("spawn"))
 
     def test_spawn_restart_and_panel_actions_refuse_a_worker_before_touching_redis_or_processes(self):

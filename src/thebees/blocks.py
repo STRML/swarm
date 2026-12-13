@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote
 
-from thebees.store import account_state_root
+from thebees.store import account_state_root, account_state_roots
 
 INITIAL_DELAY = 15 * 60
 MAX_DELAY = 2 * 60 * 60
@@ -150,10 +150,18 @@ class Key:
     partition: str = ""
 
     @property
-    def path(self):
+    def filename(self):
         name = path_component(self.name)
         partition = f"~{path_component(self.partition)}" if self.partition or self.scope == "plan" else ""
-        return Path(account_state_root()) / "blocked" / f"{self.scope}-{name}{partition}.json"
+        return f"{self.scope}-{name}{partition}.json"
+
+    @property
+    def path(self):
+        return Path(account_state_root()) / "blocked" / self.filename
+
+    @property
+    def paths(self):
+        return tuple(Path(root) / "blocked" / self.filename for root in account_state_roots())
 
     @property
     def description(self):
@@ -168,8 +176,17 @@ def path_component(value):
 
 def plan_keys(seat):
     prefix = f"plan-{path_component(seat)}~"
-    root = Path(account_state_root()) / "blocked"
-    return tuple(Key("plan", seat, unquote(path.stem[len(prefix):])) for path in root.glob(f"{prefix}*.json"))
+    found = {}
+    for state_dir in account_state_roots():
+        root = Path(state_dir) / "blocked"
+        try:
+            paths = list(root.glob(f"{prefix}*.json"))
+        except OSError:
+            continue
+        for path in paths:
+            key = Key("plan", seat, unquote(path.stem[len(prefix):]))
+            found.setdefault(key, None)
+    return tuple(found)
 
 
 @dataclass(frozen=True)
@@ -219,8 +236,7 @@ def warn_bad_mark(path):
     print(f"thebees: ignoring invalid or unreadable block mark {path}", file=sys.stderr)
 
 
-def read(key):
-    path = key.path
+def _read_path(path):
     try:
         with path.open(encoding="utf-8") as stream:
             mtime = os.fstat(stream.fileno()).st_mtime
@@ -233,6 +249,13 @@ def read(key):
         pass
     warn_bad_mark(path)
     return None
+
+
+def read(key):
+    marks = [mark for path in key.paths if (mark := _read_path(path)) is not None]
+    if not marks:
+        return None
+    return max(marks, key=lambda mark: (mark.created_at, mark.next_probe_at))
 
 
 def active(keys, *, newer_than=0):
@@ -266,12 +289,17 @@ def recovery_path(key):
 
 
 def codex_recovered_at(key):
-    try:
-        with recovery_path(key).open() as stream:
-            stamp = float(json.load(stream))
-            return stamp if math.isfinite(stamp) and stamp > 0 else 0
-    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
-        return 0
+    best = 0
+    for state_dir in account_state_roots():
+        path = Path(state_dir) / ".headroom" / "codex-recovery" / key.path.name
+        try:
+            with path.open() as stream:
+                stamp = float(json.load(stream))
+                if math.isfinite(stamp) and stamp > best:
+                    best = stamp
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            continue
+    return best
 
 
 @contextmanager
@@ -312,8 +340,14 @@ def remove(key, *, expected=None, recovered_at=None):
                 write_json(recovery_path(key), max(recovered_at, codex_recovered_at(key)))
         if mark is None:
             return False
-        key.path.unlink()
-        return True
+        removed = False
+        for path in key.paths:
+            try:
+                path.unlink()
+                removed = True
+            except FileNotFoundError:
+                continue
+        return removed
 
 
 def renew(key, expected, updated):

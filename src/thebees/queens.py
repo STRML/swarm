@@ -530,6 +530,8 @@ def _lock_stores(paths: list[Path], *, mode: str) -> Iterator[set[Path]]:
                 except OSError as exc:
                     if len(paths) > 1 and exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
                         continue
+                    if not exists and len(paths) > 1 and exc.errno == errno.ENOENT:
+                        continue
                     if not exists and exc.errno == errno.EISDIR:
                         continue
                     raise QueensError(1, f"cannot open queens lock {lock_path}: {exc}") from exc
@@ -1154,11 +1156,16 @@ def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
                 updated["generation"] = uuid.uuid4().hex
                 owner_st["queens"][queen_id] = updated
                 save_store(owner_path, owner_st)
-        same_hub = bool(owners) and all(owner_st["queens"][queen_id].get("hub") == client.url for _, owner_st in owners)
+        explicit_hub = bool(getattr(args, "hub", None))
+        can_clear_404 = bool(owners) and all(
+            (hub := owner_st["queens"][queen_id].get("hub")) == client.url
+            or (hub is None and not explicit_hub)
+            for _, owner_st in owners
+        )
         try:
             client.call("DELETE", queen_path(queen_id))
         except QueensError as exc:
-            if not (same_hub and exc.status == 404):
+            if not (can_clear_404 and exc.status == 404):
                 raise
         for owner_path, owner_st in owners:
             owner_st["queens"].pop(queen_id, None)

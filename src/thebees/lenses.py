@@ -415,12 +415,13 @@ def list_lenses(*, lenses_dir: str | None = None) -> list[dict]:
                 continue
             except OSError as exc:
                 raise LensError(f"Cannot open lenses directory {user_dir}: {exc}") from exc
+            earlier_fds = tuple(prev_fds)
+            prev_fds.append(dir_fd)
 
             try:
                 with os.scandir(dir_fd) as entries:
                     candidates = sorted(entries, key=lambda e: e.name)
             except OSError as exc:
-                os.close(dir_fd)
                 raise LensError(f"Cannot scan lenses directory {user_dir}: {exc}") from exc
 
             for entry in candidates:
@@ -431,7 +432,7 @@ def list_lenses(*, lenses_dir: str | None = None) -> list[dict]:
                     continue
                 # On case-insensitive filesystems, skip secondary entries shadowed by an earlier directory.
                 shadowed = False
-                for earlier_fd in prev_fds:
+                for earlier_fd in earlier_fds:
                     try:
                         os.lstat(entry.name, dir_fd=earlier_fd)
                         shadowed = True
@@ -461,7 +462,6 @@ def list_lenses(*, lenses_dir: str | None = None) -> list[dict]:
                         "description": f"User lens ({os.path.join(user_dir, entry.name)})",
                     }
                 )
-            prev_fds.append(dir_fd)
     finally:
         for fd in prev_fds:
             os.close(fd)

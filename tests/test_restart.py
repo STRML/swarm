@@ -47,7 +47,9 @@ class RestartUnitTests(unittest.TestCase):
             url="redis://127.0.0.1:6379/0", room="demo", agent="w1",
             force=False, timeout=1.0, confirm_timeout=5.0, json=False,
         )
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}
         with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
             mock.patch.object(spawn, "sandboxed", return_value=True),
             mock.patch.object(store, "connect") as connect,
         ):

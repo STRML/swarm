@@ -164,6 +164,10 @@ def cache_dir():
     return os.path.join(store.account_state_root(), ".headroom")
 
 
+def cache_dirs():
+    return tuple(os.path.join(root, ".headroom") for root in store.account_state_roots())
+
+
 def normalize_account(name):
     """The name a cache is saved and read under: path-safe, without the leading dot of `.claude-work`."""
     return ACCOUNT_RE.sub("-", str(name).lstrip(".")) or "claude"
@@ -252,28 +256,36 @@ def read_claude(
     cancel=None,
 ):
     account = claude_account(seat_cfg)
-    path = claude_cache_path(account)
     session_limits, session_age, session_corrupt, session_empty = None, float("inf"), None, False
-    try:
-        session_age = max(0.0, now - os.path.getmtime(path))
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            raise AttributeError("not a table")
-        raw_limits = data.get("rate_limits")
-        if raw_limits is not None and not isinstance(raw_limits, dict):
-            session_corrupt = broken(f"status line cache {path} has rate_limits that are not a table")
-        elif raw_limits:
-            session_limits = raw_limits
-        else:
-            session_empty = True
-    except OSError:
-        pass
-    except (ValueError, AttributeError):
-        session_corrupt = broken(f"unreadable status line cache {path}")
+    for cdir in cache_dirs():
+        path = os.path.join(cdir, "claude", f"{account}.json")
+        try:
+            age = max(0.0, now - os.path.getmtime(path))
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise AttributeError("not a table")
+            raw_limits = data.get("rate_limits")
+            if raw_limits is not None and not isinstance(raw_limits, dict):
+                if session_corrupt is None:
+                    session_corrupt = broken(f"status line cache {path} has rate_limits that are not a table")
+            elif raw_limits:
+                if session_limits is None or age < session_age:
+                    session_limits, session_age = raw_limits, age
+            else:
+                session_empty = True
+        except OSError:
+            pass
+        except (ValueError, AttributeError):
+            if session_corrupt is None:
+                session_corrupt = broken(f"unreadable status line cache {path}")
 
-    live_path = usage_live.claude_live_paths(cache_dir(), account)[0]
-    live_limits, live_age = usage_live.read_claude_live_cache(live_path, now)
+    live_limits, live_age = None, float("inf")
+    for cdir in cache_dirs():
+        live_path = usage_live.claude_live_paths(cdir, account)[0]
+        cand_limits, cand_age = usage_live.read_claude_live_cache(live_path, now)
+        if cand_limits and (live_limits is None or cand_age < live_age):
+            live_limits, live_age = cand_limits, cand_age
 
     if live_limits and (not session_limits or live_age <= session_age):
         best_limits, best_age, best_source = live_limits, live_age, "live"
@@ -424,11 +436,13 @@ def read_codex(
                 order += 1
         except OSError:
             continue
-    cached = usage_live.read_codex_live_cache(live_path)
-    if cached is not None:
-        live_ts, live_limits = cached
-        readings.append((live_ts, "", live_ts, order, live_limits, "live"))
-        order += 1
+    for cdir in cache_dirs():
+        live_path = usage_live.codex_live_paths(cdir, home, argv)[0]
+        cached = usage_live.read_codex_live_cache(live_path)
+        if cached is not None:
+            live_ts, live_limits = cached
+            readings.append((live_ts, "", live_ts, order, live_limits, "live"))
+            order += 1
     readings.sort(key=lambda reading: (reading[0], reading[1], reading[2], reading[3]))
 
     best_age = max(0.0, now - readings[-1][0]) if readings else float("inf")
@@ -531,6 +545,11 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
     lock_path = f"{cache}.lock"
     with agy_lock(command):
         old_text, old_age = read_cached_text(cache, now)
+        for cdir in cache_dirs()[1:]:
+            legacy_cache = os.path.join(cdir, os.path.basename(cache))
+            cand_text, cand_age = read_cached_text(legacy_cache, now)
+            if cand_text and (not old_text or cand_age < old_age):
+                old_text, old_age = cand_text, cand_age
         if cancel is not None and cancel.is_set():
             return old_text, old_age, "", "cancelled"
         if force and started_at is not None and old_text and mtime(cache) >= started_at:

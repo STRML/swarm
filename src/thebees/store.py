@@ -42,7 +42,7 @@ SESSION_FIELDS = ("session_kind", "session_dir", "session_file", "session_pid", 
 OMP_COMPACTIONS_COUNTED = "omp_compactions_counted"
 PRIVATE_FIELDS = (
     "replay_floor", "backlog_floor", "auto_seat", "failover_at", "lens_needs_tools", "no_snapshot",
-    "spawn_base", "spawn_coordinator", OMP_COMPACTIONS_COUNTED, *SESSION_FIELDS,
+    "spawn_base", "spawn_coordinator", "worker_pid", OMP_COMPACTIONS_COUNTED, *SESSION_FIELDS,
 )
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
@@ -86,27 +86,39 @@ def key_prefix():
     return raw
 
 
-LEGACY_PREFIXES = frozenset({"swarm", "bus"})
-
-
 def worker_agent_env():
     """Return the active worker identity from THEBEES_AGENT or legacy SWARM_AGENT, or empty string."""
     return os.environ.get("THEBEES_AGENT") or os.environ.get("SWARM_AGENT") or ""
 
 
 def account_state_root():
-    """Account-wide state directory (blocks, headroom caches) independent of Redis THEBEES_KEY_PREFIX."""
+    """Primary account-wide state directory (blocks, headroom caches) independent of Redis THEBEES_KEY_PREFIX."""
     if os.environ.get("THEBEES_STATE_DIR"):
         return os.path.abspath(os.environ["THEBEES_STATE_DIR"])
     xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     return os.path.join(xdg, "thebees")
 
 
+def account_state_roots():
+    """Primary account-wide state root plus legacy `<xdg>/swarm` on read when `THEBEES_STATE_DIR` is unset."""
+    primary = account_state_root()
+    if os.environ.get("THEBEES_STATE_DIR"):
+        return (primary,)
+    xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    legacy = os.path.join(xdg, "swarm")
+    try:
+        if os.path.realpath(legacy) == os.path.realpath(primary):
+            return (primary,)
+    except OSError:
+        pass
+    return (primary, legacy)
+
+
 def state_root():
     if os.environ.get("THEBEES_STATE_DIR"):
         return os.path.abspath(os.environ["THEBEES_STATE_DIR"])
     xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    if key_prefix() in LEGACY_PREFIXES:
+    if key_prefix() != DEFAULT_PREFIX:
         return os.path.join(xdg, "swarm")
     return os.path.join(xdg, "thebees")
 

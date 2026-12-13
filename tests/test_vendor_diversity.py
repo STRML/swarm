@@ -86,7 +86,10 @@ class ScratchEnvMixin:
     def clean_subproc_env(self, extra=None):
         env = {
             k: v for k, v in os.environ.items()
-            if k not in ("THEBEES_AGENT", "THEBEES_ROOM", "THEBEES_CONFIG", "THEBEES_COORDINATOR", "THEBEES_SESSION")
+            if k not in (
+                "THEBEES_AGENT", "THEBEES_ROOM", "THEBEES_CONFIG", "THEBEES_COORDINATOR", "THEBEES_SESSION",
+                "SWARM_AGENT", "SWARM_ROOM", "SWARM_CONFIG", "SWARM_COORDINATOR", "SWARM_SESSION",
+            )
         }
         env.update(
             HOME=self.home,
@@ -468,7 +471,10 @@ class VendorDiversityE2E(ScratchEnvMixin, ThebeesE2E):
         self.setup_scratch_env()
         super().setUp()
         self.pids = []
-        for var in ("THEBEES_AGENT", "THEBEES_ROOM", "THEBEES_CONFIG", "THEBEES_COORDINATOR", "THEBEES_SESSION"):
+        for var in (
+            "THEBEES_AGENT", "THEBEES_ROOM", "THEBEES_CONFIG", "THEBEES_COORDINATOR", "THEBEES_SESSION",
+            "SWARM_AGENT", "SWARM_ROOM", "SWARM_CONFIG", "SWARM_COORDINATOR", "SWARM_SESSION",
+        ):
             self.env.pop(var, None)
         self.env.update(
             HOME=self.home,
