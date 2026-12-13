@@ -1,7 +1,16 @@
-"""Only the structured error parser needs isolated cases."""
+"""The structured error parser and the multi-store block locks need isolated cases."""
+import fcntl
 import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
+from thebees import blocks
 from tests.fake_blocked_seat import CREDITS, RESET, STALE
 
 
@@ -119,3 +128,73 @@ class FatalSeatErrors(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertIsNone(self.classify(kind, 1, error, progress))
                 self.assertEqual(self.classify(kind, 1, progress, error).code, "auth")
+
+
+class MultiStoreLockTest(unittest.TestCase):
+    """A block mark lives in the primary store and any legacy `<xdg>/swarm` store it predates."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("THEBEES_STATE_DIR", None)
+        self.key = blocks.Key("seat", "claude")
+        self.primary = Path(self.tmp) / "thebees" / "blocked" / "seat-claude.json"
+        self.legacy = Path(self.tmp) / "swarm" / "blocked" / "seat-claude.json"
+
+    def mark(self):
+        now = time.time()
+        return blocks.Mark("billing", "out of credits", now - 10, now + 900, 900)
+
+    def write_mark(self, path, mark):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"code": mark.code, "reason": mark.reason, "created_at": mark.created_at,
+                                    "next_probe_at": mark.next_probe_at, "delay": mark.delay}), encoding="utf-8")
+
+    def hold(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def test_locking_a_key_locks_the_primary_and_an_existing_legacy_mark(self):
+        self.legacy.parent.mkdir(parents=True, exist_ok=True)
+        with blocks.locked(self.key) as acquired:
+            self.assertTrue(acquired)
+            self.assertTrue(self.primary.with_suffix(".mark.lock").exists())
+            self.assertTrue(self.legacy.with_suffix(".mark.lock").exists())
+
+    def test_a_legacy_worker_holding_the_legacy_lock_blocks_a_nonblocking_lock(self):
+        self.hold(self.legacy.with_suffix(".mark.lock"))
+        with blocks.locked(self.key, blocking=False) as acquired:
+            self.assertFalse(acquired)
+
+    def test_removal_waits_for_a_legacy_renewal_and_then_clears_both_marks(self):
+        mark = self.mark()
+        for path in (self.primary, self.legacy):
+            self.write_mark(path, mark)
+        fd = self.hold(self.legacy.with_suffix(".mark.lock"))
+        result = {}
+        worker = threading.Thread(target=lambda: result.update(removed=blocks.remove(self.key, expected=mark)))
+        worker.start()
+        self.addCleanup(worker.join, 5)
+        time.sleep(0.2)
+        self.assertTrue(worker.is_alive(), "remove did not wait for the legacy mark lock")
+        self.assertTrue(self.legacy.exists())
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(result.get("removed"))
+        self.assertFalse(self.primary.exists())
+        self.assertFalse(self.legacy.exists())
+
+    def test_removing_a_primary_mark_tolerates_a_regular_file_at_the_legacy_blocked_path(self):
+        self.write_mark(self.primary, self.mark())
+        legacy_root = Path(self.tmp) / "swarm"
+        legacy_root.mkdir(parents=True, exist_ok=True)
+        (legacy_root / "blocked").write_text("not a directory", encoding="utf-8")
+        self.assertTrue(blocks.remove(self.key))
+        self.assertFalse(self.primary.exists())

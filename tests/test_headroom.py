@@ -235,6 +235,19 @@ class ClaudeMeterTest(CliCase):
         self.put_claude("claude-work", json.dumps({"model": "x"}))
         self.assertIsNone(self.seats()["claude"]["score"])
 
+    def test_an_empty_rate_limits_cache_has_a_finite_age_and_renders(self):
+        self.use(CLAUDE + SECTION)
+        self.put_claude("claude-work", json.dumps({"rate_limits": {}}), age_s=120)
+        self.inproc()
+        reading = headroom.read_claude(self.cfg()["seats"]["claude"], time.time(), allow_live=False)
+        self.assertTrue(math.isfinite(reading["age_s"]), reading)
+        self.assertAlmostEqual(reading["age_s"], 120, delta=20)
+        seat = self.seats()["claude"]
+        self.assertIsNone(seat["score"])
+        self.assertTrue(math.isfinite(seat["age_s"]), seat)
+        res = self.thebees("headroom")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
     def test_a_stale_cache_still_scores_and_shows_its_age(self):
         self.use(CLAUDE + SECTION)
         self.put_claude("claude-work", self.limits(), age_s=3 * 3600)
@@ -549,6 +562,28 @@ class AgyMeterTest(CliCase):
         os.utime(cache, (stamp, stamp))
         self.seats()
         self.assertEqual(self.calls(), 2)
+
+    def test_a_legacy_agy_reading_survives_a_failed_live_refresh(self):
+        agy = self.fake_agy("echo broken >&2; exit 3")
+        self.use(self.config(agy))
+        quota = self.quota()
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": os.path.join(self.tmp, "xdg")}, clear=False):
+            os.environ.pop("THEBEES_STATE_DIR", None)
+            cache = headroom.agy_cache_paths([agy])[0]
+            legacy = os.path.join(self.tmp, "xdg", "swarm", ".headroom", os.path.basename(cache))
+            os.makedirs(os.path.dirname(legacy), exist_ok=True)
+            with open(legacy, "w") as f:
+                f.write(quota)
+            stamp = time.time() - 600
+            os.utime(legacy, (stamp, stamp))
+            now = time.time()
+            text, age, _, status = headroom.agy_quota_text([agy], now)
+            self.assertEqual(status, "failed")
+            self.assertIn("Weekly Limit Remaining", text)
+            self.assertAlmostEqual(age, 600, delta=20)
+            reading = headroom.read_agy({"kind": "agy", "command": [agy]}, headroom.AGY_POOL, now)
+            self.assertEqual(reading["refresh_status"], "failed")
+            self.assertEqual({w["used"] for w in reading["windows"]}, {40.0, 20.0})
 
     def test_a_failing_agy_scores_as_a_failed_meter(self):
         self.use(self.config(self.fake_agy("echo broken >&2; exit 3")))

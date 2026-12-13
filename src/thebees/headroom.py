@@ -257,6 +257,7 @@ def read_claude(
 ):
     account = claude_account(seat_cfg)
     session_limits, session_age, session_corrupt, session_empty = None, float("inf"), None, False
+    session_empty_age = float("inf")
     for cdir in cache_dirs():
         path = os.path.join(cdir, "claude", f"{account}.json")
         try:
@@ -274,6 +275,8 @@ def read_claude(
                     session_limits, session_age = raw_limits, age
             else:
                 session_empty = True
+                if age < session_empty_age:
+                    session_empty_age = age
         except OSError:
             pass
         except (ValueError, AttributeError):
@@ -321,7 +324,7 @@ def read_claude(
             return {**session_corrupt, "refresh_status": refresh_status}
         if session_empty:
             return {
-                "windows": [], "age_s": session_age, "source": "session",
+                "windows": [], "age_s": session_empty_age, "source": "session",
                 "note": join_notes("no rate_limits in the status line cache", refresh_note),
                 "refresh_status": refresh_status,
             }
@@ -536,6 +539,17 @@ def read_cached_text(path, now):
         return "", float("inf")
 
 
+def read_best_cached_text(cache, now):
+    """(text, age) of the freshest copy across the primary and legacy state dirs."""
+    best_text, best_age = read_cached_text(cache, now)
+    name = os.path.basename(cache)
+    for cdir in cache_dirs()[1:]:
+        cand_text, cand_age = read_cached_text(os.path.join(cdir, name), now)
+        if cand_text and (not best_text or cand_age < best_age):
+            best_text, best_age = cand_text, cand_age
+    return best_text, best_age
+
+
 def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, force=False, started_at=None, cancel=None):
     """(agy's quota table, age in seconds, note, status) from cache while fresh, else asked for again.
 
@@ -544,12 +558,7 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
     cache, failed = agy_cache_paths(command)
     lock_path = f"{cache}.lock"
     with agy_lock(command):
-        old_text, old_age = read_cached_text(cache, now)
-        for cdir in cache_dirs()[1:]:
-            legacy_cache = os.path.join(cdir, os.path.basename(cache))
-            cand_text, cand_age = read_cached_text(legacy_cache, now)
-            if cand_text and (not old_text or cand_age < old_age):
-                old_text, old_age = cand_text, cand_age
+        old_text, old_age = read_best_cached_text(cache, now)
         if cancel is not None and cancel.is_set():
             return old_text, old_age, "", "cancelled"
         if force and started_at is not None and old_text and mtime(cache) >= started_at:
@@ -608,7 +617,7 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
             if cancel is not None and cancel.is_set():
                 return old_text, old_age, "", "cancelled"
             check_now = time.time()
-            recheck_text, recheck_age = read_cached_text(cache, check_now)
+            recheck_text, recheck_age = read_best_cached_text(cache, check_now)
             if recheck_text:
                 if force and started_at is not None and mtime(cache) >= started_at:
                     return recheck_text, 0.0, "", "refreshed"

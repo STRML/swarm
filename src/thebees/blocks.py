@@ -1,6 +1,7 @@
 """Recognize fatal seat errors and persist recovery state for the affected seat or pool."""
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
+import errno
 import fcntl
 from functools import lru_cache
 import json
@@ -302,21 +303,66 @@ def codex_recovered_at(key):
     return best
 
 
+SKIP_LEGACY_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.EACCES, errno.EROFS, errno.EPERM)
+
+
 @contextmanager
 def locked(key, purpose="mark", *, blocking=True):
-    """Retry locks let other workers update or clear the mark during a turn."""
-    path = key.path
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path.with_suffix(f".{purpose}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    """Retry locks let other workers update or clear the mark during a turn.
+
+    Every store holding this mark is locked, in `(st_dev, st_ino)` order, so a legacy worker
+    still renewing a pre-upgrade mark cannot race a removal that unlinks both copies."""
+    opened = {}
+    locked_fds = []
     try:
+        for idx, path in enumerate(key.paths):
+            lock_path = path.with_suffix(f".{purpose}.lock")
+            if idx == 0:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            else:
+                try:
+                    is_dir = path.parent.is_dir()
+                except OSError:
+                    is_dir = False
+                if not is_dir:
+                    continue
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            except OSError as exc:
+                if idx > 0 and exc.errno in SKIP_LEGACY_ERRNOS:
+                    continue
+                raise
+            try:
+                stat = os.fstat(fd)
+            except OSError:
+                os.close(fd)
+                if idx > 0:
+                    continue
+                raise
+            inode = (stat.st_dev, stat.st_ino)
+            if inode in opened:
+                os.close(fd)
+            else:
+                opened[inode] = fd
+        acquired = True
+        for inode in sorted(opened):
+            fd = opened[inode]
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                acquired = False
+                break
+            locked_fds.append(fd)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
+            yield acquired
+        finally:
+            for fd in reversed(locked_fds):
+                with suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
-        os.close(fd)
+        for fd in opened.values():
+            with suppress(OSError):
+                os.close(fd)
 
 
 def record(key, mark, *, replace_before=0, retry_fatal=None, cap=MAX_DELAY):
@@ -347,6 +393,10 @@ def remove(key, *, expected=None, recovered_at=None):
                 removed = True
             except FileNotFoundError:
                 continue
+            except OSError as exc:
+                if path != key.path and exc.errno in SKIP_LEGACY_ERRNOS:
+                    continue
+                raise
         return removed
 
 
