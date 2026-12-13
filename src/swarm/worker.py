@@ -2113,9 +2113,9 @@ def base_env(w, sid):
     if os.environ.get("SWARM_BIN"):
         extra_dirs.insert(0, os.path.dirname(os.path.abspath(os.environ["SWARM_BIN"])))
     raw_path = os.pathsep.join([*extra_dirs, os.environ.get("PATH", "")])
-    # Strip terminal-multiplexer shims and env vars so headless seats don't inherit interactive hooks.
+    # Strip terminal-multiplexer shims and coordinator-only env vars so headless seats don't inherit them.
     path = os.pathsep.join(p for p in raw_path.split(os.pathsep) if p and "/cmux-cli-shims" not in p)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CMUX_", "QUEENS_"))}
     if isolated(w.seat):
         env = isolate.clean_env(env, w.seat["kind"])
     env.update(

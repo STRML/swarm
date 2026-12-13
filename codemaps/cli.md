@@ -24,12 +24,13 @@ Entry: `swarm = swarm.cli:main` (`pyproject.toml`), `python -m swarm` (`src/swar
 | Rooms & logs | `rooms`, `room` (`roll`), `archive`, `unarchive`, `clear`, `logs`/`log`, `stats` | `cli.py::cmd_*` + `wakeups.py::count_room` |
 | Spawning & lifecycle | `spawn`, `restart`, `worker` | `spawn.py::run_spawn`, `spawn.py::run_restart`, `worker.py::run_worker` |
 | Review, panels & mutator | `panel-check`, `panel`, `lenses`, `verdicts`, `mutate` | `panel.py::cmd_panel_check`, `panel_cmd.py::cmd_panel`, `lenses.py::cmd_lenses`, `cli.py::cmd_verdicts`, `mutate.py::cmd_mutate` |
+| Coordinator mesh | `queens` (`join`/`status`/`who`/`rooms`/`send`/`tail`/`watch`/`leave`) | `queens.py::cmd_queens` |
 | Quotas & seats | `headroom` (`refresh`/`tee`/`detect`/`pick`), `local`, `rates`, `ratings`, `unblock` | `headroom.py::run`, `local.py::cmd_local`, `cli.py::cmd_rates`, `ratings_fetch.py::run`, `cli.py::cmd_unblock` |
 | TUI & setup | `board`, `view`, `doctor`, `init`, `selfupdate`/`self-update` | `board.py::run_board`, `cli.py::cmd_doctor`, `setup.py::run_init`, `selfupdate.py::run` |
 
 ## Direct-Dispatch Commands (bypass `DISPATCH`)
 
-Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `mutate`, `rates`, `doctor`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`mutate`/`stop`/`done` with exit `2` when `SWARM_AGENT` is set.
+Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `queens`, `mutate`, `rates`, `doctor`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`queens` write actions (`join`/`status`/`send`/`leave`)/`mutate`/`stop`/`done` with exit `2` when `SWARM_AGENT` is set.
 
 ## Key CLI Contracts & Exit Codes
 

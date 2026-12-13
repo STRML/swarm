@@ -30,10 +30,11 @@ QUIET = ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DISAB
 
 
 def clean_env(env, kind=None):
-    """`env` without the variables a harness reads to find another provider. omp reads far more of them than the
-    other two, so for it the list is the one omp ships (omp_providers.py) and the prefixes of the big clouds."""
+    """`env` without the variables a harness reads to find another provider (or coordinator-only Queens vars).
+    omp reads far more of them than the other two, so for it the list is the one omp ships (omp_providers.py)
+    and the prefixes of the big clouds."""
     omp = kind == "omp"
-    drop = FAMILIES + OMP_PREFIXES if omp else FAMILIES
+    drop = FAMILIES + ("QUEENS_",) + (OMP_PREFIXES if omp else ())
     return {k: v for k, v in env.items() if not k.startswith(drop) and not (omp and k in OMP_ENV)}
 
 

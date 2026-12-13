@@ -11,9 +11,10 @@ Check every row that touches your change:
 | Coordinator workflow, spawning, `swarm restart`, watching/waiting, presence, verification, reaping, wakeups, room roll | `skills/swarm/SKILL.md` |
 | Joining rooms, `swarm wait` / `poll` / `watch.sh`, addressing (`--to`, `--cc`, `--kind`), verdicts, notes, search | `skills/rooms/SKILL.md`, `skills/rooms/scripts/watch.sh` |
 | Headroom meters, seat/model/role selection, local inference seats, rates/ratings, cost/compaction settings | `skills/headroom/SKILL.md` |
+| Cross-engineer coordinator mesh (`swarm queens`), hub config, trust boundary | `skills/queens/SKILL.md`, `docs/queens.md` |
 | Behavior expected of spawned headless workers and verifiers | `src/swarm/prompts/worker.md` |
 | Built-in verifier lenses (`swarm lenses`, `swarm panel-check`, `--lens`) | `src/swarm/prompts/lenses/*.md`, `src/swarm/lenses.py`, `src/swarm/panel.py` |
-| Reference docs & starter config | `docs/cli.md`, `docs/seats.md`, `docs/board.md`, `docs/setup.md`, `docs/architecture.md`, `examples/config.yaml`, `examples/global-rules.md` |
+| Reference docs & starter config | `docs/cli.md`, `docs/seats.md`, `docs/board.md`, `docs/setup.md`, `docs/queens.md`, `docs/architecture.md`, `examples/config.yaml`, `examples/global-rules.md` |
 | Agent architecture maps (after structural changes) | `codemaps/architecture.md` and the matching `codemaps/<subsystem>.md` |
 
 Notes:

@@ -47,6 +47,20 @@ class EnvTest(unittest.TestCase):
         isolate.clean_env(env)
         self.assertEqual(env, {"ANTHROPIC_API_KEY": "real"})
 
+    def test_queens_env_vars_are_stripped_from_clean_env_and_base_env(self):
+        env = {"QUEENS_TOKEN": "secret", "QUEENS_URL": "https://hub.example", "QUEENS_CERT": "/c.pem", "PATH": "/bin"}
+        self.assertEqual(isolate.clean_env(env), {"PATH": "/bin"})
+        self.assertEqual(isolate.clean_env(env, kind="omp"), {"PATH": "/bin"})
+        with tempfile.TemporaryDirectory() as tmp:
+            cloud_w = seat_worker("claude", tmp, local=False)
+            local_w = seat_worker("claude", tmp, local=True)
+            with mock.patch.dict(os.environ, {"QUEENS_TOKEN": "secret", "QUEENS_URL": "https://hub.example", "CMUX_FOO": "1"}):
+                for w in (cloud_w, local_w):
+                    built = worker.base_env(w, "sid-1")
+                    self.assertNotIn("QUEENS_TOKEN", built)
+                    self.assertNotIn("QUEENS_URL", built)
+                    self.assertNotIn("CMUX_FOO", built)
+
 
 class ClaudeSettingsTest(unittest.TestCase):
     def test_the_settings_env_names_the_endpoint_neutralizes_every_other_provider_and_carries_a_dummy_key(self):
