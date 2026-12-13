@@ -532,7 +532,7 @@ class TestQueensCLI(unittest.TestCase):
         self.assertIn("SSE event exceeds size limit", err)
         self.hub.sse_raw_chunks = None
 
-        # SSE monotonic per-event deadline trips on slow drip
+        # SSE monotonic per-event deadline trips on slow incomplete line drip
         class _SlowResp:
             headers = {"Content-Type": "text/event-stream"}
 
@@ -542,14 +542,69 @@ class TestQueensCLI(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-            def readline(self, limit=-1):
+            def read1(self, limit=-1):
                 time.sleep(0.05)
-                return b": drip\n"
+                return b"data: drip"
 
         client = queens.Client(self.base_url, sse_timeout=0.06)
         with mock.patch.object(client, "open", return_value=_SlowResp()):
             with self.assertRaises(TimeoutError):
                 list(client.events("repo:org/api"))
+
+        # SSE `: keepalive` heartbeats reset the deadline so healthy idle streams stay open
+        class _HeartbeatResp:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __init__(self) -> None:
+                self._chunks = [
+                    b": keepalive\n\n",
+                    b": keepalive\n\n",
+                    b": keepalive\n\n",
+                    b'data: {"id": 1, "body": "after heartbeats"}\n\n',
+                ]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read1(self, limit=-1):
+                if not self._chunks:
+                    return b""
+                time.sleep(0.03)
+                return self._chunks.pop(0)
+
+        hb_client = queens.Client(self.base_url, sse_timeout=0.07)
+        with mock.patch.object(hb_client, "open", return_value=_HeartbeatResp()):
+            evs = list(hb_client.events("repo:org/api"))
+        self.assertEqual([e["body"] for e in evs], ["after heartbeats"])
+
+        # Live CR-only stream delivers complete event immediately via read1 without waiting for LF/EOF
+        class _LiveCRResp:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __init__(self) -> None:
+                self._calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read1(self, limit=-1):
+                self._calls += 1
+                if self._calls == 1:
+                    return b'data: {"id": 9, "body": "live cr"}\r\r'
+                raise AssertionError("must yield before second read blocks")
+
+        cr_client = queens.Client(self.base_url, sse_timeout=1.0)
+        with mock.patch.object(cr_client, "open", return_value=_LiveCRResp()):
+            gen = cr_client.events("repo:org/api")
+            first = next(gen)
+            gen.close()
+        self.assertEqual(first, {"id": 9, "body": "live cr"})
 
     def test_redirect_refused_and_does_not_leak_bearer_token(self):
         target_hits: list[dict] = []
@@ -878,16 +933,11 @@ class TestQueensCLI(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("exceeds", err)
 
-        # Oversized SSE line in continuous mode is drained/skipped without blocking later messages
+        # Oversized SSE line WITH server SSE id: 5 advances cursor and reconnects to get id: 6
         self.hub.requests.clear()
         self.hub.sse_raw_queue = [
-            (
-                200,
-                [
-                    b'data: {"id": 5, "body": "' + b"z" * 200 + b'"}\n\n'
-                    b'data: {"id": 6, "body": "after oversize"}\n\n',
-                ],
-            ),
+            (200, [b'id: 5\ndata: {"id": 5, "body": "' + b"z" * 200 + b'"}\n\n']),
+            (200, [b'data: {"id": 6, "body": "after oversize"}\n\n']),
             (403, [b'{"detail": "stop"}']),
         ]
         with mock.patch.object(queens, "MAX_SSE_LINE_BYTES", 64), \
@@ -897,10 +947,10 @@ class TestQueensCLI(unittest.TestCase):
         self.assertIn("after oversize", out)
         self.assertIn("SSE line exceeds size limit", err)
         stream_reqs = [p for m, p, _, _ in self.hub.requests if m == "GET" and "/stream" in p]
-        self.assertIn("after=6", stream_reqs[1])
+        self.assertIn("after=5", stream_reqs[1])
+        self.assertIn("after=6", stream_reqs[2])
 
-        # Oversized event containing nested {"refs":{"id":999}} followed by EOF must NOT advance after=999
-        # and must fail fast (exit 1) instead of reconnecting forever at after=0.
+        # Oversized event without SSE id fails fast immediately (never advances to nested refs.id=999)
         self.hub.requests.clear()
         self.hub.sse_raw_queue = [
             (200, [b'data: {"refs":{"id":999},"body":"' + b"z" * 200 + b'","id":5}\n\n']),
@@ -909,36 +959,23 @@ class TestQueensCLI(unittest.TestCase):
              mock.patch("swarm.queens.time.sleep", side_effect=AssertionError("must fail fast, not spin")):
             rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
         self.assertEqual(rc, 1)
-        self.assertIn("without advancing cursor", err)
+        self.assertIn("stream stuck on malformed event", err)
         stream_reqs = [p for m, p, _, _ in self.hub.requests if m == "GET" and "/stream" in p]
         self.assertEqual(len(stream_reqs), 1)
         self.assertNotIn("999", stream_reqs[0])
 
-        # Mid-drain connection reset on an oversized event without SSE id also fails fast (exit 1)
-        class _ResetMidDrainResp:
-            headers = {"Content-Type": "text/event-stream"}
-
-            def __init__(self) -> None:
-                self._n = 0
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def readline(self, limit=-1):
-                self._n += 1
-                if self._n == 1:
-                    return b"data: " + b"x" * 100
-                raise ConnectionResetError("reset mid-drain")
-
-        with mock.patch.object(queens, "MAX_SSE_LINE_BYTES", 64), \
-             mock.patch.object(queens.Client, "open", return_value=_ResetMidDrainResp()), \
-             mock.patch("swarm.queens.time.sleep", side_effect=AssertionError("must not reconnect forever")):
+        # Inclusive replay of valid msg 5 followed by unadvanceable malformed JSON fails fast on reconnect
+        self.hub.requests.clear()
+        self.hub.sse_raw_queue = [
+            (200, [b'data: {"id": 5, "body": "ok"}\n\ndata: {broken\n\n']),
+            (200, [b'data: {"id": 5, "body": "ok"}\n\ndata: {broken\n\n']),
+        ]
+        with mock.patch("swarm.queens.time.sleep", return_value=None):
             rc, _, err = self.run_cli(["queens", "watch", "--room", "repo:org/api", "--json"])
         self.assertEqual(rc, 1)
         self.assertIn("without advancing cursor", err)
+        stream_reqs = [p for m, p, _, _ in self.hub.requests if m == "GET" and "/stream" in p]
+        self.assertEqual(len(stream_reqs), 2)
 
     def test_discovery_fails_closed_on_empty_or_missing_collection(self):
         for cmd, body in (
@@ -1068,6 +1105,46 @@ class TestQueensCLI(unittest.TestCase):
         self.assertIn("keepalive failed (503 temporary); retrying", err)
         self.assertIn("403 forbidden", err)
         self.assertEqual(calls["n"], 4)
+
+    def test_write_ops_fail_closed_lock_suffix_and_default_id_collision_guard(self):
+        # 1. Write operations fail closed on empty 200 or {} responses
+        for cmd, body in (
+            (["queens", "join", "--id", "alice:bad"], b""),
+            (["queens", "join", "--id", "alice:bad"], b"{}"),
+            (["queens", "send", "--room", "repo:org/api", "hi"], b""),
+            (["queens", "send", "--room", "repo:org/api", "hi"], b"{}"),
+        ):
+            self.hub.raw_response = (200, body, "OK")
+            rc, _, err = self.run_cli(cmd)
+            self.assertEqual(rc, 1, (cmd, body, err))
+            self.assertIn("invalid hub response", err)
+        self.hub.raw_response = None
+
+        # 2. State file ending in .lock uses <path>.lock (no lock/state inode collision)
+        lock_named = Path(self.tmp.name) / "queens.lock"
+        rc, _, err = self.run_cli(
+            ["queens", "join", "--id", "alice:lockname"],
+            env_extra={"QUEENS_STATE": str(lock_named)},
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(lock_named.exists())
+        self.assertTrue(Path(f"{lock_named}.lock").exists())
+
+        # 3. Same-basename directories get distinct default IDs, and cross-cwd duplicate ID is refused
+        dir_a = Path(self.tmp.name) / "a" / "app"
+        dir_b = Path(self.tmp.name) / "b" / "app"
+        dir_a.mkdir(parents=True)
+        dir_b.mkdir(parents=True)
+        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_a)):
+            id_a = queens.default_id({})
+            rc, _, err = self.run_cli(["queens", "join", "--id", "shared:id"])
+            self.assertEqual(rc, 0, err)
+        with mock.patch("swarm.queens._cwd_key", return_value=str(dir_b)):
+            id_b = queens.default_id({})
+            rc, _, err = self.run_cli(["queens", "join", "--id", "shared:id"])
+            self.assertEqual(rc, 2)
+            self.assertIn("already joined from", err)
+        self.assertNotEqual(id_a, id_b)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import fcntl
 import getpass
+import hashlib
 import html
 import http.client
 import json
@@ -264,14 +265,13 @@ class Client:
             pending = b""
             skip_lf = False
             first_line = True
-            dropping_line = False
-            dropping_event = False
             deadline = time.monotonic() + self.sse_timeout
+            read_chunk = getattr(resp, "read1", None)
 
             while True:
                 if time.monotonic() > deadline:
                     raise TimeoutError("SSE event deadline exceeded")
-                chunk = resp.readline(MAX_SSE_LINE_BYTES + 1)
+                chunk = read_chunk(8192) if read_chunk is not None else resp.readline(MAX_SSE_LINE_BYTES + 1)
                 if time.monotonic() > deadline:
                     raise TimeoutError("SSE event deadline exceeded")
                 if not chunk:
@@ -285,18 +285,9 @@ class Client:
                     idx_r = chunk.find(b"\r", pos)
                     idx_n = chunk.find(b"\n", pos)
                     if idx_r == -1 and idx_n == -1:
-                        if not dropping_line:
-                            pending += chunk[pos:]
-                            if len(pending) > MAX_SSE_LINE_BYTES:
-                                if on_malformed is None:
-                                    raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
-                                if not dropping_event:
-                                    on_malformed("SSE line exceeds size limit", event_id)
-                                dropping_line = True
-                                dropping_event = True
-                                pending = b""
-                                buf = []
-                                buf_bytes = 0
+                        pending += chunk[pos:]
+                        if len(pending) > MAX_SSE_LINE_BYTES:
+                            raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
                         pos = len(chunk)
                         continue
                     if idx_r == -1:
@@ -311,33 +302,17 @@ class Client:
                                 skip_lf = True
                     else:
                         end, step = idx_n, 1
-                    pos_start = pos
-                    pos = end + step
-                    if dropping_line:
-                        dropping_line = False
-                        continue
-                    raw_line = pending + chunk[pos_start:end]
+                    raw_line = pending + chunk[pos:end]
                     pending = b""
+                    pos = end + step
                     if len(raw_line) > MAX_SSE_LINE_BYTES:
-                        if on_malformed is None:
-                            raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
-                        if not dropping_event:
-                            on_malformed("SSE line exceeds size limit", event_id)
-                        dropping_event = True
-                        buf = []
-                        buf_bytes = 0
-                        continue
+                        raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
                     line = raw_line.decode("utf-8", errors="replace")
                     if first_line:
                         line = line.removeprefix("\ufeff")
                         first_line = False
-                    if dropping_event:
-                        if not line:
-                            dropping_event = False
-                            event_id = None
-                            buf = []
-                            buf_bytes = 0
-                            deadline = time.monotonic() + self.sse_timeout
+                    if line.startswith(":"):
+                        deadline = time.monotonic() + self.sse_timeout
                         continue
                     if line.startswith("data:"):
                         val = line[5:]
@@ -345,14 +320,7 @@ class Client:
                             val = val[1:]
                         buf_bytes += len(val.encode("utf-8")) + (1 if buf else 0)
                         if buf_bytes > MAX_SSE_EVENT_BYTES:
-                            if on_malformed is None:
-                                raise MalformedEventError("SSE event exceeds size limit", event_id=event_id)
-                            if not dropping_event:
-                                on_malformed("SSE event exceeds size limit", event_id)
-                            dropping_event = True
-                            buf = []
-                            buf_bytes = 0
-                            continue
+                            raise MalformedEventError("SSE event exceeds size limit", event_id=event_id)
                         buf.append(val)
                     elif line.startswith("id:"):
                         raw_id = line[3:].strip()
@@ -361,7 +329,10 @@ class Client:
                                 event_id = int(raw_id)
                             except ValueError:
                                 pass
-                    elif not line and buf:
+                    elif not line:
+                        deadline = time.monotonic() + self.sse_timeout
+                        if not buf:
+                            continue
                         payload = "\n".join(buf)
                         cur_id = event_id
                         buf = []
@@ -373,17 +344,14 @@ class Client:
                             err_msg = f"invalid JSON in SSE event: {exc}"
                             if on_malformed is not None:
                                 on_malformed(err_msg, cur_id)
-                                deadline = time.monotonic() + self.sse_timeout
                                 continue
                             raise MalformedEventError(err_msg, event_id=cur_id) from exc
                         if not isinstance(parsed, dict):
                             err_msg = "invalid SSE event: expected JSON object"
                             if on_malformed is not None:
                                 on_malformed(err_msg, cur_id)
-                                deadline = time.monotonic() + self.sse_timeout
                                 continue
                             raise MalformedEventError(err_msg, event_id=cur_id)
-                        deadline = time.monotonic() + self.sse_timeout
                         yield parsed
 
 
@@ -430,7 +398,7 @@ def state_path(qcfg: dict) -> Path:
 @contextlib.contextmanager
 def _state_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_suffix(".lock")
+    lock_path = Path(f"{path}.lock")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -555,13 +523,29 @@ def save_state(path: Path, state: dict) -> None:
         raise
 
 
+def _pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def default_id(qcfg: dict) -> str:
     configured = os.environ.get("QUEENS_ID") or qcfg.get("id")
     if configured:
         return configured
     user = re.sub(r"[^a-z0-9._-]", "-", getpass.getuser().lower()).strip("-") or "user"
-    cwd = re.sub(r"[^A-Za-z0-9._-]", "-", Path.cwd().name).strip("-") or "session"
-    return f"{user}:{cwd}"
+    resolved_cwd = _cwd_key()
+    cwd = re.sub(r"[^A-Za-z0-9._-]", "-", Path(resolved_cwd).name).strip("-") or "session"
+    digest = hashlib.sha256(resolved_cwd.encode("utf-8")).hexdigest()[:6]
+    return f"{user}:{cwd}-{digest}"
 
 
 def _build_client(args: argparse.Namespace, qcfg: dict) -> Client:
@@ -581,9 +565,15 @@ def _build_client(args: argparse.Namespace, qcfg: dict) -> Client:
     )
 
 
+LOCAL_STATE_FIELDS = frozenset({"queen_id", "cwd", "keepalive_pid"})
+
+
 def _put_queen(client: Client, state: dict) -> dict:
-    payload = {k: v for k, v in state.items() if k != "queen_id"}
-    return client.call("PUT", queen_path(state["queen_id"]), payload) or {}
+    payload = {k: v for k, v in state.items() if k not in LOCAL_STATE_FIELDS}
+    rec = client.call("PUT", queen_path(state["queen_id"]), payload)
+    if not isinstance(rec, dict) or not isinstance(rec.get("queen_id"), str) or not rec["queen_id"].strip():
+        raise QueensError(1, "invalid hub response: missing queen_id")
+    return rec
 
 
 def _read_send_body(raw_body: str | None) -> str:
@@ -597,7 +587,8 @@ def _read_send_body(raw_body: str | None) -> str:
 
 
 def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Path) -> int:
-    state = {
+    cwd = _cwd_key()
+    state: dict[str, object] = {
         "queen_id": getattr(args, "id", None) or default_id(qcfg),
         "repos": list(args.repo),
         "env": args.env,
@@ -607,13 +598,29 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
         "status": args.status,
         "harness": args.harness,
         "model": args.model,
+        "cwd": cwd,
     }
+    if args.keepalive:
+        state["keepalive_pid"] = os.getpid()
     with _state_lock(st_path):
         st = load_store(st_path)
+        qid = str(state["queen_id"])
+        existing = st["queens"].get(qid)
+        if existing is not None:
+            existing_cwd = existing.get("cwd")
+            if isinstance(existing_cwd, str) and existing_cwd and existing_cwd != cwd:
+                raise QueensError(
+                    2,
+                    f"queen id {qid!r} is already joined from {existing_cwd}; pass --id to pick a distinct id",
+                )
+            existing_pid = existing.get("keepalive_pid")
+            if existing_pid is not None and existing_pid != os.getpid() and _pid_alive(existing_pid):
+                raise QueensError(
+                    2,
+                    f"queen id {qid!r} already has an active keepalive session (pid {existing_pid}); pass --id",
+                )
         rec = _put_queen(client, state)
-        qid = state["queen_id"]
         st["queens"][qid] = state
-        cwd = _cwd_key()
         cwd_list = list(st["by_cwd"].get(cwd, []))
         if qid not in cwd_list:
             cwd_list.append(qid)
@@ -627,7 +634,7 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
         print(f"joined {field(rec.get('queen_id', state['queen_id']))} (rooms: {field(rooms)})")
     if args.keepalive:
         interval = args.interval
-        joined_id = state["queen_id"]
+        joined_id = str(state["queen_id"])
         try:
             while True:
                 time.sleep(interval)
@@ -644,6 +651,17 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
                         sys.stderr.write(f"swarm queens join: keepalive failed ({field(str(exc))}); retrying\n")
         except KeyboardInterrupt:
             return 0
+        finally:
+            with _state_lock(st_path):
+                try:
+                    st = load_store(st_path)
+                except QueensError:
+                    st = None
+                if st is not None:
+                    cur = st["queens"].get(joined_id)
+                    if isinstance(cur, dict) and cur.get("keepalive_pid") == os.getpid():
+                        cur.pop("keepalive_pid", None)
+                        save_store(st_path, st)
     return 0
 
 
@@ -722,11 +740,13 @@ def _cmd_send(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pat
         "body": body,
         "refs": dict(args.ref),
     }
-    rec = client.call("POST", f"{room_path(args.room)}/messages", payload) or {}
+    rec = client.call("POST", f"{room_path(args.room)}/messages", payload)
+    if not isinstance(rec, dict) or rec.get("id") is None:
+        raise QueensError(1, "invalid hub response: missing message id")
     if getattr(args, "json", False):
         print(json.dumps(rec))
     else:
-        print(f"sent #{field(rec.get('id', '?'))} to {field(args.room)} ({field(payload['kind'])})")
+        print(f"sent #{field(rec['id'])} to {field(args.room)} ({field(payload['kind'])})")
     return 0
 
 
@@ -776,7 +796,6 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
     try:
         while True:
             start_after = after
-            yielded = 0
             malformed_no_id = 0
             try:
                 for message in client.events(
@@ -785,7 +804,6 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
                     to=to,
                     on_malformed=None if once else on_malformed,
                 ):
-                    yielded += 1
                     advance(message.get("id"))
                     if as_json:
                         print(json.dumps(message), flush=True)
@@ -818,7 +836,7 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, st_path: Pa
                 sys.stderr.write(f"swarm queens watch: {field(reason)}; reconnecting\n")
             if once:
                 return 0
-            if malformed_no_id > 0 and yielded == 0 and after == start_after:
+            if malformed_no_id > 0 and after == start_after:
                 raise QueensError(
                     1,
                     "stream closed after malformed/oversized event without advancing cursor; pass --after to skip",
