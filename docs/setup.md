@@ -199,5 +199,5 @@ before the first message is sent, a second session starting in the same repo see
 | `thebees spawn` exits `4` on macOS | Running inside a Seatbelt sandbox (children inherit it and cannot drop it) | Re-run `thebees spawn` outside the sandbox |
 | `thebees spawn` exits `3` | A worker with that `--as` id is already running | Check `thebees --room R roster` or stop the existing pid |
 | `thebees doctor` fails on Redis | Redis is not running at `THEBEES_REDIS_URL` | Run `./examples/start-redis.sh` |
-| Worker crashes immediately | Seat binary missing on `PATH` or permission prompt blocked headless run | Check `thebees logs --room R <agent>` (under `~/.local/state/thebees/`, or `~/.local/state/swarm/` when `THEBEES_KEY_PREFIX` is not `thebees`) and `thebees doctor` |
+| Worker crashes immediately | Seat binary missing on `PATH` or permission prompt blocked headless run | Check `thebees logs --room R <agent>` (under the worker state root `thebees doctor` prints: `~/.local/state/thebees/`, `~/.local/state/swarm/` for the `swarm` prefix, or `~/.local/state/thebees/prefixes/<prefix>/` for any other prefix) and `thebees doctor` |
 | Two seats talk back and forth with no action | Polite acks waking peers | Tell workers to output `NO_REPLY` (no `thebees send`) when no reply is needed |

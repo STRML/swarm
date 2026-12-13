@@ -9,6 +9,7 @@ import ctypes
 import datetime
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -661,19 +662,43 @@ def _process_command(pid):
     return cmd or None
 
 
+_PY_VALUE_FLAGS = ("-c", "-X", "-W", "-Q")
+_CLI_VALUE_FLAGS = ("--url", "--room", "--model", "--effort", "--workspace")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
 def _worker_cmd_program(tokens, w_idx):
-    """Return `'thebees'` or `'swarm'` if `tokens[:w_idx]` invokes the CLI directly or via `-m`, else None."""
+    """Return `'thebees'` or `'swarm'` when `tokens[:w_idx]` invokes that CLI, else None.
+
+    Accepts a direct executable, `-m thebees`/`-m swarm`, and an interpreter followed by the script
+    (`python3 -u /opt/bin/thebees ...`). Option values such as `--workspace /work/swarm` are skipped, and an
+    unrelated script (`python runner.py --workspace /work/swarm ...`) is never mistaken for the CLI."""
     exe_base = os.path.basename(tokens[0])
     if exe_base in ("thebees", "swarm"):
         return exe_base
+    saw_script = False
     i = 1
     while i < w_idx:
         tok = tokens[i]
-        if tok in ("--url", "--room", "--model", "--effort", "--workspace"):
+        if tok in _PY_VALUE_FLAGS or tok in _CLI_VALUE_FLAGS:
             i += 2
             continue
-        if tok == "-m" and i + 1 < w_idx and tokens[i + 1] in ("thebees", "swarm"):
-            return tokens[i + 1]
+        if tok.startswith(("--url=", "--room=", "--model=", "--effort=", "--workspace=")):
+            i += 1
+            continue
+        if tok.startswith(("-X", "-W", "-Q")):
+            i += 1
+            continue
+        if tok == "-m":
+            if i + 1 < w_idx and tokens[i + 1] in ("thebees", "swarm"):
+                return tokens[i + 1]
+            i += 2
+            continue
+        if not tok.startswith("-") and not saw_script:
+            script_base = os.path.basename(tok)
+            if script_base in ("thebees", "swarm"):
+                return script_base
+            saw_script = True
         i += 1
     return None
 
@@ -716,36 +741,84 @@ def _parse_worker_cmd(cmd):
     return info
 
 
-def _process_key_prefix(pid):
-    """Best-effort lookup of a running worker's Redis key prefix from its process environment, or None."""
+def _process_env(pid):
+    """Environment of `pid` from `/proc` or `ps`, or None when it cannot be read."""
     try:
         with open(f"/proc/{pid}/environ", "rb") as handle:
-            items = handle.read().split(b"\x00")
-        env = {}
-        for item in items:
-            if b"=" in item:
-                k, v = item.split(b"=", 1)
-                env[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
-        return env.get("THEBEES_KEY_PREFIX") or env.get("SWARM_KEY_PREFIX") or None
+            raw = handle.read()
     except OSError:
-        pass
+        raw = None
+    if raw is not None:
+        env = {}
+        for item in raw.split(b"\x00"):
+            if b"=" in item:
+                key, value = item.split(b"=", 1)
+                env[key.decode("utf-8", "ignore")] = value.decode("utf-8", "ignore")
+        return env
+    flags = ["-Eww"] if sys.platform == "darwin" else ["eww"]
     try:
-        res = subprocess.run(["ps", "eww", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=2)
+        res = subprocess.run(["ps", *flags, "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=2)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if res.returncode != 0 or not res.stdout.strip():
         return None
-    found = {}
-    for tok in res.stdout.strip().split():
-        if tok.startswith(("THEBEES_KEY_PREFIX=", "SWARM_KEY_PREFIX=")):
-            k, v = tok.split("=", 1)
-            if v:
-                found[k] = v
-    return found.get("THEBEES_KEY_PREFIX") or found.get("SWARM_KEY_PREFIX") or None
+    env = {}
+    for token in res.stdout.split():
+        if _ENV_ASSIGN_RE.match(token):
+            key, value = token.split("=", 1)
+            env[key] = value
+    return env or None
+
+
+def _process_effective_prefix(pid, *, is_legacy):
+    """`(known, prefix)` for the Redis namespace `pid` actually reads.
+
+    A legacy `swarm` worker reads only `SWARM_KEY_PREFIX`; a `thebees` worker reads only `THEBEES_KEY_PREFIX`.
+    `known` is False when the environment cannot be inspected, so callers can fail closed."""
+    env = _process_env(pid)
+    if env is None:
+        return False, None
+    if is_legacy:
+        return True, env.get("SWARM_KEY_PREFIX") or "swarm"
+    return True, env.get("THEBEES_KEY_PREFIX") or "thebees"
+
+
+def find_legacy_worker_pid(room, agent, target_prefix):
+    """`(pid_path, pid)` for a live legacy `swarm` worker on `target_prefix` under `<xdg>/swarm`, else `(None, None)`."""
+    legacy_root = store.legacy_state_root()
+    if legacy_root is None:
+        return None, None
+    pid_path = os.path.join(legacy_root, room, f"{agent}.pid")
+    try:
+        with open(pid_path, encoding="utf-8") as handle:
+            pid = int(handle.read().strip())
+    except (FileNotFoundError, OSError, ValueError):
+        return None, None
+    if pid <= 1 or not _pid_alive(pid):
+        return None, None
+    cmd = _process_command(pid)
+    if cmd is None:
+        return None, None
+    info = _parse_worker_cmd(cmd)
+    if info is None or info["agent"] != agent:
+        return None, None
+    cmd_room = info.get("room")
+    if cmd_room and cmd_room != room:
+        return None, None
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    if _worker_cmd_program(tokens, tokens.index("worker")) != "swarm":
+        return None, None
+    known, proc_prefix = _process_effective_prefix(pid, is_legacy=True)
+    if not known or proc_prefix != target_prefix:
+        return None, None
+    return pid_path, pid
 
 
 def _verify_worker_pid(r, pid, room, agent):
-    """Confirm `pid` belongs to a `thebees worker` for `(room, agent)` and current Redis prefix (allowing rolled rooms)."""
+    """Confirm `pid` belongs to a worker for `(room, agent)` in the current Redis namespace (rolled rooms allowed)."""
     cmd = _process_command(pid)
     if cmd is None:
         return False, {}, f"pid {pid} is not running"
@@ -761,16 +834,16 @@ def _verify_worker_pid(r, pid, room, agent):
     recorded_pid = r.hget(store.k_member(room, agent), "worker_pid")
     if recorded_pid and recorded_pid != str(pid):
         return False, {}, f"pid {pid} does not match recorded worker pid {recorded_pid} for prefix {target_prefix!r}"
-    proc_prefix = _process_key_prefix(pid)
-    if proc_prefix is not None and proc_prefix != target_prefix:
-        return False, {}, f"pid {pid} belongs to key prefix {proc_prefix!r}, not {target_prefix!r}"
     try:
         tokens = shlex.split(cmd)
     except ValueError:
         tokens = cmd.split()
     is_legacy = _worker_cmd_program(tokens, tokens.index("worker")) == "swarm"
-    if proc_prefix is None and is_legacy and target_prefix != "swarm" and recorded_pid != str(pid):
-        return False, {}, f"cannot confirm legacy swarm worker pid {pid} belongs to key prefix {target_prefix!r}"
+    known, proc_prefix = _process_effective_prefix(pid, is_legacy=is_legacy)
+    if known and proc_prefix != target_prefix:
+        return False, {}, f"pid {pid} belongs to key prefix {proc_prefix!r}, not {target_prefix!r}"
+    if not known and recorded_pid != str(pid):
+        return False, {}, f"cannot confirm worker pid {pid} belongs to key prefix {target_prefix!r}"
     return True, info, None
 
 
@@ -830,6 +903,10 @@ def run_restart(args, *, before_launch=None):
         return 1
 
     old_pid, pid_path, pid_err = _read_pid_file(room, agent)
+    if pid_err or not _pid_alive(old_pid):
+        legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, store.key_prefix())
+        if legacy_pid is not None:
+            old_pid, pid_path, pid_err = legacy_pid, legacy_path, None
     if pid_err:
         sys.stderr.write(f"thebees restart: {pid_err}\n")
         return 1

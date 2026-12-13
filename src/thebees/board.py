@@ -3224,10 +3224,16 @@ def write_stop_file(room, agent, reason=""):
         raise OSError("invalid room or agent name")
     store.ident(room)
     store.ident(agent)
-    path = store.room_file(room, f"stop-{agent}")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(f"{reason}\n" if reason else "")
+    from thebees import spawn
+
+    paths = [store.room_file(room, f"stop-{agent}")]
+    legacy_path, legacy_pid = spawn.find_legacy_worker_pid(room, agent, store.key_prefix())
+    if legacy_pid is not None:
+        paths.append(os.path.join(os.path.dirname(legacy_path), f"stop-{agent}"))
+    for path in paths:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"{reason}\n" if reason else "")
 
 
 def copy_to_clipboard(text):

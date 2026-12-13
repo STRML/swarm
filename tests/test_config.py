@@ -1445,12 +1445,20 @@ class LegacyMigrationTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             legacy = os.path.join(tmp, "swarm")
-            for legacy_prefix in ("swarm", "bus", "team"):
+            roots = {
+                "swarm": legacy,
+                "bus": os.path.join(tmp, "thebees", "prefixes", "bus"),
+                "team": os.path.join(tmp, "thebees", "prefixes", "team"),
+            }
+            for legacy_prefix, root in roots.items():
                 env = {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": legacy_prefix}
                 with mock.patch.dict(os.environ, env, clear=False):
                     os.environ.pop("THEBEES_STATE_DIR", None)
-                    # Stable even before legacy dir is created (no mid-run flip after mkdir).
-                    self.assertEqual(store.state_root(), legacy)
+                    # Each prefix gets its own worker state root; `swarm` keeps its pre-migration directory.
+                    self.assertEqual(store.state_root(), root)
+                    self.assertEqual(
+                        store.legacy_state_root(), None if legacy_prefix == "swarm" else legacy,
+                    )
                     # Account-wide blocks and headroom caches write to primary and read both primary + legacy.
                     self.assertEqual(store.account_state_root(), os.path.join(tmp, "thebees"))
                     self.assertEqual(store.account_state_roots(), (os.path.join(tmp, "thebees"), legacy))
@@ -1474,6 +1482,7 @@ class LegacyMigrationTest(unittest.TestCase):
             for pfx in ("swarm", "thebees"):
                 with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "THEBEES_KEY_PREFIX": pfx}, clear=False):
                     os.environ.pop("THEBEES_STATE_DIR", None)
+                    os.environ.pop("CLAUDE_CONFIG_DIR", None)
                     found = blocks.find([blocks.Key("seat", "claude")])
                     self.assertIsNotNone(found)
                     self.assertEqual(found[1].code, "billing")
@@ -1494,28 +1503,53 @@ class LegacyMigrationTest(unittest.TestCase):
                 os.environ.pop("THEBEES_STATE_DIR", None)
                 os.environ.pop("THEBEES_KEY_PREFIX", None)
                 self.assertEqual(store.state_root(), os.path.join(tmp, "thebees"))
-            # Restart command parser recognizes legacy swarm workers, rejects unrelated commands with swarm in args.
-            self.assertEqual(spawn._parse_worker_cmd("python -m swarm --room r worker w claude")["agent"], "w")
-            self.assertEqual(spawn._parse_worker_cmd("/opt/bin/swarm --room r worker w claude")["agent"], "w")
+            # Restart command parser recognizes every valid invocation, rejects unrelated commands with swarm in args.
+            for cmd in (
+                "python -m swarm --room r worker w claude",
+                "/opt/bin/swarm --room r worker w claude",
+                "/usr/bin/python3 /opt/bin/swarm --room r worker w claude",
+                "/usr/bin/python3 -u /opt/bin/thebees --room r worker w claude",
+                "/opt/bin/thebees --room r worker w claude",
+                "/usr/bin/python3 -m thebees --room r worker w claude",
+                "/usr/bin/python3 -c 'import x' -m thebees --room r worker w claude",
+            ):
+                self.assertEqual(spawn._parse_worker_cmd(cmd)["agent"], "w", cmd)
             self.assertIsNone(spawn._parse_worker_cmd("python /repo/runner.py --workspace /work/swarm --room r worker w"))
+            with mock.patch.object(spawn, "_process_env", return_value={"SWARM_KEY_PREFIX": "swarm", "THEBEES_KEY_PREFIX": "bus"}):
+                self.assertEqual(spawn._process_effective_prefix(1, is_legacy=True), (True, "swarm"))
+                self.assertEqual(spawn._process_effective_prefix(1, is_legacy=False), (True, "bus"))
+            with mock.patch.object(spawn, "_process_env", return_value={}):
+                self.assertEqual(spawn._process_effective_prefix(1, is_legacy=True), (True, "swarm"))
+                self.assertEqual(spawn._process_effective_prefix(1, is_legacy=False), (True, "thebees"))
             # Restart refuses cross-prefix PIDs (e.g. bus restart targeting a legacy swarm worker).
             fake_r = mock.Mock()
             fake_r.hget.return_value = None
             with mock.patch.object(spawn, "_process_command", return_value="python -m swarm --room r worker w claude"), \
-                    mock.patch.object(spawn, "_process_key_prefix", return_value=None):
+                    mock.patch.object(spawn, "_process_effective_prefix", return_value=(True, "swarm")):
                 with mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "bus"}, clear=False):
                     ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
                     self.assertFalse(ok)
-                    self.assertIn("key prefix 'bus'", err)
+                    self.assertIn("key prefix 'swarm'", err)
                 with mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "swarm"}, clear=False):
                     ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
                     self.assertTrue(ok, err)
             with mock.patch.object(spawn, "_process_command", return_value="/opt/bin/thebees --room r worker w claude"), \
-                    mock.patch.object(spawn, "_process_key_prefix", return_value="team"), \
+                    mock.patch.object(spawn, "_process_effective_prefix", return_value=(True, "team")), \
                     mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "bus"}, clear=False):
                 ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
                 self.assertFalse(ok)
                 self.assertIn("key prefix 'team'", err)
+            # Unknown environment fails closed unless Redis recorded this exact pid.
+            with mock.patch.object(spawn, "_process_command", return_value="/opt/bin/thebees --room r worker w claude"), \
+                    mock.patch.object(spawn, "_process_effective_prefix", return_value=(False, None)), \
+                    mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "bus"}, clear=False):
+                ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
+                self.assertFalse(ok)
+                self.assertIn("cannot confirm", err)
+                fake_r.hget.return_value = "4242"
+                ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
+                self.assertTrue(ok, err)
+                fake_r.hget.return_value = None
             # Legacy SWARM_AGENT is honored for worker scoping, and base_env exports both THEBEES_* and SWARM_*.
             with mock.patch.dict(os.environ, {"SWARM_AGENT": "w-old"}, clear=False):
                 os.environ.pop("THEBEES_AGENT", None)

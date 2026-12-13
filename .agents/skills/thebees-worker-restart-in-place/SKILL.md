@@ -32,7 +32,7 @@ Restarting workers in a room this session does not coordinate needs the user's a
 
 1. Run `thebees spawn --help` to confirm the flag names, including how group membership is set. The flags and the redis key below can change between versions.
 2. Record the roster line for the seat: role, model, group, workspace.
-3. Read the pid from `<state>/<room>/<seat>.pid`, where `<state>` is `$THEBEES_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/thebees` when `THEBEES_KEY_PREFIX` is `thebees` (or unset), else `${XDG_STATE_HOME:-~/.local/state}/swarm` (`thebees doctor` prints it).
+3. Read the pid from `<state>/<room>/<seat>.pid`, where `<state>` is `$THEBEES_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/thebees` for the `thebees` prefix (or unset), `${XDG_STATE_HOME:-~/.local/state}/swarm` for `swarm`, and `${XDG_STATE_HOME:-~/.local/state}/thebees/prefixes/<prefix>` for any other prefix (`thebees doctor` prints it). When the primary pid file is missing or stale and the prefix is not `swarm`, the script also checks a live legacy `swarm` worker's `<xdg>/swarm/<room>/<seat>.pid` and restarts it if its `SWARM_KEY_PREFIX` matches.
 4. Read the state with `redis-cli hget <prefix>:member:<room>:<seat> state` against the room's redis (`$THEBEES_REDIS_URL`; `<prefix>` is `$THEBEES_KEY_PREFIX`, default `thebees`).
 5. Continue only if the state is `waiting`. Never stop a worker in the middle of a turn. A `blocked` seat has an account or billing problem that a restart does not fix.
 6. Run the helper without `--go` and read the plan.
@@ -46,7 +46,7 @@ bash scripts/restart-worker.sh <room> <seat> -- \
 # then the same command with --go before <room>
 ```
 
-Add the group flag and any other original spawn flags after `--`. The script reads `THEBEES_REDIS_URL`, `THEBEES_KEY_PREFIX` and `THEBEES_STATE_DIR` the same way `thebees` does, and a `--url` on the running worker's command line wins over `THEBEES_REDIS_URL`. It checks the pid's command line is `-m thebees ... --room <room> worker <seat>` before it signals anything. It counts the restart confirmed when the new pid is alive and the seat is `waiting` or `working` (a seat with queued messages starts a turn at once), within `RESTART_CONFIRM_SECS` (default 60). If it reports "not confirmed", check the roster before running anything again.
+Add the group flag and any other original spawn flags after `--`. The script reads `THEBEES_REDIS_URL`, `THEBEES_KEY_PREFIX` and `THEBEES_STATE_DIR` the same way `thebees` does, and a `--url` on the running worker's command line wins over `THEBEES_REDIS_URL`. It checks the pid's command line invokes `thebees` or legacy `swarm` (directly, as `-m thebees`/`-m swarm`, or as an interpreter's script path) for `--room <room> worker <seat>`, then verifies the worker's effective Redis prefix (`SWARM_KEY_PREFIX` for a legacy `swarm` worker, `THEBEES_KEY_PREFIX` for `thebees`; a recorded `worker_pid` when the environment cannot be read) before it signals anything. It counts the restart confirmed when the new pid is alive and the seat is `waiting` or `working` (a seat with queued messages starts a turn at once), within `RESTART_CONFIRM_SECS` (default 60). If it reports "not confirmed", check the roster before running anything again.
 
 Use SIGTERM on the recorded pid for this. `thebees stop <seat>` is the command for taking a member out of the room at close-out.
 

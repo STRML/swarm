@@ -115,12 +115,36 @@ def account_state_roots():
 
 
 def state_root():
+    """Worker state directory: one isolated root per Redis prefix.
+
+    `thebees` keeps `$XDG_STATE_HOME/thebees` and `swarm` keeps its pre-migration `$XDG_STATE_HOME/swarm`; every
+    other prefix gets its own `$XDG_STATE_HOME/thebees/prefixes/<prefix>` so two namespaces never share pid locks
+    or stop sentinels. `THEBEES_STATE_DIR` overrides all of them."""
     if os.environ.get("THEBEES_STATE_DIR"):
         return os.path.abspath(os.environ["THEBEES_STATE_DIR"])
     xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    if key_prefix() != DEFAULT_PREFIX:
+    prefix = key_prefix()
+    if prefix == DEFAULT_PREFIX:
+        return os.path.join(xdg, "thebees")
+    if prefix == "swarm":
         return os.path.join(xdg, "swarm")
-    return os.path.join(xdg, "thebees")
+    if prefix in (".", ".."):
+        raise SystemExit(f"thebees: THEBEES_KEY_PREFIX={prefix!r} cannot be a state directory name")
+    return os.path.join(xdg, "thebees", "prefixes", prefix)
+
+
+def legacy_state_root():
+    """Pre-migration `<xdg>/swarm` root for legacy `swarm` workers, or None when it is the primary root or overridden."""
+    if os.environ.get("THEBEES_STATE_DIR"):
+        return None
+    xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    legacy = os.path.join(xdg, "swarm")
+    try:
+        if os.path.realpath(legacy) == os.path.realpath(state_root()):
+            return None
+    except OSError:
+        pass
+    return legacy
 
 
 def room_file(room, name):

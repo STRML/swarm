@@ -303,6 +303,10 @@ class Worker:
                 sys.exit(3)
         except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
             pass
+        legacy_pid = thebees_spawn.find_legacy_worker_pid(self.room, self.agent, store.key_prefix())[1]
+        if legacy_pid is not None:
+            sys.stderr.write(f"thebees worker: {self.agent} already running as pid {legacy_pid}\n")
+            sys.exit(3)
         write_atomic(pid_file, str(os.getpid()))
         r = getattr(self, "r", None)
         if r is not None:
