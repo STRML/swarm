@@ -1558,7 +1558,31 @@ class TestQueensCLI(unittest.TestCase):
             self.assertNotIn("leaving_hub", stored_record())
         self.assertEqual(stored_record()["generation"], "g-old")
 
-        # 2. Interrupted leave with --hub: DELETE succeeds, first local save fails once, retry 404 clears it.
+        # 2. Interrupted leave with --hub: DELETE succeeds, the stamp is persisted, then the final unlink
+        # fails once. A retry against the same hub (now 404) completes the cleanup.
+        seed_legacy()
+        self.hub.queens["alice:old"] = {"queen_id": "alice:old"}
+        real_unlink = Path.unlink
+        state_path = Path(self.state_file)
+        unlink_failed = {"count": 0}
+
+        def flaky_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == state_path and unlink_failed["count"] == 0:
+                unlink_failed["count"] += 1
+                raise OSError("simulated interrupted unlink")
+            real_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", flaky_unlink):
+            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old", "--hub", self.base_url])
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(stored_record()["leaving_hub"], self.base_url)
+        self.assertNotIn("alice:old", self.hub.queens)
+        rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old", "--hub", self.base_url])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(Path(self.state_file).exists())
+
+        # 3. Same interrupted retry without --hub, with QUEENS_URL selecting the hub, injected at the
+        # final empty-store save instead of the unlink.
         seed_legacy()
         self.hub.queens["alice:old"] = {"queen_id": "alice:old"}
         real_save_store = queens.save_store
@@ -1570,19 +1594,6 @@ class TestQueensCLI(unittest.TestCase):
                 raise queens.QueensError(1, "simulated interrupted local save")
             real_save_store(path, data)
 
-        with mock.patch("thebees.queens.save_store", side_effect=flaky_save):
-            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old", "--hub", self.base_url])
-        self.assertEqual(rc, 1, err)
-        self.assertEqual(stored_record()["leaving_hub"], self.base_url)
-        self.assertNotIn("alice:old", self.hub.queens)
-        rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old", "--hub", self.base_url])
-        self.assertEqual(rc, 0, err)
-        self.assertFalse(Path(self.state_file).exists())
-
-        # 3. Same interrupted retry without --hub, with QUEENS_URL selecting the hub.
-        seed_legacy()
-        self.hub.queens["alice:old"] = {"queen_id": "alice:old"}
-        failed["count"] = 0
         with mock.patch("thebees.queens.save_store", side_effect=flaky_save):
             rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old"])
         self.assertEqual(rc, 1, err)
@@ -1612,7 +1623,7 @@ class TestQueensCLI(unittest.TestCase):
         for label, first, first_rc in (
             ("unreachable", queens.QueensError(3, "cannot reach hub", status=None), 3),
             ("503", queens.QueensError(1, "HTTP 503: unavailable", transient=True, status=503), 1),
-            ("301", queens.QueensError(1, "HTTP 301: redirect refused", status=301), 1),
+            ("302", queens.QueensError(1, "HTTP 302: redirect refused", status=302), 1),
         ):
             with self.subTest(label):
                 seed_legacy()
@@ -1637,6 +1648,28 @@ class TestQueensCLI(unittest.TestCase):
                     self.assertEqual(rc, 1, err)
                     self.assertTrue(Path(self.state_file).exists())
                     self.assertNotIn("leaving_hub", stored_record())
+
+        # 6. status PUT payloads never leak the local-only leaving_hub marker.
+        Path(self.state_file).write_text(json.dumps({
+            "version": 2,
+            "queens": {"alice:old": {
+                "queen_id": "alice:old",
+                "cwd": "/tmp/legacy-old",
+                "generation": "g-old",
+                "hub": self.base_url,
+                "leaving_hub": self.base_url,
+                "summary": "before",
+            }},
+            "by_cwd": {"/tmp/legacy-old": ["alice:old"]},
+        }), encoding="utf-8")
+        self.hub.requests.clear()
+        rc, _, err = self.run_cli(["queens", "status", "--id", "alice:old", "after"])
+        self.assertEqual(rc, 0, err)
+        put_bodies = [body for m, _, _, body in self.hub.requests if m == "PUT"]
+        self.assertEqual(len(put_bodies), 1)
+        self.assertNotIn("leaving_hub", put_bodies[0])
+        self.assertNotIn("hub", put_bodies[0])
+        self.assertEqual(put_bodies[0]["summary"], "after")
 
 
 if __name__ == "__main__":
