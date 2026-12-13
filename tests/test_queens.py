@@ -1480,7 +1480,8 @@ class TestQueensCLI(unittest.TestCase):
             rc, _, err = self.run_cli(["queens", "join", "--id", "alice:roomlock"], env_extra=env)
             self.assertEqual(rc, 0, err)
 
-        # Interrupted leave retry (404) on legacy record without `hub`: succeeds without `--hub`, fails with explicit `--hub`.
+        # Wrong-hub 404 on a legacy record without `hub` never deletes the local registration,
+        # whether the hub came from `--hub` or from QUEENS_URL, and repeats stay refused.
         with tempfile.TemporaryDirectory() as tmp:
             env = {**base_env, "XDG_STATE_HOME": tmp}
             legacy = Path(tmp) / "swarm" / "queens.json"
@@ -1491,16 +1492,15 @@ class TestQueensCLI(unittest.TestCase):
                 "by_cwd": {"/tmp/old-retry": ["alice:old"]},
             })
             legacy.write_text(legacy_payload, encoding="utf-8")
-            # Explicit --hub override against 404 refuses to drop a legacy record whose hub is unknown.
-            rc, _, err = self.run_cli(
-                ["queens", "leave", "--id", "alice:old", "--hub", self.base_url], env_extra=env,
-            )
-            self.assertEqual(rc, 1)
-            self.assertIn("alice:old", json.loads(legacy.read_text(encoding="utf-8"))["queens"])
-            # Retrying without --hub clears the already-deleted legacy record cleanly.
-            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old"], env_extra=env)
-            self.assertEqual(rc, 0, err)
-            self.assertFalse(legacy.exists())
+            for cmd, extra_env in (
+                (["queens", "leave", "--id", "alice:old", "--hub", self.base_url], {}),
+                (["queens", "leave", "--id", "alice:old"], {"QUEENS_URL": self.base_url}),
+                (["queens", "leave", "--id", "alice:old"], {}),
+            ):
+                rc, _, err = self.run_cli(cmd, env_extra={**env, **extra_env})
+                self.assertEqual(rc, 1, (cmd, err))
+                record = json.loads(legacy.read_text(encoding="utf-8"))["queens"]["alice:old"]
+                self.assertNotIn("leaving_hub", record)
 
         # Leave on writable legacy swarm/queens.json succeeds when unused primary thebees/ cannot be created.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1523,6 +1523,89 @@ class TestQueensCLI(unittest.TestCase):
                 self.assertFalse(legacy.exists())
             finally:
                 os.chmod(tmp, 0o755)
+
+    def test_leave_404_and_interrupted_retry_for_legacy_records(self) -> None:
+        def seed_legacy() -> None:
+            Path(self.state_file).write_text(json.dumps({
+                "version": 2,
+                "queens": {"alice:old": {"queen_id": "alice:old", "cwd": "/tmp/legacy-old", "generation": "g-old"}},
+                "by_cwd": {"/tmp/legacy-old": ["alice:old"]},
+            }), encoding="utf-8")
+
+        def stored_record() -> dict:
+            return json.loads(Path(self.state_file).read_text(encoding="utf-8"))["queens"]["alice:old"]
+
+        def wrong_hub_client(url: str = "http://127.0.0.1:9999") -> queens.Client:
+            client = queens.Client(url)
+            patcher = mock.patch.object(
+                client, "call", side_effect=queens.QueensError(1, "HTTP 404: no such queen", status=404),
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            return client
+
+        # 1. Wrong-hub 404 (QUEENS_URL and --hub) refuses and retains the legacy record without a stamp leak.
+        seed_legacy()
+        wrong_commands = (
+            ["queens", "leave", "--id", "alice:old"],
+            ["queens", "leave", "--id", "alice:old", "--hub", "http://127.0.0.1:9999"],
+        )
+        for cmd in wrong_commands:
+            with mock.patch("thebees.queens._build_client", return_value=wrong_hub_client()):
+                rc, _, err = self.run_cli(cmd)
+            self.assertEqual(rc, 1, (cmd, err))
+            self.assertTrue(Path(self.state_file).exists())
+            self.assertNotIn("leaving_hub", stored_record())
+        self.assertEqual(stored_record()["generation"], "g-old")
+
+        # 2. Interrupted leave with --hub: DELETE succeeds, first local save fails once, retry 404 clears it.
+        seed_legacy()
+        self.hub.queens["alice:old"] = {"queen_id": "alice:old"}
+        real_save_store = queens.save_store
+        failed = {"count": 0}
+
+        def flaky_save(path: Path, data: dict) -> None:
+            if not data.get("queens") and failed["count"] == 0:
+                failed["count"] += 1
+                raise queens.QueensError(1, "simulated interrupted local save")
+            real_save_store(path, data)
+
+        with mock.patch("thebees.queens.save_store", side_effect=flaky_save):
+            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old", "--hub", self.base_url])
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(stored_record()["leaving_hub"], self.base_url)
+        self.assertNotIn("alice:old", self.hub.queens)
+        rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old", "--hub", self.base_url])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(Path(self.state_file).exists())
+
+        # 3. Same interrupted retry without --hub, with QUEENS_URL selecting the hub.
+        seed_legacy()
+        self.hub.queens["alice:old"] = {"queen_id": "alice:old"}
+        failed["count"] = 0
+        with mock.patch("thebees.queens.save_store", side_effect=flaky_save):
+            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old"])
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(stored_record()["leaving_hub"], self.base_url)
+        rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(Path(self.state_file).exists())
+
+        # 4. Interrupted leave on hub A then a retry against wrong hub B refuses and keeps leaving_hub=A.
+        Path(self.state_file).write_text(json.dumps({
+            "version": 2,
+            "queens": {"alice:old": {
+                "queen_id": "alice:old",
+                "cwd": "/tmp/legacy-old",
+                "generation": "g-old",
+                "leaving_hub": self.base_url,
+            }},
+            "by_cwd": {"/tmp/legacy-old": ["alice:old"]},
+        }), encoding="utf-8")
+        with mock.patch("thebees.queens._build_client", return_value=wrong_hub_client()):
+            rc, _, err = self.run_cli(["queens", "leave", "--id", "alice:old", "--hub", "http://127.0.0.1:9999"])
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(stored_record()["leaving_hub"], self.base_url)
 
 
 if __name__ == "__main__":

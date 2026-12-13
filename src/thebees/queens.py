@@ -823,7 +823,7 @@ def _build_client(args: argparse.Namespace, qcfg: dict) -> Client:
     )
 
 
-LOCAL_STATE_FIELDS = frozenset({"queen_id", "cwd", "keepalive_pid", "generation", "hub"})
+LOCAL_STATE_FIELDS = frozenset({"queen_id", "cwd", "keepalive_pid", "generation", "hub", "leaving_hub"})
 
 
 def _put_queen(client: Client, state: dict) -> dict:
@@ -1147,25 +1147,44 @@ def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
         queen_id = resolved or explicit_id or configured or default_id(qcfg)
         for owner_path, _ in owners:
             _require_writable_owner(owner_path, locked_paths)
-        # Invalidate any running keepalive before DELETE so a failed local cleanup cannot resurrect the queen.
-        for owner_path, owner_st in owners:
-            cur = owner_st["queens"].get(queen_id)
-            if isinstance(cur, dict) and cur.get("keepalive_pid") is not None:
-                updated = dict(cur)
-                updated.pop("keepalive_pid", None)
-                updated["generation"] = uuid.uuid4().hex
-                owner_st["queens"][queen_id] = updated
-                save_store(owner_path, owner_st)
-        explicit_hub = bool(getattr(args, "hub", None))
+        # A 404 only proves the remote is already gone when this local record was last left on the hub
+        # we are deleting from. Records without a hub are only clearable after a stamped leaving_hub.
         can_clear_404 = bool(owners) and all(
-            (hub := owner_st["queens"][queen_id].get("hub")) == client.url
-            or (hub is None and not explicit_hub)
+            owner_st["queens"][queen_id].get("hub") == client.url
+            or owner_st["queens"][queen_id].get("leaving_hub") == client.url
             for _, owner_st in owners
         )
+        # Invalidate any running keepalive before DELETE so a failed local cleanup cannot resurrect the queen,
+        # and stamp legacy records (no hub) with the hub we are deleting from so an interrupted leave can retry.
+        stamped_leaving: list[tuple[Path, dict]] = []
+        for owner_path, owner_st in owners:
+            cur = owner_st["queens"].get(queen_id)
+            if not isinstance(cur, dict):
+                continue
+            updated = dict(cur)
+            changed = False
+            if updated.get("keepalive_pid") is not None:
+                updated.pop("keepalive_pid", None)
+                updated["generation"] = uuid.uuid4().hex
+                changed = True
+            if updated.get("hub") is None and updated.get("leaving_hub") is None:
+                updated["leaving_hub"] = client.url
+                changed = True
+                stamped_leaving.append((owner_path, owner_st))
+            if changed:
+                owner_st["queens"][queen_id] = updated
+                save_store(owner_path, owner_st)
         try:
             client.call("DELETE", queen_path(queen_id))
         except QueensError as exc:
-            if not (can_clear_404 and exc.status == 404):
+            if can_clear_404 and exc.status == 404:
+                pass  # interrupted leave retried against the same hub: remote is already gone
+            else:
+                if exc.status is not None and 400 <= exc.status < 500:
+                    # Definitive client rejection: this call did not delete the remote, so drop the stamp.
+                    for owner_path, owner_st in stamped_leaving:
+                        owner_st["queens"][queen_id].pop("leaving_hub", None)
+                        save_store(owner_path, owner_st)
                 raise
         for owner_path, owner_st in owners:
             owner_st["queens"].pop(queen_id, None)
