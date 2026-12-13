@@ -306,6 +306,18 @@ def codex_recovered_at(key):
 SKIP_LEGACY_ERRNOS = (
     errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.EACCES, errno.EROFS, errno.EPERM, errno.ELOOP,
 )
+UNLOCKABLE_LEGACY_ERRNOS = (errno.EACCES, errno.EROFS, errno.EPERM)
+
+
+def _legacy_mark_exists(path):
+    """Whether a legacy block mark exists, treating an unreadable parent as existing so the lock fails closed."""
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 @contextmanager
@@ -325,6 +337,8 @@ def locked(key, purpose="mark", *, blocking=True):
                 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             except OSError as exc:
                 if idx > 0 and exc.errno in SKIP_LEGACY_ERRNOS:
+                    if exc.errno in UNLOCKABLE_LEGACY_ERRNOS and _legacy_mark_exists(path):
+                        raise
                     continue
                 raise
             try:

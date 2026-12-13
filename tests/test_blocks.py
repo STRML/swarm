@@ -216,3 +216,19 @@ class MultiStoreLockTest(unittest.TestCase):
         (legacy_root / "blocked").write_text("not a directory", encoding="utf-8")
         self.assertTrue(blocks.remove(self.key))
         self.assertFalse(self.primary.exists())
+
+    def test_a_read_only_legacy_lock_fails_closed_when_the_legacy_mark_exists(self):
+        old = self.mark()
+        for path in (self.primary, self.legacy):
+            self.write_mark(path, old)
+        lock_path = self.legacy.with_suffix(".mark.lock")
+        fd = self.hold(lock_path)
+        os.chmod(lock_path, 0o400)
+        try:
+            with self.assertRaises(PermissionError):
+                blocks.remove(self.key, expected=old)
+            self.assertTrue(self.legacy.exists())
+            self.assertTrue(self.primary.exists())
+        finally:
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_UN)
