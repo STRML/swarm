@@ -4,7 +4,7 @@ A subscription does not bill these prices, but they track how fast each model us
 import re
 from typing import NamedTuple
 
-AS_OF = "2026-12-01"
+AS_OF = "2026-12-14"
 # Share of fresh input, cached input and output in a long-lived worker's tokens, from 42 turns of a real one
 # (74.4M fresh, 7692M cached, 17.9M output).
 AGENT_MIX = (0.0096, 0.9881, 0.0023)
@@ -18,6 +18,7 @@ class Rate(NamedTuple):
 
 
 RATES = {
+    "gpt-6.3-astra": Rate(8, 0.40, 40),
     "gpt-6.2-astra": Rate(8, 0.40, 40),
     "gpt-6.2-sol": Rate(2, 0.10, 10),
     "gpt-6-astra": Rate(10, 1.00, 50),

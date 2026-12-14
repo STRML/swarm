@@ -114,6 +114,61 @@ class TableTests(RatingsCase):
         self.assertIn("No ratings in", text)
         self.assertNotIn("beaten by", text)
 
+    def test_cost_scale_updates_rates_table_beaten_by_and_notes(self):
+        with open(self.config, "w") as f:
+            f.write(CONFIG.replace(
+                "- {model: big, index: 70, effort: max, seats: [a]}",
+                "- {model: big, index: 70, effort: max, seats: [a], cost_scale: 0.1}",
+            ))
+        rows = {(r["model"], r["effort"]): r for r in self.rows()}
+        self.assertAlmostEqual(rows[("big", "max")]["task_usd"], 1.0)
+        self.assertEqual(rows[("big", "max")]["cost_scale"], 0.1)
+        self.assertIsNone(rows[("big", "max")]["beaten_by"])
+        self.assertEqual(rows[("house/lean", "max")]["beaten_by"], "big max")
+        text = self.table("--role", "top")
+        self.assertIn("cost_scale 0.1", text)
+
+    def test_cost_scale_one_omits_note_and_local_ignores_cost_scale(self):
+        cfg = (
+            'seats: {a: {kind: claude}, gpu: {kind: cmd, local: true, launcher: [x]}}\n'
+            'models:\n'
+            '  - {model: big, index: 70, effort: max, seats: [a], cost_scale: 1}\n'
+            '  - {model: bare, index: 70, effort: high, seats: [a], cost_scale: 0.2}\n'
+            '  - {model: gpu-box/local-m, index: 40, effort: high, seats: [gpu], cost_scale: 0.5}\n'
+            'roles: {top: {min: 60, max: 80}}\n'
+            'local: {roles: [top]}\n'
+        )
+        with open(self.config, "w") as f:
+            f.write(cfg)
+        rows = {(r["model"], r["effort"]): r for r in self.rows()}
+        self.assertEqual(rows[("big", "max")]["cost_scale"], 1.0)
+        self.assertIsNone(rows[("bare", "high")]["task_usd"])
+        self.assertEqual(rows[("gpu-box/local-m", "high")]["task_usd"], 0)
+        self.assertNotIn("cost_scale", rows[("gpu-box/local-m", "high")])
+        text = self.table("--role", "top")
+        self.assertNotIn("cost_scale 1", text)
+        self.assertNotIn("cost_scale 0.5", text)
+
+    def test_rates_respects_model_roles_and_global_beaten_by(self):
+        cfg = (
+            'seats: {a: {kind: claude}, b: {kind: codex}}\n'
+            'models:\n'
+            '  - {model: big, index: 70, effort: max, seats: [a]}\n'
+            '  - {model: house/lean, index: 70, effort: max, seats: [b], roles: [verifier]}\n'
+            'roles:\n'
+            '  deep: {min: 60, max: 80}\n'
+            '  verifier: {min: 60, max: 80, writes: false}\n'
+        )
+        with open(self.config, "w") as f:
+            f.write(cfg)
+        deep_rows = json.loads(self.table("--json", "--role", "deep"))["rates"]
+        self.assertEqual([r["model"] for r in deep_rows], ["big"])
+        self.assertIsNone(deep_rows[0]["beaten_by"])
+        ver_rows = {r["model"]: r for r in json.loads(self.table("--json", "--role", "verifier"))["rates"]}
+        self.assertEqual(ver_rows["big"]["beaten_by"], "house/lean max")
+        all_rows = {r["model"]: r for r in json.loads(self.table("--json"))["rates"]}
+        self.assertIsNone(all_rows["big"]["beaten_by"])
+
 
 PICK_CONFIG = """
 seats: {a: {kind: claude}, b: {kind: codex}}
@@ -229,6 +284,59 @@ class PickTests(RatingsCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(self.pick({"a": 5, "b": 5})["model"], "big")
         self.assertIn("picking without ratings", err.getvalue())
+
+    def test_cost_scale_moves_a_model_onto_the_pareto_line(self):
+        # big is $10 -> $1 at cost_scale 0.1, half of lean ($2): lean is docked log2(2) * 30 = 30 pts.
+        self.rewrite("seats: [a]}", "seats: [a], cost_scale: 0.1}")
+        self.assertEqual(self.pick({"a": 0, "b": 29})["harness"], "a")
+        self.assertEqual(self.pick({"a": 0, "b": 31})["harness"], "b")
+
+    def test_cost_scale_zero_acts_as_free_task(self):
+        self.rewrite("seats: [a]}", "seats: [a], cost_scale: 0}")
+        self.assertEqual(self.pick({"a": 0, "b": 40})["harness"], "a")
+
+    def test_cost_scale_tie_breaker_at_pareto_weight_zero(self):
+        self.rewrite("seats: [a]}", "seats: [a], cost_scale: 0.1}")
+        with open(self.config, "a") as f:
+            f.write("pareto_weight: 0\n")
+        self.assertEqual(self.pick({"a": 5, "b": 5})["harness"], "a")
+
+    def test_cost_scale_on_unrated_model_still_gets_worst_dock(self):
+        self.rewrite("roles:", "  - {model: unknown, index: 70, effort: max, seats: [a], cost_scale: 0.01}\nroles:")
+        self.assertEqual(self.pick({"a": 40, "b": 0})["model"], "house/lean")
+
+    def test_cost_scale_overflow_guard_returns_none(self):
+        cfg = thebees_config.load()
+        huge = ratings.Ratings("", "", {"big": {"max": ratings.Rating(70, 1e308)}})
+        entry = {"model": "big", "index": 70, "effort": "max", "seats": ["a"], "cost_scale": 10}
+        self.assertIsNone(thebees_config.rating_of(cfg, huge, "a", entry))
+
+    def test_invalid_cost_scale_fails_config_load(self):
+        for bad in ("-0.5", "true", '"0.5"', ".nan", ".inf", "1000000001"):
+            with self.subTest(bad=bad):
+                self.rewrite("seats: [a]}", f"seats: [a], cost_scale: {bad}}}")
+                with self.assertRaisesRegex(SystemExit, r"models\[0\]\.cost_scale"):
+                    thebees_config.load()
+        self.rewrite("seats: [a]}", "seats: [a], cost_scale: 1000000000}")
+        self.assertEqual(thebees_config.load()["models"][0]["cost_scale"], 1000000000)
+
+    def test_band_model_prefers_role_allowed_entries_before_fallback(self):
+        cfg_text = (
+            "seats: {a: {kind: codex}, b: {kind: claude}}\n"
+            "models:\n"
+            "  - {model: mid, index: 57, effort: medium, seats: [a], roles: [deep]}\n"
+            "  - {model: hi, index: 61, effort: high, seats: [a], roles: [verifier]}\n"
+            "  - {model: only-ver, index: 60, effort: high, seats: [b], roles: [verifier]}\n"
+            "roles:\n"
+            "  deep: {min: 56, max: 62}\n"
+            "  verifier: {min: 56, max: 62, writes: false}\n"
+        )
+        with open(self.config, "w") as f:
+            f.write(cfg_text)
+        cfg = thebees_config.load()
+        self.assertEqual(thebees_config.band_model(cfg, "verifier", "a")["model"], "hi")
+        self.assertEqual(thebees_config.band_model(cfg, "deep", "a")["model"], "mid")
+        self.assertEqual(thebees_config.band_model(cfg, "deep", "b")["model"], "only-ver")
 
 
 if __name__ == "__main__":

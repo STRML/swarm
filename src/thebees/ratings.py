@@ -109,13 +109,21 @@ def lookup(ratings, model, effort):
     return ratings.models.get(bare[:match.start()], {}).get(match.group(1))
 
 
-def beaten_by(row, rows):
-    """The cheapest row that costs less and is rated at least as high, to the whole point, or None."""
+def beaten_by(row, rows, *, check_roles=False):
+    """The cheapest row that costs less and is rated at least as high, to the whole point, or None.
+
+    When `check_roles` is True, a role-restricted model only beats rows whose allowed roles are a subset of its own."""
     if row["rated"] is None or row["task_usd"] is None:
         return None
+    row_roles = set(row.get("roles") or ())
     better = [
         other for other in rows
         if other["rated"] is not None and other["task_usd"] is not None
         and round(other["rated"]) >= round(row["rated"]) and other["task_usd"] < row["task_usd"]
+        and (
+            not check_roles
+            or not other.get("roles")
+            or (bool(row_roles) and row_roles <= set(other["roles"]))
+        )
     ]
     return min(better, key=lambda other: other["task_usd"], default=None)

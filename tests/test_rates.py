@@ -52,6 +52,9 @@ class LookupTests(unittest.TestCase):
     def test_cost_prices_each_kind_of_token(self):
         self.assertAlmostEqual(rates.cost(rates.Rate(8, 0.4, 40), 1_000_000, 10_000_000, 100_000), 8 + 4 + 4)
 
+    def test_gpt_6_3_astra_rate_is_known(self):
+        self.assertEqual(rates.lookup("gpt-6.3-astra"), rates.Rate(8, 0.40, 40))
+
     def test_the_agent_mix_adds_up(self):
         self.assertAlmostEqual(sum(rates.AGENT_MIX), 1.0)
 

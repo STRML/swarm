@@ -53,7 +53,8 @@ Then ask which models each role should use, one role at a time. Offer the defaul
 keep them unless the user names another. List each model at its vendor's API-default effort, which is how the ratings are
 read, and offer that effort first. Never offer `xhigh` or `max`: they cost several times as much for a few index points.
 With ratings in, go through each vendor the user has and offer the model and effort pairs that no cheaper pair of that
-vendor matches (`thebees rates` marks the others `beaten by`), and place each pair in the band its rating fits.
+vendor matches (`thebees rates` marks the others `beaten by`), and place each pair in the band its rating fits. If a vendor
+has a temporary usage promotion (such as 3× allowance on a model), add `cost_scale` (e.g. `cost_scale: 0.333`) on that `models:` entry so Pareto docking and `thebees rates` reflect the effective cost without editing `ratings.json`.
 
 The `index` is a capability score. A role only gets models inside its band, so a run stays at one level.
 

@@ -310,6 +310,7 @@ bands.
 per task and is rated at least as high, or at most `pareto_margin` points lower (default 5). Being off it costs `pareto_weight` points of headroom (default 30) for each doubling of cost over that
 other candidate, so one that costs five times as much needs 70 more points to win. A throttled seat can't set the line, live members still spread
 the work through `spread_penalty`, and an unrated candidate takes the largest dock. `pareto_weight: 0` leaves cost as the last tie-breaker only.
+A model entry may also set `cost_scale` (a finite number from `0` to `1e9` inclusive, e.g. `cost_scale: 0.333` for a temporary 3× usage promotion) to scale its `task_usd` for both Pareto docking and `thebees rates` without editing `ratings.json` (it does not scale board token cost estimates or local seats).
 
 To fill the file from [Artificial Analysis](https://artificialanalysis.ai/), create a free API key there and run `thebees ratings fetch`.
 It reads the key from `AA_API_KEY`, or from a command in your config:
@@ -335,7 +336,7 @@ Claude seats accept the CLI's own aliases, such as `opus` and `sonnet`. When a f
 `index`, because the score in the config doesn't change with it.
 
 Pass `--harness` to bypass the picker. Without `--model`, `thebees` then runs the lowest-scored model in the role's band that
-the seat serves, with that entry's `effort` on `claude`, `codex` and `omp` seats (`agy` and `cmd` ignore `effort`, and `cmd`
+the seat serves (preferring entries whose `roles:` allow the role, and falling back to any in-band model on that seat when none match), with that entry's `effort` on `claude`, `codex` and `omp` seats (`agy` and `cmd` ignore `effort`, and `cmd`
 ignores `model` too). Passing `--model` skips the band entry and its `effort`; pass `--effort` explicitly if you want one. If
 the band holds no model for the seat (or the role has no band), the harness uses its own default; a band with non-numeric
 `min` or `max` is a config error. Respawning with `--harness` re-applies the band's model unless `--model` is given.

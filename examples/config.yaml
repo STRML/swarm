@@ -65,6 +65,7 @@ models:
   # - {model: claude-fable-5-2, index: 60, seats: [claude], limit: fable}
   # Restrict a model to specific roles (unknown role names are a config error; --harness/--model ignores it):
   # - {model: gemini-4-neon-high, index: 58, seats: [agy], roles: [verifier]}
+  # Add `cost_scale: 0.333` on a cloud model entry above to scale its benchmark task_usd during a 3x usage promo.
   # - {model: gpu-box/deepseek-v4, index: 48, seats: [omp-local]}
 
 # Each role gets an intelligence band so a run stays at a consistent level.

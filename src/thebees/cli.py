@@ -2,6 +2,7 @@
 import argparse
 import codecs
 import json
+import math
 import os
 import re
 import shutil
@@ -1251,33 +1252,49 @@ def resolved_model(cfg, entry):
 
 def rate_rows(cfg, role):
     band = thebees_config.role_band(cfg, role) if role else None
+    local_roles = set((cfg.get("local") or {}).get("roles") or ())
     rows = []
     for entry in cfg["models"]:
         index, seats = entry.get("index"), entry.get("seats") or []
-        if band and (index is None or not band["min"] <= index <= band["max"]):
-            continue
         local = bool(seats) and all(cfg["seats"].get(seat, {}).get("local") for seat in seats)
-        rows.append((resolved_model(cfg, entry), entry.get("effort"), index, seats, local))
+        if band:
+            if not thebees_config.role_allowed(entry, role) or index is None:
+                continue
+            if local and role in local_roles:
+                if index > band["max"]:
+                    continue
+            elif not band["min"] <= index <= band["max"]:
+                continue
+        rows.append((resolved_model(cfg, entry), entry.get("effort"), index, seats, local, entry.get("cost_scale"), entry.get("roles")))
     if not role:
         listed = {row[0] for row in rows}
-        rows += [(model, None, None, [], False) for model in {**rates.RATES, **cfg["rates"]} if model not in listed]
+        rows += [(model, None, None, [], False, None, None) for model in {**rates.RATES, **cfg["rates"]} if model not in listed]
     found = ratings.load()
     table = [rate_row(cfg, found, *row) for row in rows]
     for row in table:
-        better = ratings.beaten_by(row, table)
+        better = ratings.beaten_by(row, table, check_roles=role is None)
         row["beaten_by"] = better and " ".join(filter(None, (better["model"], better["effort"])))
     return found, table
 
 
-def rate_row(cfg, found, model, effort, index, seats, local):
+def rate_row(cfg, found, model, effort, index, seats, local, cost_scale=None, roles=None):
     rate = rates.Rate(0, 0, 0) if local else rates.lookup(model, cfg["rates"])
     rating = ratings.lookup(found, model, effort)
-    return {
+    task_usd = 0 if local else rating and rating.task_usd
+    if not local and task_usd is not None and cost_scale is not None:
+        scaled = task_usd * float(cost_scale)
+        task_usd = scaled if math.isfinite(scaled) else None
+    row = {
         "model": model, "effort": effort, "index": index, "rated": rating and rating.index, "seats": seats, "local": local,
         **(rate._asdict() if rate else dict.fromkeys(rates.Rate._fields)),
         "agent_100m": round(rates.agent_cost(rate), 2) if rate else None,
-        "task_usd": 0 if local else rating and rating.task_usd,
+        "task_usd": task_usd,
     }
+    if not local and cost_scale is not None:
+        row["cost_scale"] = float(cost_scale)
+    if roles:
+        row["roles"] = list(roles)
+    return row
 
 
 def cheapest_first(row):
@@ -1290,6 +1307,8 @@ def cheapest_first(row):
 def rate_notes(row):
     if row["rated"] is not None and row["index"] is not None and round(row["rated"]) != round(row["index"]):
         yield f"config says {row['index']:g}, rated {row['rated']:g}"
+    if row.get("cost_scale") is not None and row["cost_scale"] != 1:
+        yield f"cost_scale {row['cost_scale']:g}"
     if row["beaten_by"]:
         yield f"beaten by {row['beaten_by']}"
     if row["seats"] and row["effort"] is None and row["rated"] is None:

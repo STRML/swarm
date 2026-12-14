@@ -236,6 +236,11 @@ def check_models(models, roles=None):
             unknown = [r for r in entry_roles if r not in known]
             if unknown:
                 raise SystemExit(f"thebees config: models[{i}].roles has unknown role(s) {unknown!r}; define them under roles:")
+        scale = entry.get("cost_scale")
+        if scale is not None and (not is_finite(scale) or not 0 <= scale <= 1e9):
+            raise SystemExit(
+                f"thebees config: models[{i}].cost_scale must be a finite number from 0 to 1e9, got {scale!r}"
+            )
 
 
 ENDPOINT_KINDS = ("claude", "codex")
@@ -970,7 +975,13 @@ def rating_of(cfg, known, seat_name, entry):
     except SystemExit:
         model = entry["model"]
     rating = ratings.lookup(known, model, entry.get("effort"))
-    return rating if rating and rating.task_usd is not None else None
+    if not rating or rating.task_usd is None:
+        return None
+    scale = entry.get("cost_scale")
+    if scale is None:
+        return rating
+    scaled = rating.task_usd * float(scale)
+    return ratings.Rating(rating.index, scaled) if math.isfinite(scaled) else None
 
 
 def cost_dock(cfg, rating, rated):
@@ -1135,13 +1146,16 @@ def resolve_model(cfg, seat_name, model):
 
 
 def band_model(cfg, role, seat_name):
-    """The lowest-scored model in the role's band that a named seat serves, or {} to leave it to the harness."""
+    """The lowest-scored model in the role's band that a named seat serves, or {} to leave it to the harness.
+
+    Prefers models whose `roles:` allow `role`, falling back to any in-band model on that seat when none match."""
     if role not in cfg["roles"] or cfg["roles"][role] is None:
         return {}
     band = role_band(cfg, role)
     low, high = band["min"], band["max"]
     served = [m for m in cfg["models"] if seat_name in m["seats"] and low <= m["index"] <= high]
-    return min(served, key=lambda m: m["index"], default={})
+    allowed = [m for m in served if role_allowed(m, role)]
+    return min(allowed or served, key=lambda m: m["index"], default={})
 
 
 def seat(cfg, name):
