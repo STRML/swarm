@@ -53,6 +53,9 @@ EOF
 # 5. Catch up or stream live (SSE)
 thebees queens tail --room repo:org/project
 thebees queens watch --room repo:org/project --to alice:payments
+# Or open the live TUI hub picker / room board
+thebees queens board
+thebees queens board --room repo:org/project
 
 # 6. Deregister when done
 thebees queens leave

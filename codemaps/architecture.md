@@ -26,7 +26,7 @@ Durable Redis Streams rooms, quota-aware multi-harness worker orchestration (`cl
 | Quota headroom scoring, `headroom tee`, live meters | `src/thebees/headroom.py::scores`, `run_tee`, `src/thebees/usage_live.py` | `routing.md` |
 | Seat/model bands, vendor diversity, local-only modes | `src/thebees/config.py::choose`, `vendor_dock`, `src/thebees/local.py::pick_only` | `routing.md` |
 | Verifier lenses, panel orchestration & mutator | `src/thebees/lenses.py::resolve_lens`, `src/thebees/panel.py::check_diff`, `src/thebees/panel_cmd.py::cmd_panel`, `src/thebees/mutate.py::run_mutations` | `routing.md` |
-| Cross-engineer coordinator mesh (`thebees queens`) | `src/thebees/queens.py::cmd_queens`, `Client`, `frame`, `config.py::parse_queens` | `cli.md` |
+| Cross-engineer coordinator mesh (`thebees queens`) | `src/thebees/queens.py::cmd_queens`, `Client`, `frame`, `src/thebees/queens_board.py::QueensApp`, `config.py::parse_queens` | `cli.md` |
 | TUI room picker, board panes, prompts, honeycomb hive | `src/thebees/board.py::ThebeesApp`, `PickerScreen`, `BoardScreen`, `src/thebees/hive.py` | `board.md` |
 | Self-update, init/skills linking, Codex allow rule | `src/thebees/selfupdate.py::run`, `src/thebees/setup.py::run_init`, `src/thebees/codex_rule.py` | `cli.md` |
 
