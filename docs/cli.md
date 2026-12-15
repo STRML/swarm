@@ -141,6 +141,7 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | `thebees ratings fetch` | Fill your private [ratings file](seats.md#ratings) from the Artificial Analysis API with your own key |
 | `thebees rates [--role ROLE]` | List API list prices per 1M tokens, lowest price per token first. Without `--role`, it lists your configured models and every other known one. `?` means no known price. With a [ratings file](seats.md#ratings) it also compares models |
 | `thebees doctor` | Check Redis, config, seat binaries on `PATH`, the probe of each local seat, and the optional rule for Codex seats |
+| `thebees gc [--dry-run] [--panels] [--caches] [--logs] [--max-age DAYS] [--all-caches] [--force] [--json]` | Reclaim orphaned/unreferenced `panel-wt-*` detached worktrees, stale shared build caches, and (opt-in `--logs`) old inactive room state directories while protecting live verifiers, active repo caches, live worker PIDs, and reserved state directories (`blocked`, `.headroom`) |
 
 ## Environment variables
 
@@ -165,6 +166,8 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | `THEBEES_SEAT_CMD` | *(unset)* | Command string for `cmd` seats without `command:` in config |
 | `THEBEES_SEAT_REPLY` | *(unset)* | Set to `stdout` to always post a seat's stdout to the board |
 | `THEBEES_BASE` | *(auto merge-base)* | Base git ref used when snapshotting a workspace for read-only seats |
+| `THEBEES_BUILD_CACHE_DIR` | `~/.cache/thebees/build` | Override root directory for opt-in shared per-repo build caches (`build_cache.enabled: true`) |
+| `THEBEES_NO_BUILD_CACHE` | *(unset)* | Set to `1`/`true`/`yes` to disable `build_cache` env injection for spawned workers |
 | `QUEENS_URL` | *(from config)* | Base URL (`https://`, or `http://` on loopback only) of the hosted Queens hub (`thebees queens`; overridden by `--hub`) |
 | `QUEENS_TOKEN` | *(from config)* | Bearer token for `thebees queens` (falls back to `queens.token_command` in config) |
 | `QUEENS_CERT` | *(from config)* | Client TLS certificate PEM path for mTLS on `thebees queens` (overridden by `--cert`) |
