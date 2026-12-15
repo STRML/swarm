@@ -366,17 +366,20 @@ struct ThebeesClientTests {
     }
 
     @Test("ProcessRunner uses unlinked fds, caps stdout, and escalates SIGKILL on TERM-ignoring children")
-    func processRunnerHardening() async {
+    func processRunnerHardening() async throws {
         // Unlinked fds: while child runs, no headroom-run-* directory exists in temporaryDirectory.
-        let tmp = FileManager.default.temporaryDirectory.path
+        let privateTmp = FileManager.default.temporaryDirectory.appendingPathComponent("headroom-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: privateTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: privateTmp) }
         let probe = await ProcessRunner.run(
             executable: "/bin/sh",
-            arguments: ["-c", "ls -1d \"\(tmp)\"/headroom-run-* 2>/dev/null || echo CLEAN"],
+            arguments: ["-c", "ls -1A \"\(privateTmp.path)\" | wc -l"],
             environment: ["PATH": "/usr/bin:/bin"],
-            timeout: 5
+            timeout: 5,
+            temporaryDirectory: privateTmp
         )
         #expect(probe.ending == .exited(0))
-        #expect(probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "CLEAN")
+        #expect(probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "0")
 
         // Bounded output cap: 4 KiB stdout is truncated to maxOutputBytes.
         let capped = await ProcessRunner.run(
@@ -389,15 +392,17 @@ struct ThebeesClientTests {
         #expect(capped.ending == .exited(0))
         #expect(capped.stdout.count == 64)
 
-        // SIGKILL escalation on a child that traps SIGTERM.
+        // SIGKILL escalation on a child that traps SIGTERM: must finish well under the 30 s sleep.
+        let started = ContinuousClock.now
         let stub = await ProcessRunner.run(
             executable: "/bin/sh",
             arguments: ["-c", "trap '' TERM; sleep 30"],
             environment: ["PATH": "/usr/bin:/bin"],
-            timeout: 0.2,
-            killGraceSeconds: 0.2
+            timeout: 0.2
         )
+        let elapsed = ContinuousClock.now - started
         #expect(stub.ending == .timedOut)
+        #expect(elapsed < .seconds(10))
     }
 
     @Test("interpret checks exit status 2 strictly and decodes the last non-empty stdout line")

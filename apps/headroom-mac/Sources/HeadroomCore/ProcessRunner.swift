@@ -26,12 +26,12 @@ enum ProcessRunner {
         environment: [String: String],
         timeout: TimeInterval,
         maxOutputBytes: Int = defaultMaxOutputBytes,
-        killGraceSeconds: TimeInterval = 2
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
     ) async -> ProcessResult {
         let outHandle: FileHandle
         let errHandle: FileHandle
         do {
-            (outHandle, errHandle) = try makeUnlinkedPair()
+            (outHandle, errHandle) = try makeUnlinkedPair(in: temporaryDirectory)
         } catch {
             return ProcessResult(ending: .launchFailed(error.localizedDescription), stdout: "", stderr: "")
         }
@@ -41,8 +41,7 @@ enum ProcessRunner {
             arguments: arguments,
             environment: environment,
             stdout: outHandle,
-            stderr: errHandle,
-            killGraceSeconds: killGraceSeconds
+            stderr: errHandle
         )
 
         let ending = await withTaskCancellationHandler {
@@ -63,14 +62,21 @@ enum ProcessRunner {
 
     /// Creates two 0o600 files inside a 0o700 `mkdtemp` directory and immediately unlinks both files
     /// plus the directory before returning the open descriptors.
-    private static func makeUnlinkedPair() throws -> (FileHandle, FileHandle) {
-        let base = FileManager.default.temporaryDirectory.path
+    private static func makeUnlinkedPair(in directory: URL) throws -> (FileHandle, FileHandle) {
+        let base = directory.path
         let template = base.hasSuffix("/") ? "\(base)headroom-run-XXXXXX" : "\(base)/headroom-run-XXXXXX"
         var buffer = Array(template.utf8CString)
-        guard let dirPtr = mkdtemp(&buffer) else {
+        let created = buffer.withUnsafeMutableBufferPointer { ptr -> Bool in
+            guard let baseAddress = ptr.baseAddress else { return false }
+            return mkdtemp(baseAddress) != nil
+        }
+        guard created else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        let dirPath = String(cString: dirPtr)
+        let dirPath = String(
+            decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)),
+            as: UTF8.self
+        )
         defer { _ = rmdir(dirPath) }
 
         let outPath = "\(dirPath)/stdout"
@@ -96,16 +102,18 @@ enum ProcessRunner {
     }
 
     private static func readBounded(fd: Int32, maxBytes: Int) -> String {
-        guard maxBytes > 0, lseek(fd, 0, SEEK_SET) == 0 else { return "" }
+        guard maxBytes > 0 else { return "" }
         var data = Data()
+        var offset: off_t = 0
         var chunk = [UInt8](repeating: 0, count: min(65_536, maxBytes))
         while data.count < maxBytes {
             let want = min(chunk.count, maxBytes - data.count)
             let count = chunk.withUnsafeMutableBytes { buf in
-                Darwin.read(fd, buf.baseAddress, want)
+                Darwin.pread(fd, buf.baseAddress, want, offset)
             }
             if count > 0 {
                 data.append(chunk, count: count)
+                offset += off_t(count)
             } else if count < 0 && errno == EINTR {
                 continue
             } else {
@@ -117,9 +125,10 @@ enum ProcessRunner {
 
     /// `Process` is not Sendable; every touch of it happens under the lock.
     private final class Child: @unchecked Sendable {
+        private static let killGraceSeconds: TimeInterval = 2
+
         private let lock = NSLock()
         private let process = Process()
-        private let killGraceSeconds: TimeInterval
         private var launched = false
         private var stopReason: ProcessResult.Ending?
 
@@ -128,10 +137,8 @@ enum ProcessRunner {
             arguments: [String],
             environment: [String: String],
             stdout: FileHandle,
-            stderr: FileHandle,
-            killGraceSeconds: TimeInterval
+            stderr: FileHandle
         ) {
-            self.killGraceSeconds = killGraceSeconds
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
             process.environment = environment
@@ -169,7 +176,7 @@ enum ProcessRunner {
         private func terminate() {
             process.terminate()
             let pid = process.processIdentifier
-            DispatchQueue.global().asyncAfter(deadline: .now() + killGraceSeconds) { [self] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.killGraceSeconds) { [self] in
                 lock.withLock {
                     if process.isRunning { kill(pid, SIGKILL) }
                 }

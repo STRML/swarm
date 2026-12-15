@@ -1148,6 +1148,13 @@ def vendor_rows(accounts):
     return [{"vendor": vendor, "account_id": (top_account(group) or least_used(group))["id"]} for vendor, group in groups.items()]
 
 
+def _model_blocked(cfg, name, model, active):
+    try:
+        return bool(thebees_config.applicable_marks(cfg, name, model, active))
+    except SystemExit:
+        return True
+
+
 def seat_is_blocked(cfg, name, found):
     """True when active (non-overdue) marks leave no model on `name` usable by `config.choose`."""
     active = [(key, mark) for key, mark in found if not mark.overdue()]
@@ -1158,7 +1165,7 @@ def seat_is_blocked(cfg, name, found):
     served = [entry for entry in cfg.get("models") or () if name in (entry.get("seats") or ())]
     if not served:
         return False
-    return all(thebees_config.applicable_marks(cfg, name, entry["model"], active) for entry in served)
+    return all(_model_blocked(cfg, name, entry["model"], active) for entry in served)
 
 
 def envelope(cfg, rows, now):

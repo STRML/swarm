@@ -550,16 +550,20 @@ class AccountTest(ContractCase):
     def test_plan_block_only_blocks_account_when_all_served_models_are_blocked(self):
         self.use(
             SECTION
-            + "seats:\n  claude: {kind: claude}\n"
+            + "seats:\n  claude: {kind: claude}\n  lonely: {kind: claude, account: lonely}\n"
             + "roles:\n  worker: {min: 40, max: 60}\n"
             + "models:\n"
             + "  - {model: m, index: 50, seats: [claude]}\n"
             + "  - {model: other, index: 50, seats: [claude]}\n"
         )
         self.limits(week=20, days=2)
+        self.limits("lonely", week=40, days=2)
         blocks.write(blocks.Key("plan", "claude", "other"), blocks.Mark.new(blocks.Fatal("plan", "plan blocked")))
+        blocks.write(blocks.Key("plan", "lonely", "m"), blocks.Mark.new(blocks.Fatal("plan", "plan blocked")))
         found = self.envelope("--cloud-only")
-        self.assertFalse(found["accounts"][0]["blocked"])
+        by_name = {a["name"]: a for a in found["accounts"]}
+        self.assertFalse(by_name["claude"]["blocked"])
+        self.assertFalse(by_name["lonely"]["blocked"])
         self.assertEqual(found["best"], "claude:claude")
         picked = self.thebees("headroom", "--pick", "worker")
         self.assertEqual(picked.returncode, 0, picked.stderr)
@@ -567,21 +571,50 @@ class AccountTest(ContractCase):
 
         blocks.write(blocks.Key("plan", "claude", "m"), blocks.Mark.new(blocks.Fatal("plan", "plan blocked")))
         found = self.envelope("--cloud-only")
-        self.assertTrue(found["accounts"][0]["blocked"])
-        self.assertIsNone(found["best"])
+        self.assertTrue({a["name"]: a for a in found["accounts"]}["claude"]["blocked"])
+        self.assertEqual(found["best"], "claude:lonely")
+
+    def test_plan_block_with_unresolvable_wildcard_codex_model_does_not_crash_headroom(self):
+        self.use(
+            SECTION
+            + "seats:\n  claude: {kind: claude}\n  codex: {kind: codex}\n"
+            + "roles:\n  worker: {min: 40, max: 60}\n"
+            + "models:\n"
+            + "  - {model: gpt-*-astra, index: 55, seats: [codex]}\n"
+            + "  - {model: gpt-*-sol, index: 50, seats: [codex]}\n"
+            + "  - {model: gpt-*-terra, index: 45, seats: [codex]}\n"
+        )
+        self.limits(week=20, days=2)
+        blocks.write(blocks.Key("plan", "codex", "gpt-6-terra"), blocks.Mark.new(blocks.Fatal("plan", "plan blocked")))
+        # Partial catalog: gpt-*-astra cannot resolve, gpt-*-sol is usable, gpt-*-terra is plan-blocked.
+        catalog = os.path.join(self.codex, "models_cache.json")
+        write(catalog, json.dumps({"models": [{"slug": "gpt-6-sol"}, {"slug": "gpt-6-terra"}]}), time.time())
+        found = self.envelope("--cloud-only")
+        by_name = {a["name"]: a for a in found["accounts"]}
+        self.assertFalse(by_name["codex"]["blocked"])
+        self.assertEqual(self.thebees("headroom", "--cloud-only").returncode, 0)
+
+        # Missing catalog: neither JSON nor table crashes; codex becomes blocked because no wildcard resolves.
+        os.unlink(catalog)
+        found = self.envelope("--cloud-only")
+        by_name = {a["name"]: a for a in found["accounts"]}
+        self.assertTrue(by_name["codex"]["blocked"])
+        self.assertEqual(self.thebees("headroom", "--cloud-only").returncode, 0)
 
     def test_cloud_only_never_calls_redis_connect(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        redis_url = f"redis://127.0.0.1:{listener.getsockname()[1]}/0"
         self.use(
             SECTION
             + "seats:\n  claude: {kind: claude}\n  box: {kind: cmd, local: true, probe: 'http://127.0.0.1:9/v1/models'}\n"
         )
         self.limits(week=20, days=2)
-        with (
-            mock.patch.object(headroom, "connect_if_local", side_effect=AssertionError("cloud-only must skip Redis")),
-            mock.patch.object(headroom.store, "connect", side_effect=AssertionError("cloud-only must skip Redis")),
-        ):
-            found = self.envelope("--cloud-only")
+        found = self.envelope("--cloud-only", env={"THEBEES_REDIS_URL": redis_url})
         self.assertEqual([a["id"] for a in found["accounts"]], ["claude:claude"])
+        listener.settimeout(0.2)
+        with self.assertRaises(TimeoutError):
+            listener.accept()
 
     def test_command_meter_ignores_reserve_pct_in_account_display(self):
         meter = self.script("meter-res.py", "print(10)\n")
