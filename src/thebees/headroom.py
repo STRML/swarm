@@ -1123,6 +1123,8 @@ def score_text(value):
 def print_rows(rows):
     """Aligned columns on a terminal; tab-separated when piped, so scripts can split on tabs."""
     rows = [[store.terminal_line(cell) for cell in row] for row in rows]
+    if not rows:
+        return
     if not sys.stdout.isatty():
         for row in rows:
             print("\t".join(row))

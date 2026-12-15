@@ -55,6 +55,12 @@ class PrintRowsTest(unittest.TestCase):
             headroom.print_rows(rows)
         self.assertEqual(piped.getvalue().splitlines()[2], "cmd\t-\tno meter configured")
 
+    def test_no_rows_print_nothing_on_a_terminal(self):
+        term = self.Terminal()
+        with contextlib.redirect_stdout(term):
+            headroom.print_rows([])
+        self.assertEqual(term.getvalue(), "")
+
 
 def window(used, left_h, length_h):
     return {"used": used, "length_h": length_h, "left_h": left_h, "resets_at": time.time() + left_h * 3600, "rolled": False}
