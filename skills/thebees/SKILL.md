@@ -115,9 +115,11 @@ git worktree add ../repo-worktrees/auth-db -b thebees/auth-db main
 
 3. **Write standalone brief files** for each worker containing: goal, owned files (and "do NOT touch" bounds),
    `plan-invariants.md` (if any), acceptance criteria, exact test/lint commands, commit expectations, a pre-`done`
-   self-deslop step (`thebees panel-check --base <base> --workspace .` to clear `slop_signals` before committing), and
-   instruction to finish with `thebees send --room "$R" --from <id> --to coordinator --kind done` naming its branch, full
-   HEAD SHA, and test output.
+   self-deslop step (`thebees panel-check --base <base> --workspace .` to clear `slop_signals` before committing),
+   instruction to write scratch/probe files with the `Write` tool (never Bash heredocs), and instruction to finish
+   with `thebees send --room "$R" --from <id> --to coordinator --kind done` naming its branch, full HEAD SHA, and the
+   output of the last full-suite run on that exact HEAD (explicitly naming any failing, uncompiled, or sandbox-blocked
+   suite — never summarizing red or skipped suites as passing).
 
 4. **Spawn implementation workers ONLY** (do **not** spawn diff verifiers yet — Phase 2 verifiers must start cold once
    diffs exist). On macOS, run `thebees spawn` outside any Seatbelt sandbox (inside a sandbox it exits `4` before joining
@@ -145,9 +147,10 @@ thebees --room "$R" wait --as coordinator --wake-kinds question,verdict,done,sys
 Answer worker questions promptly; if a `system` post reports a crash, check `roster` / logs and respawn (respawning
 preserves the member's cursor).
 
-6. **Transition to Phase 2 (automatic):** As soon as a track's worker posts `--kind done` (verify `git status` is clean
-   and record its exact HEAD SHA), **immediately move that track into Phase 2** without waiting for user input. (Wait
-   for all tracks first if you are verifying a combined integration branch instead of per-track worktrees.)
+6. **Transition to Phase 2 (automatic):** As soon as a track's worker posts `--kind done` (verify `git status` is clean,
+   record its exact HEAD SHA, and reject any `done` post whose test output is red or not from that HEAD), **immediately
+   move that track into Phase 2** without waiting for user input. (Wait for all tracks first if you are verifying a
+   combined integration branch instead of per-track worktrees.)
 
 ---
 
