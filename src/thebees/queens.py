@@ -1193,6 +1193,12 @@ def _cmd_leave(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
     return 0
 
 
+def _cmd_board(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
+    from thebees import queens_board
+
+    return queens_board.run_queens_board(client, args, qcfg, paths)
+
+
 ACTIONS = {
     "join": _cmd_join,
     "status": _cmd_status,
@@ -1202,6 +1208,7 @@ ACTIONS = {
     "tail": _cmd_tail,
     "watch": _cmd_watch,
     "leave": _cmd_leave,
+    "board": _cmd_board,
 }
 
 
@@ -1289,6 +1296,16 @@ def add_arguments(options: argparse.ArgumentParser) -> None:
 
     sub = action("leave", "deregister this coordinator from the hub and remove local state")
     sub.add_argument("--id", help="queen id to deregister (default: joined id)")
+
+    sub = action("board", "open the live Queens hub picker and room board TUI")
+    sub.add_argument("--room", default=None, help="open this room directly instead of the hub picker")
+    sub.add_argument(
+        "--interval",
+        type=_positive_float,
+        default=2.0,
+        help="hub poll interval in seconds (default: 2.0)",
+    )
+    sub.add_argument("--bell", action="store_true", default=False, help="ring terminal bell on question/handoff/lock/verdict")
 
 
 def cmd_queens(args: argparse.Namespace) -> int:

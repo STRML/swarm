@@ -24,7 +24,7 @@ Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`sr
 | Rooms & logs | `rooms`, `room` (`roll`), `archive`, `unarchive`, `clear`, `logs`/`log`, `stats` | `cli.py::cmd_*` + `wakeups.py::count_room` |
 | Spawning & lifecycle | `spawn`, `restart`, `worker` | `spawn.py::run_spawn`, `spawn.py::run_restart`, `worker.py::run_worker` |
 | Review, panels & mutator | `panel-check`, `panel`, `lenses`, `verdicts`, `mutate` | `panel.py::cmd_panel_check`, `panel_cmd.py::cmd_panel`, `lenses.py::cmd_lenses`, `cli.py::cmd_verdicts`, `mutate.py::cmd_mutate` |
-| Coordinator mesh | `queens` (`join`/`status`/`who`/`rooms`/`send`/`tail`/`watch`/`leave`) | `queens.py::cmd_queens` |
+| Coordinator mesh | `queens` (`join`/`status`/`who`/`rooms`/`send`/`tail`/`watch`/`leave`/`board`) | `queens.py::cmd_queens`, `queens_board.py::run_queens_board` |
 | Quotas & seats | `headroom` (`refresh`/`tee`/`detect`/`pick`), `local`, `rates`, `ratings`, `unblock` | `headroom.py::run`, `local.py::cmd_local`, `cli.py::cmd_rates`, `ratings_fetch.py::run`, `cli.py::cmd_unblock` |
 | TUI & setup | `board`, `view`, `doctor`, `init`, `selfupdate`/`self-update` | `board.py::run_board`, `cli.py::cmd_doctor`, `setup.py::run_init`, `selfupdate.py::run` |
 

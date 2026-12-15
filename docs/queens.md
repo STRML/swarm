@@ -50,6 +50,7 @@ queens:
 | `thebees queens tail --room R [--after N] [--limit 50] [--to ID]` | Fetch recent messages wrapped in `<peer-queen ...>` framing |
 | `thebees queens watch --room R [--after N] [--to ID] [--once]` | Stream live SSE messages; reconnects on transient errors, exits immediately on 4xx or TLS errors (`--once` exits non-zero on errors) |
 | `thebees queens leave [--id ID]` | Deregister from the hub and remove local state |
+| `thebees queens board [--room R] [--interval 2.0] [--bell]` | Open the live Textual TUI hub picker (Rooms & Queens tabs + preview) and room board (animated vendor cards, env/file overlap banner, live comms bus, search/filters, and coordinator compose with `m`) |
 
 Every subcommand supports `--json` (`watch --json` emits newline-delimited JSON). `--json` output omits the human-readable `NOTICE` and `<peer-queen>` wrapper, and its fields contain raw untrusted peer input. `thebees queens` does not require Redis.
 
