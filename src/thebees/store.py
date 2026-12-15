@@ -234,8 +234,15 @@ def k_ancestors(room, prefix=None):
 
 
 def room_ancestors(r, room, prefix=None):
-    """Permanent set of predecessor room names rolled into `room`."""
-    return set(r.smembers(k_ancestors(room, prefix)))
+    """Set of predecessor room names rolled into `room` (permanent ancestors plus live legacy redirects)."""
+    p = prefix or key_prefix()
+    ancestors = set(r.smembers(k_ancestors(room, p)))
+    moved_prefix = k_moved("", p)
+    for key in r.scan_iter(match=moved_prefix + "*", count=SCAN_COUNT):
+        old = key[len(moved_prefix):]
+        if old and old not in ancestors and moved_to(r, old, prefix=p) == room:
+            ancestors.add(old)
+    return ancestors
 
 
 def claim_panel_owner(r, room, owner, prefix=None):
@@ -2038,6 +2045,17 @@ def _is_panel_meta_field(field):
     return field == "panel_owner" or field.startswith(PANEL_STATE_PREFIX) or field.startswith(PANEL_HANDOFF_PREFIX)
 
 
+def _can_apply_archived_field(field, cur_val, snap_val, final_val):
+    """Whether `k_meta(new)` still holds the exact pre-roll token so an archived roll-window delta applies safely."""
+    if field.startswith(PANEL_HANDOFF_PREFIX):
+        # Only reconcile deletions/updates of tokenized handoffs (`<sha>:<nonce>`) whose unique token is still unchanged;
+        # a bare legacy SHA or a fresh successor handoff has a different token and cannot be clobbered by ABA.
+        if snap_val is None:
+            return cur_val is None
+        return ":" in snap_val and cur_val == snap_val
+    return cur_val == snap_val
+
+
 def _reconcile_rolled_meta(r, new, aid, snap_meta, p):
     """Apply roll-window panel meta additions, updates, and deletions from `archive_meta(aid)` onto `k_meta(new)`."""
     final_meta = r.hgetall(archive_meta(aid, p))
@@ -2064,7 +2082,7 @@ def _reconcile_rolled_meta(r, new, aid, snap_meta, p):
                     else:
                         pipe.unwatch()
                     break
-                if cur_val == snap_val:
+                if _can_apply_archived_field(field, cur_val, snap_val, final_val):
                     pipe.multi()
                     if final_val is None:
                         pipe.hdel(new_meta_key, field)

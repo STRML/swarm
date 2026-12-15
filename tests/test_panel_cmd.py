@@ -1246,7 +1246,10 @@ class PanelRetargetTests(PanelCase):
             code, out, _, err = self.reverify(head_c)
         self.assertEqual(code, 1)
         self.assertEqual(self.workspace_of("v-deslop"), wt_c, "replacement workspace must NOT roll back on confirm timeout")
-        self.assertEqual(self.r.hget(store.k_meta(self.room), panel_cmd._handoff_field("v-deslop")), head_c)
+        self.assertEqual(
+            panel_cmd._handoff_sha(self.r.hget(store.k_meta(self.room), panel_cmd._handoff_field("v-deslop"))),
+            head_c,
+        )
         # Retry of head_c even with unread head_c review post still in inbox (NOT calling idle on v-deslop!) succeeds.
         self.idle("v-executor")
         code, out, _, err = self.reverify(head_c)
@@ -1361,6 +1364,24 @@ class PanelRetargetTests(PanelCase):
         self.assertIn("outside this THEBEES_STATE_DIR", err)
         self.assertIsNone(self.r.hget(store.k_meta(legacy_room), "panel_owner"))
 
+        # 2b. Legacy room with a plain non-worktree directory at a recorded path is STILL refused.
+        plain_legacy = "legacy-plain-dir"
+        fake_dir = os.path.join(self.state, plain_legacy, f"{panel_cmd.WORKTREE_PREFIX}main-{head_a[:12]}")
+        os.makedirs(fake_dir, exist_ok=True)
+        store.join_member(self.r, plain_legacy, "coord", role="coordinator")
+        plain_state = {
+            "expected_lenses": ["executor"],
+            "base_sha": self.state_of()["base_sha"],
+            "head_sha": head_a,
+            "repo_root": self.repo,
+            "sha_wts": {head_a: fake_dir},
+        }
+        self.r.hset(store.k_meta(plain_legacy), store.panel_state_field(""), json.dumps(plain_state))
+        code, _, _, err = run_panel("clean", "--room", plain_legacy, "--all-repos")
+        self.assertEqual(code, 1)
+        self.assertIn("no verified local worktrees", err)
+        self.assertIsNone(self.r.hget(store.k_meta(plain_legacy), "panel_owner"))
+
         # 3. Retiring member with live PID stays protected during prune.
         pid_file = store.room_file(self.room, "retiring-helper.pid")
         os.makedirs(os.path.dirname(pid_file), exist_ok=True)
@@ -1410,15 +1431,19 @@ class PanelRetargetTests(PanelCase):
         self.assertEqual(code, 0, err)
         self.assertIn("v-executor", out["retargeted"])
 
-        # 6. Predecessor room survives k_moved expiry and roll-window meta updates/deletions reconcile.
+        # 6. Predecessor room survives k_moved expiry, legacy k_moved is discovered, and ABA handoff is not deleted.
         old_room = self.room
         new_room = self.room + "-rolled"
-        self.r.hset(store.k_meta(old_room), panel_cmd._handoff_field("v-ghost"), head_a)
+        self.r.hset(store.k_meta(old_room), panel_cmd._handoff_field("v-ghost"), panel_cmd._new_handoff_token(head_a))
+        self.r.hset(store.k_meta(old_room), panel_cmd._handoff_field("v-aba"), panel_cmd._new_handoff_token(head_a))
+        new_aba_tok = panel_cmd._new_handoff_token(head_a)
         orig_archive = store.archive_room
 
         def mutate_in_roll_window(r, rm, retain, **kw):
             r.hdel(store.k_meta(rm), panel_cmd._handoff_field("v-ghost"))
-            r.hset(store.k_meta(rm), panel_cmd._handoff_field("v-live"), head_d)
+            r.hdel(store.k_meta(rm), panel_cmd._handoff_field("v-aba"))
+            r.hset(store.k_meta(new_room), panel_cmd._handoff_field("v-aba"), new_aba_tok)
+            r.hset(store.k_meta(rm), panel_cmd._handoff_field("v-live"), panel_cmd._new_handoff_token(head_d))
             return orig_archive(r, rm, retain, **kw)
 
         with mock.patch.object(store, "archive_room", side_effect=mutate_in_roll_window):
@@ -1426,33 +1451,42 @@ class PanelRetargetTests(PanelCase):
         self.assertEqual(status, "ok")
         self.room = new_room
         self.assertIsNone(self.r.hget(store.k_meta(new_room), panel_cmd._handoff_field("v-ghost")))
-        self.assertEqual(self.r.hget(store.k_meta(new_room), panel_cmd._handoff_field("v-live")), head_d)
+        self.assertEqual(self.r.hget(store.k_meta(new_room), panel_cmd._handoff_field("v-aba")), new_aba_tok)
+        self.assertEqual(panel_cmd._handoff_sha(self.r.hget(store.k_meta(new_room), panel_cmd._handoff_field("v-live"))), head_d)
         self.r.delete(store.k_moved(old_room))
         roots = panel_cmd._room_state_roots(self.r, new_room, os.path.realpath(self.state))
         self.assertIn(os.path.realpath(os.path.join(self.state, old_room)), roots)
+        # Legacy pre-PR rolled room (no k_ancestors, only k_moved) is also discovered.
+        self.r.set(store.k_moved("legacy-pre-roll"), new_room, ex=3600)
+        os.makedirs(os.path.join(self.state, "legacy-pre-roll"), exist_ok=True)
+        roots = panel_cmd._room_state_roots(self.r, new_room, os.path.realpath(self.state))
+        self.assertIn(os.path.realpath(os.path.join(self.state, "legacy-pre-roll")), roots)
 
-        # 7. Concurrent ignored file created during _remove_clean_worktree is preserved and worktree restored.
+        # 7. Concurrent ignored file + recreated tracked file survive _remove_clean_worktree rollback untouched.
         self.idle("v-executor")
         head_e = chaos_change(self.repo, "e-concurrent-ignore")
         wt_e = self.wt(head_e)
         code, _, _, err = self.reverify(head_e)
         self.assertEqual(code, 0, err)
-        orig_unlink = os.unlink
+        orig_rename = os.rename
         injected = {"done": False}
 
-        def drop_ignored_mid_remove(target):
-            if not injected["done"] and ".pruning-" in target and target.endswith("app.py"):
+        def drop_files_mid_remove(src, dst):
+            res = orig_rename(src, dst)
+            if not injected["done"] and ".pruning-" in src and src.endswith("app.py"):
                 injected["done"] = True
-                staging_root = target.rsplit(os.sep + "src" + os.sep, 1)[0]
+                staging_root = src.rsplit(os.sep + "src" + os.sep, 1)[0]
                 write(staging_root, "late.local", "precious-ignored\n")
-            return orig_unlink(target)
+                write(staging_root, "src/app.py", "recreated-content\n")
+            return res
 
-        with mock.patch.object(os, "unlink", side_effect=drop_ignored_mid_remove):
+        with mock.patch.object(os, "rename", side_effect=drop_files_mid_remove):
             removed, reason = panel_cmd._remove_clean_worktree(self.repo, wt_e, head_e)
         self.assertFalse(removed)
         self.assertEqual(reason, "has local changes")
         self.assertTrue(os.path.isfile(os.path.join(wt_e, "late.local")), "concurrent ignored file must survive")
-        self.assertTrue(os.path.isfile(os.path.join(wt_e, "src", "app.py")), "tracked files must be restored")
+        with open(os.path.join(wt_e, "src", "app.py"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "recreated-content\n", "rollback must not overwrite recreated tracked file")
 
 
 class PanelCleanTests(PanelCase):

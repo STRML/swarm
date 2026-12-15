@@ -15,7 +15,6 @@ import json
 import os
 import posixpath
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -260,13 +259,75 @@ def _gitdir_head(gitdir):
         return None
 
 
+def _acquire_git_lock(path):
+    """Create a Git `.lock` file exclusively without following symlinks, or return None if already locked."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        return None
+    os.close(fd)
+    return path
+
+
+def _release_git_lock(path):
+    if not path:
+        return
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+def _blob_matches(path, mode, expected_blob_sha):
+    """Verify `path` bit-for-bit against the Git blob object `expected_blob_sha`."""
+    algo = hashlib.sha256 if len(expected_blob_sha) == 64 else hashlib.sha1
+    try:
+        st = os.lstat(path)
+        if mode == "120000":
+            if not stat.S_ISLNK(st.st_mode):
+                return False
+            data = os.readlink(path).encode("utf-8", "surrogateescape")
+            return algo(f"blob {len(data)}\0".encode("ascii") + data).hexdigest() == expected_blob_sha
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        hasher = algo()
+        hasher.update(f"blob {st.st_size}\0".encode("ascii"))
+        total = 0
+        with open(path, "rb") as handle:
+            while chunk := handle.read(65536):
+                total += len(chunk)
+                hasher.update(chunk)
+        return total == st.st_size and hasher.hexdigest() == expected_blob_sha
+    except OSError:
+        return False
+
+
+def _purge_private_dir(path):
+    """Remove an already-detached private backup directory without touching live paths."""
+    if not path or not os.path.lexists(path):
+        return
+    for root_dir, subdirs, files in os.walk(path, topdown=False, followlinks=False):
+        for name in files:
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(root_dir, name))
+        for name in subdirs:
+            sub = os.path.join(root_dir, name)
+            with contextlib.suppress(OSError):
+                if os.path.islink(sub):
+                    os.unlink(sub)
+                else:
+                    os.rmdir(sub)
+    with contextlib.suppress(OSError):
+        os.rmdir(path)
+
+
 def _remove_clean_worktree(repo_root, wt_path, expected_sha):
     """Non-destructively remove a clean detached panel worktree without deleting concurrent writes or commits.
 
-    Quarantines via `git worktree move`, re-verifies HEAD and cleanliness (including ignored files), unlinks only
-    stat-verified tracked files, removes directories exclusively with kernel-atomic `os.rmdir`, and removes the
-    single worktree admin dir only after `os.rmdir` proves zero untracked/ignored files were created concurrently.
-    On any concurrent change, restores tracked files and moves the worktree back to `wt_path`.
+    Quarantines via `git worktree move`, acquires Git's `HEAD.lock` and `index.lock` (`O_EXCL`), moves tracked
+    files into a private backup directory via `os.rename`, removes empty directories with kernel-atomic `os.rmdir`,
+    verifies every moved file bit-for-bit against commit `expected_sha`'s Git blob hashes, and detaches the
+    single worktree admin dir via `os.rename` before purging the private backup. Any concurrent write triggers
+    a non-overwriting rollback (`os.link` never clobbers recreated files).
     """
     if not _head_matches(wt_path, expected_sha):
         return False, "has a modified HEAD"
@@ -277,31 +338,43 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
     if not common_dir:
         return False, "cannot resolve repository gitdir"
 
-    staging = os.path.join(os.path.dirname(wt_path), f".pruning-{os.path.basename(wt_path)}-{uuid.uuid4().hex[:8]}")
+    nonce = uuid.uuid4().hex[:8]
+    parent_dir = os.path.dirname(wt_path)
+    base_name = os.path.basename(wt_path)
+    staging = os.path.join(parent_dir, f".pruning-{base_name}-{nonce}")
+    backup_dir = os.path.join(parent_dir, f".pruning-bak-{base_name}-{nonce}")
     status, _, err = _git(repo_root, "worktree", "move", wt_path, staging)
     if status != 0:
         return False, err or "cannot quarantine worktree"
 
-    unlinked_rels = []
-
-    def restore(gitdir=None):
-        if gitdir and not os.path.lexists(os.path.join(staging, ".git")):
-            os.makedirs(staging, exist_ok=True)
-            with open(os.path.join(staging, ".git"), "w", encoding="utf-8") as handle:
-                handle.write(f"gitdir: {gitdir}\n")
-        for idx in range(0, len(unlinked_rels), 200):
-            _git(staging, "checkout", "HEAD", "--", *unlinked_rels[idx:idx + 200])
-        _git(repo_root, "worktree", "move", staging, wt_path)
-
-    if not _head_matches(staging, expected_sha):
-        restore()
-        return False, "has a modified HEAD"
-    if not _is_clean(staging, include_ignored=True):
-        restore()
-        return False, "has local changes"
-
     gitdir = _worktree_gitdir(staging)
     expected_wt_parent = os.path.join(common_dir, "worktrees")
+    head_lock = None
+    index_lock = None
+    moved_files = []  # [(rel, orig_path, bak_path, mode, blob_sha, stat_sig)]
+    moved_dot_git = None
+
+    def restore():
+        nonlocal head_lock, index_lock
+        os.makedirs(staging, exist_ok=True)
+        if moved_dot_git and os.path.lexists(moved_dot_git):
+            dot_dst = os.path.join(staging, ".git")
+            with contextlib.suppress(OSError):
+                os.link(moved_dot_git, dot_dst)
+        for _, orig_path, bak_path, _, _, _ in reversed(moved_files):
+            os.makedirs(os.path.dirname(orig_path), exist_ok=True)
+            try:
+                os.link(bak_path, orig_path)
+            except FileExistsError:
+                pass
+            except OSError:
+                pass
+        _release_git_lock(index_lock)
+        _release_git_lock(head_lock)
+        index_lock = head_lock = None
+        _git(repo_root, "worktree", "move", staging, wt_path)
+        _purge_private_dir(backup_dir)
+
     if (
         not gitdir
         or os.path.dirname(gitdir) != expected_wt_parent
@@ -310,20 +383,46 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
         restore()
         return False, "cannot verify worktree metadata"
 
-    status, ls_out, ls_err = _git(staging, "ls-files", "-z")
+    head_lock = _acquire_git_lock(os.path.join(gitdir, "HEAD.lock"))
+    if head_lock is None:
+        restore()
+        return False, "worktree HEAD is locked by a concurrent git operation"
+
+    if _gitdir_head(gitdir) != expected_sha or os.path.exists(os.path.join(gitdir, "locked")):
+        restore()
+        return False, "has a modified HEAD"
+    if not _is_clean(staging, include_ignored=True):
+        restore()
+        return False, "has local changes"
+
+    index_lock = _acquire_git_lock(os.path.join(gitdir, "index.lock"))
+    if index_lock is None:
+        restore()
+        return False, "worktree index is locked by a concurrent git operation"
+
+    if _gitdir_head(gitdir) != expected_sha or os.path.exists(os.path.join(gitdir, "locked")):
+        restore()
+        return False, "has a modified HEAD"
+
+    status, tree_out, tree_err = _git(repo_root, "ls-tree", "-r", "-z", expected_sha)
     if status != 0:
         restore()
-        return False, ls_err or "cannot enumerate tracked files"
+        return False, tree_err or "cannot enumerate commit tree"
 
-    real_staging = _safe_realpath(staging)
-    if not real_staging:
-        restore()
-        return False, "cannot resolve quarantined worktree"
-    tracked = []
-    for raw_rel in ls_out.split(b"\x00"):
-        if not raw_rel:
+    expected_entries = []
+    for raw_entry in tree_out.split(b"\x00"):
+        if not raw_entry:
             continue
-        rel = os.fsdecode(raw_rel)
+        try:
+            meta_bytes, rel_bytes = raw_entry.split(b"\t", 1)
+            mode, obj_type, blob_sha = meta_bytes.decode("ascii").split(" ")
+        except (ValueError, UnicodeDecodeError):
+            restore()
+            return False, "invalid commit tree entry"
+        if obj_type != "blob" or mode not in ("100644", "100755", "120000"):
+            restore()
+            return False, "contains unsupported tree entry"
+        rel = os.fsdecode(rel_bytes)
         if not rel or os.path.isabs(rel) or "\x00" in rel:
             restore()
             return False, "invalid tracked path"
@@ -340,24 +439,19 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
         if stat.S_ISDIR(st.st_mode):
             restore()
             return False, "contains nested repository directory"
-        tracked.append((rel, full, (st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode)))
+        expected_entries.append((rel, full, mode, blob_sha, (st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode)))
 
-    # Re-verify cleanliness and HEAD after snapshotting every tracked file's stat.
-    if not _head_matches(staging, expected_sha):
+    try:
+        os.makedirs(backup_dir, mode=0o700, exist_ok=False)
+    except OSError:
         restore()
-        return False, "has a modified HEAD"
-    if not _is_clean(staging, include_ignored=True):
-        restore()
-        return False, "has local changes"
+        return False, "cannot create backup staging directory"
 
-    for rel, full, snap in tracked:
+    for idx, (rel, orig_path, mode, blob_sha, sig) in enumerate(expected_entries):
+        bak_path = os.path.join(backup_dir, f"f-{idx}")
         try:
-            cur = os.lstat(full)
-            if (cur.st_ino, cur.st_mtime_ns, cur.st_size, cur.st_mode) != snap:
-                restore()
-                return False, "has local changes"
-            os.unlink(full)
-            unlinked_rels.append(rel)
+            os.rename(orig_path, bak_path)
+            moved_files.append((rel, orig_path, bak_path, mode, blob_sha, sig))
         except OSError:
             restore()
             return False, "has local changes"
@@ -381,10 +475,6 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
             restore()
             return False, "has local changes"
 
-    if _gitdir_head(gitdir) != expected_sha or os.path.exists(os.path.join(gitdir, "locked")):
-        restore()
-        return False, "has a modified HEAD"
-
     dot_git = os.path.join(staging, ".git")
     try:
         entries = os.listdir(staging)
@@ -396,19 +486,36 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
         return False, "has local changes"
 
     try:
-        os.unlink(dot_git)
+        moved_dot_git = os.path.join(backup_dir, "dot-git")
+        os.rename(dot_git, moved_dot_git)
         os.rmdir(staging)
     except OSError:
-        restore(gitdir=gitdir)
+        restore()
         return False, "has local changes"
 
+    # Verify every moved file in backup_dir is bit-for-bit identical to expected_sha before discarding anything.
+    for _, _, bak_path, mode, blob_sha, sig in moved_files:
+        try:
+            cur = os.lstat(bak_path)
+        except OSError:
+            restore()
+            return False, "has local changes"
+        if (cur.st_ino, cur.st_mtime_ns, cur.st_size, cur.st_mode) != sig or not _blob_matches(bak_path, mode, blob_sha):
+            restore()
+            return False, "has local changes"
+
     if _gitdir_head(gitdir) != expected_sha or os.path.exists(os.path.join(gitdir, "locked")):
-        restore(gitdir=gitdir)
+        restore()
         return False, "has a modified HEAD"
+
+    backup_gitdir = os.path.join(backup_dir, "admin")
     try:
-        shutil.rmtree(gitdir)
+        os.rename(gitdir, backup_gitdir)
     except OSError as exc:
+        restore()
         return False, str(exc)
+    head_lock = index_lock = None
+    _purge_private_dir(backup_dir)
     return True, ""
 
 
@@ -708,6 +815,17 @@ def _handoff_field(agent):
     return f"panel_handoff:{agent}"
 
 
+def _handoff_sha(raw):
+    """Extract the target SHA from a `<sha>:<nonce>` (or bare `<sha>`) handoff token."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    return raw.split(":", 1)[0]
+
+
+def _new_handoff_token(sha):
+    return f"{sha}:{uuid.uuid4().hex[:12]}"
+
+
 def _mutate_handoff(r, room, field, value):
     """Set (`value` is str) or delete (`value` is None) a handoff field on the current room, following rolls."""
     target = store.moved_to(r, room)
@@ -762,7 +880,7 @@ def _retarget_one(ctx, member, new_wt, new_sha, brief, report, *, room_roots=())
             sys.stderr.write(f"thebees panel: warning: {store.terminal_line(agent)}: {err}\n")
             report["failed"].append({"agent": agent, "exit": 1, "error": err})
             return
-        _mutate_handoff(ctx.r, ctx.room, handoff_field, new_sha)
+        _mutate_handoff(ctx.r, ctx.room, handoff_field, _new_handoff_token(new_sha))
         ctx.r.hset(key, "workspace", new_wt)
         enqueue()
         _mutate_handoff(ctx.r, ctx.room, handoff_field, None)
@@ -773,13 +891,14 @@ def _retarget_one(ctx, member, new_wt, new_sha, brief, report, *, room_roots=())
         report["not_present"].append(agent)
         return
     dead_pending = (
-        ctx.r.hget(meta_key, handoff_field) == new_sha
+        _handoff_sha(ctx.r.hget(meta_key, handoff_field)) == new_sha
         and ctx.r.hget(key, "workspace") == new_wt
         and not _member_has_live_pid(room_roots, agent)
     )
-    _mutate_handoff(ctx.r, ctx.room, handoff_field, new_sha)
+    _mutate_handoff(ctx.r, ctx.room, handoff_field, _new_handoff_token(new_sha))
     restart = SimpleNamespace(
-        url=ctx.url, room=ctx.room, agent=agent, force=dead_pending, json=True, workspace=new_wt,
+        url=ctx.url, room=ctx.room, agent=agent, force=False, allow_dead_recovery=dead_pending,
+        json=True, workspace=new_wt,
         timeout=spawn.RESTART_STOP_TIMEOUT, confirm_timeout=spawn.RESTART_CONFIRM_TIMEOUT,
     )
     code, _, err = _run_quiet(spawn.run_restart, restart, before_launch=enqueue)
@@ -840,10 +959,9 @@ def _safe_room_dir(state_root, room_name):
 
 
 def _room_state_roots(r, room, state_root):
-    """Non-symlinked paths of `room` and any permanent ancestor rooms rolled into it under `state_root`."""
+    """Non-symlinked paths of `room` and any ancestor rooms rolled into it under `state_root`."""
     roots = set()
-    names = {room} | store.room_ancestors(r, room)
-    for name in names:
+    for name in (room, *store.room_ancestors(r, room)):
         if rr := _safe_room_dir(state_root, name):
             roots.add(rr)
     return roots
@@ -981,17 +1099,20 @@ def _claim_or_verify_panel_owner(r, room):
             )
         return local_id
     # Legacy room without panel_owner: if any panel worktrees are recorded, require all of them inside this
-    # state root AND positive local proof (at least one recorded non-symlink checkout exists on disk).
+    # state root AND positive local proof (at least one recorded non-symlink checkout is registered by its repo).
     state_root = os.path.realpath(store.state_root())
     prefix = state_root + os.sep
-    recorded_paths = []
+    recorded = []
     for state in store.parse_panel_states(r, room).values():
         if not isinstance(state, dict):
             continue
-        recorded_paths.extend(_sha_wts(state).values())
-    if recorded_paths:
+        declared_repo = state.get("repo_root")
+        for path in _sha_wts(state).values():
+            recorded.append((declared_repo, path))
+    if recorded:
+        repo_cache = {}
         has_local_checkout = False
-        for path in recorded_paths:
+        for declared_repo, path in recorded:
             real = _safe_realpath(path)
             if real is None or not real.startswith(prefix):
                 raise PanelError(
@@ -999,12 +1120,29 @@ def _claim_or_verify_panel_owner(r, room):
                     f"room {store.terminal_line(room)} has panel worktrees outside this THEBEES_STATE_DIR; "
                     "run from the owning host and THEBEES_STATE_DIR",
                 )
-            if not os.path.islink(path) and os.path.isdir(path):
-                has_local_checkout = True
+            if (
+                not has_local_checkout
+                and isinstance(declared_repo, str)
+                and declared_repo.strip()
+                and not _has_symlink_component_under(path, state_root)
+            ):
+                if declared_repo not in repo_cache:
+                    try:
+                        repo_cache[declared_repo] = _load_repo(declared_repo)
+                    except PanelError:
+                        repo_cache[declared_repo] = None
+                loaded_repo = repo_cache[declared_repo]
+                if (
+                    loaded_repo is not None
+                    and real in loaded_repo.worktrees
+                    and real != loaded_repo.root
+                    and os.path.basename(real).startswith(WORKTREE_PREFIX)
+                ):
+                    has_local_checkout = True
         if not has_local_checkout:
             raise PanelError(
                 2,
-                f"room {store.terminal_line(room)} has legacy panel state with no local checkouts under this "
+                f"room {store.terminal_line(room)} has legacy panel state with no verified local worktrees under this "
                 "THEBEES_STATE_DIR; run from the owning host and THEBEES_STATE_DIR",
             )
     local_id = _ensure_local_owner_id()
@@ -1161,7 +1299,7 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
     for m in targets:
         if not m["present"]:
             continue
-        is_pending = ctx.r.hget(meta_key, _handoff_field(m["agent"])) == new_sha
+        is_pending = _handoff_sha(ctx.r.hget(meta_key, _handoff_field(m["agent"]))) == new_sha
         dead_pending = is_pending and m.get("workspace") == new_wt and not _member_has_live_pid(room_roots, m["agent"])
         if reason := _busy_reason(
             ctx,

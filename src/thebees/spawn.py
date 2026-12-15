@@ -1003,19 +1003,24 @@ def run_restart(args, *, before_launch=None):
         sys.stderr.write(f"thebees restart: no member {agent!r} in room={room}\n")
         return 1
 
+    allow_dead = bool(getattr(args, "allow_dead_recovery", False))
     old_pid, pid_path, pid_err = _read_pid_file(room, agent)
     if pid_err or not _pid_alive(old_pid):
         legacy_path, legacy_pid = find_legacy_worker_pid(room, agent, store.key_prefix(), r=r)
         if legacy_pid is not None:
             old_pid, pid_path, pid_err = legacy_pid, legacy_path, None
     if pid_err:
-        sys.stderr.write(f"thebees restart: {pid_err}\n")
-        return 1
+        if not allow_dead:
+            sys.stderr.write(f"thebees restart: {pid_err}\n")
+            return 1
+        alive = False
+        old_pid = None
+    else:
+        alive = _pid_alive(old_pid)
 
-    alive = _pid_alive(old_pid)
     cmd_info = {}
     if not alive:
-        if not args.force:
+        if not args.force and not allow_dead:
             sys.stderr.write(
                 f"thebees restart: pid {old_pid} for {agent} in room={room} is not running (stale pid file; "
                 "pass --force to respawn anyway)\n"
@@ -1028,7 +1033,7 @@ def run_restart(args, *, before_launch=None):
             return 1
 
     state = member.get("state") or ""
-    if state != "waiting" and not args.force:
+    if state != "waiting" and not args.force and not (allow_dead and not alive):
         sys.stderr.write(
             f"thebees restart: {agent} in room={room} has state {state!r}, not 'waiting' "
             "(pass --force to restart anyway)\n"
@@ -1085,11 +1090,12 @@ def run_restart(args, *, before_launch=None):
             return 1
 
     # Remove stale pid file if the exited worker did not unlink it.
-    with contextlib.suppress(OSError, ValueError):
-        with open(pid_path, encoding="utf-8") as handle:
-            on_disk_pid = int(handle.read().strip())
-        if on_disk_pid == old_pid:
-            os.remove(pid_path)
+    if old_pid is not None and pid_path:
+        with contextlib.suppress(OSError, ValueError):
+            with open(pid_path, encoding="utf-8") as handle:
+                on_disk_pid = int(handle.read().strip())
+            if on_disk_pid == old_pid:
+                os.remove(pid_path)
 
     seat = {"harness": harness, "model": model, "effort": effort}
     spawn_args = SimpleNamespace(
