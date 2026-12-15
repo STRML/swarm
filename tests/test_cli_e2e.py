@@ -809,6 +809,10 @@ class DoctorAndFlagsE2E(CliE2E):
 
     def test_doctor_checks_codex_seat_policy_across_rule_files(self):
         self.env.update(CODEX_HOME=os.path.join(self.tmp, "codex-home"), PATH=self.tmp)
+        thebees = os.path.join(self.tmp, "thebees")
+        with open(thebees, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(thebees, 0o755)
         rules = os.path.join(self.env["CODEX_HOME"], "rules")
         os.makedirs(rules)
         self.assertEqual(self.doctor("doctor", "--json")["codex_rule"], "missing (thebees init --codex-rule)")

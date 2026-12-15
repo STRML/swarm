@@ -9,7 +9,7 @@ import yaml
 
 from thebees import codex_rule
 from thebees import config as thebees_config
-from thebees import rates, store
+from thebees import rates, store, swarm_alias
 
 HARNESSES = ("claude", "codex", "omp", "agy")
 # Starter models, each at its vendor's API-default effort (never xhigh or max): the cheapest set from examples/config.yaml
@@ -208,16 +208,26 @@ def print_summary(report):
         print(f"skill:   {skill['link']}  {skill['status']}")
     for note in report["notes"]:
         print(f"note:    {note}")
+    if line := swarm_alias.report_line(report.get("swarm_alias")):
+        print(line)
     if "codex_rule" in report:
         print(f"codex rule: {report['codex_rule']}")
 
 
-def refuse(message):
+def refuse(message, alias=None, as_json=False, extra=None):
+    if as_json:
+        print(json.dumps({"error": message, "swarm_alias": alias, **(extra or {})}, indent=2))
+    alias_line = swarm_alias.report_line(alias)
+    if alias_line:
+        message = f"{message}\n{alias_line}"
     sys.stderr.write(f"thebees init: {message}\n")
     return 1
 
 
 def run_init(args):
+    as_json = bool(getattr(args, "json", False))
+    was_migrated = swarm_alias.migrated()
+    alias = swarm_alias.install_swarm_alias(was_migrated)
     existing = thebees_config.config_path()
     keep_config = thebees_config._path_present(existing) and not args.force
     detected = detected_harnesses()
@@ -228,18 +238,20 @@ def run_init(args):
         message = f"{existing} already exists; pass --force to write a new config"
         if notes:
             message += f"\nnote:    {notes[0]}"
-        return refuse(message)
+        return refuse(message, alias, as_json)
     rule_info = {}
     if args.codex_rule:
         try:
             rule_info["codex_rule"] = codex_rule.install()
         except (OSError, ValueError, RuntimeError) as exc:
-            return refuse(f"cannot update {codex_rule.rules_path()}: {exc}")
+            return refuse(f"cannot update {codex_rule.rules_path()}: {exc}", alias, as_json)
         if keep_config and not args.link_skills:
             if args.json:
-                print(json.dumps({"config": existing, **rule_info}, indent=2))
+                print(json.dumps({"config": existing, "swarm_alias": alias, **rule_info}, indent=2))
             else:
                 print(f"config:  kept {existing}")
+                if alias_line := swarm_alias.report_line(alias):
+                    print(alias_line)
                 print(f"codex rule: {rule_info['codex_rule']}")
             return 0
 
@@ -252,11 +264,11 @@ def run_init(args):
             write_config(path, render_config(seats, models), args.force)
         except FileExistsError as exc:
             if not args.codex_rule or args.force:
-                return refuse(f"cannot write {path}: {exc.strerror}")
+                return refuse(f"cannot write {path}: {exc.strerror}", alias, as_json)
         except OSError as exc:
-            if rule_info:
-                print(json.dumps(rule_info, indent=2) if args.json else f"codex rule: {rule_info['codex_rule']}")
-            return refuse(f"cannot write {path}: {exc.strerror}")
+            if rule_info and not args.json:
+                print(f"codex rule: {rule_info['codex_rule']}")
+            return refuse(f"cannot write {path}: {exc.strerror}", alias, as_json, rule_info)
         else:
             config_info["seats"] = list(seats)
             if catalog_note:
@@ -279,6 +291,7 @@ def run_init(args):
         "redis": redis_status(args.url),
         "skills": skills,
         "notes": notes,
+        "swarm_alias": alias,
         **config_info,
         **rule_info,
     }

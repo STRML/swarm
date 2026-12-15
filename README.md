@@ -45,6 +45,8 @@ thebees init --link-skills   # detect your installed agents and link skills
 thebees                      # open the live board
 ```
 
+On machines with legacy `swarm` config files, `thebees init` and `thebees selfupdate` install a `swarm` alias beside the `thebees` you ran and report what they did. The alias warns, then runs `thebees` with the same arguments. An update started from a version older than the alias cannot install it; run `thebees init` once afterwards.
+
 Run `thebees doctor` anytime to check Redis, your config, and which agent CLIs were found on `PATH`.
 For optional direct Redis access from Codex seats, see [Codex setup](docs/setup.md#codex).
 

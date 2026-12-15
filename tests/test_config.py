@@ -1830,6 +1830,7 @@ class LegacyMigrationTest(unittest.TestCase):
                     )
                     err = io.StringIO()
                     with mock.patch.object(thebees_setup, "detected_harnesses", return_value=[]), \
+                            mock.patch.object(thebees_setup.swarm_alias, "install_swarm_alias", return_value=None), \
                             mock.patch("sys.stderr", err):
                         rc = thebees_setup.run_init(args)
                     self.assertEqual(rc, 1)

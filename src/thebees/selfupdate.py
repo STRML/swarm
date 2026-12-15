@@ -372,6 +372,31 @@ def _fail(message, *, as_json=False, code=1):
     return code
 
 
+def _attach_swarm_alias(report):
+    """Install the alias from a fresh, isolated interpreter (-E ignores PYTHONPATH; the cwd is the interpreter's bin directory, which holds no package; the user site stays), so it loads the package just installed."""
+    from thebees import swarm_alias
+    report["swarm_alias"] = None
+    if not swarm_alias.migrated():
+        return
+    executable = swarm_alias._thebees_executable()
+    try:
+        result = _run_cmd(
+            [sys.executable, "-E", "-m", "thebees.swarm_alias", *([executable] if executable else [])],
+            cwd=os.path.dirname(sys.executable), timeout=INSTALL_TIMEOUT, env=_git_env(),
+        )
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or "alias installer failed").strip())
+        report["swarm_alias"] = json.loads(result.stdout)
+    except Exception as exc:  # noqa: BLE001
+        report["swarm_alias"] = {"status": "note", "note": f"cannot install swarm alias: {exc}"}
+
+
+def _emit_swarm_alias(report, as_json):
+    from thebees import swarm_alias
+    if not as_json and (line := swarm_alias.report_line(report.get("swarm_alias"))):
+        print(line)
+
+
 def _emit_report(report, as_json):
     if as_json:
         print(json.dumps(report))
@@ -484,6 +509,7 @@ def run(args):
                 "update_available": update_available,
                 "pinned_note": pinned_note,
                 "check": True,
+                "swarm_alias": None,
             }
             _emit_report(report, as_json)
             return 0
@@ -502,7 +528,9 @@ def run(args):
             "check": False,
             "rebuild_command": shlex.join(cmd),
         }
+        _attach_swarm_alias(report)
         _emit_report(report, as_json)
+        _emit_swarm_alias(report, as_json)
         return 0
 
     try:
@@ -539,6 +567,7 @@ def run(args):
                 "commits": commits,
                 "check": True,
                 "editable": info.editable,
+                "swarm_alias": None,
             }
             _emit_report(report, as_json)
             return 0
@@ -584,5 +613,7 @@ def run(args):
         "editable": info.editable,
         "rebuild_command": shlex.join(cmd),
     }
+    _attach_swarm_alias(report)
     _emit_report(report, as_json)
+    _emit_swarm_alias(report, as_json)
     return 0

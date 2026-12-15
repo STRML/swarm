@@ -1,6 +1,6 @@
 # CLI: thebees command
 
-> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
+> Generated: 2026-12-15 | Base commit: 1140310 | Token-lean codemap
 
 Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`src/thebees/__main__.py`).
 
@@ -39,5 +39,6 @@ Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lens
 - `spawn`: `3` already running, `4` inside macOS Seatbelt sandbox, `5` local-only refusal (`local.py::EXIT_REFUSED`), `2` validation error.
 - `restart`: `4` inside macOS sandbox, `3` Redis unreachable, `1` non-`waiting` (without `--force`), wrong/stale PID, SIGTERM exit timeout, or unconfirmed respawn.
 - `send`: caps `--body-file` at `cli.py::MAX_BODY_BYTES` (1 MiB), rejects symlinks escaping cwd and reserved worker kinds (`done`, `verdict` rules).
-- `selfupdate`: `selfupdate.py::detect_install` resolves editable/git checkout vs VCS install, fast-forwards, and rebuilds via `selfupdate.py::rebuild_command`.
-- `init`: `setup.py::run_init` writes starter config, optionally symlinks `skills/*` (`--link-skills`), or installs `codex_rule.py` allow rule (`--codex-rule`).
+- `selfupdate`: `detect_install` resolves mode; `run` fast-forwards and rebuilds.
+- `init`: `setup.run_init` writes config, links skills or installs Codex rules.
+- Alias: legacy config only. Installed only by `init` and a successful `selfupdate` (in process, after the rebuild); `--check` skips it. Marked shims repair atomically and target the running CLI.

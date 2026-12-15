@@ -28,6 +28,10 @@ class _FakeDist:
 
 
 class SelfUpdateUnitTest(unittest.TestCase):
+    def setUp(self):
+        unmigrated = mock.patch("thebees.swarm_alias.migrated", return_value=False)
+        unmigrated.start()
+        self.addCleanup(unmigrated.stop)
     def test_detect_install_parses_local_editable_non_editable_spaces_and_ignores_archive_urls(self):
         dist = _FakeDist("uv\n", {"url": "file://localhost/tmp/my%20thebees%20repo", "dir_info": {"editable": True}})
         with mock.patch.object(selfupdate, "_distribution", return_value=dist), \
@@ -235,7 +239,6 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         self._git(None, "clone", self.origin, self.clone)
         self._config_git(self.clone)
         self.rebuild_calls = []
-
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -271,6 +274,9 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         env = {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}
+        env.update(HOME=os.path.join(self.tmp, "home"), XDG_STATE_HOME=os.path.join(self.tmp, "state"))
+        os.makedirs(env["HOME"], exist_ok=True)
+        os.makedirs(env["XDG_STATE_HOME"], exist_ok=True)
         if env_extra:
             env.update(env_extra)
         with mock.patch.dict(os.environ, env, clear=True), \
