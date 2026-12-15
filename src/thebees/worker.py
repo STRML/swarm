@@ -1399,12 +1399,16 @@ class Worker:
 
     def run(self):
         self.lock()
-        cache_locks = build_cache.lock_workspace_caches(
-            getattr(self, "cfg", None),
-            getattr(self, "workspace", ""),
-            seat_kind=(getattr(self, "seat", None) or {}).get("kind"),
-        )
+        self._cache_locks = {}
+        wt_lock = None
         try:
+            wt_lock = build_cache.lock_panel_worktree(getattr(self, "workspace", ""), store.state_root())
+            cfg = getattr(self, "cfg", None)
+            _, writable = build_cache.env_for_workspace(
+                cfg, getattr(self, "workspace", ""), base_env={},
+                seat_kind=(getattr(self, "seat", None) or {}).get("kind"), touch=True,
+            )
+            self._ensure_cache_locks(writable, cfg)
             self.record_spawn_flags()
             if exit_code := self.refuse_if_not_local():
                 return exit_code
@@ -1415,8 +1419,26 @@ class Worker:
             self.alert_cancelled.set()
             if self.alert_thread:
                 self.alert_thread.join(timeout=CHILD_CLEANUP_TIMEOUT + 1)
-            build_cache.release_cache_locks(cache_locks)
+            build_cache.release_cache_locks(list(self._cache_locks.values()))
+            self._cache_locks.clear()
+            if wt_lock is not None:
+                build_cache.release_cache_locks([wt_lock])
             self.unlock()
+
+    def _ensure_cache_locks(self, writable_dirs, cfg):
+        """Acquire and retain `LOCK_SH` on any newly injected build-cache dirs for the worker's lifetime."""
+        if not writable_dirs:
+            return
+        locks = getattr(self, "_cache_locks", None)
+        if locks is None:
+            return
+        root = build_cache.cache_root(cfg)
+        for d in writable_dirs:
+            if d in locks:
+                continue
+            fds = build_cache.acquire_cache_locks([d], root=root)
+            if fds:
+                locks[d] = fds[0]
 
     def refuse_if_not_local(self):
         """In a local-only room a worker whose seat or model is not local retires at once, with a post saying why."""
@@ -2156,6 +2178,9 @@ def _base_env_with_cache(w, sid):
     )
     if cache_env:
         env.update(cache_env)
+    ensure_locks = getattr(w, "_ensure_cache_locks", None)
+    if callable(ensure_locks) and writable_dirs:
+        ensure_locks(writable_dirs, getattr(w, "cfg", None))
     return env, writable_dirs
 
 

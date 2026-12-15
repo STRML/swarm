@@ -601,6 +601,100 @@ class ThebeesGcTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isdir(stale_cache), "transient git error must fail closed instead of substituting hash")
 
+    def test_gc_external_locks_survive_cargo_clean_and_roll_quarantine_and_uppercase_head_sha(self):
+        # 1. Matching-name unreachable detached commit exercises _commit_is_referenced and survives non-force gc.
+        tmp_wt = os.path.join(self.tmp, "make-detached")
+        _git(self.repo, "worktree", "add", "-q", "--detach", tmp_wt, self.head)
+        with open(os.path.join(tmp_wt, "unreferenced.txt"), "w", encoding="utf-8") as handle:
+            handle.write("unreachable\n")
+        _git(tmp_wt, "add", "unreferenced.txt")
+        _git(tmp_wt, "commit", "-q", "-m", "unreachable commit")
+        unreach_sha = _git(tmp_wt, "rev-parse", "HEAD")
+        _git(self.repo, "worktree", "remove", "--force", tmp_wt)
+        unreach_wt = os.path.join(self.state, "room-unreach", f"{panel_cmd.WORKTREE_PREFIX}main-{unreach_sha[:12]}")
+        os.makedirs(os.path.dirname(unreach_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", unreach_wt, unreach_sha)
+        _age_path(unreach_wt, 600)
+        code, _, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(unreach_wt), "matching-name unreachable detached commit must survive non-force gc")
+
+        # 2. Local worktree lock pins a checkout across offline --force gc even with no Redis link.
+        pinned_wt = os.path.join(self.state, "room-pinned", f"{panel_cmd.WORKTREE_PREFIX}main-{self.head[:12]}")
+        os.makedirs(os.path.dirname(pinned_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", pinned_wt, self.head)
+        _age_path(pinned_wt, 600)
+        wt_fd = build_cache.lock_panel_worktree(pinned_wt, self.state)
+        self.assertIsNotNone(wt_fd)
+        try:
+            code, _, _, err = self.run_gc("--panels", "--force", redis_obj="FAIL")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(os.path.isdir(pinned_wt), "locally locked panel worktree must survive offline --force gc")
+        finally:
+            build_cache.release_cache_locks([wt_fd])
+
+        # 3. External cache lock survives wiping the target directory (like `cargo clean`).
+        clean_target = os.path.join(self.cache, "cargo", "cleaned-repo-4444444444")
+        os.makedirs(clean_target, exist_ok=True)
+        st = os.path.join(clean_target, build_cache.STAMP_FILE)
+        with open(st, "wb"):
+            pass
+        old_ts = time.time() - 20 * 86400
+        os.utime(st, (old_ts, old_ts))
+        fds = build_cache.acquire_cache_locks([clean_target], root=self.cache)
+        try:
+            gc.shutil.rmtree(clean_target)
+            os.makedirs(clean_target, exist_ok=True)
+            with open(st, "wb"):
+                pass
+            os.utime(st, (old_ts, old_ts))
+            code, _, _, err = self.run_gc("--caches", "--all-caches", "--force", redis_obj="FAIL")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(os.path.isdir(clean_target), "external cache lock must survive wiping target contents")
+        finally:
+            build_cache.release_cache_locks(fds)
+
+        # 4. Quarantine .pruning-panel-wt-* dir prevents `gc --logs` from wiping room directory.
+        quar_room = os.path.join(self.state, "room-quarantine")
+        quar_dir = os.path.join(quar_room, ".pruning-panel-wt-main-123456789abc")
+        os.makedirs(quar_dir, exist_ok=True)
+        with open(os.path.join(quar_dir, "draft.txt"), "w", encoding="utf-8") as handle:
+            handle.write("keep\n")
+        _age_path(quar_dir, 20 * 86400)
+        _age_path(quar_room, 20 * 86400)
+        code, _, _, err = self.run_gc("--logs", "--max-age", "0")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(quar_dir), "quarantine dir must protect room from gc --logs")
+
+        # 5. Uppercase head_sha protects lowercase sha_wts key, and list-valued sha_wts fails closed.
+        upper_wt = os.path.join(self.state, "room-upper", f"{panel_cmd.WORKTREE_PREFIX}t1-{self.head[:12]}")
+        os.makedirs(os.path.dirname(upper_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", upper_wt, self.head)
+        _age_path(upper_wt, 600)
+        self.r.hset(
+            store.k_meta("room-upper"),
+            store.panel_state_field("t1"),
+            json.dumps({
+                "expected_lenses": ["executor"], "base_sha": self.head, "head_sha": self.head.upper(),
+                "repo_root": self.repo, "sha_wts": {self.head.lower(): upper_wt},
+            }),
+        )
+        code, _, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(upper_wt), "uppercase head_sha must protect lowercase sha_wts entry")
+
+        self.r.hset(
+            store.k_meta("room-upper"),
+            store.panel_state_field("t1"),
+            json.dumps({
+                "expected_lenses": ["executor"], "base_sha": self.head, "head_sha": self.head,
+                "repo_root": self.repo, "sha_wts": [upper_wt],
+            }),
+        )
+        code, _, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(upper_wt), "list-valued sha_wts must fail closed")
+
 
 if __name__ == "__main__":
     unittest.main()

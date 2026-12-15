@@ -47,7 +47,8 @@ CARGO_TARGET_DIR_RE = re.compile(
 )
 SLUG_BAD_RE = re.compile(r"[^a-z0-9._-]+")
 STAMP_FILE = ".last_used"
-LOCK_FILE = ".in_use.lock"
+LOCK_DIR = ".locks"
+WORKTREE_LOCK_DIR = ".wt-locks"
 CACHE_ROOT_MARKER = ".thebees-build-cache"
 PANEL_WORKTREE_PREFIX = "panel-wt-"
 ALLOWED_TEMPLATE_FIELDS = frozenset({"cache_dir", "repo_id", "repo_slug"})
@@ -264,20 +265,27 @@ def _cargo_config_pins_target_dir(workspace):
 
 
 def _resolve_strict_subpath(path, root):
-    """Return a symlink-free path strictly inside `root`, or None if it escapes or hits a symlink."""
+    """Return a symlink-free path strictly inside `root`, or None if it escapes or hits a symlink.
+
+    Allows symlinks in ancestor directories *above* `root` (e.g. macOS `/tmp -> /private/tmp` or
+    `/var -> /private/var`), while refusing a symlinked `root` itself or any symlink inside `root`.
+    """
     if not isinstance(path, str) or not path or "\x00" in path or "\x00" in root:
         return None
-    if os.path.islink(root):
-        return None
     norm_root = os.path.normpath(os.path.abspath(root))
-    norm_path = os.path.normpath(os.path.abspath(path))
-    if not norm_path.startswith(norm_root + os.sep):
+    if os.path.islink(norm_root):
         return None
-    rel = os.path.relpath(norm_path, norm_root)
+    real_root = os.path.realpath(norm_root)
+    norm_path = os.path.normpath(os.path.abspath(path))
+    if norm_path.startswith(norm_root + os.sep):
+        rel = os.path.relpath(norm_path, norm_root)
+    elif norm_path.startswith(real_root + os.sep):
+        rel = os.path.relpath(norm_path, real_root)
+    else:
+        return None
     parts = [p for p in rel.split(os.sep) if p and p != "."]
     if not parts or any(p == ".." for p in parts):
         return None
-    real_root = os.path.realpath(norm_root)
     cur = real_root
     for part in parts:
         cur = os.path.join(cur, part)
@@ -331,37 +339,43 @@ def _touch_stamp(directory, root=None):
         return False
 
 
-def acquire_cache_locks(dirs, *, root=None):
-    """Acquire shared kernel flocks (`LOCK_SH`) on `<dir>/.in_use.lock` for active worker cache dirs."""
+def _cache_lock_path(entry_path, root):
+    """External lock path `<real_root>/.locks/<sha256(rel_path)[:24]>.lock` outside cleanable targets."""
+    safe_dir = _resolve_strict_subpath(entry_path, root)
+    if safe_dir is None:
+        return None
+    real_root = os.path.realpath(os.path.abspath(root))
+    rel = os.path.relpath(safe_dir, real_root)
+    digest = hashlib.sha256(rel.encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    return os.path.join(real_root, LOCK_DIR, f"{digest}.lock")
+
+
+def acquire_cache_locks(dirs, *, root):
+    """Acquire shared kernel flocks (`LOCK_SH`) outside cleanable targets for active worker cache dirs."""
     fds = []
+    if not root or "\x00" in root:
+        return fds
+    norm_root = os.path.normpath(os.path.abspath(root))
+    if os.path.islink(norm_root):
+        return fds
+    real_root = os.path.realpath(norm_root)
+    lock_dir = os.path.join(real_root, LOCK_DIR)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     for directory in dirs:
-        if root is not None:
-            safe_dir = _resolve_strict_subpath(directory, root)
-            if safe_dir is None:
-                continue
-            target = safe_dir
-        else:
-            if not directory or "\x00" in directory or os.path.islink(directory):
-                continue
-            target = directory
-        if not os.path.isdir(target):
+        lock_path = _cache_lock_path(directory, root)
+        if lock_path is None:
             continue
-        lock_path = os.path.join(target, LOCK_FILE)
-        for _ in range(4):
-            try:
-                fd = os.open(lock_path, flags, 0o600)
-            except OSError:
-                break
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH)
-                st_fd = os.fstat(fd)
-                st_path = os.lstat(lock_path)
-                if st_fd.st_ino == st_path.st_ino and st_fd.st_dev == st_path.st_dev:
-                    fds.append(fd)
-                    break
-            except OSError:
-                pass
+        try:
+            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+            if os.path.islink(lock_dir):
+                continue
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            fds.append(fd)
+        except OSError:
             with contextlib.suppress(OSError):
                 os.close(fd)
     return fds
@@ -387,15 +401,117 @@ def lock_workspace_caches(cfg, workspace, *, seat_kind=None):
 
 
 @contextlib.contextmanager
-def try_lock_cache_exclusive(entry_path, *, create=True):
-    """Try to acquire an exclusive non-blocking flock on `<entry_path>/.in_use.lock`.
+def try_lock_cache_exclusive(entry_path, *, root, create=True):
+    """Try to acquire an exclusive non-blocking flock on the external lock file for `entry_path`.
 
-    Yields True when no worker holds a shared lock on this cache entry (holding `LOCK_EX` for the block
-    when a lock file exists or `create=True`), or False when a live worker holds `LOCK_SH`.
+    Yields True when no worker holds `LOCK_SH` (holding `LOCK_EX` for the block), or False when busy.
     """
-    lock_path = os.path.join(entry_path, LOCK_FILE)
+    lock_path = _cache_lock_path(entry_path, root)
+    if lock_path is None:
+        yield False
+        return
     base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     flags = base_flags | (os.O_CREAT if create else 0)
+    if create:
+        lock_dir = os.path.dirname(lock_path)
+        try:
+            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+            if os.path.islink(lock_dir):
+                yield False
+                return
+        except OSError:
+            yield False
+            return
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except FileNotFoundError:
+        if not create:
+            yield True
+            return
+        yield False
+        return
+    except OSError:
+        yield False
+        return
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _panel_wt_root_for(workspace, state_root):
+    """If `workspace` is inside a `panel-wt-*` directory under `state_root`, return that `panel-wt-*` realpath."""
+    if not workspace or "\x00" in workspace or not state_root or "\x00" in state_root:
+        return None
+    real_root = os.path.realpath(state_root)
+    real_ws = os.path.realpath(workspace)
+    if not real_ws.startswith(real_root + os.sep):
+        return None
+    rel = os.path.relpath(real_ws, real_root)
+    parts = rel.split(os.sep)
+    for idx, part in enumerate(parts):
+        if part.startswith(PANEL_WORKTREE_PREFIX):
+            return os.path.join(real_root, *parts[: idx + 1])
+    return None
+
+
+def _worktree_lock_path(state_root, real_wt):
+    real_root = os.path.realpath(state_root)
+    digest = hashlib.sha256(os.path.realpath(real_wt).encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    return os.path.join(real_root, WORKTREE_LOCK_DIR, f"{digest}.lock")
+
+
+def lock_panel_worktree(workspace, state_root):
+    """Acquire a shared `LOCK_SH` flock pinning `workspace`'s `panel-wt-*` checkout locally across rolls/DBs."""
+    wt_root = _panel_wt_root_for(workspace, state_root)
+    if wt_root is None:
+        return None
+    lock_path = _worktree_lock_path(state_root, wt_root)
+    lock_dir = os.path.dirname(lock_path)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(lock_dir):
+            return None
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return fd
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+
+
+@contextlib.contextmanager
+def try_lock_worktree_exclusive(state_root, real_wt, *, create=True):
+    """Try to acquire an exclusive `LOCK_EX|LOCK_NB` flock on `real_wt`'s local worktree pin."""
+    lock_path = _worktree_lock_path(state_root, real_wt)
+    base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = base_flags | (os.O_CREAT if create else 0)
+    if create:
+        lock_dir = os.path.dirname(lock_path)
+        try:
+            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+            if os.path.islink(lock_dir):
+                yield False
+                return
+        except OSError:
+            yield False
+            return
     try:
         fd = os.open(lock_path, flags, 0o600)
     except FileNotFoundError:

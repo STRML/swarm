@@ -311,6 +311,22 @@ class BuildCacheEnvTests(unittest.TestCase):
         env_pinned, _ = build_cache.env_for_workspace(cfg, self.wt, base_env={})
         self.assertNotIn("CARGO_TARGET_DIR", env_pinned)
 
+        # Cache root reached through a symlinked parent directory (e.g. macOS /tmp or /var/folders) must work.
+        real_parent = os.path.join(self.tmp, "real-parent")
+        os.makedirs(real_parent, exist_ok=True)
+        link_parent = os.path.join(self.tmp, "link-parent")
+        os.symlink(real_parent, link_parent)
+        sym_parent_cache = os.path.join(link_parent, "cache-root")
+        sym_cfg = {"build_cache": build_cache.parse_config({"enabled": True, "dir": sym_parent_cache, "cargo": True})}
+        env_sym, writable_sym = build_cache.env_for_workspace(sym_cfg, self.repo, base_env={}, touch=True)
+        self.assertIn("CARGO_TARGET_DIR", env_sym)
+        self.assertEqual(writable_sym, [env_sym["CARGO_TARGET_DIR"]])
+        fds = build_cache.lock_workspace_caches(sym_cfg, self.repo)
+        try:
+            self.assertEqual(len(fds), 1, "LOCK_SH must be acquired even when cache root has a symlinked parent")
+        finally:
+            build_cache.release_cache_locks(fds)
+
 
 if __name__ == "__main__":
     unittest.main()
