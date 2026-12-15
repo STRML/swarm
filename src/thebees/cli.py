@@ -1726,7 +1726,7 @@ def main(argv=None):
             args.archived = False
 
     args.worker_agent = store.worker_agent_env() or None
-    if not args.worker_agent and args.cmd != "init":
+    if not args.worker_agent and args.cmd not in ("init", "selfupdate"):
         from thebees import swarm_alias
         swarm_alias.ensure_swarm_alias()
     if error := _worker_scope_error(args):

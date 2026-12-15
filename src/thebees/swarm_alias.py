@@ -54,12 +54,15 @@ def _shim_target(path):
     return None
 
 
-def _thebees_executable():
+def _thebees_executable(path_fallback=True):
+    """The thebees command that is running; PATH only when the caller allows it (python -m thebees init)."""
     invocation = sys.argv[0] if sys.argv else ""
     if os.path.basename(invocation) == "thebees":
         executable = invocation if os.path.sep in invocation else shutil.which(invocation)
-    else:
+    elif path_fallback:
         executable = shutil.which("thebees")
+    else:
+        executable = None
     return os.path.abspath(executable) if executable else None
 
 
@@ -111,13 +114,13 @@ def _note(message):
     return {"status": "note", "note": message}
 
 
-def install_swarm_alias(was_migrated=None):
+def install_swarm_alias(was_migrated=None, executable=None):
     """Install the legacy command when a swarm footprint exists; return None when it does not."""
     try:
         if was_migrated is False or (was_migrated is None and not migrated()):
             return None
 
-        executable = _thebees_executable()
+        executable = executable or _thebees_executable()
         if not executable:
             return _note("thebees is not on PATH, so the swarm alias was not installed")
         target = os.path.join(os.path.dirname(executable), "swarm")
@@ -143,14 +146,26 @@ def install_swarm_alias(was_migrated=None):
 
 
 def ensure_swarm_alias():
-    """Install the alias on the first command run on a migrated machine; say so once."""
-    result = install_swarm_alias()
+    """Install the alias on the first command run on a migrated machine; say so once.
+
+    Notes stay quiet here so a standing one (a foreign swarm on PATH) is not printed on every
+    command; init and selfupdate report them. A process started as python -m (a spawned worker)
+    does not know which thebees runs it, so it installs nothing.
+    """
+    if migrated() is False:
+        return
+    executable = _thebees_executable(path_fallback=False)
+    if executable is None:
+        return
+    result = install_swarm_alias(True, executable)
     if result and result["status"] == "installed":
         print(f"thebees: installed the swarm alias at {result['path']}", file=sys.stderr)
 
 
-def main():
-    result = install_swarm_alias()
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    executable = args[args.index("--executable") + 1] if "--executable" in args else None
+    result = install_swarm_alias(executable=executable)
     if result is not None:
         print(json.dumps(result))
 

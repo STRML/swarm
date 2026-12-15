@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from thebees import cli, codex_rule, swarm_alias
+from thebees import cli, codex_rule, selfupdate, swarm_alias
 
 
 class SwarmAliasInitE2E(unittest.TestCase):
@@ -229,29 +229,46 @@ class SwarmAliasInitE2E(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("legacy\n")
 
-    def run_cli(self, *args):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", self.env["THEBEES_REDIS_URL"], *args],
-            cwd=os.getcwd(), env=self.env, capture_output=True, text=True, timeout=20,
-        )
+    def run_as_thebees(self, *args):
+        err = io.StringIO()
+        env = dict(self.env, THEBEES_REDIS_URL="redis://127.0.0.1:1/15")
+        with mock.patch.object(sys, "argv", [str(self.thebees_bin), *args]), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", self.home, 1)), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            swarm_alias.ensure_swarm_alias()
+        return err.getvalue()
 
     def test_any_command_on_a_migrated_machine_installs_the_alias_once(self):
         self.write(".config/swarm/config.yaml")
-        first = self.run_cli("--json", "rooms")
+        first = self.run_as_thebees("rooms")
         self.assertTrue(os.access(self.alias, os.X_OK))
-        self.assertIn("installed the swarm alias", first.stderr)
-        second = self.run_cli("--json", "rooms")
-        self.assertNotIn("swarm alias", second.stderr)
+        self.assertIn("installed the swarm alias", first)
+        self.assertEqual(self.run_as_thebees("rooms"), "")
 
     def test_any_command_without_legacy_config_installs_nothing(self):
-        self.run_cli("--json", "rooms")
+        self.run_as_thebees("rooms")
         self.assertFalse(self.alias.exists())
 
-    def test_worker_commands_never_install_the_alias(self):
+    def test_python_m_process_never_installs_the_alias(self):
         self.write(".config/swarm/config.yaml")
-        self.env["THEBEES_AGENT"] = "w1"
-        self.run_cli("--json", "rooms")
+        result = subprocess.run(
+            [sys.executable, "-m", "thebees", "--url", self.env["THEBEES_REDIS_URL"], "--json", "rooms"],
+            cwd=os.getcwd(), env=self.env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertNotIn("swarm alias", result.stderr)
         self.assertFalse(self.alias.exists())
+
+    def test_cli_main_skips_workers(self):
+        self.write(".config/swarm/config.yaml")
+        with mock.patch.object(swarm_alias, "ensure_swarm_alias") as ensure, \
+                mock.patch.dict(os.environ, {"THEBEES_AGENT": "w1", "THEBEES_ROOM": "r"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                cli.main(["--url", "redis://127.0.0.1:1/15", "--json", "rooms"])
+            except SystemExit:
+                pass
+        ensure.assert_not_called()
 
     def test_non_executable_marked_shim_is_rewritten(self):
         self.write(".config/swarm/config.yaml")
@@ -340,3 +357,32 @@ class SwarmAliasFailureE2E(unittest.TestCase):
             self.assertIn("config write failed", err)
             self.assertIn(f"swarm alias: installed at {alias['path']}", err)
 
+
+
+class SwarmAliasSelfUpdateE2E(unittest.TestCase):
+    def test_selfupdate_runs_the_new_installer_for_the_running_thebees_and_prints_notes(self):
+        info = selfupdate.InstallInfo(
+            mode="vcs", repo="", vcs_url="https://github.com/STRML/thebees.git", requested_revision="main",
+            commit_id="1111111111111111111111111111111111111111",
+            editable=False, installer="pip", uv_tool=False, python_exe=sys.executable,
+        )
+        calls = []
+
+        def fake_run(cmd, *, cwd=None, timeout=selfupdate.GIT_TIMEOUT, env=None):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "ls-remote"]:
+                return subprocess.CompletedProcess(cmd, 0, "2222222222222222222222222222222222222222\trefs/heads/main\n", "")
+            out = '{"status": "note", "note": "cannot install /x/swarm: not writable"}\n' if "thebees.swarm_alias" in cmd else "ok"
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        out = io.StringIO()
+        with mock.patch.object(selfupdate, "detect_install", return_value=info), \
+                mock.patch.object(selfupdate, "_has_pip_module", return_value=True), \
+                mock.patch.object(selfupdate, "_run_cmd", side_effect=fake_run), \
+                mock.patch.object(sys, "argv", ["/opt/new/bin/thebees", "selfupdate"]), \
+                mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ("THEBEES_AGENT", "SWARM_AGENT")}, clear=True), \
+                contextlib.redirect_stdout(out):
+            rc = cli.main(["selfupdate"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[-1], [sys.executable, "-m", "thebees.swarm_alias", "--executable", "/opt/new/bin/thebees"])
+        self.assertIn("cannot install /x/swarm: not writable", out.getvalue())

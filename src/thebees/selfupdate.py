@@ -372,6 +372,36 @@ def _fail(message, *, as_json=False, code=1):
     return code
 
 
+def _attach_swarm_alias(report):
+    """Run the installer from the package just installed, for the thebees that ran this update."""
+    from thebees import swarm_alias
+    executable = swarm_alias._thebees_executable(path_fallback=False)
+    if executable is None:
+        return
+    try:
+        result = _run_cmd(
+            [sys.executable, "-m", "thebees.swarm_alias", "--executable", executable],
+            timeout=INSTALL_TIMEOUT, env=_git_env(),
+        )
+        alias = json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else None
+        if result.returncode != 0:
+            alias = {"status": "note", "note": (result.stderr or "alias installer failed").strip()}
+    except Exception as exc:  # noqa: BLE001
+        alias = {"status": "note", "note": f"cannot install swarm alias: {exc}"}
+    if alias is not None:
+        report["swarm_alias"] = alias
+
+
+def _emit_swarm_alias(report, as_json):
+    alias = report.get("swarm_alias")
+    if as_json or not alias:
+        return
+    if alias["status"] == "installed":
+        print(f"swarm alias: installed at {alias['path']}")
+    elif alias["status"] == "note":
+        print(f"note:    {alias['note']}")
+
+
 def _emit_report(report, as_json):
     if as_json:
         print(json.dumps(report))
@@ -502,7 +532,9 @@ def run(args):
             "check": False,
             "rebuild_command": shlex.join(cmd),
         }
+        _attach_swarm_alias(report)
         _emit_report(report, as_json)
+        _emit_swarm_alias(report, as_json)
         return 0
 
     try:
@@ -584,5 +616,7 @@ def run(args):
         "editable": info.editable,
         "rebuild_command": shlex.join(cmd),
     }
+    _attach_swarm_alias(report)
     _emit_report(report, as_json)
+    _emit_swarm_alias(report, as_json)
     return 0
