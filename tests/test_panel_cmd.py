@@ -1488,6 +1488,22 @@ class PanelRetargetTests(PanelCase):
         with open(os.path.join(wt_e, "src", "app.py"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "recreated-content\n", "rollback must not overwrite recreated tracked file")
 
+        # 8. Clean worktree with .gitattributes CRLF checkout conversion still prunes cleanly.
+        self.idle("v-executor")
+        head_crlf = commit(
+            self.repo, "add crlf gitattributes",
+            **{".gitattributes": "*.txt text eol=crlf\n", "note.txt": "line1\nline2\n"},
+        )
+        wt_crlf = self.wt(head_crlf)
+        code, _, _, err = self.reverify(head_crlf)
+        self.assertEqual(code, 0, err)
+        self.idle("v-executor")
+        head_after_crlf = chaos_change(self.repo, "after-crlf")
+        code, out, _, err = self.reverify(head_after_crlf)
+        self.assertEqual(code, 0, err)
+        self.assertIn(wt_crlf, out["pruned"])
+        self.assertFalse(os.path.lexists(wt_crlf))
+
 
 class PanelCleanTests(PanelCase):
     def clean(self, *extra):

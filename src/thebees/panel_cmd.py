@@ -277,30 +277,6 @@ def _release_git_lock(path):
         os.unlink(path)
 
 
-def _blob_matches(path, mode, expected_blob_sha):
-    """Verify `path` bit-for-bit against the Git blob object `expected_blob_sha`."""
-    algo = hashlib.sha256 if len(expected_blob_sha) == 64 else hashlib.sha1
-    try:
-        st = os.lstat(path)
-        if mode == "120000":
-            if not stat.S_ISLNK(st.st_mode):
-                return False
-            data = os.readlink(path).encode("utf-8", "surrogateescape")
-            return algo(f"blob {len(data)}\0".encode("ascii") + data).hexdigest() == expected_blob_sha
-        if not stat.S_ISREG(st.st_mode):
-            return False
-        hasher = algo()
-        hasher.update(f"blob {st.st_size}\0".encode("ascii"))
-        total = 0
-        with open(path, "rb") as handle:
-            while chunk := handle.read(65536):
-                total += len(chunk)
-                hasher.update(chunk)
-        return total == st.st_size and hasher.hexdigest() == expected_blob_sha
-    except OSError:
-        return False
-
-
 def _purge_private_dir(path):
     """Remove an already-detached private backup directory without touching live paths."""
     if not path or not os.path.lexists(path):
@@ -321,13 +297,13 @@ def _purge_private_dir(path):
 
 
 def _remove_clean_worktree(repo_root, wt_path, expected_sha):
-    """Non-destructively remove a clean detached panel worktree without deleting concurrent writes or commits.
+    """Non-destructively remove a clean detached panel worktree without deleting local changes or commits.
 
-    Quarantines via `git worktree move`, acquires Git's `HEAD.lock` and `index.lock` (`O_EXCL`), moves tracked
-    files into a private backup directory via `os.rename`, removes empty directories with kernel-atomic `os.rmdir`,
-    verifies every moved file bit-for-bit against commit `expected_sha`'s Git blob hashes, and detaches the
-    single worktree admin dir via `os.rename` before purging the private backup. Any concurrent write triggers
-    a non-overwriting rollback (`os.link` never clobbers recreated files).
+    Quarantines via `git worktree move`, acquires Git's `HEAD.lock` and `index.lock` (`O_EXCL`), verifies
+    HEAD and cleanliness (including ignored files and respecting `.gitattributes` checkout filters), moves
+    tracked files into a private backup directory via `os.rename`, removes empty directories with kernel-atomic
+    `os.rmdir`, re-verifies every moved file's stat signature, and detaches the single worktree admin dir via
+    `os.rename` before purging the backup. Any concurrent change triggers a non-overwriting `os.link` rollback.
     """
     if not _head_matches(wt_path, expected_sha):
         return False, "has a modified HEAD"
@@ -493,14 +469,14 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
         restore()
         return False, "has local changes"
 
-    # Verify every moved file in backup_dir is bit-for-bit identical to expected_sha before discarding anything.
-    for _, _, bak_path, mode, blob_sha, sig in moved_files:
+    # Re-verify every moved file's stat signature before discarding the private backup.
+    for _, _, bak_path, _, _, sig in moved_files:
         try:
             cur = os.lstat(bak_path)
         except OSError:
             restore()
             return False, "has local changes"
-        if (cur.st_ino, cur.st_mtime_ns, cur.st_size, cur.st_mode) != sig or not _blob_matches(bak_path, mode, blob_sha):
+        if (cur.st_ino, cur.st_mtime_ns, cur.st_size, cur.st_mode) != sig:
             restore()
             return False, "has local changes"
 
