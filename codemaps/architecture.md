@@ -1,8 +1,8 @@
 # Architecture: thebees
 
-> Generated: 2026-12-15 | Base commit: de17b6c | Token-lean codemap
+> Generated: 2026-12-15 | Base commit: 1140310 | Token-lean codemap
 
-Redis Streams rooms, multi-harness worker orchestration, verifier panels, and Textual TUI (`Python >=3.10`; entry `src/thebees/cli.py::main`).
+Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/thebees/cli.py::main`).
 
 ## Commands
 
@@ -27,7 +27,7 @@ Redis Streams rooms, multi-harness worker orchestration, verifier panels, and Te
 | Lenses, panels, mutations | `src/thebees/lenses.py::resolve_lens`, `panel.py::check_diff`, `panel_cmd.py::cmd_panel`, `mutate.py::run_mutations` | `routing.md` |
 | Queens coordinator mesh | `src/thebees/queens.py::cmd_queens`, `Client`, `frame`, `src/thebees/queens_board.py::QueensApp` | `cli.md` |
 | TUI picker and board | `src/thebees/board.py::ThebeesApp`, `PickerScreen`, `BoardScreen`, `src/thebees/hive.py` | `board.md` |
-| Init, self-update, migrated alias | `src/thebees/setup.py::run_init`, `src/thebees/selfupdate.py::run`, `src/thebees/swarm_alias.py::install_swarm_alias` | `cli.md` |
+| Init & self-update | `src/thebees/setup.py::run_init`, `src/thebees/selfupdate.py::run`, `src/thebees/swarm_alias.py::install_swarm_alias` | `cli.md` |
 | GC, build cache, Codex rule | `src/thebees/gc.py::run_gc`, `src/thebees/build_cache.py::env_for_workspace`, `src/thebees/codex_rule.py` | `cli.md` |
 
 ## Codemaps Index
@@ -61,5 +61,5 @@ CLI ──► store ──► Redis streams, cursors, members, locks, archives
 - **Verifier quorum:** `store.py::collect_verdicts` requires every active read-only verifier at the declared `head_sha`.
 - **Room roll:** `store.py::roll_room` carries verdict history without waking joiners.
 - **Worker identity:** `cli.py::_worker_scope_error` scopes writes to `THEBEES_AGENT` and its room.
-- **Migrated alias:** init checks before config writes; self-update installs on success. Errors become notes.
+- Config evidence only triggers aliases. Marked shims repair atomically, preserve `SWARM_KEY_PREFIX`, and target the running CLI. Self-update runs reinstalled code.
 - **Private fields:** `store.py::PRIVATE_FIELDS` strips internal metadata from rosters and board views.

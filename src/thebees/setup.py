@@ -217,7 +217,20 @@ def print_summary(report):
         print(f"codex rule: {report['codex_rule']}")
 
 
-def refuse(message):
+def _alias_line(alias):
+    if not alias:
+        return ""
+    if alias["status"] == "installed":
+        return f"swarm alias: installed at {alias['path']}"
+    if alias["status"] == "already_installed":
+        return f"swarm alias: already installed at {alias['path']}"
+    return f"note:    {alias['note']}"
+
+
+def refuse(message, alias=None):
+    alias_line = _alias_line(alias)
+    if alias_line:
+        message = f"{message}\n{alias_line}"
     sys.stderr.write(f"thebees init: {message}\n")
     return 1
 
@@ -235,22 +248,20 @@ def run_init(args):
         message = f"{existing} already exists; pass --force to write a new config"
         if notes:
             message += f"\nnote:    {notes[0]}"
-        if alias and alias["status"] == "note":
-            message += f"\nnote:    {alias['note']}"
-        return refuse(message)
+        return refuse(message, alias)
     rule_info = {}
     if args.codex_rule:
         try:
             rule_info["codex_rule"] = codex_rule.install()
         except (OSError, ValueError, RuntimeError) as exc:
-            return refuse(f"cannot update {codex_rule.rules_path()}: {exc}")
+            return refuse(f"cannot update {codex_rule.rules_path()}: {exc}", alias)
         if keep_config and not args.link_skills:
             if args.json:
                 print(json.dumps({"config": existing, "swarm_alias": alias, **rule_info}, indent=2))
             else:
                 print(f"config:  kept {existing}")
-                if alias and alias["status"] == "note":
-                    print(f"note:    {alias['note']}")
+                if alias_line := _alias_line(alias):
+                    print(alias_line)
                 print(f"codex rule: {rule_info['codex_rule']}")
             return 0
 
@@ -263,11 +274,11 @@ def run_init(args):
             write_config(path, render_config(seats, models), args.force)
         except FileExistsError as exc:
             if not args.codex_rule or args.force:
-                return refuse(f"cannot write {path}: {exc.strerror}")
+                return refuse(f"cannot write {path}: {exc.strerror}", alias)
         except OSError as exc:
             if rule_info:
                 print(json.dumps(rule_info, indent=2) if args.json else f"codex rule: {rule_info['codex_rule']}")
-            return refuse(f"cannot write {path}: {exc.strerror}")
+            return refuse(f"cannot write {path}: {exc.strerror}", alias)
         else:
             config_info["seats"] = list(seats)
             if catalog_note:

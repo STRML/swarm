@@ -1,6 +1,6 @@
 # CLI: thebees command
 
-> Generated: 2026-12-15 | Base commit: de17b6c | Token-lean codemap
+> Generated: 2026-12-15 | Base commit: 1140310 | Token-lean codemap
 
 Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`src/thebees/__main__.py`).
 
@@ -41,4 +41,4 @@ Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lens
 - `send`: caps `--body-file` at `cli.py::MAX_BODY_BYTES` (1 MiB), rejects symlinks escaping cwd and reserved worker kinds (`done`, `verdict` rules).
 - `selfupdate`: `detect_install` resolves mode; `run` fast-forwards and rebuilds.
 - `init`: `setup.run_init` writes config, links skills or installs Codex rules.
-- Migrated alias: `swarm_alias.py` detects legacy files and atomically writes the marked shim beside the CLI. Init checks before config creation; self-update calls it on success.
+- Alias: legacy config only. Marked shims repair atomically, preserve `SWARM_KEY_PREFIX`, and target the running CLI. Self-update runs reinstalled code; `--check` skips installation.

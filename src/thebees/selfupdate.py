@@ -13,8 +13,6 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from thebees import swarm_alias
-
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
@@ -428,7 +426,16 @@ def _emit_report(report, as_json):
 
 def _attach_swarm_alias(report):
     try:
-        alias = swarm_alias.install_swarm_alias()
+        result = _run_cmd(
+            [sys.executable, "-m", "thebees.swarm_alias", "--json"],
+            timeout=INSTALL_TIMEOUT,
+            env=_git_env(),
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "alias installer failed").strip()
+            alias = {"status": "note", "note": detail}
+        else:
+            alias = json.loads(result.stdout) if result.stdout.strip() else None
     except Exception as exc:  # noqa: BLE001
         alias = {"status": "note", "note": f"cannot install swarm alias: {exc}"}
     if alias is not None:
@@ -506,9 +513,7 @@ def run(args):
                 "pinned_note": pinned_note,
                 "check": True,
             }
-            _attach_swarm_alias(report)
             _emit_report(report, as_json)
-            _emit_swarm_alias(report, as_json)
             return 0
         try:
             res = _run_cmd(cmd, timeout=INSTALL_TIMEOUT, env=_git_env())
@@ -565,9 +570,7 @@ def run(args):
                 "check": True,
                 "editable": info.editable,
             }
-            _attach_swarm_alias(report)
             _emit_report(report, as_json)
-            _emit_swarm_alias(report, as_json)
             return 0
 
         status_out = _git_checked(info.repo, "status", "--porcelain", "--untracked-files=no", label="git status")

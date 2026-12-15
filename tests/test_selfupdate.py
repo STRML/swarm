@@ -28,11 +28,6 @@ class _FakeDist:
 
 
 class SelfUpdateUnitTest(unittest.TestCase):
-    def setUp(self):
-        installer = mock.patch.object(selfupdate.swarm_alias, "install_swarm_alias", return_value=None)
-        installer.start()
-        self.addCleanup(installer.stop)
-
     def test_detect_install_parses_local_editable_non_editable_spaces_and_ignores_archive_urls(self):
         dist = _FakeDist("uv\n", {"url": "file://localhost/tmp/my%20thebees%20repo", "dir_info": {"editable": True}})
         with mock.patch.object(selfupdate, "_distribution", return_value=dist), \
@@ -203,7 +198,8 @@ class SelfUpdateUnitTest(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             rc = cli.main(["selfupdate"])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][:4], [sys.executable, "-m", "thebees.swarm_alias", "--json"])
         self.assertIn("--force-reinstall", calls[0])
         self.assertIn("source:  git+https://github.com/STRML/thebees.git@main", out.getvalue())
 
@@ -240,10 +236,6 @@ class SelfUpdateGitE2ETest(unittest.TestCase):
         self._git(None, "clone", self.origin, self.clone)
         self._config_git(self.clone)
         self.rebuild_calls = []
-        installer = mock.patch.object(selfupdate.swarm_alias, "install_swarm_alias", return_value=None)
-        installer.start()
-        self.addCleanup(installer.stop)
-
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 

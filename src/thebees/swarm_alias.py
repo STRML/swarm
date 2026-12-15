@@ -1,9 +1,11 @@
 """Install the `swarm` compatibility command for installations migrated from swarm."""
 
+import json
 import os
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
 
 
@@ -12,16 +14,16 @@ def shim(executable):
     return f"""#!/bin/sh
 {MARKER}
 echo "warning: 'swarm' is now 'thebees'; running: thebees $*" >&2
+THEBEES_KEY_PREFIX=${{THEBEES_KEY_PREFIX:-${{SWARM_KEY_PREFIX:-swarm}}}}
+export THEBEES_KEY_PREFIX
 exec {shlex.quote(executable)} "$@"
 """
 
 
 def legacy_paths():
     """Paths only a pre-rename swarm install creates; the thebees fallbacks read these same paths."""
-    xdg_state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return (
-        os.path.join(xdg_state, "swarm"),
         os.path.expanduser("~/.config/swarm"),
         os.path.join(xdg_config, "swarm"),
         os.path.expanduser("~/.config/messagebus/swarm.yaml"),
@@ -41,6 +43,71 @@ def _is_our_shim(path):
         return False
 
 
+def _shim_target(path):
+    try:
+        with open(path, encoding="utf-8") as source:
+            for line in source:
+                if line.startswith("exec "):
+                    words = shlex.split(line)
+                    if len(words) == 3 and words[0] == "exec" and words[2] == "$@":
+                        return words[1]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _thebees_executable():
+    invocation = sys.argv[0] if sys.argv else ""
+    if os.path.basename(invocation) == "thebees":
+        executable = invocation if os.path.sep in invocation else shutil.which(invocation)
+    else:
+        executable = shutil.which("thebees")
+    return os.path.realpath(executable) if executable else None
+
+
+def _write_shim(target, executable, replace):
+    directory = os.path.dirname(target)
+    descriptor, temporary = tempfile.mkstemp(prefix=".swarm-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(shim(executable))
+        os.chmod(temporary, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR |
+                 stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+        if replace:
+            os.replace(temporary, target)
+        else:
+            os.link(temporary, target)
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
+
+def _shim_matches(path, executable):
+    target = _shim_target(path)
+    return bool(
+        target and os.path.isfile(target) and os.access(target, os.X_OK)
+        and os.path.realpath(target) == executable
+    )
+
+
+def _repair_shim(path, executable):
+    if _shim_matches(path, executable):
+        return {"status": "already_installed", "path": path}
+    directory = os.path.dirname(path)
+    if not os.access(directory, os.W_OK):
+        return _note(f"cannot update {path}: directory {directory} is not writable")
+    _write_shim(path, executable, replace=True)
+    return {"status": "installed", "path": path}
+
+
+def _existing_shim(path, executable):
+    if not _is_our_shim(path):
+        return _note(f"{path} already exists and was left untouched")
+    return _repair_shim(path, executable)
+
+
 def _note(message):
     return {"status": "note", "note": message}
 
@@ -51,42 +118,36 @@ def install_swarm_alias(was_migrated=None):
         if was_migrated is False or (was_migrated is None and not migrated()):
             return None
 
-        executable = shutil.which("thebees")
+        executable = _thebees_executable()
         if not executable:
             return _note("thebees is not on PATH, so the swarm alias was not installed")
-        executable = os.path.abspath(executable)
         target = os.path.join(os.path.dirname(executable), "swarm")
         found = shutil.which("swarm")
-        if found and _is_our_shim(found):
-            return {"status": "already_installed", "path": found}
         if found:
+            if _is_our_shim(found):
+                return _repair_shim(found, executable)
             return _note(f"swarm already resolves to {found}; remove it to use the migrated alias")
         if os.path.lexists(target):
-            if _is_our_shim(target):
-                return {"status": "already_installed", "path": target}
-            return _note(f"{target} already exists and was left untouched")
+            return _existing_shim(target, executable)
 
         directory = os.path.dirname(target)
         if not os.access(directory, os.W_OK):
             return _note(f"cannot install {target}: directory {directory} is not writable")
 
-        descriptor, temporary = tempfile.mkstemp(prefix=".swarm-", dir=directory)
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                output.write(shim(executable))
-            os.chmod(temporary, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR |
-                     stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
-            try:
-                os.link(temporary, target)
-            except FileExistsError:
-                if _is_our_shim(target):
-                    return {"status": "already_installed", "path": target}
-                return _note(f"{target} already exists and was left untouched")
-        finally:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
+            _write_shim(target, executable, replace=False)
+        except FileExistsError:
+            return _existing_shim(target, executable)
         return {"status": "installed", "path": target}
     except Exception as exc:  # noqa: BLE001
         return _note(f"cannot install swarm alias: {exc}")
+
+
+def main():
+    result = install_swarm_alias()
+    if result is not None:
+        print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()
