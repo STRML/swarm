@@ -25,10 +25,16 @@ public final class HeadroomModel {
     static let busyGaveUpReason = "Refresh in progress elsewhere — showing cached data"
     static let lastGoodReason = "Showing the last good reading"
 
+    static func refreshFailedReason(_ accounts: [String]) -> String {
+        "Live refresh failed for \(accounts.joined(separator: ", ")) — showing cached data"
+    }
+
     public private(set) var snapshot: HeadroomSnapshot = .empty
     public private(set) var speedSnapshot: SpeedSnapshot?
     public private(set) var isOpen = false
     public private(set) var isRefreshing = false
+    /// True only while a forced (`⌘R`) refresh is in flight; an ordinary poll leaves it false.
+    public private(set) var isForcedRefreshing = false
     public private(set) var isRefreshingSpeed = false
     public private(set) var focusedSeatID: String?
     public private(set) var copiedBanner: String?
@@ -79,12 +85,11 @@ public final class HeadroomModel {
     @ObservationIgnored private let clock: @Sendable () -> TimeInterval
     @ObservationIgnored private let busyRecheckDelays: [Duration]
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
-    @ObservationIgnored private var refreshTaskIsForced = false
     @ObservationIgnored private var refreshGeneration = 0
-    /// When each busy account's cached reading was taken, per the busy `--refresh` response itself.
-    /// A `nil` value means that account had no reading at all yet.
-    @ObservationIgnored private var busyReadingAt: [String: TimeInterval?] = [:]
-    @ObservationIgnored private var busyRechecksExhausted = false
+    /// Accounts a forced refresh reported as not fresh, by account id. Each entry leaves only when a
+    /// later envelope carries a strictly newer reading for that account.
+    @ObservationIgnored private var staleReadings: [String: StaleReading] = [:]
+    /// Running while the busy checkpoints are still due; `nil` once they are spent or nothing is busy.
     @ObservationIgnored private(set) var busyRecheckTask: Task<Void, Never>?
     @ObservationIgnored private var speedTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundTask: Task<Void, Never>?
@@ -115,9 +120,10 @@ public final class HeadroomModel {
         staleReason != nil
     }
 
-    /// The one line to show when something is wrong: the error if any, else why the data is stale.
+    /// The one line to show when something is wrong: the error, why the data is stale, or both.
     public var bannerText: String? {
-        lastError?.message ?? staleReason
+        guard let error = lastError?.message else { return staleReason }
+        return staleReason.map { "\(error) · \($0)" } ?? error
     }
 
     public var hasSpeedData: Bool {
@@ -165,8 +171,12 @@ public final class HeadroomModel {
         return "Every account is throttled, reserved, or blocked"
     }
 
+    /// The config file `thebees` said it read, else the client's own resolution before any report.
     public func thebeesConfigURL() async -> URL {
-        await client.configFileURL()
+        if let path = snapshot.configPath, path.hasPrefix("/") {
+            return URL(fileURLWithPath: path)
+        }
+        return await client.configFileURL()
     }
 
     public func start() {
@@ -200,18 +210,16 @@ public final class HeadroomModel {
     /// A plain refresh joins whatever is running. A forced one replaces a plain refresh and joins a forced one.
     @discardableResult
     public func refresh(forceLive: Bool) -> Task<Void, Never> {
-        if let running = refreshTask, refreshTaskIsForced || !forceLive {
+        if let running = refreshTask, isForcedRefreshing || !forceLive {
             return running
         }
         refreshTask?.cancel()
         if forceLive {
             refreshSpeed(forceSync: true)
-            busyRecheckTask?.cancel()
-            busyRecheckTask = nil
         }
         refreshGeneration += 1
         let generation = refreshGeneration
-        refreshTaskIsForced = forceLive
+        isForcedRefreshing = forceLive
         isRefreshing = true
         let client = client
         let thebeesPath = preferences.thebeesPath
@@ -220,6 +228,7 @@ public final class HeadroomModel {
             guard let self, self.refreshGeneration == generation else { return }
             self.refreshTask = nil
             self.isRefreshing = false
+            self.isForcedRefreshing = false
             self.apply(fetch, forced: forceLive)
         }
         refreshTask = task
@@ -236,11 +245,7 @@ public final class HeadroomModel {
             let oldRows = snapshot.accounts.count
             let oldRuns = snapshot.vendorRunCount
             snapshot = HeadroomSnapshot(envelope: envelope)
-            if forced {
-                trackBusyAccounts(in: envelope)
-            } else {
-                clearBusyAccountsThatAdvanced(in: envelope)
-            }
+            reconcileStaleReadings(with: envelope, forced: forced)
             if isOpen && (snapshot.accounts.count != oldRows || snapshot.vendorRunCount != oldRuns) {
                 onPanelEvent?(.sizeChanged)
             }
@@ -248,14 +253,51 @@ public final class HeadroomModel {
         updateStaleReason()
     }
 
+    // MARK: - Freshness
+
+    private enum StaleCause {
+        case busyElsewhere
+        case refreshFailed
+    }
+
+    /// `readingAt` is when the reading the forced response carried was taken; `nil` means it had none.
+    private struct StaleReading {
+        let cause: StaleCause
+        let readingAt: TimeInterval?
+    }
+
+    /// Names of the accounts on screen whose forced live refresh failed and has not been superseded.
+    var refreshFailedAccounts: [String] {
+        snapshot.accounts.filter { staleReadings[$0.id]?.cause == .refreshFailed }.map(\.name)
+    }
+
+    private var hasBusyAccountOnScreen: Bool {
+        snapshot.accounts.contains { staleReadings[$0.id]?.cause == .busyElsewhere }
+    }
+
+    private var hasBusyReading: Bool {
+        staleReadings.values.contains { $0.cause == .busyElsewhere }
+    }
+
     private func updateStaleReason() {
-        if !busyReadingAt.isEmpty {
-            staleReason = busyRechecksExhausted ? Self.busyGaveUpReason : Self.busyInProgressReason
-        } else if lastError != nil, !snapshot.accounts.isEmpty {
-            staleReason = Self.lastGoodReason
-        } else {
-            staleReason = nil
+        staleReason = currentStaleReason
+    }
+
+    private var currentStaleReason: String? {
+        let failed = refreshFailedAccounts
+        if !failed.isEmpty {
+            return Self.refreshFailedReason(failed)
         }
+        if busyRecheckTask != nil, hasBusyReading {
+            return Self.busyInProgressReason
+        }
+        if hasBusyAccountOnScreen {
+            return Self.busyGaveUpReason
+        }
+        if lastError != nil, !snapshot.accounts.isEmpty {
+            return Self.lastGoodReason
+        }
+        return nil
     }
 
     private static func readingAt(_ account: AccountReading, now: TimeInterval) -> TimeInterval? {
@@ -269,38 +311,63 @@ public final class HeadroomModel {
         return newReadingAt > busyReadingAt + 0.01
     }
 
-    private func trackBusyAccounts(in envelope: HeadroomEnvelope) {
-        busyRechecksExhausted = false
-        busyReadingAt = Dictionary(
-            envelope.accounts.filter(\.busy).map { ($0.id, Self.readingAt($0, now: envelope.now)) },
+    /// What a forced response says about one account's freshness. A failed refresh with no cached
+    /// windows is already drawn as a failed row, so only one that still shows old numbers counts.
+    private static func staleCause(of account: AccountReading) -> StaleCause? {
+        if account.busy { return .busyElsewhere }
+        if account.refreshFailed, !account.windows.isEmpty { return .refreshFailed }
+        return nil
+    }
+
+    /// Drops each tracked reading the envelope proves newer. An account the envelope omits, or returns
+    /// with the same reading, proves nothing and stays tracked. Only a forced response adds entries.
+    /// A tracked account that is off screen marks the panel stale only while the checkpoints still run,
+    /// so one removed from the config cannot pin the stale banner for good.
+    private func reconcileStaleReadings(with envelope: HeadroomEnvelope, forced: Bool) {
+        let readingAt = Dictionary(
+            envelope.accounts.map { ($0.id, Self.readingAt($0, now: envelope.now)) },
             uniquingKeysWith: { first, _ in first }
         )
-        guard !busyReadingAt.isEmpty else { return }
-        let checkpoints = busyRecheckDelays
-        busyRecheckTask = Task { [weak self] in
-            let start = ContinuousClock.now
-            for checkpoint in checkpoints {
-                try? await Task.sleep(until: start + checkpoint)
-                guard !Task.isCancelled, let self, !self.busyReadingAt.isEmpty else { return }
-                await self.refresh(forceLive: false).value
-            }
-            guard !Task.isCancelled, let self, !self.busyReadingAt.isEmpty else { return }
-            self.busyRechecksExhausted = true
-            self.updateStaleReason()
+        staleReadings = staleReadings.filter { id, stale in
+            guard let newReadingAt = readingAt[id] else { return true }
+            return !Self.hasAdvanced(from: stale.readingAt, to: newReadingAt)
+        }
+
+        var sawBusy = false
+        for account in envelope.accounts where forced {
+            guard let cause = Self.staleCause(of: account), let at = readingAt[account.id] else { continue }
+            staleReadings[account.id] = StaleReading(cause: cause, readingAt: at)
+            sawBusy = sawBusy || cause == .busyElsewhere
+        }
+
+        guard hasBusyReading else {
+            busyRecheckTask?.cancel()
+            busyRecheckTask = nil
+            return
+        }
+        if forced && (sawBusy || (busyRecheckTask == nil && hasBusyAccountOnScreen)) {
+            startBusyRechecks()
         }
     }
 
-    private func clearBusyAccountsThatAdvanced(in envelope: HeadroomEnvelope) {
-        guard !busyReadingAt.isEmpty else { return }
-        let byID = Dictionary(envelope.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let everyAccountAdvanced = busyReadingAt.allSatisfy { id, baseline in
-            guard let account = byID[id] else { return true }
-            return Self.hasAdvanced(from: baseline, to: Self.readingAt(account, now: envelope.now))
-        }
-        guard everyAccountAdvanced else { return }
-        busyReadingAt = [:]
+    /// Starts a plain re-read at each checkpoint, measured from now. Only the last read is awaited, so
+    /// a slow early read cannot push the later checkpoints or the give-up past their deadlines.
+    private func startBusyRechecks() {
         busyRecheckTask?.cancel()
-        busyRecheckTask = nil
+        let checkpoints = busyRecheckDelays
+        busyRecheckTask = Task { [weak self] in
+            let start = ContinuousClock.now
+            for (index, checkpoint) in checkpoints.enumerated() {
+                try? await Task.sleep(until: start + checkpoint)
+                guard !Task.isCancelled, let read = self?.refresh(forceLive: false) else { return }
+                if index == checkpoints.count - 1 {
+                    await read.value
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.busyRecheckTask = nil
+            self.updateStaleReason()
+        }
     }
 
     // MARK: - Speed refresh

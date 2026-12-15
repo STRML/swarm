@@ -1,5 +1,18 @@
 import AppKit
+import Darwin
 import HeadroomCore
+
+private enum ScreenshotError: LocalizedError {
+    case noImage
+    case noPNG
+
+    var errorDescription: String? {
+        switch self {
+        case .noImage: "the panel could not be rendered"
+        case .noPNG: "the rendered panel could not be encoded as PNG"
+        }
+    }
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -29,11 +42,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await model.refresh(forceLive: false).value
                 await model.refreshSpeed(forceSync: false).value
                 try? await Task.sleep(for: .milliseconds(250))
-                if let img = controller.snapshotPanelImage(darkMode: true),
-                   let tiff = img.tiffRepresentation,
-                   let rep = NSBitmapImageRep(data: tiff),
-                   let png = rep.representation(using: .png, properties: [:]) {
-                    try? png.write(to: URL(fileURLWithPath: screenshotPath))
+                do {
+                    try Self.writeScreenshot(of: controller, to: screenshotPath)
+                } catch {
+                    let message = "Headroom: --screenshot \(screenshotPath) failed: \(error.localizedDescription)\n"
+                    FileHandle.standardError.write(Data(message.utf8))
+                    Darwin.exit(1)
                 }
                 NSApp.terminate(nil)
             }
@@ -46,5 +60,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 controller.open()
             }
         }
+    }
+
+    private static func writeScreenshot(of controller: StatusItemController, to path: String) throws {
+        guard let image = controller.snapshotPanelImage(darkMode: true) else { throw ScreenshotError.noImage }
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            throw ScreenshotError.noPNG
+        }
+        try png.write(to: URL(fileURLWithPath: path))
     }
 }

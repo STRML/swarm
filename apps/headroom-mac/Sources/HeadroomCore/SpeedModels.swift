@@ -381,12 +381,12 @@ private struct RawSpeedPayload: Decodable {
 public enum SpeedFormatting {
     public static func rate(_ tokS: Double, approximate: Bool = false) -> String {
         let prefix = approximate ? "~" : ""
-        return "\(prefix)\(Int(tokS.rounded())) t/s"
+        return "\(prefix)\(UsageFormatting.roundedInt(tokS)) t/s"
     }
 
     public static func delta(_ pct: Double?) -> String {
         guard let pct, pct.isFinite else { return "—" }
-        let rounded = Int(pct.rounded())
+        let rounded = UsageFormatting.roundedInt(pct)
         let sign = rounded >= 0 ? "+" : ""
         if pct >= 5.0 { return "\(sign)\(rounded)% ▲" }
         if pct <= -5.0 { return "\(sign)\(rounded)% ▼" }
@@ -396,12 +396,12 @@ public enum SpeedFormatting {
     public static func ttft(_ sec: Double?) -> String {
         guard let sec, sec.isFinite, sec >= 0 else { return "—" }
         if sec < 1.0 {
-            return "\(Int((sec * 1000.0).rounded()))ms"
+            return "\(UsageFormatting.roundedInt(sec * 1000.0))ms"
         }
         if sec < 10.0 {
             return String(format: "%.1fs", sec)
         }
-        return "\(Int(sec.rounded()))s"
+        return "\(UsageFormatting.roundedInt(sec))s"
     }
 
     public static func steps(_ count: Int) -> String {

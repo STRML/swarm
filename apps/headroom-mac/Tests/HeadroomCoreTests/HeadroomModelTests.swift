@@ -17,6 +17,7 @@ private func accountJSON(
     readingAt: TimeInterval?,
     now: TimeInterval,
     busy: Bool = false,
+    refreshFailed: Bool? = nil,
     note: String = ""
 ) -> String {
     let age = readingAt.map { String(now - $0) } ?? "null"
@@ -27,7 +28,8 @@ private func accountJSON(
     return #"{"id":"\#(id)","name":"\#(name)","subtitle":"","vendor":"\#(vendor)","kind":"claude","#
         + #""meter":"claude","seats":["\#(name)"],"seat_scores":[],"windows":\#(windows),"limits":{},"#
         + #""state":\#(state),"reserve_pct":null,"blocked":false,"busy":\#(busy),"rolled":false,"#
-        + #""age_s":\#(age),"source":"live","note":"\#(note)","command":"\#(name)"}"#
+        + #""age_s":\#(age),"source":"live","note":"\#(note)","command":"\#(name)""#
+        + (refreshFailed.map { #","refresh_failed":\#($0)"# } ?? "") + "}"
 }
 
 private func envelopeJSON(now: TimeInterval, schema: String? = #""schema":1,"#, accounts: [String]) -> String {
@@ -36,12 +38,18 @@ private func envelopeJSON(now: TimeInterval, schema: String? = #""schema":1,"#, 
 }
 
 /// A single-account reading, as `ScriptedClient` hands it to the model.
-private func reading(at readingAt: TimeInterval?, now: TimeInterval, busy: Bool = false, name: String = "claude") -> QuotaFetch {
-    let json = envelopeJSON(
-        now: now,
-        accounts: [accountJSON(id: "claude:claude", name: name, readingAt: readingAt, now: now, busy: busy)]
+private func reading(
+    at readingAt: TimeInterval?,
+    now: TimeInterval,
+    busy: Bool = false,
+    refreshFailed: Bool? = nil,
+    name: String = "claude",
+    id: String = "claude:claude"
+) -> QuotaFetch {
+    let account = accountJSON(
+        id: id, name: name, readingAt: readingAt, now: now, busy: busy, refreshFailed: refreshFailed
     )
-    return QuotaFetch(result: HeadroomEnvelope.decode(from: Data(json.utf8)))
+    return QuotaFetch(result: HeadroomEnvelope.decode(from: Data(envelopeJSON(now: now, accounts: [account]).utf8)))
 }
 
 @MainActor
@@ -111,7 +119,7 @@ private final class FakeCLI {
         echo call >> "$dir/shell-calls"
         if [ -e "$dir/shell-hang-once" ]; then rm "$dir/shell-hang-once"; exec sleep 30; fi
         echo "motd noise a profile printed"
-        printf '__HEADROOM_ENV_BEGIN__\0PATH=/usr/bin:/bin\0THEBEES_CONFIG=%s\0__HEADROOM_ENV_END__\0' "$dir/config.yaml"
+        printf '\0__HEADROOM_ENV_BEGIN__\0PATH=/usr/bin:/bin\0THEBEES_CONFIG=%s\0__HEADROOM_ENV_END__\0' "$dir/config.yaml"
         """#)
         try script(root.appendingPathComponent("thebees"), #"""
         dir="$(dirname "$0")"
@@ -119,12 +127,16 @@ private final class FakeCLI {
         case "$(cat "$dir/mode")" in
           good) cat "$dir/good.json" ;;
           env) note="$(headroom-test-helper)|$THEBEES_CONFIG"; sed "s#__NOTE__#$note#" "$dir/good.json" ;;
+          env-probe) note="${HEADROOM_INHERITED-unset}|$HEADROOM_MARKED|$(pwd -P)|$PATH"
+                     sed "s#__NOTE__#$note#" "$dir/good.json" ;;
           hang) echo $$ > "$dir/pid"; exec sleep 30 ;;
           config-error) echo "thebees: config.yaml: mapping values are not allowed here" >&2; exit 1 ;;
           usage-error) printf 'usage: thebees headroom [-h]\nerror: argument --pick: expected one argument\n' >&2; exit 2 ;;
           other-flag) printf 'usage: thebees [-h]\nthebees: error: unrecognized arguments: --bogus\n' >&2; exit 2 ;;
           old-cloud-only) printf 'usage: thebees [-h]\nthebees: error: unrecognized arguments: --cloud-only --json\n' >&2; exit 2 ;;
           old-refresh) printf 'usage: thebees [-h]\nthebees: error: unrecognized arguments: --refresh\n' >&2; exit 2 ;;
+          longer-cloud-only) printf 'usage: thebees [-h]\nthebees: error: unrecognized arguments: --cloud-only-extra\n' >&2; exit 2 ;;
+          longer-refresh) printf 'usage: thebees [-h]\nthebees: error: unrecognized arguments: --refresh-mode\n' >&2; exit 2 ;;
           not-json) echo "hello from a broken wrapper" ;;
           no-schema) cat "$dir/no-schema.json" ;;
           schema-99) cat "$dir/schema-99.json" ;;
@@ -157,6 +169,27 @@ private final class FakeCLI {
 
     func hangLoginShellOnce() {
         try? Data().write(to: root.appendingPathComponent("shell-hang-once"))
+    }
+
+    /// A client whose login shell is the real bash, so the app's own capture script runs against
+    /// this scratch home's `.profile`.
+    func realShellClient(profile: String, inherited: [String: String] = [:]) throws -> ThebeesClient {
+        try Data(profile.utf8).write(to: home.appendingPathComponent(".profile"))
+        return ThebeesClient(
+            homeURL: home,
+            baseEnvironment: ["PATH": "/usr/bin:/bin", "HOME": home.path].merging(inherited) { _, new in new },
+            shellPath: "/bin/bash",
+            environmentTimeout: 10,
+            commandTimeout: 10
+        )
+    }
+
+    /// The `env-probe` mode's note: what the child saw as `HEADROOM_INHERITED`, `HEADROOM_MARKED`, cwd, `PATH`.
+    func probe(_ client: ThebeesClient) async throws -> (fetch: QuotaFetch, seen: [String]) {
+        setMode("env-probe")
+        let fetch = await client.fetch(forceLive: false, thebeesPath: thebeesPath)
+        let note = try #require(try fetch.result.get().accounts.first?.note)
+        return (fetch, note.split(separator: "|", omittingEmptySubsequences: false).map(String.init))
     }
 
     func lines(_ name: String) -> [String] {
@@ -276,6 +309,10 @@ struct ThebeesClientTests {
         #expect(model.snapshot.accounts.map(\.id) == ["claude:claude"])
         #expect(model.isStale == true)
         #expect(model.staleReason == HeadroomModel.lastGoodReason)
+        #expect(
+            model.bannerText == "\(ThebeesClientError.timedOut.message) · \(HeadroomModel.lastGoodReason)",
+            "the error must not hide that the numbers on screen are old"
+        )
 
         let pid = try #require(cli.lines("pid").first.flatMap { Int32($0) })
         await waitUntil("the timed-out child is gone") { kill(pid, 0) == -1 && errno == ESRCH }
@@ -287,6 +324,8 @@ struct ThebeesClientTests {
             ("config-error", ThebeesClientError.cliFailed("thebees: config.yaml: mapping values are not allowed here")),
             ("usage-error", ThebeesClientError.cliFailed("usage: thebees headroom [-h]")),
             ("other-flag", ThebeesClientError.cliFailed("usage: thebees [-h]")),
+            ("longer-cloud-only", ThebeesClientError.cliFailed("usage: thebees [-h]")),
+            ("longer-refresh", ThebeesClientError.cliFailed("usage: thebees [-h]")),
             ("not-json", ThebeesClientError.invalidOutput("output is not a JSON object")),
         ]
     )
@@ -303,7 +342,7 @@ struct ThebeesClientTests {
         #expect(model.lastError != .needsThebeesUpdate)
         #expect(model.snapshot.accounts.map(\.id) == ["claude:claude"])
         #expect(model.isStale == true)
-        #expect(model.bannerText == expected.message)
+        #expect(model.bannerText == "\(expected.message) · \(HeadroomModel.lastGoodReason)")
 
         cli.setMode("good")
         await model.refresh(forceLive: false).value
@@ -334,11 +373,111 @@ struct ThebeesClientTests {
 
     @Test("Login-shell output is read between the NUL-framed sentinels only")
     func environmentFraming() {
-        let framed = "noise\n__HEADROOM_ENV_BEGIN__\0PATH=/a:/b\0MULTI=line one\nline two\0EMPTY=\0__HEADROOM_ENV_END__\0tail"
+        let framed = "noise\n\0__HEADROOM_ENV_BEGIN__\0PATH=/a:/b\0MULTI=line one\nline two\0EMPTY=\0__HEADROOM_ENV_END__\0tail"
         #expect(ThebeesClient.parseEnvironment(framed) == ["PATH": "/a:/b", "MULTI": "line one\nline two", "EMPTY": ""])
         #expect(ThebeesClient.parseEnvironment("PATH=/a\0") == nil)
-        #expect(ThebeesClient.parseEnvironment("__HEADROOM_ENV_BEGIN__\0PATH=/a\0") == nil)
-        #expect(ThebeesClient.parseEnvironment("__HEADROOM_ENV_BEGIN__\0HOME=/x\0__HEADROOM_ENV_END__\0") == nil)
+        #expect(ThebeesClient.parseEnvironment("\0__HEADROOM_ENV_BEGIN__\0PATH=/a\0") == nil)
+        #expect(ThebeesClient.parseEnvironment("\0__HEADROOM_ENV_BEGIN__\0HOME=/x\0__HEADROOM_ENV_END__\0") == nil)
+
+        let markerInValues = "\0__HEADROOM_ENV_BEGIN__\0A=x__HEADROOM_ENV_END__\0B=__HEADROOM_ENV_BEGIN__\0PATH=/a\0__HEADROOM_ENV_END__\0"
+        #expect(
+            ThebeesClient.parseEnvironment(markerInValues)
+                == ["A": "x__HEADROOM_ENV_END__", "B": "__HEADROOM_ENV_BEGIN__", "PATH": "/a"],
+            "a marker inside a value is not a record, so it cannot cut the frame short"
+        )
+    }
+
+    private static let probeProfile = #"""
+    echo call >> "$HOME/shell-calls"
+    echo "motd noise a profile printed"
+    unset HEADROOM_INHERITED
+    export HEADROOM_MARKED="x__HEADROOM_ENV_END__"
+    export PATH="relative-bin:./bin:$PATH"
+    [ -e "$HOME/exit-nonzero" ] && trap 'exit 7' EXIT
+    """#
+
+    @Test("Row 2: the real capture script keeps a login-shell unset, a marker inside a value, and an absolute-only PATH")
+    func realLoginShellCapture() async throws {
+        let cli = try FakeCLI()
+        let client = try cli.realShellClient(profile: Self.probeProfile, inherited: ["HEADROOM_INHERITED": "leaked"])
+        let (fetch, seen) = try await cli.probe(client)
+
+        #expect(fetch.usedFallbackEnvironment == false)
+        #expect(seen[0] == "unset", "a variable the login profile unset must not come back from the app's own environment")
+        #expect(seen[1] == "x__HEADROOM_ENV_END__")
+        #expect(seen[2] == cli.home.path.withCString { String(cString: realpath($0, nil)) }, "the CLI runs in the home directory")
+        let path = seen[3].split(separator: ":").map(String.init)
+        #expect(path.contains("/usr/bin"))
+        #expect(path.allSatisfy { $0.hasPrefix("/") }, "relative PATH entries reached the child: \(path)")
+    }
+
+    @Test("Row 2: a login shell that prints the whole frame but exits non-zero is refused and retried")
+    func failedLoginShellIsNotCached() async throws {
+        let cli = try FakeCLI()
+        let client = try cli.realShellClient(profile: Self.probeProfile)
+        let exitFlag = cli.home.appendingPathComponent("exit-nonzero")
+        try Data().write(to: exitFlag)
+
+        #expect(try await cli.probe(client).fetch.usedFallbackEnvironment == true)
+        #expect(try await cli.probe(client).fetch.usedFallbackEnvironment == true)
+        #expect(cli.home.appendingPathComponent("shell-calls").lineCount == 2, "a refused capture is not cached")
+
+        try FileManager.default.removeItem(at: exitFlag)
+        let recovered = try await cli.probe(client)
+        #expect(recovered.fetch.usedFallbackEnvironment == false)
+        #expect(recovered.seen[1] == "x__HEADROOM_ENV_END__")
+    }
+
+    @Test("Relative PATH entries are dropped from the fallback environment too")
+    func fallbackPathIsAbsoluteOnly() async throws {
+        let cli = try FakeCLI()
+        let client = ThebeesClient(
+            homeURL: cli.home,
+            baseEnvironment: ["PATH": ".:./bin:/usr/bin:/bin", "HOME": cli.home.path],
+            shellPath: "/nonexistent/login-shell",
+            developerDirectories: []
+        )
+        let (fetch, seen) = try await cli.probe(client)
+        #expect(fetch.usedFallbackEnvironment == true)
+        #expect(seen[3] == "/usr/bin:/bin")
+    }
+
+    @Test(
+        "Settings resolves the config file exactly as thebees does",
+        arguments: [
+            ConfigCase(present: [], variable: nil, expected: ".config/thebees/config.yaml"),
+            ConfigCase(present: [".config/swarm/config.yaml"], variable: nil, expected: ".config/swarm/config.yaml"),
+            ConfigCase(present: [".config/messagebus/swarm.yaml"], variable: nil, expected: ".config/messagebus/swarm.yaml"),
+            ConfigCase(
+                present: [".config/swarm/config.yaml", ".config/messagebus/swarm.yaml"],
+                variable: nil,
+                expected: ".config/swarm/config.yaml"
+            ),
+            ConfigCase(
+                present: [".config/thebees/config.yaml", ".config/swarm/config.yaml"],
+                variable: nil,
+                expected: ".config/thebees/config.yaml"
+            ),
+            ConfigCase(present: [".config/swarm/config.yaml"], variable: "conf/own.yaml", expected: "conf/own.yaml"),
+            ConfigCase(present: [], variable: "~/own.yaml", expected: "~/own.yaml"),
+            ConfigCase(present: [".config/thebees/config.yaml"], variable: "", expected: ".config/thebees/config.yaml"),
+        ]
+    )
+    func configFileResolution(_ configCase: ConfigCase) async throws {
+        let cli = try FakeCLI()
+        for relative in configCase.present {
+            let file = cli.home.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("seats: {}\n".utf8).write(to: file)
+        }
+        var environment = ["PATH": "/usr/bin:/bin", "HOME": cli.home.path]
+        environment["THEBEES_CONFIG"] = configCase.variable
+        let client = ThebeesClient(homeURL: cli.home, baseEnvironment: environment, shellPath: "/nonexistent/login-shell")
+        #expect(await client.configFileURL().path == cli.home.appendingPathComponent(configCase.expected).path)
+
+        environment["THEBEES_CONFIG"] = "/etc/absolute.yaml"
+        let absolute = ThebeesClient(homeURL: cli.home, baseEnvironment: environment, shellPath: "/nonexistent/login-shell")
+        #expect(await absolute.configFileURL().path == "/etc/absolute.yaml")
     }
 
     @Test("Relative PATH entries and relative thebeesPath are rejected against CWD hijacking")
@@ -363,9 +502,15 @@ struct ThebeesClientTests {
         #expect(await client.fetch(forceLive: false, thebeesPath: "").result == .failure(.notFound))
         #expect(await client.fetch(forceLive: false, thebeesPath: "./thebees").result == .failure(.notFound))
         #expect(await client.fetch(forceLive: false, thebeesPath: "thebees").result == .failure(.notFound))
+
+        let relative = await ProcessRunner.run(
+            executable: "thebees", arguments: [], environment: [:], timeout: 5, workingDirectory: cwdDir
+        )
+        #expect(relative.stdout == "", "a relative executable must never be resolved against any directory")
+        #expect(relative.ending == .launchFailed("No such file or directory"))
     }
 
-    @Test("ProcessRunner uses unlinked fds, caps stdout, and escalates SIGKILL on TERM-ignoring children")
+    @Test("ProcessRunner uses unlinked fds, runs in the given directory, and reports a capped stdout as truncated")
     func processRunnerHardening() async throws {
         // Unlinked fds: while child runs, no headroom-run-* directory exists in temporaryDirectory.
         let privateTmp = FileManager.default.temporaryDirectory.appendingPathComponent("headroom-test-\(UUID().uuidString)")
@@ -373,36 +518,67 @@ struct ThebeesClientTests {
         defer { try? FileManager.default.removeItem(at: privateTmp) }
         let probe = await ProcessRunner.run(
             executable: "/bin/sh",
-            arguments: ["-c", "ls -1A \"\(privateTmp.path)\" | wc -l"],
+            arguments: ["-c", "ls -1A \"\(privateTmp.path)\" | wc -l; pwd -P"],
             environment: ["PATH": "/usr/bin:/bin"],
             timeout: 5,
+            workingDirectory: privateTmp,
             temporaryDirectory: privateTmp
         )
         #expect(probe.ending == .exited(0))
-        #expect(probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "0")
-
-        // Bounded output cap: 4 KiB stdout is truncated to maxOutputBytes.
-        let capped = await ProcessRunner.run(
-            executable: "/bin/sh",
-            arguments: ["-c", "dd if=/dev/zero bs=4096 count=1 2>/dev/null | tr '\\0' 'A'"],
-            environment: ["PATH": "/usr/bin:/bin"],
-            timeout: 5,
-            maxOutputBytes: 64
+        #expect(
+            probe.stdout.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+                == ["0", privateTmp.path.withCString { String(cString: realpath($0, nil)) }]
         )
+
+        func printing(_ bytes: Int) async -> ProcessResult {
+            await ProcessRunner.run(
+                executable: "/bin/sh",
+                arguments: ["-c", "dd if=/dev/zero bs=\(bytes) count=1 2>/dev/null | tr '\\0' 'A'"],
+                environment: ["PATH": "/usr/bin:/bin"],
+                timeout: 5,
+                maxOutputBytes: 64
+            )
+        }
+        let capped = await printing(4096)
         #expect(capped.ending == .exited(0))
         #expect(capped.stdout.count == 64)
+        #expect(capped.stdoutTruncated == true)
+        let oneOver = await printing(65)
+        #expect(oneOver.stdout.count == 64)
+        #expect(oneOver.stdoutTruncated == true)
+        let exactFit = await printing(64)
+        #expect(exactFit.stdout.count == 64)
+        #expect(exactFit.stdoutTruncated == false)
+    }
 
-        // SIGKILL escalation on a child that traps SIGTERM: must finish well under the 30 s sleep.
+    @Test(
+        "Rows 3 and 7: a timeout or a cancel kills the whole process group, TERM-ignoring grandchild included",
+        arguments: [ProcessResult.Ending.timedOut, .cancelled]
+    )
+    func stopKillsTheProcessGroup(_ expected: ProcessResult.Ending) async throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("headroom-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let pidFile = scratch.appendingPathComponent("sleep.pid")
+
         let started = ContinuousClock.now
-        let stub = await ProcessRunner.run(
-            executable: "/bin/sh",
-            arguments: ["-c", "trap '' TERM; sleep 30"],
-            environment: ["PATH": "/usr/bin:/bin"],
-            timeout: 0.2
-        )
-        let elapsed = ContinuousClock.now - started
-        #expect(stub.ending == .timedOut)
-        #expect(elapsed < .seconds(10))
+        let run = Task {
+            await ProcessRunner.run(
+                executable: "/bin/sh",
+                arguments: ["-c", #"trap '' TERM; sleep 30 & echo $! > "$1"; wait"#, "sh", pidFile.path],
+                environment: ["PATH": "/usr/bin:/bin"],
+                timeout: expected == .timedOut ? 1 : 30
+            )
+        }
+        await waitUntil("the grandchild has started") { pidFile.lineCount == 1 }
+        let sleepPid = try #require(Int32(try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(kill(sleepPid, 0) == 0)
+        if expected == .cancelled { run.cancel() }
+
+        let result = await run.value
+        #expect(result.ending == expected)
+        #expect(ContinuousClock.now - started < .seconds(10))
+        await waitUntil("the grandchild sleep is gone") { kill(sleepPid, 0) == -1 && errno == ESRCH }
     }
 
     @Test("interpret checks exit status 2 strictly and decodes the last non-empty stdout line")
@@ -424,6 +600,31 @@ struct ThebeesClientTests {
         )
         let decoded = try ThebeesClient.interpret(noisy).get()
         #expect(decoded.accounts.map(\.id) == ["claude:c"])
+
+        let truncated = ProcessResult(ending: .exited(0), stdout: noisy.stdout, stderr: "", stdoutTruncated: true)
+        #expect(
+            ThebeesClient.interpret(truncated) == .failure(.invalidOutput("thebees output exceeded limit")),
+            "a complete line inside a cut-off stdout is not the CLI's final answer"
+        )
+    }
+}
+
+struct ConfigCase: Sendable, CustomTestStringConvertible {
+    /// Config files to create, relative to the scratch home.
+    let present: [String]
+    /// `$THEBEES_CONFIG`, or `nil` to leave it unset.
+    let variable: String?
+    /// The file Settings must open, relative to the scratch home.
+    let expected: String
+
+    var testDescription: String {
+        "present \(present), THEBEES_CONFIG \(variable.map { "'\($0)'" } ?? "unset") -> \(expected)"
+    }
+}
+
+private extension URL {
+    var lineCount: Int {
+        ((try? String(contentsOf: self, encoding: .utf8)) ?? "").split(separator: "\n").count
     }
 }
 
@@ -434,12 +635,15 @@ struct ThebeesClientTests {
 struct HeadroomModelRefreshTests {
     private static let recheckDelays: [Duration] = [.milliseconds(20), .milliseconds(60)]
 
-    private func model(_ client: ScriptedClient) -> HeadroomModel {
+    /// Checkpoints far enough out that a test can run several refreshes before the first one.
+    private static let distantDelays: [Duration] = [.seconds(30), .seconds(60)]
+
+    private func model(_ client: ScriptedClient, delays: [Duration] = recheckDelays) -> HeadroomModel {
         HeadroomModel(
             client: client,
             speed: NoSpeedEnvironment(),
             store: InMemoryPreferencesStore(HeadroomPreferences(refreshCadence: .manual)),
-            busyRecheckDelays: Self.recheckDelays
+            busyRecheckDelays: delays
         )
     }
 
@@ -450,6 +654,7 @@ struct HeadroomModelRefreshTests {
 
         let forced = model.refresh(forceLive: true)
         await waitUntil("the forced call is in flight") { client.calls.count == 1 }
+        #expect(model.isForcedRefreshing == true)
         let plain = model.refresh(forceLive: false)
         #expect(plain == forced)
 
@@ -471,8 +676,11 @@ struct HeadroomModelRefreshTests {
 
         let plain = model.refresh(forceLive: false)
         await waitUntil("the plain call is in flight") { client.calls.count == 1 }
+        #expect(model.isRefreshing == true)
+        #expect(model.isForcedRefreshing == false, "the Refresh button and ⌘R stay enabled during an ordinary poll")
         let forced = model.refresh(forceLive: true)
         #expect(forced != plain)
+        #expect(model.isForcedRefreshing == true)
 
         await forced.value
         await plain.value
@@ -480,6 +688,7 @@ struct HeadroomModelRefreshTests {
         #expect(client.cancellations == 1)
         #expect(model.snapshot.accounts.first?.name == "from-forced")
         #expect(model.isRefreshing == false)
+        #expect(model.isForcedRefreshing == false)
     }
 
     @Test("Row 7: a second ⌘R joins the forced refresh already running")
@@ -572,6 +781,162 @@ struct HeadroomModelRefreshTests {
 
         await model.refresh(forceLive: false).value
         #expect(model.isStale == true, "a later plain read that has not advanced still does not clear it")
+    }
+
+    @Test("Row 7: a plain reply that omits the busy account is not proof of a newer reading")
+    func omittedAccountDoesNotClearBusy() async {
+        let client = ScriptedClient(
+            [
+                reading(at: 940, now: 1000, busy: true),
+                reading(at: 1002, now: 1003, name: "other", id: "claude:other"),
+                reading(at: 940, now: 1013),
+                reading(at: 1014, now: 1015),
+            ],
+            holding: [2]
+        )
+        let model = model(client)
+        await model.refresh(forceLive: true).value
+        let recheck = model.busyRecheckTask
+
+        await waitUntil("the second re-read has started") { client.calls.count == 3 }
+        #expect(model.snapshot.accounts.map(\.id) == ["claude:other"], "the first re-read left the busy account out")
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason)
+
+        client.release(2)
+        await recheck?.value
+        #expect(model.snapshot.accounts.map(\.id) == ["claude:claude"])
+        #expect(model.staleReason == HeadroomModel.busyGaveUpReason, "it came back with the same 940 reading")
+
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == false)
+        #expect(client.calls == [true, false, false, false])
+    }
+
+    @Test("Row 7: a busy account that left the config stops marking the panel stale once the checkpoints are spent")
+    func removedAccountDoesNotPinStale() async {
+        let client = ScriptedClient([
+            reading(at: 940, now: 1000, busy: true),
+            reading(at: 1002, now: 1003, name: "other", id: "claude:other"),
+        ])
+        let model = model(client)
+        await model.refresh(forceLive: true).value
+        await model.busyRecheckTask?.value
+
+        #expect(client.calls == [true, false, false])
+        #expect(model.isStale == false)
+        await model.refresh(forceLive: true).value
+        #expect(model.busyRecheckTask == nil, "nothing on screen is busy, so a later ⌘R schedules no re-reads")
+    }
+
+    @Test("Row 7: a second ⌘R that returns the same reading, no longer busy, does not clear busy")
+    func secondForcedWithSameReadingStaysStale() async {
+        let client = ScriptedClient([
+            reading(at: 940, now: 1000, busy: true),
+            reading(at: 940, now: 1002),
+            reading(at: 990, now: 1004),
+        ])
+        let model = model(client, delays: Self.distantDelays)
+        await model.refresh(forceLive: true).value
+        let recheck = model.busyRecheckTask
+
+        await model.refresh(forceLive: true).value
+        #expect(model.snapshot.accounts.first?.busy == false)
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason)
+        #expect(model.busyRecheckTask == recheck, "the checkpoints already running are kept")
+
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == false)
+        #expect(model.busyRecheckTask == nil)
+        #expect(client.calls == [true, true, false])
+    }
+
+    @Test("Row 7: a second ⌘R that fails keeps the busy baseline and its checkpoints")
+    func failedSecondForcedKeepsBusy() async {
+        let client = ScriptedClient([
+            reading(at: 940, now: 1000, busy: true),
+            QuotaFetch(result: .failure(.timedOut)),
+            reading(at: 940, now: 1003),
+            reading(at: 1005, now: 1013),
+        ])
+        let model = model(client, delays: [.milliseconds(300), .milliseconds(400)])
+        await model.refresh(forceLive: true).value
+        let recheck = model.busyRecheckTask
+
+        await model.refresh(forceLive: true).value
+        #expect(client.calls == [true, true])
+        #expect(model.lastError == .timedOut)
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason)
+        #expect(model.bannerText == "\(ThebeesClientError.timedOut.message) · \(HeadroomModel.busyInProgressReason)")
+
+        await recheck?.value
+        #expect(client.calls == [true, true, false, false], "the checkpoints survived the failed ⌘R")
+        #expect(model.lastError == nil)
+        #expect(model.isStale == false)
+    }
+
+    @Test("Row 7: a slow first re-read does not push the last checkpoint or the give-up behind it")
+    func slowRecheckDoesNotDelayGiveUp() async throws {
+        let client = ScriptedClient(
+            [reading(at: 940, now: 1000, busy: true), reading(at: 940, now: 1003)],
+            holding: [1]
+        )
+        let model = model(client)
+        await model.refresh(forceLive: true).value
+        let recheck = model.busyRecheckTask
+
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(client.calls == [true, false], "the last checkpoint joined the re-read still in flight")
+        client.release(1)
+        await recheck?.value
+        #expect(client.calls == [true, false], "no further read is queued behind the slow one")
+        #expect(model.staleReason == HeadroomModel.busyGaveUpReason)
+    }
+
+    @Test("A ⌘R whose live meter failed keeps the cached numbers marked stale until a newer reading arrives")
+    func failedForcedRefreshIsStale() async {
+        let client = ScriptedClient([
+            reading(at: 940, now: 1000, refreshFailed: true),
+            reading(at: 940, now: 1003),
+            reading(at: 1005, now: 1013, refreshFailed: false),
+        ])
+        let model = model(client)
+        await model.refresh(forceLive: true).value
+
+        #expect(model.snapshot.accounts.first?.state == .ok)
+        #expect(model.snapshot.accounts.first?.busy == false)
+        #expect(model.lastError == nil)
+        #expect(model.isStale == true)
+        #expect(model.bannerText == "Live refresh failed for claude — showing cached data")
+        #expect(model.busyRecheckTask == nil, "nothing is in progress, so there is nothing to re-read for")
+
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == true, "the same 940 reading is still the one the refresh failed to replace")
+
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == false)
+        #expect(model.bannerText == nil)
+    }
+
+    @Test("A failed ⌘R on an account with no cached windows is its failed row, not a stale banner")
+    func failedForcedRefreshWithoutCacheIsNotStale() async {
+        let client = ScriptedClient([reading(at: nil, now: 1000, refreshFailed: true)])
+        let model = model(client)
+        await model.refresh(forceLive: true).value
+        #expect(model.isStale == false)
+        #expect(model.subtitleLine == "No readings yet · run thebees init")
+    }
+
+    @Test("Settings opens the config thebees reported, and the client's own guess only before any report")
+    func configURLPrefersTheReportedPath() async throws {
+        let json = envelopeJSON(now: 1000, accounts: [])
+            .replacingOccurrences(of: #""schema":1,"#, with: #""schema":1,"config_path":"/srv/thebees/own.yaml","#)
+        let client = ScriptedClient([QuotaFetch(result: HeadroomEnvelope.decode(from: Data(json.utf8)))])
+        let model = model(client)
+        #expect(await model.thebeesConfigURL().path == "/nonexistent/config.yaml")
+
+        await model.refresh(forceLive: false).value
+        #expect(model.snapshot.configPath == "/srv/thebees/own.yaml")
+        #expect(await model.thebeesConfigURL().path == "/srv/thebees/own.yaml")
     }
 
     @Test("The freshness predicate is strict on both timelines")
@@ -687,7 +1052,7 @@ struct HeadroomModelPanelTests {
         #expect(model.handleKey(.confirm) == true)
         #expect(copied == ["codex"], "Return with no focus copies the best account")
         #expect(model.handleKey(.down) == true)
-        #expect(model.focusedSeatID == "agy:agy:Gemini Models")
+        #expect(model.focusedSeatID == "agy:default:Gemini Models")
         #expect(model.handleKey(.up) == true)
         #expect(model.focusedSeatID == "codex:~/.codex")
         #expect(model.handleKey(.down) == true)
@@ -732,14 +1097,14 @@ struct HeadroomModelPanelTests {
         prefs.iconMode = .dualRingsPlusPercent
         prefs.displayMode = .remaining
         prefs.thebeesPath = "~/.local/bin/thebees"
-        prefs.setDualSeatID("agy:agy:Gemini Models", at: 0)
+        prefs.setDualSeatID("agy:default:Gemini Models", at: 0)
         prefs.setDualSeatID("codex:~/.codex", at: 1)
         prefs.setDualSeatTitle("AGY-my-extra", at: 0)
         prefs.setDualSeatTitle("CDX", at: 1)
         #expect(prefs.dualSeatTitles == ["AGY-my", "CDX"])
 
         prefs.setDualSeatID("codex:~/.codex", at: 0)
-        #expect(prefs.dualSeatIDs == ["codex:~/.codex", "agy:agy:Gemini Models"])
+        #expect(prefs.dualSeatIDs == ["codex:~/.codex", "agy:default:Gemini Models"])
         #expect(prefs.dualSeatTitles == ["CDX", "AGY-my"])
 
         store.save(prefs)
@@ -756,7 +1121,7 @@ struct HeadroomModelPanelTests {
                 == ["codex", "claude-team"]
         )
 
-        let partial = snapshot.resolvedDualSlots(preferredIDs: ["", "agy:agy:Gemini Models"])
+        let partial = snapshot.resolvedDualSlots(preferredIDs: ["", "agy:default:Gemini Models"])
         #expect(partial.map(\.account.name) == ["claude", "agy"])
 
         let missing = snapshot.resolvedDualSlots(preferredIDs: ["claude:gone", "codex:~/.codex"])
@@ -794,7 +1159,7 @@ struct ContractTests {
      "a_future_additive_key":{"ignored":true},
      "best":"claude:claude",
      "vendors":[{"vendor":"anthropic","account_id":"claude:claude"},
-                {"vendor":"google","account_id":"agy:agy:Gemini Models"},
+                {"vendor":"google","account_id":"agy:default:Gemini Models"},
                 {"vendor":"mistral","account_id":"command:le-chat"}],
      "seats":{"claude":{"score":12.5},"claude-team":{"score":"reserved"},"codex":{"score":"failed"},
               "agy":{"score":"throttled"},"le-chat":{"score":null}},
@@ -828,7 +1193,7 @@ struct ContractTests {
        "windows":[],"limits":{},
        "state":"failed","reason":"meter_failed","score":null,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
        "age_s":null,"source":null,"note":"codex app-server gave no rate limits","command":"codex"},
-      {"id":"agy:agy:Gemini Models","name":"agy","subtitle":"agy, agy-worker","vendor":"google","kind":"agy","meter":"agy",
+      {"id":"agy:default:Gemini Models","name":"agy","subtitle":"agy, agy-worker","vendor":"google","kind":"agy","meter":"agy",
        "seats":["agy","agy-worker"],
        "seat_scores":[{"seat":"agy","score":8,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false},
                       {"seat":"agy-worker","score":4,"state":"ok","reason":null,"weight":0.5,"reserve_pct":null,"blocked":false}],
@@ -858,9 +1223,11 @@ struct ContractTests {
         #expect(envelope.dailyPct == 14.3)
         #expect(envelope.floorPct == 5)
         #expect(envelope.refreshMinutes == 10)
+        #expect(envelope.configPath == nil, "config_path is additive: an envelope without it still decodes")
+        #expect(envelope.accounts.allSatisfy { $0.refreshFailed == false }, "refresh_failed defaults to false")
         #expect(envelope.accounts.map(\.id) == [
             "claude:claude", "claude:claude-team", "claude:claude-old", "codex:~/.codex",
-            "agy:agy:Gemini Models", "command:le-chat",
+            "agy:default:Gemini Models", "command:le-chat",
         ])
 
         let healthy = envelope.accounts[0]
@@ -963,11 +1330,14 @@ struct ContractTests {
         #expect(snapshot.bestAccount?.id == "claude:claude")
         #expect(snapshot.isBest(snapshot.accounts[0]))
         #expect(snapshot.vendorSummaries.map(\.vendor) == ["anthropic", "google", "mistral"])
-        #expect(snapshot.vendorSummaries.map(\.account.id) == ["claude:claude", "agy:agy:Gemini Models", "command:le-chat"])
+        #expect(snapshot.vendorSummaries.map(\.account.id) == ["claude:claude", "agy:default:Gemini Models", "command:le-chat"])
         #expect(snapshot.readyCount == 2)
         #expect(snapshot.vendorRunCount == 4)
         #expect(snapshot.collectedAt == 1_000_000)
         #expect(snapshot.newestAgeSeconds == 5)
+        #expect(snapshot.newestAgeSeconds(at: 1_000_000) == 5)
+        #expect(UsageFormatting.age(snapshot.newestAgeSeconds(at: 1_000_120)) == "2m ago", "a kept snapshot keeps ageing")
+        #expect(snapshot.newestAgeSeconds(at: 999_000) == 5, "a clock behind the report never makes a reading younger")
         #expect(snapshot.needsSetup == false)
 
         var rerouted = try decodeInline()
@@ -979,6 +1349,28 @@ struct ContractTests {
 
         rerouted.best = "claude:not-in-accounts"
         #expect(HeadroomSnapshot(envelope: rerouted).bestAccount == nil)
+    }
+
+    @Test("The additive config_path and refresh_failed keys decode when thebees sends them")
+    func decodesAdditiveKeys() throws {
+        let json = Self.inlineContract
+            .replacingOccurrences(of: #"{"schema":1,"#, with: #"{"schema":1,"config_path":"/home/u/.config/thebees/config.yaml","#)
+            .replacingOccurrences(of: #""note":"","command":"claude"}"#, with: #""note":"","command":"claude","refresh_failed":true}"#)
+        let envelope = try HeadroomEnvelope.decode(from: Data(json.utf8)).get()
+        #expect(envelope.configPath == "/home/u/.config/thebees/config.yaml")
+        #expect(HeadroomSnapshot(envelope: envelope).configPath == "/home/u/.config/thebees/config.yaml")
+        #expect(envelope.accounts.map(\.refreshFailed) == [true, false, false, false, false, false])
+    }
+
+    @Test("A failed account that still has windows is not a first run")
+    func needsSetupRequiresNoWindowsAnywhere() throws {
+        func snapshot(_ accounts: [String]) throws -> HeadroomSnapshot {
+            HeadroomSnapshot(envelope: try HeadroomEnvelope.decode(from: Data(envelopeJSON(now: 1000, accounts: accounts).utf8)).get())
+        }
+        let failedWithCache = accountJSON(id: "claude:claude", name: "claude", readingAt: 940, now: 1000)
+            .replacingOccurrences(of: #""state":"ok","reason":null,"score":1.7"#, with: #""state":"failed","reason":"meter_failed","score":null"#)
+        #expect(try snapshot([failedWithCache]).needsSetup == false)
+        #expect(try snapshot([]).needsSetup == false, "no accounts at all has its own message")
     }
 
     @Test("A polymorphic score inside accounts[] is refused, not coerced")
@@ -1010,19 +1402,25 @@ struct ContractTests {
         func bare(_ id: String, _ name: String, _ vendor: String) -> String {
             accountJSON(id: id, name: name, vendor: vendor, readingAt: nil, now: 1000)
         }
+        let failedAgy = bare("agy:default:Gemini Models", "agy", "google").replacingOccurrences(
+            of: #""state":"unknown","reason":"no_data""#,
+            with: #""state":"failed","reason":"meter_failed""#
+        )
         let json = envelopeJSON(now: 1000, accounts: [
             bare("claude:claude", "claude", "anthropic"),
             bare("codex:~/.codex", "codex", "openai"),
-            bare("agy:agy:Gemini Models", "agy", "google"),
+            failedAgy,
         ]).replacingOccurrences(
             of: #""vendors":[]"#,
             with: #""vendors":[{"vendor":"anthropic","account_id":"claude:claude"},"#
                 + #"{"vendor":"openai","account_id":"codex:~/.codex"},"#
-                + #"{"vendor":"google","account_id":"agy:agy:Gemini Models"}]"#
+                + #"{"vendor":"google","account_id":"agy:default:Gemini Models"}]"#
         )
         let envelope = try HeadroomEnvelope.decode(from: Data(json.utf8)).get()
         #expect(envelope.accounts.map(\.name) == ["claude", "codex", "agy"])
-        #expect(envelope.accounts.allSatisfy { $0.state == .unknown && $0.reason == .noData && $0.windows.isEmpty })
+        #expect(envelope.accounts.map(\.state) == [.unknown, .unknown, .failed], "what a first run really reports")
+        #expect(envelope.accounts.map(\.reason) == [.noData, .noData, .meterFailed])
+        #expect(envelope.accounts.allSatisfy { $0.windows.isEmpty })
 
         let model = HeadroomModel(
             client: ScriptedClient([QuotaFetch(result: .success(envelope))]),
@@ -1046,6 +1444,8 @@ struct ContractTests {
         let accounts = envelope.accounts
 
         #expect(envelope.schema == 1)
+        #expect(envelope.configPath.map { $0.hasPrefix("/") } ?? true, "config_path, when thebees sends it, is absolute")
+        #expect(accounts.allSatisfy { !$0.refreshFailed || $0.state != .unknown }, "a failed refresh is never a no-data row")
         #expect(Set(accounts.map(\.id)).count == accounts.count)
         #expect(snapshot.vendorSummaries.count == envelope.vendors.count, "every vendors[].account_id is an account")
         #expect(snapshot.vendorRunCount == Set(accounts.map(\.vendor)).count, "accounts are contiguous by vendor")

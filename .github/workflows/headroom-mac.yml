@@ -12,6 +12,8 @@ on:
       - "tests/fixtures/headroom-readings.json"
       - "src/thebees/headroom.py"
       - "src/thebees/config.py"
+      - "src/thebees/cli.py"
+      - "src/thebees/usage_live.py"
       - ".github/workflows/headroom-mac.yml"
   pull_request:
     paths:
@@ -19,6 +21,8 @@ on:
       - "tests/fixtures/headroom-readings.json"
       - "src/thebees/headroom.py"
       - "src/thebees/config.py"
+      - "src/thebees/cli.py"
+      - "src/thebees/usage_live.py"
       - ".github/workflows/headroom-mac.yml"
 
 concurrency:
