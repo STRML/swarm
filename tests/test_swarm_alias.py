@@ -191,7 +191,7 @@ class SwarmAliasInitE2E(unittest.TestCase):
         self.assertEqual(second.stdout.count("swarm alias"), 0)
         self.assertEqual(second.stderr, "")
 
-    def test_foreign_swarm_on_path_is_left_alone_and_reported(self):
+    def test_foreign_swarm_earlier_on_path_is_left_alone_and_reported(self):
         self.write(".config/swarm/config.yaml")
         foreign_dir = Path(self.tmp, "old-bin")
         foreign_dir.mkdir()
@@ -202,7 +202,8 @@ class SwarmAliasInitE2E(unittest.TestCase):
         result = self.init("--force", "--json")
         report = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.alias.exists())
+        self.assertTrue(self.alias.exists())
+        self.assertEqual(report["swarm_alias"]["status"], "installed")
         self.assertIn(str(foreign), report["swarm_alias"]["note"])
         self.assertEqual(foreign.read_text(), "#!/bin/sh\necho old\n")
 
@@ -237,6 +238,21 @@ class SwarmAliasInitE2E(unittest.TestCase):
         )
         self.assertNotIn("swarm alias", result.stderr)
         self.assertFalse(self.alias.exists())
+
+    def test_marked_shim_with_dead_code_before_exec_is_rewritten(self):
+        self.write(".config/swarm/config.yaml")
+        self.alias.write_text(f"#!/bin/sh\n{swarm_alias.MARKER}\nexit 42\nexec {self.thebees_bin} \"$@\"\n")
+        self.alias.chmod(0o755)
+        self.assertEqual(self.init("--force", "--json").returncode, 0)
+        self.assertEqual(self.alias.read_text(), swarm_alias.shim(str(self.thebees_bin)))
+
+    def test_refused_init_still_reports_the_alias_as_json(self):
+        self.write(".config/swarm/config.yaml")
+        result = self.init("--json")
+        self.assertEqual(result.returncode, 1)
+        report = json.loads(result.stdout)
+        self.assertIn("already exists", report["error"])
+        self.assertEqual(report["swarm_alias"]["status"], "installed")
 
     def test_non_executable_marked_shim_is_rewritten(self):
         self.write(".config/swarm/config.yaml")
@@ -355,6 +371,9 @@ class SwarmAliasSelfUpdateE2E(unittest.TestCase):
         def fake_run(cmd, *, cwd=None, timeout=selfupdate.GIT_TIMEOUT, env=None):
             if cmd[:2] == ["git", "ls-remote"]:
                 return subprocess.CompletedProcess(cmd, 0, "2222222222222222222222222222222222222222\trefs/heads/main\n", "")
+            if "thebees.swarm_alias" in cmd:
+                env = dict(os.environ, PYTHONPATH=os.pathsep.join((os.path.abspath("src"), os.path.abspath("."))))
+                return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
             if "status" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return subprocess.CompletedProcess(cmd, 0, "ok", "")
@@ -382,6 +401,39 @@ class SwarmAliasSelfUpdateE2E(unittest.TestCase):
             rc, out = self.selfupdate(info=self.info(editable=True))
         self.assertEqual(rc, 0, out)
         self.assertIn("swarm alias: installed at", out)
+
+    def test_old_marked_shim_elsewhere_on_path_does_not_block_the_new_one(self):
+        old_bin = os.path.join(self.tmp, "old-bin")
+        os.makedirs(old_bin)
+        Path(old_bin, "swarm").write_text(swarm_alias.shim("/opt/old/bin/thebees"))
+        os.chmod(os.path.join(old_bin, "swarm"), 0o755)
+        with mock.patch.dict(os.environ, {"PATH": old_bin}), mock.patch.object(sys, "argv", [self.thebees]), \
+                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", self.home, 1)):
+            result = swarm_alias.install_swarm_alias()
+        self.assertEqual(result["status"], "installed")
+        self.assertIn("first on PATH", result["note"])
+        self.assertTrue(Path(self.bin, "swarm").exists())
+
+    def test_symlinked_command_shim_pointing_at_the_target_is_rewritten(self):
+        venv = os.path.join(self.tmp, "venv")
+        os.makedirs(venv)
+        real = os.path.join(venv, "thebees")
+        os.rename(self.thebees, real)
+        os.symlink(real, self.thebees)
+        Path(self.bin, "swarm").write_text(swarm_alias.shim(real))
+        os.chmod(os.path.join(self.bin, "swarm"), 0o755)
+        with mock.patch.dict(os.environ, {"PATH": self.bin}), mock.patch.object(sys, "argv", [self.thebees]), \
+                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", self.home, 1)):
+            result = swarm_alias.install_swarm_alias()
+        self.assertEqual(result["status"], "installed")
+        self.assertEqual(Path(self.bin, "swarm").read_text(), swarm_alias.shim(self.thebees))
+
+    def test_selfupdate_json_always_carries_swarm_alias(self):
+        for args in (("--json",), ("--json", "--check")):
+            with self.subTest(args=args):
+                rc, out = self.selfupdate(*args)
+                self.assertEqual(rc, 0)
+                self.assertIn("swarm_alias", json.loads(out))
 
     def test_selfupdate_check_installs_nothing(self):
         rc, _ = self.selfupdate("--check")

@@ -1,5 +1,6 @@
 """Install the `swarm` compatibility command for installations migrated from swarm."""
 
+import json
 import os
 import shlex
 import shutil
@@ -40,19 +41,6 @@ def _is_our_shim(path):
         return False
 
 
-def _shim_target(path):
-    try:
-        with open(path, encoding="utf-8") as source:
-            for line in source:
-                if line.startswith("exec "):
-                    words = shlex.split(line)
-                    if len(words) == 3 and words[0] == "exec" and words[2] == "$@":
-                        return words[1]
-    except (OSError, ValueError):
-        pass
-    return None
-
-
 def _thebees_executable():
     """The thebees command that is running, else (python -m thebees) the first one on PATH."""
     invocation = sys.argv[0] if sys.argv else ""
@@ -83,12 +71,19 @@ def _write_shim(target, executable, replace):
 
 
 def _shim_matches(path, executable):
-    target = _shim_target(path)
-    return bool(
-        os.access(path, os.X_OK)
-        and target and os.path.isfile(target) and os.access(target, os.X_OK)
-        and os.path.realpath(target) == os.path.realpath(executable)
-    )
+    try:
+        with open(path, encoding="utf-8") as source:
+            current = source.read() == shim(executable)
+    except OSError:
+        return False
+    return current and os.access(path, os.X_OK) and os.access(executable, os.X_OK)
+
+
+def _shadow_note(target):
+    found = shutil.which("swarm")
+    if found and os.path.abspath(found) != target:
+        return f"swarm resolves to {found} first on PATH, so the alias at {target} is not used"
+    return None
 
 
 def _repair_shim(path, executable):
@@ -111,6 +106,19 @@ def _note(message):
     return {"status": "note", "note": message}
 
 
+def _install_at(target, executable):
+    if os.path.lexists(target):
+        return _existing_shim(target, executable)
+    directory = os.path.dirname(target)
+    if not os.access(directory, os.W_OK):
+        return _note(f"cannot install {target}: directory {directory} is not writable")
+    try:
+        _write_shim(target, executable, replace=False)
+    except FileExistsError:
+        return _existing_shim(target, executable)
+    return {"status": "installed", "path": target}
+
+
 def install_swarm_alias(was_migrated=None, executable=None):
     """Install the legacy command when a swarm footprint exists; return None when it does not."""
     try:
@@ -121,31 +129,31 @@ def install_swarm_alias(was_migrated=None, executable=None):
         if not executable:
             return _note("thebees is not on PATH, so the swarm alias was not installed")
         target = os.path.join(os.path.dirname(executable), "swarm")
-        found = shutil.which("swarm")
-        if found:
-            if _is_our_shim(found):
-                return _repair_shim(found, executable)
-            return _note(f"swarm already resolves to {found}; remove it to use the migrated alias")
-        if os.path.lexists(target):
-            return _existing_shim(target, executable)
-
-        directory = os.path.dirname(target)
-        if not os.access(directory, os.W_OK):
-            return _note(f"cannot install {target}: directory {directory} is not writable")
-
-        try:
-            _write_shim(target, executable, replace=False)
-        except FileExistsError:
-            return _existing_shim(target, executable)
-        return {"status": "installed", "path": target}
+        result = _install_at(target, executable)
+        if result["status"] != "note" and (shadow := _shadow_note(target)):
+            result["note"] = shadow
+        return result
     except Exception as exc:  # noqa: BLE001
         return _note(f"cannot install swarm alias: {exc}")
 
 
 def report_line(alias):
     """The one text line init and selfupdate print for an install outcome; nothing when unchanged."""
-    if not alias or alias["status"] == "already_installed":
+    if not alias:
         return ""
+    lines = []
     if alias["status"] == "installed":
-        return f"swarm alias: installed at {alias['path']}"
-    return f"note:    {alias['note']}"
+        lines.append(f"swarm alias: installed at {alias['path']}")
+    if alias.get("note"):
+        lines.append(f"note:    {alias['note']}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    """Run by selfupdate in a fresh interpreter, so the installer is the package just installed."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    print(json.dumps(install_swarm_alias(executable=args[0] if args else None)))
+
+
+if __name__ == "__main__":
+    main()

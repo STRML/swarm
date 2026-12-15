@@ -14,12 +14,16 @@ and reports every outcome there.
 3. **Which thebees.** The running command when `argv[0]` is named `thebees` (kept as typed: a symlink on PATH stays the
    symlink). Otherwise (`python -m thebees init|selfupdate`) the first `thebees` on PATH, and the report names that path.
    No thebees found: a note, nothing written.
-4. **selfupdate installs in process, after the rebuild.** `selfupdate.py` first imports `swarm_alias` after reinstalling,
-   so the module it runs is the one just installed. No subprocess, no JSON hop. `selfupdate --check` installs nothing.
+4. **selfupdate runs the installer in a fresh interpreter** (`python -m thebees.swarm_alias <executable>`, from `~`),
+   after the rebuild, so it loads the package just installed even when `--repo` moved an editable install. The
+   executable is chosen by rule 3 in the updating process. `selfupdate --check` installs nothing.
 5. **One formatter** (`swarm_alias.report_line`) prints the outcome for init, its early refusals and selfupdate: the
-   install path, or the note. An alias already in place prints nothing in text mode; `--json` always carries `swarm_alias`.
-6. **Our shim** is a file carrying the marker line. It is current when it is executable and its `exec` target is the chosen
-   executable and runnable; otherwise it is rewritten atomically. A file without the marker is never touched.
+   install path, or the note. An alias already in place prints nothing in text mode. `--json` always carries
+   `swarm_alias` (null when nothing applies), including init's refusals, which print one JSON object with `error`.
+6. **The alias lives beside the chosen executable**, whatever `swarm` PATH finds first. A file there with our marker is
+   current only when its bytes equal the shim we would write and it is executable; otherwise it is rewritten
+   atomically. A file there without the marker is never touched. When PATH finds another `swarm` first (an old shim, a
+   foreign command), it is left alone and the report notes that it shadows the alias.
 7. **The shim** warns on stderr and execs the chosen thebees with the same arguments and environment. It does not set
    a key prefix. Round 1 asked it to keep the legacy `swarm` Redis keyspace; that is declined on purpose: Sam wants a
    missed `swarm` call to behave as `thebees`, and live rooms are on the thebees prefix. `THEBEES_KEY_PREFIX=swarm` still

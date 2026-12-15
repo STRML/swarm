@@ -214,7 +214,9 @@ def print_summary(report):
         print(f"codex rule: {report['codex_rule']}")
 
 
-def refuse(message, alias=None):
+def refuse(message, alias=None, as_json=False, extra=None):
+    if as_json:
+        print(json.dumps({"error": message, "swarm_alias": alias, **(extra or {})}, indent=2))
     alias_line = swarm_alias.report_line(alias)
     if alias_line:
         message = f"{message}\n{alias_line}"
@@ -223,6 +225,7 @@ def refuse(message, alias=None):
 
 
 def run_init(args):
+    as_json = bool(getattr(args, "json", False))
     was_migrated = swarm_alias.migrated()
     alias = swarm_alias.install_swarm_alias(was_migrated)
     existing = thebees_config.config_path()
@@ -235,13 +238,13 @@ def run_init(args):
         message = f"{existing} already exists; pass --force to write a new config"
         if notes:
             message += f"\nnote:    {notes[0]}"
-        return refuse(message, alias)
+        return refuse(message, alias, as_json)
     rule_info = {}
     if args.codex_rule:
         try:
             rule_info["codex_rule"] = codex_rule.install()
         except (OSError, ValueError, RuntimeError) as exc:
-            return refuse(f"cannot update {codex_rule.rules_path()}: {exc}", alias)
+            return refuse(f"cannot update {codex_rule.rules_path()}: {exc}", alias, as_json)
         if keep_config and not args.link_skills:
             if args.json:
                 print(json.dumps({"config": existing, "swarm_alias": alias, **rule_info}, indent=2))
@@ -261,11 +264,11 @@ def run_init(args):
             write_config(path, render_config(seats, models), args.force)
         except FileExistsError as exc:
             if not args.codex_rule or args.force:
-                return refuse(f"cannot write {path}: {exc.strerror}", alias)
+                return refuse(f"cannot write {path}: {exc.strerror}", alias, as_json)
         except OSError as exc:
-            if rule_info:
-                print(json.dumps(rule_info, indent=2) if args.json else f"codex rule: {rule_info['codex_rule']}")
-            return refuse(f"cannot write {path}: {exc.strerror}", alias)
+            if rule_info and not args.json:
+                print(f"codex rule: {rule_info['codex_rule']}")
+            return refuse(f"cannot write {path}: {exc.strerror}", alias, as_json, rule_info)
         else:
             config_info["seats"] = list(seats)
             if catalog_note:

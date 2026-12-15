@@ -373,11 +373,22 @@ def _fail(message, *, as_json=False, code=1):
 
 
 def _attach_swarm_alias(report):
-    """Install the alias with the swarm_alias module first imported here, after the rebuild: the new code."""
+    """Install the alias from a fresh interpreter, so the installer is the package just installed."""
     from thebees import swarm_alias
-    alias = swarm_alias.install_swarm_alias()
-    if alias is not None:
-        report["swarm_alias"] = alias
+    report["swarm_alias"] = None
+    if not swarm_alias.migrated():
+        return
+    executable = swarm_alias._thebees_executable()
+    try:
+        result = _run_cmd(
+            [sys.executable, "-m", "thebees.swarm_alias", *([executable] if executable else [])],
+            cwd=os.path.expanduser("~"), timeout=INSTALL_TIMEOUT, env=_git_env(),
+        )
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or "alias installer failed").strip())
+        report["swarm_alias"] = json.loads(result.stdout)
+    except Exception as exc:  # noqa: BLE001
+        report["swarm_alias"] = {"status": "note", "note": f"cannot install swarm alias: {exc}"}
 
 
 def _emit_swarm_alias(report, as_json):
@@ -498,6 +509,7 @@ def run(args):
                 "update_available": update_available,
                 "pinned_note": pinned_note,
                 "check": True,
+                "swarm_alias": None,
             }
             _emit_report(report, as_json)
             return 0
@@ -555,6 +567,7 @@ def run(args):
                 "commits": commits,
                 "check": True,
                 "editable": info.editable,
+                "swarm_alias": None,
             }
             _emit_report(report, as_json)
             return 0
