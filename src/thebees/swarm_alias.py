@@ -1,6 +1,5 @@
 """Install the `swarm` compatibility command for installations migrated from swarm."""
 
-import json
 import os
 import shlex
 import shutil
@@ -54,15 +53,13 @@ def _shim_target(path):
     return None
 
 
-def _thebees_executable(path_fallback=True):
-    """The thebees command that is running; PATH only when the caller allows it (python -m thebees init)."""
+def _thebees_executable():
+    """The thebees command that is running, else (python -m thebees) the first one on PATH."""
     invocation = sys.argv[0] if sys.argv else ""
     if os.path.basename(invocation) == "thebees":
         executable = invocation if os.path.sep in invocation else shutil.which(invocation)
-    elif path_fallback:
-        executable = shutil.which("thebees")
     else:
-        executable = None
+        executable = shutil.which("thebees")
     return os.path.abspath(executable) if executable else None
 
 
@@ -145,30 +142,10 @@ def install_swarm_alias(was_migrated=None, executable=None):
         return _note(f"cannot install swarm alias: {exc}")
 
 
-def ensure_swarm_alias():
-    """Install the alias on the first command run on a migrated machine; say so once.
-
-    Notes stay quiet here so a standing one (a foreign swarm on PATH) is not printed on every
-    command; init and selfupdate report them. A process started as python -m (a spawned worker)
-    does not know which thebees runs it, so it installs nothing.
-    """
-    if migrated() is False:
-        return
-    executable = _thebees_executable(path_fallback=False)
-    if executable is None:
-        return
-    result = install_swarm_alias(True, executable)
-    if result and result["status"] == "installed":
-        print(f"thebees: installed the swarm alias at {result['path']}", file=sys.stderr)
-
-
-def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    executable = args[args.index("--executable") + 1] if "--executable" in args else None
-    result = install_swarm_alias(executable=executable)
-    if result is not None:
-        print(json.dumps(result))
-
-
-if __name__ == "__main__":
-    main()
+def report_line(alias):
+    """The one text line init and selfupdate print for an install outcome; nothing when unchanged."""
+    if not alias or alias["status"] == "already_installed":
+        return ""
+    if alias["status"] == "installed":
+        return f"swarm alias: installed at {alias['path']}"
+    return f"note:    {alias['note']}"

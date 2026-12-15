@@ -28,6 +28,10 @@ class _FakeDist:
 
 
 class SelfUpdateUnitTest(unittest.TestCase):
+    def setUp(self):
+        unmigrated = mock.patch("thebees.swarm_alias.migrated", return_value=False)
+        unmigrated.start()
+        self.addCleanup(unmigrated.stop)
     def test_detect_install_parses_local_editable_non_editable_spaces_and_ignores_archive_urls(self):
         dist = _FakeDist("uv\n", {"url": "file://localhost/tmp/my%20thebees%20repo", "dir_info": {"editable": True}})
         with mock.patch.object(selfupdate, "_distribution", return_value=dist), \

@@ -208,27 +208,14 @@ def print_summary(report):
         print(f"skill:   {skill['link']}  {skill['status']}")
     for note in report["notes"]:
         print(f"note:    {note}")
-    alias = report.get("swarm_alias")
-    if alias and alias["status"] == "installed":
-        print(f"swarm alias: installed at {alias['path']}")
-    elif alias and alias["status"] == "note":
-        print(f"note:    {alias['note']}")
+    if line := swarm_alias.report_line(report.get("swarm_alias")):
+        print(line)
     if "codex_rule" in report:
         print(f"codex rule: {report['codex_rule']}")
 
 
-def _alias_line(alias):
-    if not alias:
-        return ""
-    if alias["status"] == "installed":
-        return f"swarm alias: installed at {alias['path']}"
-    if alias["status"] == "already_installed":
-        return f"swarm alias: already installed at {alias['path']}"
-    return f"note:    {alias['note']}"
-
-
 def refuse(message, alias=None):
-    alias_line = _alias_line(alias)
+    alias_line = swarm_alias.report_line(alias)
     if alias_line:
         message = f"{message}\n{alias_line}"
     sys.stderr.write(f"thebees init: {message}\n")
@@ -260,7 +247,7 @@ def run_init(args):
                 print(json.dumps({"config": existing, "swarm_alias": alias, **rule_info}, indent=2))
             else:
                 print(f"config:  kept {existing}")
-                if alias_line := _alias_line(alias):
+                if alias_line := swarm_alias.report_line(alias):
                     print(alias_line)
                 print(f"codex rule: {rule_info['codex_rule']}")
             return 0

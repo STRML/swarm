@@ -41,4 +41,4 @@ Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lens
 - `send`: caps `--body-file` at `cli.py::MAX_BODY_BYTES` (1 MiB), rejects symlinks escaping cwd and reserved worker kinds (`done`, `verdict` rules).
 - `selfupdate`: `detect_install` resolves mode; `run` fast-forwards and rebuilds.
 - `init`: `setup.run_init` writes config, links skills or installs Codex rules.
-- Alias: legacy config only. Marked shims repair atomically, preserve `SWARM_KEY_PREFIX`, and target the running CLI. Self-update runs reinstalled code; `--check` skips installation.
+- Alias: legacy config only. Installed only by `init` and a successful `selfupdate` (in process, after the rebuild); `--check` skips it. Marked shims repair atomically and target the running CLI.

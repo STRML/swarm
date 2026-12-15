@@ -61,5 +61,5 @@ CLI ──► store ──► Redis streams, cursors, members, locks, archives
 - **Verifier quorum:** `store.py::collect_verdicts` requires every active read-only verifier at the declared `head_sha`.
 - **Room roll:** `store.py::roll_room` carries verdict history without waking joiners.
 - **Worker identity:** `cli.py::_worker_scope_error` scopes writes to `THEBEES_AGENT` and its room.
-- Config evidence only triggers aliases. Marked shims repair atomically, preserve `SWARM_KEY_PREFIX`, and target the running CLI. Self-update runs reinstalled code.
+- Config evidence only triggers aliases. Installed only by `init` and a successful `selfupdate`. Marked shims repair atomically and target the running CLI.
 - **Private fields:** `store.py::PRIVATE_FIELDS` strips internal metadata from rosters and board views.

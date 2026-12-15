@@ -373,33 +373,17 @@ def _fail(message, *, as_json=False, code=1):
 
 
 def _attach_swarm_alias(report):
-    """Run the installer from the package just installed, for the thebees that ran this update."""
+    """Install the alias with the swarm_alias module first imported here, after the rebuild: the new code."""
     from thebees import swarm_alias
-    executable = swarm_alias._thebees_executable(path_fallback=False)
-    if executable is None:
-        return
-    try:
-        result = _run_cmd(
-            [sys.executable, "-m", "thebees.swarm_alias", "--executable", executable],
-            timeout=INSTALL_TIMEOUT, env=_git_env(),
-        )
-        alias = json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else None
-        if result.returncode != 0:
-            alias = {"status": "note", "note": (result.stderr or "alias installer failed").strip()}
-    except Exception as exc:  # noqa: BLE001
-        alias = {"status": "note", "note": f"cannot install swarm alias: {exc}"}
+    alias = swarm_alias.install_swarm_alias()
     if alias is not None:
         report["swarm_alias"] = alias
 
 
 def _emit_swarm_alias(report, as_json):
-    alias = report.get("swarm_alias")
-    if as_json or not alias:
-        return
-    if alias["status"] == "installed":
-        print(f"swarm alias: installed at {alias['path']}")
-    elif alias["status"] == "note":
-        print(f"note:    {alias['note']}")
+    from thebees import swarm_alias
+    if not as_json and (line := swarm_alias.report_line(report.get("swarm_alias"))):
+        print(line)
 
 
 def _emit_report(report, as_json):
