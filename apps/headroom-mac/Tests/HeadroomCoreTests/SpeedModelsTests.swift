@@ -197,14 +197,14 @@ struct SpeedModelsTests {
     @MainActor
     func modelSpeedLifecycle() async {
         // 1. Environment without search-sessions: zero speed data.
-        let noSpeedModel = HeadroomModel(environment: NoSpeedQuotaEnvironment(), store: InMemoryPreferencesStore())
+        let noSpeedModel = HeadroomModel(client: DemoQuotaClient(), speed: NoSpeedEnvironment(), store: InMemoryPreferencesStore())
         await noSpeedModel.refreshSpeed(forceSync: false).value
         #expect(noSpeedModel.hasSpeedData == false)
         #expect(noSpeedModel.visibleSpeedModels.isEmpty)
         #expect(noSpeedModel.canExpandSpeed == false)
 
         // 2. Demo environment with search-sessions: loads 8 models, shows top 6 collapsed, expands to all 8.
-        let demoModel = HeadroomModel(environment: DemoQuotaEnvironment(), store: InMemoryPreferencesStore())
+        let demoModel = HeadroomModel(client: DemoQuotaClient(), speed: DemoSpeedEnvironment(), store: InMemoryPreferencesStore())
         demoModel.open()
         await demoModel.refreshSpeed(forceSync: false).value
         #expect(demoModel.hasSpeedData == true)
@@ -228,7 +228,7 @@ struct SpeedModelsTests {
     @MainActor
     func twoPhaseAndTTLRefresh() async {
         let env = CountingSpeedEnvironment()
-        let model = HeadroomModel(environment: env, store: InMemoryPreferencesStore())
+        let model = HeadroomModel(client: DemoQuotaClient(), speed: env, store: InMemoryPreferencesStore())
 
         // Initial load: calls fast no-sync once, then background sync once.
         await model.refreshSpeed(forceSync: false).value
@@ -248,15 +248,7 @@ struct SpeedModelsTests {
     }
 }
 
-private struct NoSpeedQuotaEnvironment: QuotaEnvironment {
-    func collect(forceLive: Bool) async -> [SeatReading] { [] }
-    func loadConfig() -> HeadroomConfig { .default }
-    func saveConfig(_ config: HeadroomConfig) throws {}
-    func now() -> TimeInterval { 1_796_410_800 }
-    func configFileURL() -> URL { URL(fileURLWithPath: "/tmp/headroom-nospeed.json") }
-}
-
-private final class CountingSpeedEnvironment: QuotaEnvironment, @unchecked Sendable {
+private final class CountingSpeedEnvironment: SpeedEnvironment, @unchecked Sendable {
     private let lock = NSLock()
     private var _noSyncCalls = 0
     private var _syncCalls = 0
@@ -273,11 +265,6 @@ private final class CountingSpeedEnvironment: QuotaEnvironment, @unchecked Senda
         return _syncCalls
     }
 
-    func collect(forceLive: Bool) async -> [SeatReading] { [] }
-    func loadConfig() -> HeadroomConfig { .default }
-    func saveConfig(_ config: HeadroomConfig) throws {}
-    func now() -> TimeInterval { 1_796_410_800 }
-    func configFileURL() -> URL { URL(fileURLWithPath: "/tmp/headroom-counting.json") }
     func isSpeedToolAvailable() -> Bool { true }
 
     func collectSpeed(allowSync: Bool) async -> SpeedSnapshot? {
@@ -293,7 +280,7 @@ private final class CountingSpeedEnvironment: QuotaEnvironment, @unchecked Senda
                     latestDecodeTokS: allowSync ? 185 : 180
                 ),
             ],
-            collectedAt: now()
+            collectedAt: DemoData.referenceNow
         )
     }
 

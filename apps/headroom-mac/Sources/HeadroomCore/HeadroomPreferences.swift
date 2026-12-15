@@ -54,7 +54,7 @@ public enum MenuBarIconMode: String, CaseIterable, Codable, Sendable, Identifiab
 
     public var subtitle: String {
         switch self {
-        case .vendorRings: "1 ring per vendor (Antigravity · Claude · Codex)"
+        case .vendorRings: "1 ring per vendor, in thebees config order"
         case .microGrid2x2: "Top 4 seats packed into one 16 pt icon"
         case .singleConcentric: "Best seat 7d outer + 5h inner (Wi-Fi width)"
         case .ringPlusPercent: "Compact ring + % of best seat"
@@ -89,10 +89,12 @@ public struct HeadroomPreferences: Equatable, Sendable {
     public var useSemanticColors: Bool
     public var refreshCadence: RefreshCadence
     public var displayMode: UsageDisplayMode
-    /// Up to 2 seat IDs pinned for dual menu bar modes (empty string / omitted slot = Auto).
+    /// Up to 2 `account.id` values pinned for dual menu bar modes (empty string / omitted slot = Auto).
     public var dualSeatIDs: [String]
     /// Up to 2 optional short titles (max 6 chars each) drawn above the left/right dual slots.
     public var dualSeatTitles: [String]
+    /// Path to the `thebees` binary; empty means look it up on the login-shell `PATH`.
+    public var thebeesPath: String
 
     public init(
         iconMode: MenuBarIconMode = .vendorRings,
@@ -100,7 +102,8 @@ public struct HeadroomPreferences: Equatable, Sendable {
         refreshCadence: RefreshCadence = .fiveMinutes,
         displayMode: UsageDisplayMode = .used,
         dualSeatIDs: [String] = [],
-        dualSeatTitles: [String] = []
+        dualSeatTitles: [String] = [],
+        thebeesPath: String = ""
     ) {
         self.iconMode = iconMode
         self.useSemanticColors = useSemanticColors
@@ -108,6 +111,7 @@ public struct HeadroomPreferences: Equatable, Sendable {
         self.displayMode = displayMode
         self.dualSeatIDs = Self.normalizedDualSeatIDs(dualSeatIDs)
         self.dualSeatTitles = Self.normalizedDualSeatTitles(dualSeatTitles)
+        self.thebeesPath = thebeesPath
     }
 
     public func dualSeatID(at slot: Int) -> String? {
@@ -206,7 +210,8 @@ public struct UserDefaultsPreferencesStore: PreferencesStore {
             refreshCadence: cadence,
             displayMode: display,
             dualSeatIDs: dualSeats,
-            dualSeatTitles: dualTitles
+            dualSeatTitles: dualTitles,
+            thebeesPath: d.string(forKey: "headroom.thebeesPath") ?? ""
         )
     }
 
@@ -218,6 +223,7 @@ public struct UserDefaultsPreferencesStore: PreferencesStore {
         d.set(prefs.displayMode.rawValue, forKey: "headroom.displayMode")
         d.set(prefs.dualSeatIDs, forKey: "headroom.dualSeatIDs")
         d.set(prefs.dualSeatTitles, forKey: "headroom.dualSeatTitles")
+        d.set(prefs.thebeesPath, forKey: "headroom.thebeesPath")
     }
 }
 

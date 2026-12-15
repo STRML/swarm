@@ -115,7 +115,7 @@ final class StatusItemController: NSObject {
             item.state = model.preferences.iconMode == mode ? .on : .off
             menu.addItem(item)
         }
-        if model.preferences.iconMode.isDualMode, !model.snapshot.seats.isEmpty {
+        if model.preferences.iconMode.isDualMode, !model.snapshot.accounts.isEmpty {
             menu.addItem(dualSeatSubmenuItem(title: "Left Slot", slot: 0))
             menu.addItem(dualSeatSubmenuItem(title: "Right Slot", slot: 1))
         }
@@ -177,11 +177,11 @@ final class StatusItemController: NSObject {
         submenu.addItem(autoItem)
         submenu.addItem(.separator())
 
-        for seat in model.snapshot.seats {
-            let item = NSMenuItem(title: seat.reading.name, action: #selector(selectDualSeat(_:)), keyEquivalent: "")
+        for account in model.snapshot.accounts {
+            let item = NSMenuItem(title: account.name, action: #selector(selectDualSeat(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = (slot, seat.id as String?)
-            item.state = selected == seat.id ? .on : .off
+            item.representedObject = (slot, account.id as String?)
+            item.state = selected == account.id ? .on : .off
             submenu.addItem(item)
         }
         parent.submenu = submenu
@@ -195,8 +195,8 @@ final class StatusItemController: NSObject {
             speedRows.first(where: { $0.id == id })
         }?.contextTtft.isEmpty == false
         return Metrics.panelHeight(
-            seatCount: model.snapshot.seats.count,
-            groupCount: model.vendorGroups.count,
+            seatCount: model.snapshot.accounts.count,
+            groupCount: model.snapshot.vendorRunCount,
             showingSettings: model.showingSettings,
             speedRowCount: speedRows.count,
             expandedSpeedDailyRows: model.expandedSpeedDailyRowCount,
@@ -252,22 +252,22 @@ final class StatusItemController: NSObject {
         img.accessibilityDescription = "Headroom subscription usage"
         statusItem.button?.image = img
         if model.preferences.iconMode.isDualMode {
-            let seats = model.snapshot.resolvedDualSeats(preferredIDs: model.preferences.dualSeatIDs)
-            if !seats.isEmpty {
+            let accounts = model.snapshot.resolvedDualSlots(preferredIDs: model.preferences.dualSeatIDs).map(\.account)
+            if !accounts.isEmpty {
                 let mode = model.preferences.displayMode
-                let parts = seats.map { seat -> String in
-                    guard let used = seat.reading.primaryUsedPercent else {
-                        return "\(seat.reading.name) no data"
+                let parts = accounts.map { account -> String in
+                    guard let used = account.primaryUsedPercent else {
+                        return "\(account.name) no data"
                     }
                     let shown = Int(mode.displayPercent(fromUsed: used).rounded())
-                    return "\(seat.reading.name) \(shown)% \(mode.shortLabel)"
+                    return "\(account.name) \(shown)% \(mode.shortLabel)"
                 }
                 statusItem.button?.toolTip = "Headroom · " + parts.joined(separator: " · ")
             } else {
                 statusItem.button?.toolTip = "Headroom"
             }
-        } else if let best = model.snapshot.bestSeat {
-            statusItem.button?.toolTip = "Headroom · Best: \(best.reading.name) (\(best.score.badgeText))"
+        } else if let best = model.snapshot.bestAccount {
+            statusItem.button?.toolTip = "Headroom · Best: \(best.name) (\(best.badgeText))"
         } else {
             statusItem.button?.toolTip = "Headroom"
         }

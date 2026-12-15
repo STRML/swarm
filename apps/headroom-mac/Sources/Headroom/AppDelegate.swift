@@ -8,9 +8,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let options = LaunchOptions(arguments: CommandLine.arguments)
-        let environment: any QuotaEnvironment = options.demo ? DemoQuotaEnvironment() : NativeQuotaEnvironment()
-        let store: any PreferencesStore = options.demo ? InMemoryPreferencesStore() : UserDefaultsPreferencesStore()
-        let model = HeadroomModel(environment: environment, store: store)
+        let model = options.demo
+            ? HeadroomModel(
+                client: DemoQuotaClient(),
+                speed: DemoSpeedEnvironment(),
+                store: InMemoryPreferencesStore(),
+                clock: { DemoData.referenceNow }
+            )
+            : HeadroomModel(client: ThebeesClient(), speed: NativeSpeedEnvironment())
         if let override = options.iconModeOverride {
             model.preferences.iconMode = override
         }

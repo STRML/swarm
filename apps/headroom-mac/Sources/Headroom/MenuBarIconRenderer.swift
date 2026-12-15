@@ -64,10 +64,11 @@ enum MenuBarIconRenderer {
             }
             for (i, item) in summaries.enumerated() {
                 let cx = pad + d / 2 + CGFloat(i) * (d + gap)
+                let used = item.account.primaryUsedPercent
                 let color: NSColor = semantic
-                    ? (item.usedPercent.map { usageNSColor(used: $0, reserved: item.isReserved) } ?? .secondaryLabelColor)
+                    ? (used.map { usageNSColor(used: $0, reserved: item.account.isReserved) } ?? .secondaryLabelColor)
                     : .black
-                let fraction = item.usedPercent.map { displayMode.displayPercent(fromUsed: $0) / 100.0 }
+                let fraction = used.map { displayMode.displayPercent(fromUsed: $0) / 100.0 }
                 drawRing(
                     center: NSPoint(x: cx, y: rect.midY),
                     diameter: d,
@@ -85,7 +86,7 @@ enum MenuBarIconRenderer {
 
     private static func renderMicroGrid(snapshot: HeadroomSnapshot, semantic: Bool, displayMode: UsageDisplayMode) -> NSImage {
         let size = NSSize(width: 18, height: 18)
-        let top = snapshot.topFourSeats
+        let top = Array(snapshot.accounts.prefix(4))
         let d: CGFloat = 6.8
         let offsets: [(CGFloat, CGFloat)] = [(-4.2, 4.2), (4.2, 4.2), (-4.2, -4.2), (4.2, -4.2)]
 
@@ -93,10 +94,10 @@ enum MenuBarIconRenderer {
             for (idx, off) in offsets.enumerated() {
                 let center = NSPoint(x: rect.midX + off.0, y: rect.midY + off.1)
                 if idx < top.count {
-                    let seat = top[idx]
-                    let used = seat.reading.primaryUsedPercent
+                    let account = top[idx]
+                    let used = account.primaryUsedPercent
                     let color: NSColor = semantic
-                        ? (used.map { usageNSColor(used: $0, reserved: seat.score.isReserved) } ?? .secondaryLabelColor)
+                        ? (used.map { usageNSColor(used: $0, reserved: account.isReserved) } ?? .secondaryLabelColor)
                         : .black
                     let fraction = used.map { displayMode.displayPercent(fromUsed: $0) / 100.0 }
                     drawRing(
@@ -126,10 +127,10 @@ enum MenuBarIconRenderer {
 
     private static func renderSingleConcentric(snapshot: HeadroomSnapshot, semantic: Bool, displayMode: UsageDisplayMode) -> NSImage {
         let size = NSSize(width: 18, height: 18)
-        let seat = snapshot.bestSeat ?? snapshot.seats.first
-        let w7 = seat?.reading.window7d?.used
-        let w5 = seat?.reading.window5h
-        let isRes = seat?.score.isReserved ?? false
+        let account = snapshot.bestAccount ?? snapshot.accounts.first
+        let w7 = account?.window7d?.used
+        let w5 = account?.window5h
+        let isRes = account?.isReserved ?? false
 
         let image = NSImage(size: size, flipped: false) { rect in
             let center = NSPoint(x: rect.midX, y: rect.midY)
@@ -163,10 +164,10 @@ enum MenuBarIconRenderer {
     }
 
     private static func renderRingPlusPercent(snapshot: HeadroomSnapshot, semantic: Bool, displayMode: UsageDisplayMode) -> NSImage {
-        let seat = snapshot.bestSeat ?? snapshot.seats.first
-        let used = seat?.reading.primaryUsedPercent
+        let account = snapshot.bestAccount ?? snapshot.accounts.first
+        let used = account?.primaryUsedPercent
         let shown = used.map { displayMode.displayPercent(fromUsed: $0) }
-        let isRes = seat?.score.isReserved ?? false
+        let isRes = account?.isReserved ?? false
         let label = shown.map { "\(Int($0.rounded()))%" } ?? "—"
         let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
         let textColor: NSColor = semantic ? .labelColor : .black
@@ -237,8 +238,8 @@ enum MenuBarIconRenderer {
         }
 
         let items: [Item] = slots.enumerated().map { idx, entry in
-            let seat = entry.seat
-            let used = seat.reading.primaryUsedPercent
+            let account = entry.account
+            let used = account.primaryUsedPercent
             let shown = used.map { displayMode.displayPercent(fromUsed: $0) }
             let label = shown.map { "\(Int($0.rounded()))%" } ?? "—"
             let valueAttr = NSAttributedString(string: label, attributes: [.font: valueFont, .foregroundColor: textColor])
@@ -255,7 +256,7 @@ enum MenuBarIconRenderer {
             return Item(
                 used: used,
                 shown: shown,
-                isReserved: seat.score.isReserved,
+                isReserved: account.isReserved,
                 valueAttr: valueAttr,
                 valueSize: valueSize,
                 titleAttr: titleAttr,
@@ -351,8 +352,8 @@ enum MenuBarIconRenderer {
         }
 
         let items: [Item] = slots.enumerated().map { idx, entry in
-            let seat = entry.seat
-            let used = seat.reading.primaryUsedPercent
+            let account = entry.account
+            let used = account.primaryUsedPercent
             let shown = used.map { displayMode.displayPercent(fromUsed: $0) }
             let label = shown.map { "\(Int($0.rounded()))%" } ?? "—"
             let valueAttr = NSAttributedString(string: label, attributes: [.font: valueFont, .foregroundColor: textColor])
@@ -368,7 +369,7 @@ enum MenuBarIconRenderer {
             return Item(
                 used: used,
                 shown: shown,
-                isReserved: seat.score.isReserved,
+                isReserved: account.isReserved,
                 valueAttr: valueAttr,
                 titleAttr: titleAttr,
                 width: slotWidth

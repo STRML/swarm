@@ -1,212 +1,147 @@
 import Foundation
 
-public enum VendorKind: String, Codable, Sendable, CaseIterable, Hashable {
-    case antigravity
-    case claude
-    case codex
-
-    public var displayName: String {
-        switch self {
-        case .antigravity: "Antigravity"
-        case .claude: "Claude"
-        case .codex: "Codex"
-        }
+/// Display names for the open `vendor` string `thebees` reports. Unknown vendors still render.
+public enum VendorDisplay {
+    private struct Brand {
+        let name: String
+        let shortCode: String
+        let symbol: String
     }
 
-    public var shortCode: String {
-        switch self {
-        case .antigravity: "G"
-        case .claude: "C"
-        case .codex: "O"
-        }
+    private static let brands: [String: Brand] = [
+        "anthropic": Brand(name: "Claude", shortCode: "C", symbol: "c.circle.fill"),
+        "openai": Brand(name: "Codex", shortCode: "O", symbol: "terminal.fill"),
+        "google": Brand(name: "Antigravity", shortCode: "G", symbol: "sparkles"),
+    ]
+
+    public static func displayName(_ vendor: String) -> String {
+        brands[vendor]?.name ?? vendor.capitalized
     }
 
-    public var symbolName: String {
-        switch self {
-        case .antigravity: "sparkles"
-        case .claude: "c.circle.fill"
-        case .codex: "terminal.fill"
-        }
+    public static func shortCode(_ vendor: String) -> String {
+        brands[vendor]?.shortCode ?? String(vendor.prefix(1)).uppercased()
     }
 
-    public var sortOrder: Int {
-        switch self {
-        case .antigravity: 0
-        case .claude: 1
-        case .codex: 2
-        }
+    public static func symbolName(_ vendor: String) -> String {
+        brands[vendor]?.symbol ?? "circle.dotted"
     }
 }
 
-public struct QuotaWindow: Equatable, Hashable, Sendable, Codable {
+public enum AccountState: String, Sendable, Hashable, Decodable {
+    case ok
+    case throttled
+    case failed
+    case unknown
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AccountState(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum ThrottleReason: String, Sendable, Hashable, Decodable {
+    case meterFailed = "meter_failed"
+    case noData = "no_data"
+    case reserve
+    case limit
+    case floor
+    case other
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = ThrottleReason(rawValue: raw) ?? .other
+    }
+}
+
+public struct QuotaWindow: Equatable, Hashable, Sendable, Decodable {
+    public var lengthHours: Double
     /// Percentage used (0...100).
     public var used: Double
-    /// Window length in hours (e.g. 5 for 5-hour, 168 for 7-day).
-    public var lengthHours: Double
-    /// Unix epoch timestamp when this window resets, if known.
+    public var leftHours: Double
     public var resetsAt: TimeInterval?
-    /// True if resetsAt had already passed and the window was rolled forward.
+    /// True when the reset had already passed and `thebees` rolled the window forward.
     public var rolled: Bool
 
-    public init(used: Double, lengthHours: Double, resetsAt: TimeInterval?, rolled: Bool = false) {
-        self.used = min(max(used, 0), 100)
+    public init(lengthHours: Double, used: Double, leftHours: Double, resetsAt: TimeInterval?, rolled: Bool = false) {
         self.lengthHours = lengthHours
+        self.used = used
+        self.leftHours = leftHours
         self.resetsAt = resetsAt
         self.rolled = rolled
     }
 
-    /// Remaining percentage (0...100).
-    public var remaining: Double {
-        max(0, 100.0 - used)
+    enum CodingKeys: String, CodingKey {
+        case lengthHours = "length_h"
+        case used
+        case leftHours = "left_h"
+        case resetsAt = "resets_at"
+        case rolled
     }
 
-    /// Fraction used (0...1).
-    public var usedFraction: Double {
-        min(max(used / 100.0, 0), 1)
-    }
-
-    /// Hours remaining until reset at `now`.
-    public func hoursLeft(at now: TimeInterval) -> Double {
-        if rolled { return lengthHours }
-        guard let resetsAt else { return lengthHours }
-        return max(0, (resetsAt - now) / 3600.0)
-    }
-
-    /// Rolls a window forward by whole periods when its reset timestamp has already passed.
-    public static func normalized(
-        used: Double,
-        lengthHours: Double,
-        resetsAt: TimeInterval?,
-        now: TimeInterval
-    ) -> QuotaWindow {
-        guard var reset = resetsAt, lengthHours > 0 else {
-            return QuotaWindow(used: used, lengthHours: lengthHours, resetsAt: resetsAt, rolled: false)
-        }
-        if reset <= now {
-            let period = lengthHours * 3600.0
-            let steps = floor((now - reset) / period) + 1
-            reset += steps * period
-            return QuotaWindow(used: 0, lengthHours: lengthHours, resetsAt: reset, rolled: true)
-        }
-        return QuotaWindow(used: used, lengthHours: lengthHours, resetsAt: reset, rolled: false)
-    }
-
-    /// True if a 5-hour window is meaningfully active (has a known reset or nonzero usage).
+    /// A short window worth drawing: it has usage, or a reset that has not rolled.
     public var isActiveShortWindow: Bool {
         used > 0.01 || (resetsAt != nil && !rolled)
     }
 }
 
-public enum HeadroomScore: Equatable, Hashable, Sendable {
-    /// Projected unused % at reset (higher = more to lose if unspent; spend this first).
-    case available(effective: Double, raw: Double)
-    case throttled(reason: String)
-    case deferred(reason: String)
-    case unknown(reason: String)
+public struct LimitWindow: Equatable, Hashable, Sendable, Decodable {
+    public var window: QuotaWindow
+    public var score: Double?
 
-    public var numericScore: Double? {
-        if case let .available(effective, _) = self { return effective }
-        return nil
+    private enum CodingKeys: String, CodingKey {
+        case score
     }
 
-    public var rawScore: Double? {
-        if case let .available(_, raw) = self { return raw }
-        return nil
-    }
-
-    public var isReady: Bool {
-        if case .available = self { return true }
-        return false
-    }
-
-    public var isReserved: Bool {
-        if case let .throttled(reason) = self {
-            return reason.localizedCaseInsensitiveContains("reserve")
-        }
-        return false
-    }
-
-    public var badgeText: String {
-        switch self {
-        case let .available(_, raw):
-            let rounded = Int(raw.rounded())
-            return rounded > 0 ? "+\(rounded)%" : "\(rounded)%"
-        case let .throttled(reason):
-            if reason.localizedCaseInsensitiveContains("reserve") { return "reserve" }
-            if reason.localizedCaseInsensitiveContains("credits") { return "no credits" }
-            return "throttled"
-        case .deferred:
-            return "deferred"
-        case .unknown:
-            return "no data"
-        }
+    public init(from decoder: any Decoder) throws {
+        window = try QuotaWindow(from: decoder)
+        score = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(Double.self, forKey: .score)
     }
 }
 
-public struct ModelQuotaLabel: Equatable, Hashable, Sendable, Codable {
-    public var name: String
-    /// Exact percentage used (0...100), unrounded so remaining-mode conversion matches main windows.
-    public var used: Double
+public struct SeatScoreSummary: Equatable, Hashable, Sendable, Decodable {
+    public var seat: String
+    public var score: Double?
+    public var state: AccountState
+    public var reason: ThrottleReason?
+    public var weight: Double
+    public var reservePct: Double?
+    public var blocked: Bool
 
-    public init(name: String, used: Double) {
-        self.name = name
-        self.used = min(max(used, 0), 100)
-    }
-
-    public func formatted(for displayMode: UsageDisplayMode) -> String {
-        let shown = Int(displayMode.displayPercent(fromUsed: used).rounded())
-        return "\(name) \(shown)%"
+    enum CodingKeys: String, CodingKey {
+        case seat, score, state, reason, weight, blocked
+        case reservePct = "reserve_pct"
     }
 }
 
-public struct SeatReading: Equatable, Hashable, Sendable {
+public struct AccountReading: Identifiable, Equatable, Hashable, Sendable, Decodable {
     public var id: String
-    public var vendor: VendorKind
     public var name: String
     public var subtitle: String
+    public var vendor: String
+    public var kind: String
+    public var meter: String
+    public var seats: [String]
+    public var seatScores: [SeatScoreSummary]
     public var windows: [QuotaWindow]
-    public var extraLabel: String?
-    public var extraQuota: ModelQuotaLabel?
+    public var limits: [String: LimitWindow]
+    public var state: AccountState
+    public var reason: ThrottleReason?
+    public var score: Double?
+    public var reservePct: Double?
+    public var blocked: Bool
+    public var busy: Bool
+    public var rolled: Bool
     public var ageSeconds: TimeInterval?
+    public var source: String?
     public var note: String
-    public var limitReached: String?
-    public var command: String
-    public var isAuxiliaryPool: Bool
+    public var command: String?
 
-    public init(
-        id: String,
-        vendor: VendorKind,
-        name: String,
-        subtitle: String,
-        windows: [QuotaWindow],
-        extraLabel: String? = nil,
-        extraQuota: ModelQuotaLabel? = nil,
-        ageSeconds: TimeInterval? = nil,
-        note: String = "",
-        limitReached: String? = nil,
-        command: String,
-        isAuxiliaryPool: Bool = false
-    ) {
-        self.id = id
-        self.vendor = vendor
-        self.name = name
-        self.subtitle = subtitle
-        self.windows = windows
-        self.extraLabel = extraLabel ?? extraQuota?.formatted(for: .used)
-        self.extraQuota = extraQuota
-        self.ageSeconds = ageSeconds
-        self.note = note
-        self.limitReached = limitReached
-        self.command = command
-        self.isAuxiliaryPool = isAuxiliaryPool
-    }
-
-    public func formattedExtraLabel(for displayMode: UsageDisplayMode) -> String? {
-        if let extraQuota {
-            return extraQuota.formatted(for: displayMode)
-        }
-        guard let extraLabel, !extraLabel.isEmpty else { return nil }
-        return extraLabel
+    enum CodingKeys: String, CodingKey {
+        case id, name, subtitle, vendor, kind, meter, seats, windows, limits
+        case state, reason, score, blocked, busy, rolled, source, note, command
+        case seatScores = "seat_scores"
+        case reservePct = "reserve_pct"
+        case ageSeconds = "age_s"
     }
 
     public var window5h: QuotaWindow? {
@@ -220,160 +155,208 @@ public struct SeatReading: Equatable, Hashable, Sendable {
     public var primaryUsedPercent: Double? {
         window7d?.used ?? window5h?.used
     }
+
+    public var isReady: Bool {
+        state == .ok && !blocked
+    }
+
+    public var isReserved: Bool {
+        reason == .reserve
+    }
+
+    public var badgeText: String {
+        switch state {
+        case .ok:
+            guard let score else { return "ok" }
+            let rounded = Int(score.rounded())
+            return rounded > 0 ? "+\(rounded)%" : "\(rounded)%"
+        case .throttled:
+            return isReserved ? "reserve" : "throttled"
+        case .failed:
+            return "failed"
+        case .unknown:
+            return "no data"
+        }
+    }
+
+    /// Named model limits in name order, e.g. `fable 21%`, in the user's used/left mode.
+    public func limitLabels(for displayMode: UsageDisplayMode) -> [String] {
+        limits.sorted { $0.key < $1.key }.map { name, limit in
+            let shown = Int(displayMode.displayPercent(fromUsed: limit.window.used).rounded())
+            return "\(name) \(shown)%\(limit.window.rolled ? " (rolled)" : "")"
+        }
+    }
+
+    /// Seat scores worth a tooltip line: only when sibling seats on this account disagree.
+    public var differingSeatScores: [SeatScoreSummary] {
+        let distinct = Set(seatScores.map { SeatVerdict(score: $0.score, state: $0.state, blocked: $0.blocked) })
+        return distinct.count > 1 ? seatScores : []
+    }
+
+    private struct SeatVerdict: Hashable {
+        let score: Double?
+        let state: AccountState
+        let blocked: Bool
+    }
 }
 
-public struct ScoredSeat: Identifiable, Equatable, Hashable, Sendable {
-    public var id: String { reading.id }
-    public let reading: SeatReading
-    public let score: HeadroomScore
-    public let rankTier: Int
-    public let isBest: Bool
-    public let inlineNote: String
-    public let detailNote: String
+public struct VendorSummary: Equatable, Hashable, Sendable, Decodable {
+    public var vendor: String
+    public var accountId: String
 
-    public init(
-        reading: SeatReading,
-        score: HeadroomScore,
-        rankTier: Int,
-        isBest: Bool,
-        inlineNote: String = "",
-        detailNote: String = ""
-    ) {
-        self.reading = reading
-        self.score = score
-        self.rankTier = rankTier
-        self.isBest = isBest
-        self.inlineNote = inlineNote
-        self.detailNote = detailNote
+    enum CodingKeys: String, CodingKey {
+        case vendor
+        case accountId = "account_id"
+    }
+}
+
+/// `thebees headroom --cloud-only --json`, schema 1. `seats` is deliberately not decoded.
+public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
+    public static let supportedSchema = 1
+
+    public var schema: Int?
+    public var now: TimeInterval
+    public var dailyPct: Double
+    public var floorPct: Double
+    public var refreshMinutes: Double
+    public var best: String?
+    public var vendors: [VendorSummary]
+    public var accounts: [AccountReading]
+
+    enum CodingKeys: String, CodingKey {
+        case schema, now, best, vendors, accounts
+        case dailyPct = "daily_pct"
+        case floorPct = "floor_pct"
+        case refreshMinutes = "refresh_minutes"
+    }
+
+    private struct SchemaProbe: Decodable {
+        let schema: Int?
+    }
+
+    /// Decodes one JSON object, refusing any schema other than 1 before touching the rest.
+    public static func decode(from data: Data) -> Result<HeadroomEnvelope, ThebeesClientError> {
+        let decoder = JSONDecoder()
+        let probe: SchemaProbe
+        do {
+            probe = try decoder.decode(SchemaProbe.self, from: data)
+        } catch {
+            return .failure(.invalidOutput(Self.describe(error)))
+        }
+        guard let schema = probe.schema, schema >= supportedSchema else {
+            return .failure(.needsThebeesUpdate)
+        }
+        guard schema == supportedSchema else {
+            return .failure(.needsAppUpdate)
+        }
+        do {
+            return .success(try decoder.decode(HeadroomEnvelope.self, from: data))
+        } catch {
+            return .failure(.invalidOutput(Self.describe(error)))
+        }
+    }
+
+    private static func describe(_ error: any Error) -> String {
+        switch error {
+        case let DecodingError.keyNotFound(key, _):
+            "missing key \(key.stringValue)"
+        case let DecodingError.typeMismatch(_, context) where !context.codingPath.isEmpty,
+             let DecodingError.valueNotFound(_, context) where !context.codingPath.isEmpty:
+            "wrong type at \(context.codingPath.map(\.stringValue).joined(separator: "."))"
+        default:
+            "output is not a JSON object"
+        }
     }
 }
 
 public struct HeadroomSnapshot: Equatable, Sendable {
-    public let seats: [ScoredSeat]
-    public let collectedAt: TimeInterval
-
-    public init(seats: [ScoredSeat], collectedAt: TimeInterval) {
-        self.seats = seats
-        self.collectedAt = collectedAt
+    public struct VendorRing: Equatable, Sendable {
+        public let vendor: String
+        public let account: AccountReading
     }
 
-    public static let empty = HeadroomSnapshot(seats: [], collectedAt: 0)
+    public let accounts: [AccountReading]
+    public let bestAccount: AccountReading?
+    public let vendorSummaries: [VendorRing]
+    public let collectedAt: TimeInterval
+    public let dailyPct: Double
+    public let floorPct: Double
+    public let refreshMinutes: Double
 
-    public var bestSeat: ScoredSeat? {
-        seats.first(where: \.isBest)
+    public init(envelope: HeadroomEnvelope) {
+        let byID = Dictionary(envelope.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        accounts = envelope.accounts
+        bestAccount = envelope.best.flatMap { byID[$0] }
+        vendorSummaries = envelope.vendors.compactMap { summary in
+            byID[summary.accountId].map { VendorRing(vendor: summary.vendor, account: $0) }
+        }
+        collectedAt = envelope.now
+        dailyPct = envelope.dailyPct
+        floorPct = envelope.floorPct
+        refreshMinutes = envelope.refreshMinutes
+    }
+
+    public static let empty = HeadroomSnapshot(envelope: HeadroomEnvelope(
+        schema: HeadroomEnvelope.supportedSchema,
+        now: 0,
+        dailyPct: 0,
+        floorPct: 0,
+        refreshMinutes: 0,
+        best: nil,
+        vendors: [],
+        accounts: []
+    ))
+
+    public func isBest(_ account: AccountReading) -> Bool {
+        account.id == bestAccount?.id
     }
 
     public var readyCount: Int {
-        seats.filter { $0.score.isReady }.count
+        accounts.filter(\.isReady).count
     }
 
     public var newestAgeSeconds: TimeInterval? {
-        seats.compactMap(\.reading.ageSeconds).min()
+        accounts.compactMap(\.ageSeconds).min()
     }
 
-    public func nextResetInterval(at now: TimeInterval) -> TimeInterval? {
-        let resets = seats.flatMap(\.reading.windows).compactMap { window -> TimeInterval? in
-            guard let resetsAt = window.resetsAt else { return nil }
-            let delta = resetsAt - now
-            return delta > 0 ? delta : nil
-        }
-        return resets.min()
+    /// True when no account has a reading yet: a first run on built-in defaults, before `thebees init`.
+    public var needsSetup: Bool {
+        accounts.allSatisfy { $0.state == .unknown }
     }
 
-    /// Best seat per vendor (for the compact vendor-rings menu bar icon).
-    public var vendorSummaries: [(vendor: VendorKind, usedPercent: Double?, isReserved: Bool, isThrottled: Bool)] {
-        VendorKind.allCases.compactMap { vendor in
-            let vendorSeats = seats.filter { $0.reading.vendor == vendor && !$0.reading.isAuxiliaryPool }
-            let pool = vendorSeats.isEmpty ? seats.filter { $0.reading.vendor == vendor } : vendorSeats
-            guard !pool.isEmpty else { return nil }
-            let representative = pool.first(where: \.isBest)
-                ?? pool.filter { $0.score.isReady }.max { ($0.score.numericScore ?? -999) < ($1.score.numericScore ?? -999) }
-                ?? pool.min { ($0.reading.window7d?.used ?? 100) < ($1.reading.window7d?.used ?? 100) }
-            guard let seat = representative else { return nil }
-            return (
-                vendor: vendor,
-                usedPercent: seat.reading.primaryUsedPercent,
-                isReserved: seat.score.isReserved,
-                isThrottled: !seat.score.isReady
-            )
-        }
-    }
-
-    /// Top up-to-4 primary seats for the 2x2 micro-ring menu bar icon.
-    public var topFourSeats: [ScoredSeat] {
-        let primary = seats.filter { !$0.reading.isAuxiliaryPool }
-        let ordered = (primary.isEmpty ? seats : primary)
-        return Array(ordered.prefix(4))
+    /// Count of contiguous vendor runs, i.e. one more than the dividers the matrix draws.
+    public var vendorRunCount: Int {
+        zip(accounts, accounts.dropFirst()).filter { $0.vendor != $1.vendor }.count + (accounts.isEmpty ? 0 : 1)
     }
 
     public struct ResolvedDualSlot: Equatable, Sendable {
         public let slot: Int
-        public let seat: ScoredSeat
-        /// True when the user pinned an explicit seat ID for this slot, that seat was unavailable,
-        /// and a fallback seat was substituted.
+        public let account: AccountReading
+        /// True when the pinned account for this slot is gone and another account stands in.
         public let isFallbackForMissingPin: Bool
-
-        public init(slot: Int, seat: ScoredSeat, isFallbackForMissingPin: Bool) {
-            self.slot = slot
-            self.seat = seat
-            self.isFallbackForMissingPin = isFallbackForMissingPin
-        }
     }
 
-    /// Resolves up to 2 seats for dual menu bar modes, preserving each seat's slot index (0 or 1).
-    /// Explicit non-empty IDs in `preferredIDs` (slot 0, slot 1) are honored in order;
-    /// empty or missing slots fall back to primary seats first, then auxiliary seats, without duplicates.
+    /// Up to two accounts for the dual menu bar modes, keeping each one's slot index (0 or 1).
+    /// A pinned `account.id` wins its slot; an empty or missing pin takes the next unclaimed account.
     public func resolvedDualSlots(preferredIDs: [String]) -> [ResolvedDualSlot] {
-        guard !seats.isEmpty else { return [] }
-        let primary = seats.filter { !$0.reading.isAuxiliaryPool }
-        let byID = Dictionary(seats.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-
-        func rawPin(at slot: Int) -> String? {
+        let byID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let pins = (0..<2).map { slot -> String? in
             guard preferredIDs.indices.contains(slot) else { return nil }
             let trimmed = preferredIDs[slot].trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
+        var pinned = pins.map { $0.flatMap { byID[$0] } }
+        if pinned[1]?.id == pinned[0]?.id { pinned[1] = nil }
+        var claimed = Set(pinned.compactMap { $0?.id })
 
-        let pin0 = rawPin(at: 0)
-        let pin1 = rawPin(at: 1)
-        let explicit0: ScoredSeat? = pin0.flatMap { byID[$0] }
-        let explicit1: ScoredSeat? = pin1.flatMap { byID[$0] }
-
-        var claimed = Set<String>()
-        if let s = explicit0 { claimed.insert(s.id) }
-        if let s = explicit1 { claimed.insert(s.id) }
-
-        func nextFallback() -> ScoredSeat? {
-            if let candidate = primary.first(where: { !claimed.contains($0.id) }) {
-                claimed.insert(candidate.id)
-                return candidate
+        return (0..<2).compactMap { slot in
+            if let account = pinned[slot] {
+                return ResolvedDualSlot(slot: slot, account: account, isFallbackForMissingPin: false)
             }
-            if let candidate = seats.first(where: { !claimed.contains($0.id) }) {
-                claimed.insert(candidate.id)
-                return candidate
-            }
-            return nil
+            guard let fallback = accounts.first(where: { !claimed.contains($0.id) }) else { return nil }
+            claimed.insert(fallback.id)
+            return ResolvedDualSlot(slot: slot, account: fallback, isFallbackForMissingPin: pins[slot] != nil)
         }
-
-        var result: [ResolvedDualSlot] = []
-        if let first = explicit0 {
-            result.append(ResolvedDualSlot(slot: 0, seat: first, isFallbackForMissingPin: false))
-        } else if let first = nextFallback() {
-            result.append(ResolvedDualSlot(slot: 0, seat: first, isFallbackForMissingPin: pin0 != nil))
-        }
-
-        let validExplicit1 = explicit1?.id != result.first?.seat.id ? explicit1 : nil
-        if let second = validExplicit1 {
-            result.append(ResolvedDualSlot(slot: 1, seat: second, isFallbackForMissingPin: false))
-        } else if let second = nextFallback() {
-            result.append(ResolvedDualSlot(slot: 1, seat: second, isFallbackForMissingPin: pin1 != nil))
-        }
-        return result
-    }
-
-    /// Resolves up to 2 seats for dual menu bar modes.
-    public func resolvedDualSeats(preferredIDs: [String]) -> [ScoredSeat] {
-        resolvedDualSlots(preferredIDs: preferredIDs).map(\.seat)
     }
 }
 

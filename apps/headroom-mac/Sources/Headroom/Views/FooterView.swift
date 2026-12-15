@@ -21,7 +21,7 @@ struct FooterView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     } else {
-                        Text("Copy best seat command (⌘C)")
+                        Text("Copy best account command (⌘C)")
                             .font(.system(size: 12))
                             .foregroundStyle(.primary.opacity(0.85))
                             .lineLimit(1)
@@ -34,7 +34,16 @@ struct FooterView: View {
             }
             .buttonStyle(FooterButtonStyle())
             .keyboardShortcut("c")
-            .disabled(model.snapshot.seats.isEmpty)
+            .disabled(model.snapshot.bestAccount?.command == nil)
+
+            if model.usedFallbackEnvironment {
+                Label("Using fallback environment", systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help("Your login shell did not answer in time, so thebees ran with a standard PATH. Retrying on the next refresh.")
+            }
 
             Button {
                 model.showingSettings.toggle()
