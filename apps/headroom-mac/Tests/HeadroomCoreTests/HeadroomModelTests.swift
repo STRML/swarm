@@ -1192,6 +1192,74 @@ struct HeadroomModelRefreshTests {
         await model.refresh(forceLive: false).value
         #expect(model.isStale == false, "once B advances past 940, stale clears")
     }
+
+    @Test("Row 7: removing a failed sibling clears stale, and clearing the last busy sibling exposes a remaining failure")
+    func removedSiblingClearsStaleAndMixedBusyFailedTransitionsCleanly() async throws {
+        func seatEntry(_ seat: String, age: TimeInterval, busy: Bool = false, failed: Bool = false) -> String {
+            #"{"seat":"\#(seat)","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(age),"busy":\#(busy),"refresh_failed":\#(failed)}"#
+        }
+        func makeAccount(now: TimeInterval, seats: [String], scores: [String], busy: Bool, failed: Bool, age: TimeInterval) throws -> QuotaFetch {
+            let seatsList = seats.map { #""\#($0)""# }.joined(separator: ",")
+            let json = #"""
+            {"schema":1,"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
+             "accounts":[{"id":"agy:pool-p:Gemini Models","name":"a","subtitle":"\#(seats.joined(separator: ", "))","vendor":"google","kind":"agy","meter":"agy",
+              "seats":[\#(seatsList)],"seat_scores":[\#(scores.joined(separator: ","))],
+              "windows":[{"length_h":168,"used":10,"left_h":100,"resets_at":\#(now + 360_000),"rolled":false}],
+              "limits":{},"state":"ok","reason":null,"score":10,"reserve_pct":null,"blocked":false,"busy":\#(busy),
+              "refresh_failed":\#(failed),"rolled":false,"age_s":\#(age),"source":"live","note":"","command":"agy"}]}
+            """#
+            return QuotaFetch(result: .success(try HeadroomEnvelope.decode(from: Data(json.utf8)).get()))
+        }
+
+        // Case 1: failed sibling B is removed from config -> stale clears immediately once A is healthy.
+        let removeClient = ScriptedClient([
+            try makeAccount(
+                now: 1000, seats: ["a", "b"],
+                scores: [seatEntry("a", age: 0), seatEntry("b", age: 60, failed: true)],
+                busy: false, failed: true, age: 60
+            ),
+            try makeAccount(
+                now: 1005, seats: ["a"],
+                scores: [seatEntry("a", age: 0)],
+                busy: false, failed: false, age: 0
+            ),
+        ])
+        let removeModel = model(removeClient, delays: Self.distantDelays)
+        await removeModel.refresh(forceLive: true).value
+        #expect(removeModel.isStale == true)
+        await removeModel.refresh(forceLive: true).value
+        #expect(removeModel.isStale == false, "a removed seat must not pin its account stale forever")
+
+        // Case 2: A failed + B busy -> B clears -> cause switches to refreshFailed and busy rechecks stop.
+        let mixedClient = ScriptedClient([
+            try makeAccount(
+                now: 1000, seats: ["a", "b"],
+                scores: [seatEntry("a", age: 60, failed: true), seatEntry("b", age: 60, busy: true)],
+                busy: true, failed: true, age: 60
+            ),
+            try makeAccount(
+                now: 1003, seats: ["a", "b"],
+                scores: [seatEntry("a", age: 63, failed: true), seatEntry("b", age: 0)],
+                busy: false, failed: true, age: 63
+            ),
+            try makeAccount(
+                now: 1006, seats: ["a", "b"],
+                scores: [seatEntry("a", age: 0), seatEntry("b", age: 3)],
+                busy: false, failed: false, age: 0
+            ),
+        ])
+        let mixedModel = model(mixedClient, delays: Self.distantDelays)
+        await mixedModel.refresh(forceLive: true).value
+        #expect(mixedModel.staleReason == HeadroomModel.busyInProgressReason)
+        #expect(mixedModel.busyRecheckTask != nil)
+
+        await mixedModel.refresh(forceLive: false).value
+        #expect(mixedModel.staleReason == "Live refresh failed for a — showing cached data")
+        #expect(mixedModel.busyRecheckTask == nil, "clearing the last busy seat must end busy rechecks")
+
+        await mixedModel.refresh(forceLive: false).value
+        #expect(mixedModel.isStale == false)
+    }
 }
 
 // MARK: - Panel behavior on the demo data

@@ -264,6 +264,7 @@ public final class HeadroomModel {
     /// When per-seat freshness flags are present on a multi-seat account, `seatBaselines` pins every
     /// affected sibling seat so another seat's newer cache cannot mask an unchanged sibling cache.
     private struct SeatBaseline {
+        let cause: StaleCause
         let readingAt: TimeInterval?
     }
 
@@ -271,19 +272,26 @@ public final class HeadroomModel {
         let cause: StaleCause
         let readingAt: TimeInterval?
         var seatBaselines: [String: SeatBaseline]
+
+        var effectiveCause: StaleCause {
+            if seatBaselines.isEmpty { return cause }
+            return seatBaselines.values.contains { $0.cause == .busyElsewhere }
+                ? .busyElsewhere
+                : .refreshFailed
+        }
     }
 
     /// Names of the accounts on screen whose forced live refresh failed and has not been superseded.
     var refreshFailedAccounts: [String] {
-        snapshot.accounts.filter { staleReadings[$0.id]?.cause == .refreshFailed }.map(\.name)
+        snapshot.accounts.filter { staleReadings[$0.id]?.effectiveCause == .refreshFailed }.map(\.name)
     }
 
     private var hasBusyAccountOnScreen: Bool {
-        snapshot.accounts.contains { staleReadings[$0.id]?.cause == .busyElsewhere }
+        snapshot.accounts.contains { staleReadings[$0.id]?.effectiveCause == .busyElsewhere }
     }
 
     private var hasBusyReading: Bool {
-        staleReadings.values.contains { $0.cause == .busyElsewhere }
+        staleReadings.values.contains { $0.effectiveCause == .busyElsewhere }
     }
 
     private func updateStaleReason() {
@@ -352,7 +360,8 @@ public final class HeadroomModel {
                     uniquingKeysWith: { first, _ in first }
                 )
                 stale.seatBaselines = stale.seatBaselines.filter { seat, baseline in
-                    guard let current = seatReadingAt[seat] else { return true }
+                    // Drop seats that are no longer configured on this present account.
+                    guard let current = seatReadingAt[seat] else { return false }
                     return !Self.hasAdvanced(from: baseline.readingAt, to: current)
                 }
                 if !stale.seatBaselines.isEmpty {
@@ -371,13 +380,14 @@ public final class HeadroomModel {
                 staleReadings[account.id]?.readingAt,
                 Self.readingAt(account, now: envelope.now)
             )
-            let affectedSeats = account.seatScores.filter { $0.busy || $0.refreshFailed }
+            let affectedSeats = account.seatScores.filter { $0.busy || ($0.refreshFailed && !account.windows.isEmpty) }
             var baselines = staleReadings[account.id]?.seatBaselines ?? [:]
             if !affectedSeats.isEmpty {
                 for seat in affectedSeats {
+                    let seatCause: StaleCause = seat.busy ? .busyElsewhere : .refreshFailed
                     let incoming = seat.ageSeconds.map { envelope.now - $0 }
                     let prior = baselines[seat.seat]?.readingAt
-                    baselines[seat.seat] = SeatBaseline(readingAt: Self.maxReadingAt(prior, incoming))
+                    baselines[seat.seat] = SeatBaseline(cause: seatCause, readingAt: Self.maxReadingAt(prior, incoming))
                 }
             }
             staleReadings[account.id] = StaleReading(
@@ -385,7 +395,7 @@ public final class HeadroomModel {
                 readingAt: mergedAccountAt,
                 seatBaselines: baselines
             )
-            sawBusy = sawBusy || cause == .busyElsewhere
+            sawBusy = sawBusy || staleReadings[account.id]?.effectiveCause == .busyElsewhere
         }
 
         guard hasBusyReading else {

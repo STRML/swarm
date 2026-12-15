@@ -962,6 +962,9 @@ class AccountTest(ContractCase):
             (["env", "-u", "CODEX_HOME", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
             (["env", "-uCODEX_HOME", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
             (["env", "-i", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
+            (["env", "-S", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
+            (["env", f"-SCODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
+            (["env", "-S", "-u CODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex", "<unset>"),
         ):
             with self.subTest(launcher=launcher):
                 cfg = {"seats": {"c": {"kind": "codex", "launcher": launcher}}, "headroom": None}
@@ -1054,7 +1057,7 @@ class AccountTest(ContractCase):
         now = time.time()
         self.fake_codex(live=self.codex_live())
         bad_codex = self.script("bin/bad-codex", "#!/bin/sh\nexit 3\n")
-        self.put_codex_rollout([(self.stamp(60), {"secondary": {"used_percent": 90, "window_minutes": 10080, "resets_at": now + DAY}})])
+        self.put_codex_rollout([(self.stamp(1), {"secondary": {"used_percent": 90, "window_minutes": 10080, "resets_at": now + DAY}})])
         self.use(
             SECTION + "seats:\n"
             "  a: {kind: codex}\n"
@@ -1063,7 +1066,7 @@ class AccountTest(ContractCase):
         forced = self.accounts("--cloud-only", "--refresh")["a"]
         self.assertTrue(forced["refresh_failed"])
         self.assertGreaterEqual(forced["age_s"], 50.0)
-        # Next plain read within cadence must still surface B's recent failure and old age.
+        # Next plain read within the 10-minute cadence must still surface B's recent failure and old age.
         plain = self.accounts("--cloud-only")["a"]
         self.assertTrue(plain["refresh_failed"])
         self.assertGreaterEqual(plain["age_s"], 50.0)

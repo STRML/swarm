@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -225,7 +226,7 @@ def is_refresh_locked(lock_path):
     except OSError:
         return False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         fcntl.flock(fd, fcntl.LOCK_UN)
         return False
     except OSError as exc:
@@ -261,17 +262,32 @@ def clear_failure(path):
 # ---- launcher helpers --------------------------------------------------------------------------------
 
 def _parse_env_launcher(launcher):
-    """Parse an `env ...` launcher into (cleared_all, unset_vars, assigned_vars, binary_index).
+    """Parse an `env ...` launcher into (cleared_all, unset_vars, assigned_vars, binary).
 
-    Matches POSIX / BSD `env` semantics: options precede `NAME=VALUE` words, `--` ends options, and
-    attached `-uNAME` / `--unset=NAME` / `-iuNAME` are handled alongside `-u NAME` / `--unset NAME`.
+    Matches POSIX / BSD `env` semantics: options precede `NAME=VALUE` words, `--` ends options,
+    attached `-uNAME` / `--unset=NAME` / `-iuNAME` are handled alongside `-u NAME` / `--unset NAME`,
+    and `-S` / `--split-string` expands its operand with shell word splitting.
     """
     cleared = False
     unsets = set()
     assigned = {}
-    i = 1
-    while i < len(launcher):
-        word = launcher[i]
+    tokens = list(launcher[1:])
+    i = 0
+    splits = 0
+
+    def splice_split(operand):
+        nonlocal splits
+        if splits >= 8:
+            return
+        splits += 1
+        try:
+            extra = shlex.split(operand)
+        except ValueError:
+            return
+        tokens[i:i] = extra
+
+    while i < len(tokens):
+        word = tokens[i]
         if word == "--":
             i += 1
             break
@@ -280,13 +296,23 @@ def _parse_env_launcher(launcher):
             unsets.clear()
             i += 1
             continue
-        if word in ("-u", "--unset") and i + 1 < len(launcher):
-            unsets.add(launcher[i + 1])
+        if word in ("-u", "--unset") and i + 1 < len(tokens):
+            unsets.add(tokens[i + 1])
             i += 2
             continue
         if word.startswith("--unset="):
             unsets.add(word[8:])
             i += 1
+            continue
+        if word in ("-S", "--split-string") and i + 1 < len(tokens):
+            operand = tokens[i + 1]
+            i += 2
+            splice_split(operand)
+            continue
+        if word.startswith("--split-string="):
+            operand = word[15:]
+            i += 1
+            splice_split(operand)
             continue
         if word in ENV_OPTIONS_WITH_VALUE:
             i += 2
@@ -305,24 +331,40 @@ def _parse_env_launcher(launcher):
                 elif ch == "u":
                     if j + 1 < len(word):
                         unsets.add(word[j + 1:])
-                    elif i + 1 < len(launcher):
+                    elif i + 1 < len(tokens):
                         i += 1
-                        unsets.add(launcher[i])
+                        unsets.add(tokens[i])
                     break
-                elif ch in ("C", "P", "S"):
-                    if j + 1 >= len(word) and i + 1 < len(launcher):
+                elif ch == "S":
+                    if j + 1 < len(word):
+                        operand = word[j + 1:]
+                    elif i + 1 < len(tokens):
+                        i += 1
+                        operand = tokens[i]
+                    else:
+                        operand = ""
+                    i += 1
+                    splice_split(operand)
+                    break
+                elif ch in ("C", "P"):
+                    if j + 1 >= len(word) and i + 1 < len(tokens):
                         i += 1
                     break
                 else:
                     j += 1
-            i += 1
+            else:
+                i += 1
+                continue
+            if ch != "S":
+                i += 1
             continue
         break
-    while i < len(launcher) and "=" in launcher[i]:
-        k, _, v = launcher[i].partition("=")
+    while i < len(tokens) and "=" in tokens[i]:
+        k, _, v = tokens[i].partition("=")
         assigned[k] = v
         i += 1
-    return cleared, unsets, assigned, i
+    binary = tokens[i] if i < len(tokens) else None
+    return cleared, unsets, assigned, binary
 
 
 def launcher_binary(launcher):
@@ -330,8 +372,7 @@ def launcher_binary(launcher):
     if not launcher:
         return None
     if os.path.basename(launcher[0]) == "env":
-        _, _, _, i = _parse_env_launcher(launcher)
-        return launcher[i] if i < len(launcher) else None
+        return _parse_env_launcher(launcher)[3]
     return launcher[0]
 
 
