@@ -373,7 +373,7 @@ def _fail(message, *, as_json=False, code=1):
 
 
 def _attach_swarm_alias(report):
-    """Install the alias from a fresh interpreter, so the installer is the package just installed."""
+    """Install the alias from a fresh, isolated interpreter (-I ignores PYTHONPATH), so it loads the package just installed."""
     from thebees import swarm_alias
     report["swarm_alias"] = None
     if not swarm_alias.migrated():
@@ -381,7 +381,7 @@ def _attach_swarm_alias(report):
     executable = swarm_alias._thebees_executable()
     try:
         result = _run_cmd(
-            [sys.executable, "-m", "thebees.swarm_alias", *([executable] if executable else [])],
+            [sys.executable, "-I", "-m", "thebees.swarm_alias", *([executable] if executable else [])],
             cwd=os.path.expanduser("~"), timeout=INSTALL_TIMEOUT, env=_git_env(),
         )
         if result.returncode != 0:
