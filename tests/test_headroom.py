@@ -1,5 +1,6 @@
 """Built-in headroom: window scores, the claude, codex and agy meters, the status-line tee and local server detection."""
 import contextlib
+import io
 import json
 import math
 import os
@@ -33,6 +34,32 @@ FAILED = "failed"
 def read(path):
     with open(path) as f:
         return f.read()
+
+
+class PrintRowsTest(unittest.TestCase):
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    def test_rows_line_up_on_a_terminal_and_stay_tab_separated_in_a_pipe(self):
+        rows = [("SEAT", "SCORE", "NOTE"), ("agy-sigint-claude-worker", "2", "-"), ("cmd", "-", "no meter configured")]
+        term = self.Terminal()
+        with contextlib.redirect_stdout(term):
+            headroom.print_rows(rows)
+        header, first, last = term.getvalue().splitlines()
+        self.assertEqual(header.index("SCORE"), first.index("2  "))
+        self.assertEqual(header.index("NOTE"), last.index("no meter"))
+        self.assertNotIn("\t", header)
+        piped = io.StringIO()
+        with contextlib.redirect_stdout(piped):
+            headroom.print_rows(rows)
+        self.assertEqual(piped.getvalue().splitlines()[2], "cmd\t-\tno meter configured")
+
+    def test_no_rows_print_nothing_on_a_terminal(self):
+        term = self.Terminal()
+        with contextlib.redirect_stdout(term):
+            headroom.print_rows([])
+        self.assertEqual(term.getvalue(), "")
 
 
 def window(used, left_h, length_h):
@@ -675,7 +702,7 @@ class AgyMeterTest(CliCase):
     def test_a_reset_or_percent_agy_prints_but_thebees_cannot_read_is_a_failed_meter(self):
         week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
         for percent, reset in (("100%", "soon"), ("100%", "invalid"), ("100%", "N/A"), ("100%", "2026-12-04T00:00:00.000Z"),
-                               ("100%", ""), ("lots", week), ("%", week), ("-5%", week), ("1e2%", week)):
+                               ("lots", week), ("%", week), ("-5%", week), ("1e2%", week)):
             with self.subTest(percent=percent, reset=reset):
                 body = f"Gemini Models\tWeekly Limit Remaining\t{percent}\t{reset}\n"
                 quota = self.script("quota.tsv", body, executable=False)
@@ -684,10 +711,13 @@ class AgyMeterTest(CliCase):
                 self.assertEqual(self.seats()["agy"]["score"], FAILED)
 
     def test_a_window_agy_has_not_started_is_not_started_and_not_an_error(self):
-        body = "Gemini Models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
-        quota = self.script("quota.tsv", body, executable=False)
-        self.use(self.config(self.fake_agy(f"cat {quota}")))
-        self.assertTrue(math.isfinite(self.seats()["agy"]["score"]))
+        for reset in ("1970-01-01T00:00:00Z", ""):
+            with self.subTest(reset=reset):
+                body = f"Gemini Models\tWeekly Limit Remaining\t100%\t{reset}\n"
+                quota = self.script("quota.tsv", body, executable=False)
+                self.use(self.config(self.fake_agy(f"cat {quota}")))
+                shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
+                self.assertTrue(math.isfinite(self.seats()["agy"]["score"]))
 
     def test_the_quota_cache_is_keyed_by_the_command_so_two_agys_never_share_one(self):
         first = self.script("quota-a.tsv", self.quota(), executable=False)

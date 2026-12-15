@@ -527,7 +527,9 @@ def read_codex(
 
 
 def agy_epoch(text):
-    """The reset time, or None for a window that has not started (agy prints 1970). A time that cannot be read is Unreadable."""
+    """The reset time, or None for a window that has not started (agy prints 1970 or nothing). A time that cannot be read is Unreadable."""
+    if not text.strip():
+        return None
     try:
         return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")) or None
     except ValueError:
@@ -1118,15 +1120,29 @@ def score_text(value):
     return value if isinstance(value, str) else f"{value:.0f}"
 
 
+def print_rows(rows):
+    """Aligned columns on a terminal; tab-separated when piped, so scripts can split on tabs."""
+    rows = [[store.terminal_line(cell) for cell in row] for row in rows]
+    if not rows:
+        return
+    if not sys.stdout.isatty():
+        for row in rows:
+            print("\t".join(row))
+        return
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]) - 1)]
+    for row in rows:
+        print("  ".join([*(cell.ljust(width) for cell, width in zip(row, widths)), row[-1]]))
+
+
 def print_table(seats):
-    line = store.terminal_line
-    print("\t".join(("SEAT", "KIND", "METER", "SCORE", "AGE", "SOURCE", "WINDOWS", "NOTE")))
+    rows = [("SEAT", "KIND", "METER", "SCORE", "AGE", "SOURCE", "WINDOWS", "NOTE")]
     for name, reading in seats.items():
         detail = describe_windows(reading) or (f"{reading['used']}/{reading['capacity']} slots used" if "capacity" in reading else "")
-        print("\t".join(line(text) for text in (
+        rows.append((
             name, reading["kind"], reading["meter"] or "-", score_text(reading["score"]),
             ago(reading["age_s"]), reading.get("source") or "-", detail or "-", reading["note"] or "-",
-        )))
+        ))
+    print_rows(rows)
 
 
 def show_blocks(cfg, rows):
@@ -1147,12 +1163,10 @@ def run_refresh(args):
     if args.json:
         print(json.dumps(rows))
         return 0
-    line = store.terminal_line
-    for name, row in rows.items():
-        print("\t".join(line(text) for text in (
-            name, row.get("status") or "-", score_text(row["score"]),
-            ago(row["age_s"]), row.get("source") or "-", row["note"] or "-",
-        )))
+    print_rows([
+        (name, row.get("status") or "-", score_text(row["score"]), ago(row["age_s"]), row.get("source") or "-", row["note"] or "-")
+        for name, row in rows.items()
+    ])
     return 0
 
 
