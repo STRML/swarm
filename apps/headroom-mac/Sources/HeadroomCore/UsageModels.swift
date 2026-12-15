@@ -238,7 +238,7 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
     private var configuredFlag: Bool?
 
     /// True when `thebees` loaded an existing config file; false on built-in defaults (first run).
-    public var configured: Bool { configuredFlag ?? true }
+    public var configured: Bool { configuredFlag ?? false }
 
     enum CodingKeys: String, CodingKey {
         case schema, now, best, vendors, accounts
@@ -270,6 +270,9 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
         }
         do {
             let envelope = try decoder.decode(HeadroomEnvelope.self, from: data)
+            guard envelope.configuredFlag != nil else {
+                return .failure(.needsThebeesUpdate)
+            }
             if envelope.accounts.contains(where: { !Self.isSafeAccount($0) || !Self.hasUnclippedTimestamps($0) }) {
                 return .failure(.needsThebeesUpdate)
             }

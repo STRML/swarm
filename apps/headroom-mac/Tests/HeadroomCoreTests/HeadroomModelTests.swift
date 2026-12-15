@@ -34,7 +34,7 @@ private func accountJSON(
 }
 
 private func envelopeJSON(now: TimeInterval, schema: String? = #""schema":1,"#, accounts: [String]) -> String {
-    #"{\#(schema ?? "")"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"#
+    #"{\#(schema ?? "")"now":\#(now),"configured":true,"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"#
         + #""vendors":[],"seats":{"claude":{"score":"throttled"}},"accounts":[\#(accounts.joined(separator: ","))]}"#
 }
 
@@ -1047,7 +1047,7 @@ struct HeadroomModelRefreshTests {
     func unclippedReadingAtPreventsFalseAdvance() async throws {
         func clipped(now: TimeInterval, age: TimeInterval, readingAt: TimeInterval, busy: Bool) throws -> QuotaFetch {
             let json = #"""
-            {"schema":1,"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
+            {"schema":1,"now":\#(now),"configured":true,"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
              "accounts":[{"id":"claude:claude","name":"claude","subtitle":"","vendor":"anthropic","kind":"claude","meter":"claude",
               "seats":["claude"],
               "seat_scores":[{"seat":"claude","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(age),"reading_at":\#(readingAt),"busy":\#(busy),"refresh_failed":false}],
@@ -1262,7 +1262,7 @@ struct HeadroomModelRefreshTests {
         func pooled(now: TimeInterval, aAge: TimeInterval, bAge: TimeInterval, bBusy: Bool) throws -> QuotaFetch {
             let acctAge = bBusy ? bAge : aAge
             let json = #"""
-            {"schema":1,"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
+            {"schema":1,"now":\#(now),"configured":true,"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
              "accounts":[{"id":"agy:pool-0123456789ab:Gemini Models","name":"a","subtitle":"a, b","vendor":"google","kind":"agy","meter":"agy",
               "seats":["a","b"],
               "seat_scores":[
@@ -1299,7 +1299,7 @@ struct HeadroomModelRefreshTests {
         func makeAccount(now: TimeInterval, seats: [String], scores: [String], busy: Bool, failed: Bool, age: TimeInterval) throws -> QuotaFetch {
             let seatsList = seats.map { #""\#($0)""# }.joined(separator: ",")
             let json = #"""
-            {"schema":1,"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
+            {"schema":1,"now":\#(now),"configured":true,"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
              "accounts":[{"id":"agy:pool-0123456789ab:Gemini Models","name":"a","subtitle":"\#(seats.joined(separator: ", "))","vendor":"google","kind":"agy","meter":"agy",
               "seats":[\#(seatsList)],"seat_scores":[\#(scores.joined(separator: ","))],
               "windows":[{"length_h":168,"used":10,"left_h":100,"resets_at":\#(now + 360_000),"rolled":false}],
@@ -1533,7 +1533,7 @@ struct ContractTests {
 
     /// Hand-written to the plan's contract tables: one account per case the display has to draw.
     static let inlineContract = #"""
-    {"schema":1,"now":1000000,"daily_pct":14.3,"floor_pct":5,"refresh_minutes":10,
+    {"schema":1,"now":1000000,"configured":true,"daily_pct":14.3,"floor_pct":5,"refresh_minutes":10,
      "a_future_additive_key":{"ignored":true},
      "best":"claude:claude",
      "vendors":[{"vendor":"anthropic","account_id":"claude:claude"},
@@ -1789,8 +1789,8 @@ struct ContractTests {
             bare("codex:~/.codex", "codex", "openai"),
             failedAgy,
         ]).replacingOccurrences(
-            of: #""schema":1,"#,
-            with: #""schema":1,"configured":false,"#
+            of: #""configured":true,"#,
+            with: #""configured":false,"#
         ).replacingOccurrences(
             of: #""vendors":[]"#,
             with: #""vendors":[{"vendor":"anthropic","account_id":"claude:claude"},"#
@@ -1818,7 +1818,6 @@ struct ContractTests {
 
         // A single configured failing meter must NOT be misdiagnosed as first run.
         let singleFailedJSON = envelopeJSON(now: 1000, accounts: [failedAgy])
-            .replacingOccurrences(of: #""schema":1,"#, with: #""schema":1,"configured":true,"#)
         let singleFailedEnv = try HeadroomEnvelope.decode(from: Data(singleFailedJSON.utf8)).get()
         let failedModel = HeadroomModel(
             client: ScriptedClient([QuotaFetch(result: .success(singleFailedEnv))]),
@@ -1833,7 +1832,7 @@ struct ContractTests {
         let mixedConfiguredJSON = envelopeJSON(now: 1000, accounts: [
             bare("claude:claude", "claude", "anthropic"),
             failedAgy,
-        ]).replacingOccurrences(of: #""schema":1,"#, with: #""schema":1,"configured":true,"#)
+        ])
         let mixedConfiguredEnv = try HeadroomEnvelope.decode(from: Data(mixedConfiguredJSON.utf8)).get()
         let mixedConfiguredModel = HeadroomModel(
             client: ScriptedClient([QuotaFetch(result: .success(mixedConfiguredEnv))]),
@@ -1843,6 +1842,10 @@ struct ContractTests {
         await mixedConfiguredModel.refresh(forceLive: false).value
         #expect(mixedConfiguredModel.snapshot.needsSetup == false)
         #expect(mixedConfiguredModel.subtitleLine == "Meter failed — check login or config")
+
+        // An older CLI omitting `configured` fails closed with `.needsThebeesUpdate` instead of misdiagnosing setup.
+        let omittedConfiguredJSON = json.replacingOccurrences(of: #""configured":false,"#, with: "")
+        #expect(HeadroomEnvelope.decode(from: Data(omittedConfiguredJSON.utf8)) == .failure(.needsThebeesUpdate))
     }
 
     @Test("Rows 10, 12, 13, 14: the golden fixture thebees generates decodes and keeps its invariants")
@@ -1940,14 +1943,36 @@ struct ContractTests {
             ["agy:pool-quota\t--token DEMO:Gemini Models", "codex:~/work=dev"],
             forKey: "headroom.dualSeatIDs"
         )
+        defaults.set(["LEAKED", "CDX"], forKey: "headroom.dualSeatTitles")
         let loaded = UserDefaultsPreferencesStore(suiteName: suite).load()
         #expect(loaded.dualSeatIDs == ["", "codex:~/work=dev"])
+        #expect(loaded.dualSeatTitles == ["", "CDX"], "dropping an unsafe pin clears its paired custom title")
 
         defaults.set(
             ["agy:cmd-0123456789ab:Gemini Models", "agy:raw-unhashed:Gemini Models"],
             forKey: "headroom.dualSeatIDs"
         )
+        defaults.set(["CMD", "RAW"], forKey: "headroom.dualSeatTitles")
         let loadedSecond = UserDefaultsPreferencesStore(suiteName: suite).load()
         #expect(loadedSecond.dualSeatIDs == ["agy:cmd-0123456789ab:Gemini Models"])
+        #expect(loadedSecond.dualSeatTitles == ["CMD"])
+
+        // Legacy valid unhashed pool- and invalid- pins migrate deterministically to Python's SHA-1 digest and keep their titles.
+        defaults.set(
+            ["agy:pool-agy:Gemini Models", "agy:invalid-bad%3Aseat:Gemini Models"],
+            forKey: "headroom.dualSeatIDs"
+        )
+        defaults.set(["AGY", "BAD"], forKey: "headroom.dualSeatTitles")
+        let migrated = UserDefaultsPreferencesStore(suiteName: suite).load()
+        #expect(migrated.dualSeatIDs == [
+            "agy:pool-b382a57dddcb:Gemini Models",
+            "agy:invalid-7c1d91077b3f:Gemini Models",
+        ])
+        #expect(migrated.dualSeatTitles == ["AGY", "BAD"])
+        // Saving and reloading migrated pins is idempotent (already-hashed IDs are not re-hashed).
+        UserDefaultsPreferencesStore(suiteName: suite).save(migrated)
+        let reloaded = UserDefaultsPreferencesStore(suiteName: suite).load()
+        #expect(reloaded.dualSeatIDs == migrated.dualSeatIDs)
+        #expect(reloaded.dualSeatTitles == ["AGY", "BAD"])
     }
 }

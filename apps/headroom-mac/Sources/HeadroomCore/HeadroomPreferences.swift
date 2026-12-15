@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum UsageDisplayMode: String, CaseIterable, Codable, Sendable, Identifiable {
@@ -109,8 +110,9 @@ public struct HeadroomPreferences: Equatable, Sendable {
         self.useSemanticColors = useSemanticColors
         self.refreshCadence = refreshCadence
         self.displayMode = displayMode
-        self.dualSeatIDs = Self.normalizedDualSeatIDs(dualSeatIDs)
-        self.dualSeatTitles = Self.normalizedDualSeatTitles(dualSeatTitles)
+        let (normalizedIDs, normalizedTitles) = Self.normalizedDualSlots(ids: dualSeatIDs, titles: dualSeatTitles)
+        self.dualSeatIDs = normalizedIDs
+        self.dualSeatTitles = normalizedTitles
         self.thebeesPath = thebeesPath
     }
 
@@ -123,18 +125,22 @@ public struct HeadroomPreferences: Equatable, Sendable {
     public mutating func setDualSeatID(_ id: String?, at slot: Int) {
         guard slot == 0 || slot == 1 else { return }
         var slots = [dualSeatID(at: 0) ?? "", dualSeatID(at: 1) ?? ""]
-        let cleaned = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawCleaned = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleaned = rawCleaned.isEmpty ? "" : (Self.normalizeAccountPin(rawCleaned) ?? "")
         let previous = slots[slot]
         slots[slot] = cleaned
         // Avoid pinning the exact same seat in both slots: swap (along with custom titles) if needed.
         let other = 1 - slot
+        var titles = [dualSeatTitle(at: 0), dualSeatTitle(at: 1)]
         if !cleaned.isEmpty && slots[other] == cleaned {
             slots[other] = previous
-            var titles = [dualSeatTitle(at: 0), dualSeatTitle(at: 1)]
             titles.swapAt(0, 1)
-            dualSeatTitles = Self.normalizedDualSeatTitles(titles)
+        } else if !rawCleaned.isEmpty && cleaned.isEmpty {
+            titles[slot] = ""
         }
-        dualSeatIDs = Self.normalizedDualSeatIDs(slots)
+        let (normalizedIDs, normalizedTitles) = Self.normalizedDualSlots(ids: slots, titles: titles)
+        dualSeatIDs = normalizedIDs
+        dualSeatTitles = normalizedTitles
     }
 
     public func dualSeatTitle(at slot: Int) -> String {
@@ -159,24 +165,97 @@ public struct HeadroomPreferences: Equatable, Sendable {
         return String(singleLine.prefix(maxDualTitleLength))
     }
 
-    private static func isSafeAccountPin(_ id: String) -> Bool {
-        guard !id.isEmpty else { return false }
-        if id.hasPrefix("agy:") {
-            return HeadroomEnvelope.isSafeAgyAccountID(id)
+    /// Validates an account pin, deterministically migrating legacy unhashed `agy:pool-<name>:<meter>`
+    /// and `agy:invalid-<seat>:<meter>` pins to the current 12-hex SHA-1 format while dropping unsafe pins.
+    static func normalizeAccountPin(_ id: String) -> String? {
+        guard !id.isEmpty else { return nil }
+        if !id.hasPrefix("agy:") { return id }
+        if HeadroomEnvelope.isSafeAgyAccountID(id) { return id }
+        let rest = id.dropFirst(4)
+        guard let colon = rest.firstIndex(of: ":") else { return nil }
+        let namespace = rest[..<colon]
+        let meter = rest[rest.index(after: colon)...]
+        guard !meter.isEmpty,
+              !meter.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
         }
-        return true
+        let kind: String
+        let encoded: Substring
+        if namespace.hasPrefix("pool-") {
+            kind = "pool"
+            encoded = namespace.dropFirst(5)
+        } else if namespace.hasPrefix("invalid-") {
+            kind = "invalid"
+            encoded = namespace.dropFirst(8)
+        } else {
+            return nil
+        }
+        guard !encoded.isEmpty,
+              !encoded.hasPrefix("-"),
+              !encoded.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
+        var prevWhitespace = false
+        for ch in encoded {
+            if prevWhitespace && ch == "-" { return nil }
+            prevWhitespace = ch.isWhitespace
+        }
+        let raw = unescapeLegacyAgyToken(encoded)
+        let payload = Data("\(kind)\0\(raw)".utf8)
+        let hex = Insecure.SHA1.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        return "agy:\(kind)-\(hex.prefix(12)):\(meter)"
     }
 
-    private static func normalizedDualSeatIDs(_ raw: [String]) -> [String] {
-        let trimmed = raw.prefix(2).map { item -> String in
-            let clean = item.trimmingCharacters(in: .whitespacesAndNewlines)
-            return isSafeAccountPin(clean) ? clean : ""
+    /// Single-pass inverse of Python's legacy `.replace("%", "%25").replace(":", "%3A")`.
+    private static func unescapeLegacyAgyToken(_ token: Substring) -> String {
+        var out = ""
+        var i = token.startIndex
+        while i < token.endIndex {
+            if token[i] == "%", let end = token.index(i, offsetBy: 3, limitedBy: token.endIndex) {
+                let seq = token[i..<end]
+                if seq == "%3A" || seq == "%3a" {
+                    out.append(":")
+                    i = end
+                    continue
+                }
+                if seq == "%25" {
+                    out.append("%")
+                    i = end
+                    continue
+                }
+            }
+            out.append(token[i])
+            i = token.index(after: i)
         }
-        if trimmed.allSatisfy(\.isEmpty) { return [] }
-        if trimmed.count == 2 && trimmed[1].isEmpty {
-            return [trimmed[0]]
+        return out
+    }
+
+    private static func normalizedDualSlots(ids rawIDs: [String], titles rawTitles: [String]) -> ([String], [String]) {
+        var outIDs = ["", ""]
+        var outTitles = [
+            rawTitles.count > 0 ? clampDualTitle(rawTitles[0]) : "",
+            rawTitles.count > 1 ? clampDualTitle(rawTitles[1]) : "",
+        ]
+        for idx in 0..<min(2, rawIDs.count) {
+            let trimmed = rawIDs[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                outIDs[idx] = ""
+            } else if let migrated = normalizeAccountPin(trimmed) {
+                outIDs[idx] = migrated
+            } else {
+                outIDs[idx] = ""
+                outTitles[idx] = ""
+            }
         }
-        return Array(trimmed)
+        let compactIDs: [String]
+        if outIDs.allSatisfy(\.isEmpty) {
+            compactIDs = []
+        } else if outIDs[1].isEmpty {
+            compactIDs = [outIDs[0]]
+        } else {
+            compactIDs = outIDs
+        }
+        return (compactIDs, normalizedDualSeatTitles(outTitles))
     }
 
     private static func normalizedDualSeatTitles(_ raw: [String]) -> [String] {
