@@ -34,7 +34,7 @@ struct FooterView: View {
             }
             .buttonStyle(FooterButtonStyle())
             .keyboardShortcut("c")
-            .disabled(model.snapshot.bestAccount?.command == nil)
+            .disabled(model.activeBestAccount?.command == nil)
 
             if model.usedFallbackEnvironment {
                 Label("Using fallback environment", systemImage: "exclamationmark.triangle")

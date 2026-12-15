@@ -53,7 +53,7 @@ FAILED = "failed"  # what a meter that failed scores: behind every other seat, n
 RESERVED = "reserved"
 SCHEMA = 1  # bump only when a key of the `--json` envelope is removed, renamed or changes type
 WINDOW_KEYS = ("length_h", "used", "left_h", "resets_at", "rolled")
-PRIVATE_KEYS = ("reason", "status")  # kept on a reading for the accounts, never printed under `seats`
+PRIVATE_KEYS = ("reason", "status", "reading_at")  # kept on a reading for the accounts, never printed under `seats`
 REASON_STATES = {  # a seat's reason, None when it is ready, to its state
     None: "ok", "limit": "throttled", "floor": "throttled", "reserve": "throttled", "no_data": "unknown", "meter_failed": "failed",
 }
@@ -208,7 +208,7 @@ def claude_account(seat_cfg):
     if usage_live.launcher_unsets(launcher, "CLAUDE_CONFIG_DIR"):
         return "claude"
     binary = os.path.basename(usage_live.launcher_binary(launcher) or "")
-    if binary.startswith("claude-") and len(binary) > len("claude-"):
+    if binary.startswith("claude-") and len(binary) > len("claude-") and not any(c.isspace() for c in binary) and "=" not in binary:
         return normalize_account(binary)
     return account_from_dir(os.environ.get("CLAUDE_CONFIG_DIR") or "claude")
 
@@ -289,12 +289,13 @@ def read_claude(
     cancel=None,
 ):
     account = claude_account(seat_cfg)
-    session_limits, session_age, session_corrupt, session_empty = None, float("inf"), None, False
-    session_empty_age = float("inf")
+    session_limits, session_age, session_ts, session_corrupt, session_empty = None, float("inf"), None, None, False
+    session_empty_age, session_empty_ts = float("inf"), None
     for cdir in cache_dirs():
         path = os.path.join(cdir, "claude", f"{account}.json")
         try:
-            age = max(0.0, now - os.path.getmtime(path))
+            st_mtime = os.path.getmtime(path)
+            age = max(0.0, now - st_mtime)
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             if not isinstance(data, dict):
@@ -304,31 +305,33 @@ def read_claude(
                 if session_corrupt is None:
                     session_corrupt = broken(f"status line cache {path} has rate_limits that are not a table")
             elif raw_limits:
-                if session_limits is None or age < session_age:
-                    session_limits, session_age = raw_limits, age
+                if session_limits is None or st_mtime > session_ts:
+                    session_limits, session_age, session_ts = raw_limits, age, st_mtime
             else:
                 session_empty = True
-                if age < session_empty_age:
-                    session_empty_age = age
+                if session_empty_ts is None or st_mtime > session_empty_ts:
+                    session_empty_age, session_empty_ts = age, st_mtime
         except OSError:
             pass
         except (ValueError, AttributeError):
             if session_corrupt is None:
                 session_corrupt = broken(f"unreadable status line cache {path}")
 
-    live_limits, live_age = None, float("inf")
+    live_limits, live_age, live_ts = None, float("inf"), None
     for cdir in cache_dirs():
         live_path = usage_live.claude_live_paths(cdir, account)[0]
         cand_limits, cand_age = usage_live.read_claude_live_cache(live_path, now)
-        if cand_limits and (live_limits is None or cand_age < live_age):
-            live_limits, live_age = cand_limits, cand_age
+        if cand_limits:
+            cand_ts = mtime(live_path) or (now - cand_age)
+            if live_limits is None or cand_ts > live_ts:
+                live_limits, live_age, live_ts = cand_limits, cand_age, cand_ts
 
-    if live_limits and (not session_limits or live_age <= session_age):
-        best_limits, best_age, best_source = live_limits, live_age, "live"
+    if live_limits and (not session_limits or live_ts >= session_ts):
+        best_limits, best_age, best_ts, best_source = live_limits, live_age, live_ts, "live"
     elif session_limits:
-        best_limits, best_age, best_source = session_limits, session_age, "session"
+        best_limits, best_age, best_ts, best_source = session_limits, session_age, session_ts, "session"
     else:
-        best_limits, best_age, best_source = None, float("inf"), None
+        best_limits, best_age, best_ts, best_source = None, float("inf"), None, None
 
     cadence = refresh_seconds(cfg) if refresh_s is None else refresh_s
     can_live = (cadence > 0) if allow_live is None else allow_live
@@ -350,13 +353,14 @@ def read_claude(
         )
         if new_limits:
             live_limits = new_limits
-            best_limits, best_age, best_source = new_limits, 0.0, "live"
+            live_path = usage_live.claude_live_paths(cache_dir(), account)[0]
+            best_limits, best_age, best_ts, best_source = new_limits, 0.0, (mtime(live_path) or time.time()), "live"
     elif not thebees_config.is_local(seat_cfg):
         _, failed_path, lock_path = usage_live.claude_live_paths(cache_dir(), account)
         if usage_live.is_refresh_locked(lock_path):
             refresh_status = "busy"
         elif can_live:
-            reading_ts = (now - best_age) if best_limits else 0.0
+            reading_ts = best_ts if best_ts is not None else 0.0
             recent = usage_live.read_failure(failed_path, now) if mtime(failed_path) > reading_ts else None
             if recent is not None:
                 refresh_note, refresh_status = f"live refresh failed recently: {recent}", "failed"
@@ -366,7 +370,7 @@ def read_claude(
             return {**session_corrupt, "refresh_status": refresh_status}
         if session_empty:
             return {
-                "windows": [], "age_s": session_empty_age, "source": "session",
+                "windows": [], "age_s": session_empty_age, "reading_at": session_empty_ts, "source": "session",
                 "note": join_notes("no rate_limits in the status line cache", refresh_note),
                 "refresh_status": refresh_status,
             }
@@ -382,6 +386,7 @@ def read_claude(
         "windows": windows,
         "limits": extra,
         "age_s": best_age,
+        "reading_at": best_ts,
         "source": best_source,
         "note": join_notes(base_note, refresh_note),
         "refresh_status": refresh_status,
@@ -534,6 +539,7 @@ def read_codex(
     entry = {
         "windows": list(bars.values()),
         "age_s": max(0.0, now - latest_ts),
+        "reading_at": latest_ts,
         "source": latest_source,
         "note": "",
         "refresh_status": refresh_status,
@@ -585,62 +591,74 @@ def agy_cache_paths(command):
     return os.path.join(cache_dir(), f"agy-quota-{key}.tsv"), os.path.join(cache_dir(), f"agy-failed-{key}")
 
 
-def read_cached_text(path, now):
+def _read_cached_text_ts(path, now):
     try:
-        age = max(0.0, now - os.path.getmtime(path))
+        st_mtime = os.path.getmtime(path)
+        age = max(0.0, now - st_mtime)
         with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read(), age
+            return f.read(), age, st_mtime
     except OSError:
-        return "", float("inf")
+        return "", float("inf"), None
+
+
+def read_cached_text(path, now):
+    text, age, _ = _read_cached_text_ts(path, now)
+    return text, age
+
+
+def _read_best_cached_text_ts(cache, now):
+    """(text, age, file_mtime) of the freshest copy across the primary and legacy state dirs."""
+    best_text, best_age, best_ts = _read_cached_text_ts(cache, now)
+    name = os.path.basename(cache)
+    for cdir in cache_dirs()[1:]:
+        cand_text, cand_age, cand_ts = _read_cached_text_ts(os.path.join(cdir, name), now)
+        if cand_text and (not best_text or (cand_ts is not None and (best_ts is None or cand_ts > best_ts))):
+            best_text, best_age, best_ts = cand_text, cand_age, cand_ts
+    return best_text, best_age, best_ts
 
 
 def read_best_cached_text(cache, now):
     """(text, age) of the freshest copy across the primary and legacy state dirs."""
-    best_text, best_age = read_cached_text(cache, now)
-    name = os.path.basename(cache)
-    for cdir in cache_dirs()[1:]:
-        cand_text, cand_age = read_cached_text(os.path.join(cdir, name), now)
-        if cand_text and (not best_text or cand_age < best_age):
-            best_text, best_age = cand_text, cand_age
-    return best_text, best_age
+    text, age, _ = _read_best_cached_text_ts(cache, now)
+    return text, age
 
 
-def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, force=False, started_at=None, cancel=None):
-    """(agy's quota table, age in seconds, note, status) from cache while fresh, else asked for again.
+def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, force=False, started_at=None, cancel=None):
+    """(agy's quota table, age in seconds, note, status, reading_ts) from cache while fresh, else asked for again.
 
     One thread asks at a time for each command, so several seats that run one agy start one `agy` between them, and a
     failure is remembered for AGY_FAIL_SECS so a hung agy does not make every seat and every run wait."""
     cache, failed = agy_cache_paths(command)
     lock_path = f"{cache}.lock"
     with agy_lock(command):
-        old_text, old_age = read_best_cached_text(cache, now)
+        old_text, old_age, old_ts = _read_best_cached_text_ts(cache, now)
         if cancel is not None and cancel.is_set():
-            return old_text, old_age, "", "cancelled"
+            return old_text, old_age, "", "cancelled", old_ts
         if force and started_at is not None and old_text and mtime(cache) >= started_at:
-            return old_text, 0.0, "", "refreshed"
+            return old_text, 0.0, "", "refreshed", (mtime(cache) or old_ts)
         if force and started_at is not None and mtime(failed) >= started_at:
             if old_text:
-                return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
-            return "", 0, "", "failed"
+                return old_text, old_age, "live refresh failed; keeping cached reading", "failed", old_ts
+            return "", 0, "", "failed", None
         if not force and usage_live.is_refresh_locked(lock_path):
-            return old_text, old_age, "", "busy"
+            return old_text, old_age, "", "busy", old_ts
         if not force and not allow_live:
-            return (old_text, old_age, "", "fresh") if old_text else ("", 0, "live refresh disabled", "skipped")
-        cache_mtime = max(mtime(cache), (now - old_age) if old_text else 0.0)
+            return (old_text, old_age, "", "fresh", old_ts) if old_text else ("", 0, "live refresh disabled", "skipped", None)
+        cache_mtime = max(mtime(cache), old_ts or 0.0)
         if not force and mtime(failed) > cache_mtime and now - mtime(failed) < AGY_FAIL_SECS:
             if old_text:
-                return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed"
-            return "", 0, "", "failed"
+                return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed", old_ts
+            return "", 0, "", "failed", None
         if not force and old_text and old_age < max_age:
-            return old_text, old_age, "", "fresh"
+            return old_text, old_age, "", "fresh", old_ts
         if not force and now - mtime(failed) < AGY_FAIL_SECS:
             if old_text:
-                return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed"
-            return "", 0, "", "failed"
+                return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed", old_ts
+            return "", 0, "", "failed", None
 
-        def fetch(fallback_text, fallback_age):
+        def fetch(fallback_text, fallback_age, fallback_ts):
             if cancel is not None and cancel.is_set():
-                return fallback_text, fallback_age, "", "cancelled"
+                return fallback_text, fallback_age, "", "cancelled", fallback_ts
             try:
                 with tempfile.TemporaryDirectory() as folder:
                     returncode, stdout, overflow = usage_live.run_bounded_stdout(
@@ -648,52 +666,56 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
                     )
             except (OSError, subprocess.TimeoutExpired):
                 if cancel is not None and cancel.is_set():
-                    return fallback_text, fallback_age, "", "cancelled"
+                    return fallback_text, fallback_age, "", "cancelled", fallback_ts
                 remember_failure(failed)
                 if fallback_text:
-                    return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed"
-                return "", 0, "", "failed"
+                    return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
+                return "", 0, "", "failed", None
             if cancel is not None and cancel.is_set():
-                return fallback_text, fallback_age, "", "cancelled"
+                return fallback_text, fallback_age, "", "cancelled", fallback_ts
             if overflow:
                 remember_failure(failed)
                 msg = f"live read output exceeded {usage_live.MAX_LIVE_STDOUT // 1024} KB"
-                return (fallback_text, fallback_age, msg, "failed") if fallback_text else ("", 0, msg, "failed")
+                return (fallback_text, fallback_age, msg, "failed", fallback_ts) if fallback_text else ("", 0, msg, "failed", None)
             if returncode or "Remaining" not in stdout:
                 remember_failure(failed)
                 if fallback_text:
-                    return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed"
-                return "", 0, "", "failed"
+                    return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
+                return "", 0, "", "failed", None
             try:
                 usage_live.atomic_write_text(cache, stdout)
             except OSError as exc:
-                return stdout, 0.0, f"cannot write cache {cache}: {exc.strerror or exc}", "failed"
+                return stdout, 0.0, f"cannot write cache {cache}: {exc.strerror or exc}", "failed", time.time()
             usage_live.clear_failure(failed)
-            return stdout, 0.0, "", "refreshed"
+            return stdout, 0.0, "", "refreshed", (mtime(cache) or time.time())
 
         with usage_live.try_refresh_lock(lock_path) as (acquired, lock_err):
             if lock_err:
-                return old_text, old_age, lock_err, "failed"
+                return old_text, old_age, lock_err, "failed", old_ts
             if not acquired:
-                return old_text, old_age, "", "busy"
+                return old_text, old_age, "", "busy", old_ts
             if cancel is not None and cancel.is_set():
-                return old_text, old_age, "", "cancelled"
+                return old_text, old_age, "", "cancelled", old_ts
             check_now = time.time()
-            recheck_text, recheck_age = read_best_cached_text(cache, check_now)
+            recheck_text, recheck_age, recheck_ts = _read_best_cached_text_ts(cache, check_now)
             if recheck_text:
                 if force and started_at is not None and mtime(cache) >= started_at:
-                    return recheck_text, 0.0, "", "refreshed"
+                    return recheck_text, 0.0, "", "refreshed", (mtime(cache) or recheck_ts)
                 if not force and recheck_age < max_age:
-                    return recheck_text, recheck_age, "", "fresh"
+                    return recheck_text, recheck_age, "", "fresh", recheck_ts
             if force and started_at is not None and mtime(failed) >= started_at:
                 if recheck_text:
-                    return recheck_text, recheck_age, "live refresh failed; keeping cached reading", "failed"
-                return "", 0, "", "failed"
+                    return recheck_text, recheck_age, "live refresh failed; keeping cached reading", "failed", recheck_ts
+                return "", 0, "", "failed", None
             if not force and check_now - mtime(failed) < AGY_FAIL_SECS:
                 if recheck_text:
-                    return recheck_text, recheck_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed"
-                return "", 0, "", "failed"
-            return fetch(recheck_text, recheck_age)
+                    return recheck_text, recheck_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed", recheck_ts
+                return "", 0, "", "failed", None
+            return fetch(recheck_text, recheck_age, recheck_ts)
+
+
+def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, force=False, started_at=None, cancel=None):
+    return _agy_quota_reading(command, now, max_age=max_age, allow_live=allow_live, force=force, started_at=started_at, cancel=cancel)[:4]
 
 
 def remember_failure(path):
@@ -722,7 +744,7 @@ def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, 
     cfg_refresh = refresh_seconds(cfg) if refresh_s is None else refresh_s
     can_live = (cfg_refresh > 0) if allow_live is None else allow_live
     max_age = cfg_refresh if (refresh_s is not None and can_live) else (min(AGY_CACHE_SECS, cfg_refresh) if cfg_refresh > 0 else 0)
-    text, age, refresh_note, status = agy_quota_text(
+    text, age, refresh_note, status, reading_ts = _agy_quota_reading(
         command, now, max_age=max_age, allow_live=can_live, force=force, started_at=started_at, cancel=cancel,
     )
     windows = []
@@ -737,7 +759,7 @@ def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, 
         ))
     windows = [w for w in windows if w]
     if windows:
-        return {"windows": windows, "age_s": age, "source": "live", "note": refresh_note, "refresh_status": status}
+        return {"windows": windows, "age_s": age, "reading_at": reading_ts, "source": "live", "note": refresh_note, "refresh_status": status}
     if status in ("busy", "cancelled"):
         return {**missing("live refresh already in progress" if status == "busy" else "live refresh cancelled"), "refresh_status": status}
     if not force and not can_live:
@@ -895,6 +917,7 @@ def summarize(entry, meter, value, note="", failed=False, limits=None, status="s
         "failed": failed,
         "rolled": any(w["rolled"] for w in windows),
         "age_s": entry.get("age_s"),
+        "reading_at": entry.get("reading_at"),
         "source": None if failed else entry.get("source"),
         "note": note or entry.get("note", ""),
         "windows": [window_row(w) for w in windows],
@@ -994,7 +1017,11 @@ def meters_stop_on_signal(cancel, threads):
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = {sig: handler for sig in FORWARDED_SIGNALS if (handler := signal.getsignal(sig)) != signal.SIG_IGN}
+    previous = {
+        sig: handler
+        for sig in FORWARDED_SIGNALS
+        if (handler := signal.getsignal(sig)) != signal.SIG_IGN or sig == signal.SIGTERM
+    }
 
     def stop(signum, frame):
         cancel.set()
@@ -1160,14 +1187,32 @@ def login_command(binary, variable, home):
     return f"{variable}={quoted} {binary}"
 
 
+def _is_safe_wrapper_word(word):
+    """True when a single executable word contains no embedded flags or basename KEY=VAL secrets."""
+    if not word or word.startswith("-"):
+        return False
+    base = os.path.basename(word)
+    if "=" in base:
+        return False
+    if " -" in word:
+        return False
+    return True
+
+
 def claude_command(cfg, seat_cfg):
     account = claude_account(seat_cfg)
     launcher, env = usage_live.claude_login(seat_cfg, cfg, account, claude_account)
-    binary = os.path.basename(usage_live.launcher_binary(launcher) or "")
-    if len(launcher) == 1 and binary.startswith("claude-"):
-        return shlex.quote(launcher[0])
+    binary_word = usage_live.launcher_binary(launcher) or ""
+    binary = os.path.basename(binary_word)
+    plain_wrapper = len(launcher) == 1 or usage_live.is_plain_env_wrapper(launcher)
+    if plain_wrapper and binary.startswith("claude-") and _is_safe_wrapper_word(binary_word):
+        return shlex.quote(binary_word)
     home = usage_live.launcher_env_var(launcher, "CLAUDE_CONFIG_DIR")
     if home is None and binary != "claude":
+        if not _is_safe_wrapper_word(binary_word):
+            return None
+        if seat_cfg.get("account") and normalize_account(binary) != account:
+            return None
         home = f"~/.{account}"
     elif home is None and not usage_live.launcher_unsets(launcher, "CLAUDE_CONFIG_DIR"):
         home = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
@@ -1182,7 +1227,7 @@ def agy_login_command(_cfg, seat_cfg):
     command = agy_command(seat_cfg)
     if not command:
         return None
-    return shlex.quote(command[0]) if len(command) == 1 and "=" not in command[0] else None
+    return shlex.quote(command[0]) if len(command) == 1 and "=" not in command[0] and _is_safe_wrapper_word(command[0]) else None
 
 
 LOGIN_COMMANDS = {"claude": claude_command, "codex": codex_command, "agy": agy_login_command}
@@ -1211,6 +1256,7 @@ def seat_score(cfg, name, row, blocked):
         "reserve_pct": reserve if reserve > floor else None,
         "blocked": blocked,
         "age_s": row["age_s"],
+        "reading_at": row.get("reading_at"),
         "busy": row["status"] == "busy",
         "refresh_failed": row["status"] == "failed",
     }
@@ -1256,6 +1302,18 @@ def account_age(shown_row, names, rows, busy, refresh_failed):
     return max(r["age_s"] for r in affected)
 
 
+def account_reading_at(shown_row, names, rows, busy, refresh_failed):
+    """Unclipped reading epoch of the account (oldest affected sibling when busy/failed, else shown seat)."""
+    if not (busy or refresh_failed):
+        return shown_row.get("reading_at")
+    affected = [rows[name] for name in names if rows[name]["status"] in ("busy", "failed")]
+    if not affected:
+        return shown_row.get("reading_at")
+    if any(r.get("reading_at") is None for r in affected):
+        return None
+    return min(r["reading_at"] for r in affected)
+
+
 def account_row(cfg, key, names, rows, blocked):
     """One account for display, from the readings of its seats."""
     scored = [seat_score(cfg, name, rows[name], name in blocked) for name in names]
@@ -1287,6 +1345,7 @@ def account_row(cfg, key, names, rows, blocked):
         "refresh_failed": refresh_failed,
         "rolled": row["rolled"],
         "age_s": account_age(row, names, rows, busy, refresh_failed),
+        "reading_at": account_reading_at(row, names, rows, busy, refresh_failed),
         "source": row["source"],
         "note": account_note(shown["seat"], names, rows),
         "command": interactive_command(cfg, lead),
@@ -1343,17 +1402,18 @@ def seat_is_blocked(cfg, name, found):
     return all(_model_blocked(cfg, name, entry["model"], active) for entry in served)
 
 
-def envelope(cfg, rows, now):
+def envelope(cfg, rows, now, *, config_path=None):
     """What `thebees headroom --json` prints: `accounts` for the Headroom app to draw, `seats` for scripts."""
     marks = thebees_config.blocks_for(cfg)
     show_blocks(marks, rows)
     blocked = {name for name, found in marks.items() if seat_is_blocked(cfg, name, found)}
     accounts = account_rows(cfg, rows, blocked)
     daily, floor = settings(cfg)
+    resolved_config = os.path.realpath(config_path) if config_path else os.path.realpath(thebees_config.config_path())
     return {
         "schema": SCHEMA,
         "now": now,
-        "config_path": os.path.realpath(thebees_config.config_path()),
+        "config_path": resolved_config,
         "daily_pct": daily,
         "floor_pct": floor,
         "refresh_minutes": refresh_minutes(cfg),
@@ -1590,11 +1650,12 @@ def run_refresh(args):
     if if_older is not None and (not finite(if_older) or if_older < 0):
         sys.stderr.write(f"thebees headroom refresh: --if-older must be a finite number >= 0, got {if_older!r}\n")
         return 2
-    cfg = thebees_config.load()
+    cfg_path = os.path.realpath(thebees_config.config_path())
+    cfg = thebees_config.load(cfg_path)
     rows = propagate_reserved(cfg, refresh_clouds(cfg, if_older=if_older))
     show_blocks(thebees_config.blocks_for(cfg), rows)
     if args.json:
-        print(json.dumps({name: without(row, "reason") for name, row in rows.items()}))
+        print(json.dumps({name: without(row, "reason", "reading_at") for name, row in rows.items()}))
         return 0
     print_rows([
         (name, row["status"], score_text(row["score"]), ago(row["age_s"]), row.get("source") or "-", row["note"] or "-")
@@ -1649,7 +1710,8 @@ def run(args):
         return 0
     if args.action == "refresh":
         return run_refresh(args)
-    cfg = thebees_config.load()
+    cfg_path = os.path.realpath(thebees_config.config_path())
+    cfg = thebees_config.load(cfg_path)
     if args.pick:
         role = args.pick
         needs_tools = False
@@ -1724,7 +1786,7 @@ def run(args):
     if args.scores:
         print(json.dumps(flatten_scores(rows)))
         return 0
-    report = envelope(cfg, rows, now)
+    report = envelope(cfg, rows, now, config_path=cfg_path)
     if args.json:
         print(json.dumps(report))
         return 0

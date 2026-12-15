@@ -93,6 +93,7 @@ public struct SeatScoreSummary: Equatable, Hashable, Sendable, Decodable {
     public var reservePct: Double?
     public var blocked: Bool
     public var ageSeconds: TimeInterval?
+    public var readingAt: TimeInterval?
     private var busyFlag: Bool?
     private var refreshFailedFlag: Bool?
 
@@ -103,6 +104,7 @@ public struct SeatScoreSummary: Equatable, Hashable, Sendable, Decodable {
         case seat, score, state, reason, weight, blocked
         case reservePct = "reserve_pct"
         case ageSeconds = "age_s"
+        case readingAt = "reading_at"
         case busyFlag = "busy"
         case refreshFailedFlag = "refresh_failed"
     }
@@ -127,6 +129,7 @@ public struct AccountReading: Identifiable, Equatable, Hashable, Sendable, Decod
     public var busy: Bool
     public var rolled: Bool
     public var ageSeconds: TimeInterval?
+    public var readingAt: TimeInterval?
     public var source: String?
     public var note: String
     public var command: String?
@@ -138,12 +141,18 @@ public struct AccountReading: Identifiable, Equatable, Hashable, Sendable, Decod
         case seatScores = "seat_scores"
         case reservePct = "reserve_pct"
         case ageSeconds = "age_s"
+        case readingAt = "reading_at"
         case refreshFailedFlag = "refresh_failed"
     }
 
     /// True when a forced `--refresh` of this account's meter failed and the windows are the cached ones.
+    /// Falls back to the legacy failure note prefix when talking to an older schema-1 CLI that omitted `refresh_failed`.
     public var refreshFailed: Bool {
-        refreshFailedFlag ?? false
+        if let refreshFailedFlag { return refreshFailedFlag }
+        let lower = note.lowercased()
+        return lower.contains("live refresh failed")
+            || lower.contains("cannot write cache")
+            || lower.contains("live read output exceeded")
     }
 
     public var window5h: QuotaWindow? {
@@ -265,12 +274,29 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
         }
     }
 
+    /// Validates `agy:` account IDs against the hashed/escaped schema-1 namespaces so legacy raw-command IDs
+    /// (including `agy:cmd-quota --token DEMO:Gemini Models`) are rejected both on decode and when loading pins.
+    static func isSafeAgyAccountID(_ id: String) -> Bool {
+        guard id.hasPrefix("agy:") else { return true }
+        let rest = id.dropFirst(4)
+        guard let colon = rest.firstIndex(of: ":") else { return false }
+        let namespace = rest[..<colon]
+        if namespace == "default" { return true }
+        if namespace.hasPrefix("cmd-") {
+            let digest = namespace.dropFirst(4)
+            return (12...16).contains(digest.count)
+                && digest.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+        }
+        if namespace.hasPrefix("pool-") || namespace.hasPrefix("invalid-") {
+            let suffix = namespace.hasPrefix("pool-") ? namespace.dropFirst(5) : namespace.dropFirst(8)
+            return !suffix.isEmpty && !suffix.contains("=") && !suffix.contains(where: \.isWhitespace)
+        }
+        return false
+    }
+
     private static func isSafeAccount(_ account: AccountReading) -> Bool {
-        if account.id.hasPrefix("agy:") {
-            let rest = account.id.dropFirst(4)
-            let safePrefix = rest.hasPrefix("default:") || rest.hasPrefix("cmd-")
-                || rest.hasPrefix("pool-") || rest.hasPrefix("invalid-")
-            if !safePrefix { return false }
+        if account.id.hasPrefix("agy:"), !Self.isSafeAgyAccountID(account.id) {
+            return false
         }
         if let command = account.command, !isSafeCommand(command) {
             return false
@@ -284,7 +310,11 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
         if words.count == 1 {
             let word = words[0]
             if word.hasPrefix("-") { return false }
+            if word.contains(" -") { return false }
             if let eq = word.firstIndex(of: "="), !word[..<eq].contains("/") {
+                return false
+            }
+            if let base = word.split(separator: "/").last, base.contains("=") {
                 return false
             }
             return true
@@ -414,12 +444,12 @@ public struct HeadroomSnapshot: Equatable, Sendable {
         newestAgeSeconds.map { $0 + max(0, now - collectedAt) }
     }
 
-    /// True when no account has a reading yet: a first run on built-in defaults, before `thebees init`.
-    /// The default `agy` meter reports `failed` there, so a failed account without windows counts too.
+    /// True only on a first run with no readings yet (all accounts empty in `.unknown`/`.failed`
+    /// and at least one `.unknown` no-data account), never when all configured meters failed.
     public var needsSetup: Bool {
-        !accounts.isEmpty && accounts.allSatisfy {
-            $0.windows.isEmpty && ($0.state == .unknown || $0.state == .failed)
-        }
+        !accounts.isEmpty
+            && accounts.allSatisfy { $0.windows.isEmpty && ($0.state == .unknown || $0.state == .failed) }
+            && accounts.contains { $0.state == .unknown }
     }
 
     /// Count of contiguous vendor runs, i.e. one more than the dividers the matrix draws.

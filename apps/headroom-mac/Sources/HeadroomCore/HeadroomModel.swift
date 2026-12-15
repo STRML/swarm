@@ -153,8 +153,14 @@ public final class HeadroomModel {
         expandedSpeedModelID = (expandedSpeedModelID == id) ? nil : id
     }
 
+    /// The active recommended account, suppressed whenever the snapshot is stale so timed-out or
+    /// unverified cached readings are never promoted as the live recommendation.
+    public var activeBestAccount: AccountReading? {
+        isStale ? nil : snapshot.bestAccount
+    }
+
     public var subtitleLine: String {
-        if let best = snapshot.bestAccount {
+        if let best = activeBestAccount {
             guard let score = best.score.map(UsageFormatting.roundedInt) else {
                 return "Spend \(best.name) next"
             }
@@ -165,8 +171,14 @@ public final class HeadroomModel {
         if snapshot.accounts.isEmpty {
             return isRefreshing ? "Asking thebees for usage…" : "No metered accounts · run thebees init"
         }
+        if isStale {
+            return "Cached reading is stale — refresh to update"
+        }
         if snapshot.needsSetup {
             return "No readings yet · run thebees init"
+        }
+        if snapshot.accounts.allSatisfy({ $0.state == .failed }) {
+            return "All meters failed — check login or config"
         }
         return "Every account is throttled, reserved, or blocked"
     }
@@ -316,7 +328,11 @@ public final class HeadroomModel {
     }
 
     private static func readingAt(_ account: AccountReading, now: TimeInterval) -> TimeInterval? {
-        account.ageSeconds.map { now - $0 }
+        account.readingAt ?? account.ageSeconds.map { now - $0 }
+    }
+
+    private static func seatReadingAt(_ seat: SeatScoreSummary, now: TimeInterval) -> TimeInterval? {
+        seat.readingAt ?? seat.ageSeconds.map { now - $0 }
     }
 
     /// Fresh only when the reading moved strictly past the one the busy response carried.
@@ -363,7 +379,7 @@ public final class HeadroomModel {
                 for (seatName, baseline) in stale.seatBaselines {
                     // Drop seats that are no longer configured on this present account.
                     guard let seat = seatByName[seatName] else { continue }
-                    let current = seat.ageSeconds.map { envelope.now - $0 }
+                    let current = Self.seatReadingAt(seat, now: envelope.now)
                     if Self.hasAdvanced(from: baseline.readingAt, to: current) { continue }
                     if baseline.cause == .busyElsewhere && !seat.busy && seat.refreshFailed {
                         if !account.windows.isEmpty {
@@ -401,7 +417,7 @@ public final class HeadroomModel {
             if !affectedSeats.isEmpty {
                 for seat in affectedSeats {
                     let seatCause: StaleCause = seat.busy ? .busyElsewhere : .refreshFailed
-                    let incoming = seat.ageSeconds.map { envelope.now - $0 }
+                    let incoming = Self.seatReadingAt(seat, now: envelope.now)
                     let prior = baselines[seat.seat]?.readingAt
                     baselines[seat.seat] = SeatBaseline(cause: seatCause, readingAt: Self.maxReadingAt(prior, incoming))
                 }
@@ -425,18 +441,25 @@ public final class HeadroomModel {
     }
 
     /// Starts a plain re-read at each checkpoint, measured from now. Only the last read is awaited, so
-    /// a slow early read cannot push the later checkpoints or the give-up past their deadlines.
+    /// a slow early read cannot stack overlapping runs, and if the final checkpoint joined an earlier
+    /// slow read that still returned busy, one fresh post-checkpoint read runs before giving up.
     private func startBusyRechecks() {
         busyRecheckTask?.cancel()
         let checkpoints = busyRecheckDelays
         busyRecheckTask = Task { [weak self] in
             let start = ContinuousClock.now
+            var lastTask: Task<Void, Never>?
             for (index, checkpoint) in checkpoints.enumerated() {
                 try? await Task.sleep(until: start + checkpoint)
-                guard !Task.isCancelled, let read = self?.refresh(forceLive: false) else { return }
+                guard !Task.isCancelled, let self else { return }
+                let read = self.refresh(forceLive: false)
                 if index == checkpoints.count - 1 {
                     await read.value
+                    if !Task.isCancelled, self.hasBusyReading, read == lastTask {
+                        await self.refresh(forceLive: false).value
+                    }
                 }
+                lastTask = read
             }
             guard !Task.isCancelled, let self else { return }
             self.busyRecheckTask = nil
@@ -517,7 +540,7 @@ public final class HeadroomModel {
     }
 
     public func copyBestSeatCommand() {
-        guard let best = snapshot.bestAccount else { return }
+        guard let best = activeBestAccount else { return }
         copySeatCommand(best)
     }
 

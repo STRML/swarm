@@ -980,10 +980,14 @@ struct HeadroomModelRefreshTests {
         #expect(model.isStale == false)
     }
 
-    @Test("Row 7: a slow first re-read does not push the last checkpoint or the give-up behind it")
+    @Test("Row 7: a slow first re-read does not stack overlapping calls, and takes one fresh post-checkpoint read if still busy")
     func slowRecheckDoesNotDelayGiveUp() async throws {
         let client = ScriptedClient(
-            [reading(at: 940, now: 1000, busy: true), reading(at: 940, now: 1003)],
+            [
+                reading(at: 940, now: 1000, busy: true),
+                reading(at: 940, now: 1003),  // slow first re-read still sampled 940
+                reading(at: 1009, now: 1014), // fresh read after slow one finishes picks up 1009
+            ],
             holding: [1]
         )
         let model = model(client)
@@ -991,11 +995,82 @@ struct HeadroomModelRefreshTests {
         let recheck = model.busyRecheckTask
 
         try await Task.sleep(for: .milliseconds(200))
-        #expect(client.calls == [true, false], "the last checkpoint joined the re-read still in flight")
+        #expect(client.calls == [true, false], "the last checkpoint joined the re-read still in flight without stacking")
         client.release(1)
         await recheck?.value
-        #expect(client.calls == [true, false], "no further read is queued behind the slow one")
-        #expect(model.staleReason == HeadroomModel.busyGaveUpReason)
+        #expect(client.calls == [true, false, false], "one fresh post-checkpoint read ran once the slow one ended")
+        #expect(model.isStale == false)
+    }
+
+    @Test("Row 7: an older schema-1 CLI that omits refresh_failed still marks a failed forced refresh stale via note")
+    func legacyFailedForcedRefreshWithoutFlagIsStale() async throws {
+        let account = accountJSON(
+            id: "claude:claude", name: "claude", readingAt: 940, now: 1000,
+            refreshFailed: nil, note: "live refresh failed: claude exited 3"
+        )
+        let failed = QuotaFetch(result: HeadroomEnvelope.decode(from: Data(envelopeJSON(now: 1000, accounts: [account]).utf8)))
+        let client = ScriptedClient([failed, reading(at: 940, now: 1003), reading(at: 1005, now: 1013)])
+        let model = model(client)
+        await model.refresh(forceLive: true).value
+        #expect(model.isStale == true)
+        #expect(model.bannerText == "Live refresh failed for claude — showing cached data")
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == true)
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == false)
+    }
+
+    @Test("Row 7: unclipped reading_at prevents false-positive advance when cache mtime was ahead of frozen now")
+    func unclippedReadingAtPreventsFalseAdvance() async throws {
+        func clipped(now: TimeInterval, age: TimeInterval, readingAt: TimeInterval, busy: Bool) throws -> QuotaFetch {
+            let json = #"""
+            {"schema":1,"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
+             "accounts":[{"id":"claude:claude","name":"claude","subtitle":"","vendor":"anthropic","kind":"claude","meter":"claude",
+              "seats":["claude"],
+              "seat_scores":[{"seat":"claude","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(age),"reading_at":\#(readingAt),"busy":\#(busy),"refresh_failed":false}],
+              "windows":[{"length_h":168,"used":10,"left_h":100,"resets_at":\#(now + 360_000),"rolled":false}],
+              "limits":{},"state":"ok","reason":null,"score":10,"reserve_pct":null,"blocked":false,"busy":\#(busy),
+              "refresh_failed":false,"rolled":false,"age_s":\#(age),"reading_at":\#(readingAt),"source":"session","note":"","command":"claude"}]}
+            """#
+            return QuotaFetch(result: .success(try HeadroomEnvelope.decode(from: Data(json.utf8)).get()))
+        }
+        let client = ScriptedClient([
+            try clipped(now: 1000, age: 0, readingAt: 1000.2, busy: true),
+            try clipped(now: 1003, age: 2.8, readingAt: 1000.2, busy: false),
+            try clipped(now: 1006, age: 0, readingAt: 1006.0, busy: false),
+        ])
+        let model = model(client, delays: Self.distantDelays)
+        await model.refresh(forceLive: true).value
+        #expect(model.isStale == true)
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == true, "same 1000.2 file must not clear stale even though age was clipped to 0")
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == false)
+    }
+
+    @Test("Row 3: a timed-out stale snapshot suppresses activeBestAccount and blocks ⌘C / unfocused Return copy")
+    func staleSnapshotSuppressesBestCopy() async throws {
+        let goodJSON = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "claude:claude", name: "claude", readingAt: 990, now: 1000),
+        ]).replacingOccurrences(of: #""best":null"#, with: #""best":"claude:claude""#)
+        let good = QuotaFetch(result: HeadroomEnvelope.decode(from: Data(goodJSON.utf8)))
+        let client = ScriptedClient([good, QuotaFetch(result: .failure(.timedOut))])
+        let model = model(client)
+        var copied: [String] = []
+        model.onCopyCommand = { copied.append($0) }
+
+        await model.refresh(forceLive: false).value
+        #expect(model.activeBestAccount?.id == "claude:claude")
+        #expect(model.handleKey(.confirm) == true)
+        #expect(copied == ["claude"])
+
+        await model.refresh(forceLive: true).value
+        #expect(model.isStale == true)
+        #expect(model.activeBestAccount == nil)
+        #expect(!model.subtitleLine.contains("Spend claude next"))
+        model.copyBestSeatCommand()
+        #expect(model.handleKey(.confirm) == true)
+        #expect(copied == ["claude"], "stale snapshot must not copy the old Best account on ⌘C or unfocused Return")
     }
 
     @Test("A ⌘R whose live meter failed keeps the cached numbers marked stale until a newer reading arrives")
@@ -1714,6 +1789,18 @@ struct ContractTests {
         #expect(model.snapshot.vendorSummaries.allSatisfy { $0.account.primaryUsedPercent == nil })
         #expect(model.subtitleLine == "No readings yet · run thebees init")
         #expect(model.lastError == nil)
+
+        // A single configured failing meter (no unknown accounts) must NOT be misdiagnosed as first run.
+        let singleFailedJSON = envelopeJSON(now: 1000, accounts: [failedAgy])
+        let singleFailedEnv = try HeadroomEnvelope.decode(from: Data(singleFailedJSON.utf8)).get()
+        let failedModel = HeadroomModel(
+            client: ScriptedClient([QuotaFetch(result: .success(singleFailedEnv))]),
+            speed: NoSpeedEnvironment(),
+            store: InMemoryPreferencesStore(HeadroomPreferences(refreshCadence: .manual))
+        )
+        await failedModel.refresh(forceLive: false).value
+        #expect(failedModel.snapshot.needsSetup == false)
+        #expect(failedModel.subtitleLine == "All meters failed — check login or config")
     }
 
     @Test("Rows 10, 12, 13, 14: the golden fixture thebees generates decodes and keeps its invariants")
@@ -1763,6 +1850,17 @@ struct ContractTests {
         ])
         #expect(HeadroomEnvelope.decode(from: Data(legacyFlagCmd.utf8)) == .failure(.needsThebeesUpdate))
 
+        let oneWordSecretCmd = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "claude:claude", name: "claude", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"claude""#, with: #""command":"'/opt/bin/claude-work --token=DEMO'""#),
+        ])
+        #expect(HeadroomEnvelope.decode(from: Data(oneWordSecretCmd.utf8)) == .failure(.needsThebeesUpdate))
+
+        let spoofedCmdPrefixID = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "agy:cmd-quota --token DEMO:Gemini Models", name: "agy", vendor: "google", readingAt: 990, now: 1000),
+        ])
+        #expect(HeadroomEnvelope.decode(from: Data(spoofedCmdPrefixID.utf8)) == .failure(.needsThebeesUpdate))
+
         let allowedProfileCmds = envelopeJSON(now: 1000, accounts: [
             accountJSON(id: "claude:work", name: "claude-work", readingAt: 990, now: 1000)
                 .replacingOccurrences(of: #""command":"claude-work""#, with: #""command":"CLAUDE_CONFIG_DIR=~/.claude-work claude""#),
@@ -1779,17 +1877,17 @@ struct ContractTests {
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.set(
-            ["agy:env API_KEY=sk-x agy:Gemini Models", "codex:~/work=dev"],
+            ["agy:cmd-quota --token DEMO:Gemini Models", "codex:~/work=dev"],
             forKey: "headroom.dualSeatIDs"
         )
         let loaded = UserDefaultsPreferencesStore(suiteName: suite).load()
         #expect(loaded.dualSeatIDs == ["", "codex:~/work=dev"])
 
         defaults.set(
-            ["agy:default:Gemini Models", "agy:raw-unhashed:Gemini Models"],
+            ["agy:cmd-0123456789ab:Gemini Models", "agy:raw-unhashed:Gemini Models"],
             forKey: "headroom.dualSeatIDs"
         )
         let loadedSecond = UserDefaultsPreferencesStore(suiteName: suite).load()
-        #expect(loadedSecond.dualSeatIDs == ["agy:default:Gemini Models"])
+        #expect(loadedSecond.dualSeatIDs == ["agy:cmd-0123456789ab:Gemini Models"])
     }
 }

@@ -451,7 +451,16 @@ def _parse_env_launcher(launcher):
         assigned[k] = v
         i += 1
     binary = tokens[i] if i < len(tokens) else None
-    return cleared, unsets, assigned, binary
+    extra_args = len(tokens) - i - 1 if binary is not None else 0
+    return cleared, unsets, assigned, binary, extra_args
+
+
+def is_plain_env_wrapper(launcher):
+    """True when `launcher` is `env <binary>` (no flags, unsets, assignments, or extra args)."""
+    if not launcher or os.path.basename(launcher[0]) != "env":
+        return False
+    cleared, unsets, assigned, binary, extra_args = _parse_env_launcher(launcher)
+    return bool(binary) and not cleared and not unsets and not assigned and extra_args == 0
 
 
 def launcher_binary(launcher):
@@ -468,7 +477,7 @@ def launcher_env_effect(launcher, var):
     if not launcher:
         return "inherit", None
     if os.path.basename(launcher[0]) == "env":
-        cleared, unsets, assigned, _ = _parse_env_launcher(launcher)
+        cleared, unsets, assigned, _, _ = _parse_env_launcher(launcher)
         if var in assigned:
             return "set", assigned[var]
         if cleared or var in unsets:

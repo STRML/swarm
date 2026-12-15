@@ -32,9 +32,9 @@ SECTION = "headroom: {daily_pct: 14, floor_pct: 5}\n"
 ROUTES = "models:\n  - {model: m, index: 55, seats: [%s]%s}\nroles:\n  worker: {min: 50, max: 60}\n"
 ACCOUNT_KEYS = {
     "id", "name", "subtitle", "vendor", "kind", "meter", "seats", "seat_scores", "windows", "limits", "state", "reason", "score",
-    "reserve_pct", "blocked", "busy", "refresh_failed", "rolled", "age_s", "source", "note", "command",
+    "reserve_pct", "blocked", "busy", "refresh_failed", "rolled", "age_s", "reading_at", "source", "note", "command",
 }
-SEAT_SCORE_KEYS = {"seat", "score", "state", "reason", "weight", "reserve_pct", "blocked", "age_s", "busy", "refresh_failed"}
+SEAT_SCORE_KEYS = {"seat", "score", "state", "reason", "weight", "reserve_pct", "blocked", "age_s", "reading_at", "busy", "refresh_failed"}
 WINDOW_KEYS = {"length_h", "used", "left_h", "resets_at", "rolled"}
 SEAT_KEYS = {"kind", "meter", "score", "failed", "rolled", "age_s", "source", "note", "windows", "limits", "account_id"}
 GOLDEN_CONFIG = """\
@@ -277,6 +277,21 @@ class CommandLineTest(ContractCase):
         found = self.envelope("--cloud-only", env={"THEBEES_CONFIG": via_link})
         self.assertEqual(found["config_path"], os.path.realpath(real_cfg))
 
+    def test_config_path_stays_on_the_loaded_file_if_primary_appears_mid_run(self):
+        legacy = os.path.join(self.home, ".config", "swarm", "config.yaml")
+        primary = os.path.join(self.home, ".config", "thebees", "config.yaml")
+        creator = self.script("create-primary.py", (
+            "import os, pathlib\n"
+            f"p = pathlib.Path({primary!r})\n"
+            "p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "p.write_text('seats: {}\\n')\n"
+            "print(10)\n"
+        ))
+        write(legacy, SECTION + f"seats:\n  tool: {{kind: cmd, meter: {{command: ['{sys.executable}', '{creator}']}}}}\n", time.time())
+        found = self.envelope("--cloud-only", env={"THEBEES_CONFIG": ""})
+        self.assertTrue(os.path.exists(primary))
+        self.assertEqual(found["config_path"], os.path.realpath(legacy))
+
 
 class StopTest(ContractCase):
     METERS = ("claude", "codex", "agy", "tool")
@@ -345,6 +360,21 @@ class StopTest(ContractCase):
         self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
         for pid in pids:
             self.assertTrue(wait_gone(pid), f"pid {pid} outlived the read")
+
+    def test_a_term_ignoring_wrapper_still_kills_its_meters_on_sigterm(self):
+        paths = self.hang()
+        process = subprocess.Popen(
+            ["/bin/sh", "-c", f'trap "" TERM; exec "{sys.executable}" -m thebees headroom --cloud-only --refresh --json'],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(process.kill)
+        pids = self.wait_for(paths)
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=10)
+        self.assertEqual((process.returncode, out, err), (128 + signal.SIGTERM, b"", b""))
+        for pid in pids:
+            self.assertTrue(wait_gone(pid), f"pid {pid} outlived TERM-ignoring wrapper")
+        self.assert_no_failure_is_remembered()
 
 
 class CloudOnlyTest(ContractCase):
@@ -921,6 +951,30 @@ class AccountTest(ContractCase):
             "claude": {"kind": "claude", "launcher": ["/opt/bin/claude-sigint"]},
         }}
         self.assertEqual(headroom.interactive_command(cfg, "omp"), "/opt/bin/claude-sigint")
+        env_wrapped = {"seats": {
+            "omp": {"kind": "omp", "meter": "claude", "account": "work"},
+            "claude": {"kind": "claude", "account": "work", "launcher": ["env", "/opt/bin/claude-work"]},
+        }}
+        self.assertEqual(headroom.interactive_command(env_wrapped, "omp"), "/opt/bin/claude-work")
+        secret_wrapped = {"seats": {
+            "omp": {"kind": "omp", "meter": "claude", "account": "work"},
+            "claude": {"kind": "claude", "account": "work", "launcher": ["env", "API_KEY=k", "/opt/bin/claude-work"]},
+        }}
+        self.assertIsNone(headroom.interactive_command(secret_wrapped, "omp"))
+
+    def test_reading_at_is_never_clipped_when_file_mtime_is_after_now(self):
+        self.use(SECTION + "seats:\n  claude: {kind: claude}\n")
+        frozen_now = time.time()
+        put_limits(self.state, "claude", frozen_now + 0.2, week=40, age_s=0)
+        cfg = self.cfg()
+        with usage_live.try_refresh_lock(usage_live.claude_live_paths(headroom.cache_dir(), "claude")[2]):
+            first = headroom.envelope(cfg, headroom.readings(cfg, now=frozen_now, cloud_only=True, refresh=True), frozen_now)["accounts"][0]
+        second = headroom.envelope(cfg, headroom.readings(cfg, now=frozen_now + 3.0, cloud_only=True), frozen_now + 3.0)["accounts"][0]
+        self.assertTrue(first["busy"])
+        self.assertEqual(first["age_s"], 0.0)
+        self.assertIsNotNone(first["reading_at"])
+        self.assertAlmostEqual(first["reading_at"], second["reading_at"], delta=0.001)
+        self.assertAlmostEqual(first["seat_scores"][0]["reading_at"], second["seat_scores"][0]["reading_at"], delta=0.001)
 
     def test_credentials_in_a_launcher_never_reach_the_report(self):
         secret = "sk-hunter2"
@@ -928,6 +982,7 @@ class AccountTest(ContractCase):
             SECTION + "seats:\n"
             f"  claude: {{kind: claude, launcher: [env, ANTHROPIC_API_KEY={secret}, claude, --token, {secret}]}}\n"
             f"  claude-typo: {{kind: claude, account: typo, launcher: ['ANTHROPIC_API_KEY={secret}', claude]}}\n"
+            f"  claude-oneword: {{kind: claude, launcher: ['/opt/bin/claude-work --token={secret}']}}\n"
             f"  codex: {{kind: codex, launcher: [env, OPENAI_API_KEY={secret}, codex, -c, 'key={secret}']}}\n"
             f"  codex-typo: {{kind: codex, launcher: ['OPENAI_API_KEY={secret}', codex]}}\n"
             f"  agy: {{kind: agy, command: [env, GEMINI_API_KEY={secret}, agy]}}\n"
@@ -945,7 +1000,7 @@ class AccountTest(ContractCase):
         commands = {name: account["command"] for name, account in self.accounts("--cloud-only").items()}
         self.assertEqual(commands, {
             "claude": "env -u CLAUDE_CONFIG_DIR claude",
-            "claude-typo": "CLAUDE_CONFIG_DIR=~/.typo claude",
+            "claude-typo": None,
             "codex": f"CODEX_HOME={os.path.realpath(self.codex)} codex",
             "agy": None, "pooled": None, "inline": None, "tool": None, "tool-typo": None,
         })

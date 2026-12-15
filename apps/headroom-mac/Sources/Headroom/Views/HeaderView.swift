@@ -51,8 +51,8 @@ struct HeaderView: View {
     }
 
     private var statusGlyph: some View {
-        let bestUsed = model.snapshot.bestAccount?.primaryUsedPercent
-        let hasBest = model.snapshot.bestAccount != nil
+        let bestUsed = model.activeBestAccount?.primaryUsedPercent
+        let hasBest = model.activeBestAccount != nil
         return ZStack {
             Circle().fill(hasBest ? Color.accentColor : Color.primary.opacity(0.12))
             RingGaugeView(
@@ -81,12 +81,12 @@ private struct StatsRow: View {
 
     private func chips(age: TimeInterval?) -> some View {
         HStack(spacing: 6) {
-            if let best = model.snapshot.bestAccount {
+            if let best = model.activeBestAccount {
                 Chip(
                     symbol: "sparkles",
                     text: "Best: \(best.name) (\(best.badgeText))",
-                    tint: model.isStale ? .secondary : Self.bestTint,
-                    background: model.isStale ? Chip.neutralBackground : Self.bestTint.opacity(0.15)
+                    tint: Self.bestTint,
+                    background: Self.bestTint.opacity(0.15)
                 )
             }
             if !model.snapshot.accounts.isEmpty {

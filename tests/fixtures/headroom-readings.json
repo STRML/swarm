@@ -41,6 +41,7 @@
           "reserve_pct": null,
           "blocked": false,
           "age_s": 120.0,
+          "reading_at": 1765799880.0,
           "busy": false,
           "refresh_failed": false
         }
@@ -88,6 +89,7 @@
       "refresh_failed": false,
       "rolled": false,
       "age_s": 120.0,
+      "reading_at": 1765799880.0,
       "source": "session",
       "note": "",
       "command": "env -u CLAUDE_CONFIG_DIR claude"
@@ -112,6 +114,7 @@
           "reserve_pct": 80.0,
           "blocked": false,
           "age_s": 120.0,
+          "reading_at": 1765799880.0,
           "busy": false,
           "refresh_failed": false
         }
@@ -142,6 +145,7 @@
       "refresh_failed": false,
       "rolled": false,
       "age_s": 120.0,
+      "reading_at": 1765799880.0,
       "source": "session",
       "note": "",
       "command": "CLAUDE_CONFIG_DIR=~/.claude-rush claude"
@@ -166,6 +170,7 @@
           "reserve_pct": 80.0,
           "blocked": false,
           "age_s": 120.0,
+          "reading_at": 1765799880.0,
           "busy": false,
           "refresh_failed": false
         }
@@ -196,6 +201,7 @@
       "refresh_failed": false,
       "rolled": false,
       "age_s": 120.0,
+      "reading_at": 1765799880.0,
       "source": "session",
       "note": "",
       "command": "CLAUDE_CONFIG_DIR=~/.claude-hold claude"
@@ -220,6 +226,7 @@
           "reserve_pct": null,
           "blocked": true,
           "age_s": 120.0,
+          "reading_at": 1765799880.0,
           "busy": false,
           "refresh_failed": false
         }
@@ -250,6 +257,7 @@
       "refresh_failed": false,
       "rolled": false,
       "age_s": 120.0,
+      "reading_at": 1765799880.0,
       "source": "session",
       "note": "blocked: out of credits",
       "command": "CLAUDE_CONFIG_DIR=~/.claude-blocked claude"
@@ -275,6 +283,7 @@
           "reserve_pct": null,
           "blocked": false,
           "age_s": 60.0,
+          "reading_at": 1765799940.0,
           "busy": false,
           "refresh_failed": false
         },
@@ -287,6 +296,7 @@
           "reserve_pct": null,
           "blocked": false,
           "age_s": 60.0,
+          "reading_at": 1765799940.0,
           "busy": false,
           "refresh_failed": false
         }
@@ -317,6 +327,7 @@
       "refresh_failed": false,
       "rolled": true,
       "age_s": 60.0,
+      "reading_at": 1765799940.0,
       "source": "live",
       "note": "",
       "command": "agy"
@@ -341,6 +352,7 @@
           "reserve_pct": null,
           "blocked": false,
           "age_s": null,
+          "reading_at": null,
           "busy": false,
           "refresh_failed": true
         }
@@ -356,6 +368,7 @@
       "refresh_failed": true,
       "rolled": false,
       "age_s": null,
+      "reading_at": null,
       "source": null,
       "note": "unreadable value in the reading: secondary: resets_at is 'soon', not a number",
       "command": "env -u CODEX_HOME codex"

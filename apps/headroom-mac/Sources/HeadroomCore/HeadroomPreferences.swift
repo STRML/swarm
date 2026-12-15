@@ -162,8 +162,7 @@ public struct HeadroomPreferences: Equatable, Sendable {
     private static func isSafeAccountPin(_ id: String) -> Bool {
         guard !id.isEmpty else { return false }
         if id.hasPrefix("agy:") {
-            let rest = id.dropFirst(4)
-            return rest.hasPrefix("default:") || rest.hasPrefix("cmd-") || rest.hasPrefix("pool-") || rest.hasPrefix("invalid-")
+            return HeadroomEnvelope.isSafeAgyAccountID(id)
         }
         return true
     }
