@@ -54,6 +54,28 @@ class SwarmAliasInitE2E(unittest.TestCase):
         self.assertIsNone(json.loads(result.stdout).get("swarm_alias"))
         self.assertNotIn("swarm alias", result.stdout)
 
+    def test_shim_runs_its_sibling_thebees_not_the_one_on_path(self):
+        self.write(".config/swarm/config.yaml")
+        result = self.init("--force", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        other = Path(self.tmp, "other")
+        other.mkdir()
+        decoy = other / "thebees"
+        decoy.write_text("#!/bin/sh\necho decoy\n")
+        decoy.chmod(0o755)
+        env = dict(self.env, PATH=f"{other}{os.pathsep}/usr/bin{os.pathsep}/bin")
+        run = subprocess.run([str(self.alias), "x"], env=env, capture_output=True, text=True)
+        self.assertEqual(run.stdout, "fake-thebees:x\n", run.stderr)
+
+    def test_no_thebees_on_path_installs_nothing(self):
+        self.write(".config/swarm/config.yaml")
+        self.thebees_bin.unlink()
+        with mock.patch.dict(os.environ, {"HOME": self.home, "XDG_STATE_HOME": self.state, "PATH": self.bin}):
+            report = swarm_alias.install_swarm_alias()
+        self.assertEqual(report["status"], "note")
+        self.assertIn("not on PATH", report["note"])
+        self.assertFalse(self.alias.exists())
+
     def test_thebees_only_files_are_not_a_swarm_footprint(self):
         for name in ("config.yaml", "board.json", "ratings.json", "lenses/custom.md"):
             self.write(f".config/thebees/{name}")

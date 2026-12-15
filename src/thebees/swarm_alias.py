@@ -1,17 +1,18 @@
 """Install the `swarm` compatibility command for installations migrated from swarm."""
 
 import os
+import shlex
 import shutil
 import stat
-import sys
 import tempfile
 
 
 MARKER = "# swarm was renamed to thebees. This shim keeps old commands working."
-SHIM = """#!/bin/sh
-# swarm was renamed to thebees. This shim keeps old commands working.
+def shim(executable):
+    return f"""#!/bin/sh
+{MARKER}
 echo "warning: 'swarm' is now 'thebees'; running: thebees $*" >&2
-exec thebees "$@"
+exec {shlex.quote(executable)} "$@"
 """
 
 
@@ -50,8 +51,11 @@ def install_swarm_alias(was_migrated=None):
         if was_migrated is False or (was_migrated is None and not migrated()):
             return None
 
-        executable = shutil.which("thebees") or sys.argv[0]
-        target = os.path.join(os.path.dirname(os.path.abspath(executable)), "swarm")
+        executable = shutil.which("thebees")
+        if not executable:
+            return _note("thebees is not on PATH, so the swarm alias was not installed")
+        executable = os.path.abspath(executable)
+        target = os.path.join(os.path.dirname(executable), "swarm")
         found = shutil.which("swarm")
         if found and _is_our_shim(found):
             return {"status": "already_installed", "path": found}
@@ -69,7 +73,7 @@ def install_swarm_alias(was_migrated=None):
         descriptor, temporary = tempfile.mkstemp(prefix=".swarm-", dir=directory)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                output.write(SHIM)
+                output.write(shim(executable))
             os.chmod(temporary, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR |
                      stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
             try:
