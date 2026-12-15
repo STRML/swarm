@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -261,12 +260,102 @@ def clear_failure(path):
 
 # ---- launcher helpers --------------------------------------------------------------------------------
 
+_ENV_S_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v", "_": " "}
+
+
+def _split_env_s(operand, environ=None):
+    """Split an `env -S` operand following BSD/GNU `env -S` quoting, escape, and `${VAR}` rules."""
+    env = os.environ if environ is None else environ
+    tokens = []
+    buf = []
+    in_token = False
+    quote = None
+    k = 0
+    n = len(operand)
+    while k < n:
+        ch = operand[k]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+                k += 1
+            elif ch == "\\" and k + 1 < n and operand[k + 1] in ("'", "\\"):
+                buf.append(operand[k + 1])
+                k += 2
+            else:
+                buf.append(ch)
+                k += 1
+        elif quote == '"':
+            if ch == '"':
+                quote = None
+                k += 1
+            elif ch == "\\" and k + 1 < n:
+                nxt = operand[k + 1]
+                if nxt == "c":
+                    break
+                buf.append(_ENV_S_ESCAPES.get(nxt, nxt))
+                k += 2
+            elif ch == "$" and k + 1 < n and operand[k + 1] == "{":
+                end = operand.find("}", k + 2)
+                if end != -1:
+                    buf.append(env.get(operand[k + 2:end], ""))
+                    k = end + 1
+                else:
+                    buf.append(ch)
+                    k += 1
+            else:
+                buf.append(ch)
+                k += 1
+        else:
+            if ch in " \t\n\r":
+                if in_token:
+                    tokens.append("".join(buf))
+                    buf = []
+                    in_token = False
+                k += 1
+            elif ch == "#" and not in_token:
+                break
+            elif ch in ("'", '"'):
+                quote = ch
+                in_token = True
+                k += 1
+            elif ch == "\\" and k + 1 < n:
+                nxt = operand[k + 1]
+                if nxt == "c":
+                    break
+                if nxt == "_":
+                    if in_token:
+                        tokens.append("".join(buf))
+                        buf = []
+                        in_token = False
+                else:
+                    in_token = True
+                    buf.append(_ENV_S_ESCAPES.get(nxt, nxt))
+                k += 2
+            elif ch == "$" and k + 1 < n and operand[k + 1] == "{":
+                end = operand.find("}", k + 2)
+                if end != -1:
+                    in_token = True
+                    buf.append(env.get(operand[k + 2:end], ""))
+                    k = end + 1
+                else:
+                    in_token = True
+                    buf.append(ch)
+                    k += 1
+            else:
+                in_token = True
+                buf.append(ch)
+                k += 1
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
 def _parse_env_launcher(launcher):
     """Parse an `env ...` launcher into (cleared_all, unset_vars, assigned_vars, binary).
 
     Matches POSIX / BSD `env` semantics: options precede `NAME=VALUE` words, `--` ends options,
     attached `-uNAME` / `--unset=NAME` / `-iuNAME` are handled alongside `-u NAME` / `--unset NAME`,
-    and `-S` / `--split-string` expands its operand with shell word splitting.
+    and `-S` / `--split-string` expands its operand with BSD/GNU `env -S` rules (`${VAR}`, `\\_`, quotes).
     """
     cleared = False
     unsets = set()
@@ -280,11 +369,7 @@ def _parse_env_launcher(launcher):
         if splits >= 8:
             return
         splits += 1
-        try:
-            extra = shlex.split(operand)
-        except ValueError:
-            return
-        tokens[i:i] = extra
+        tokens[i:i] = _split_env_s(operand)
 
     while i < len(tokens):
         word = tokens[i]

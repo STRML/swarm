@@ -355,20 +355,36 @@ public final class HeadroomModel {
                 continue
             }
             if !stale.seatBaselines.isEmpty {
-                let seatReadingAt = Dictionary(
-                    account.seatScores.map { ($0.seat, $0.ageSeconds.map { envelope.now - $0 }) },
+                let seatByName = Dictionary(
+                    account.seatScores.map { ($0.seat, $0) },
                     uniquingKeysWith: { first, _ in first }
                 )
-                stale.seatBaselines = stale.seatBaselines.filter { seat, baseline in
+                var updated: [String: SeatBaseline] = [:]
+                for (seatName, baseline) in stale.seatBaselines {
                     // Drop seats that are no longer configured on this present account.
-                    guard let current = seatReadingAt[seat] else { return false }
-                    return !Self.hasAdvanced(from: baseline.readingAt, to: current)
+                    guard let seat = seatByName[seatName] else { continue }
+                    let current = seat.ageSeconds.map { envelope.now - $0 }
+                    if Self.hasAdvanced(from: baseline.readingAt, to: current) { continue }
+                    if baseline.cause == .busyElsewhere && !seat.busy && seat.refreshFailed {
+                        if !account.windows.isEmpty {
+                            updated[seatName] = SeatBaseline(cause: .refreshFailed, readingAt: baseline.readingAt)
+                        }
+                    } else {
+                        updated[seatName] = baseline
+                    }
                 }
-                if !stale.seatBaselines.isEmpty {
+                if !updated.isEmpty {
+                    stale.seatBaselines = updated
                     next[id] = stale
                 }
             } else if !Self.hasAdvanced(from: stale.readingAt, to: Self.readingAt(account, now: envelope.now)) {
-                next[id] = stale
+                if stale.cause == .busyElsewhere && !account.busy && account.refreshFailed {
+                    if !account.windows.isEmpty {
+                        next[id] = StaleReading(cause: .refreshFailed, readingAt: stale.readingAt, seatBaselines: [:])
+                    }
+                } else {
+                    next[id] = stale
+                }
             }
         }
         staleReadings = next

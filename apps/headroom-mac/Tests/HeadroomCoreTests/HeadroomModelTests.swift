@@ -1259,6 +1259,45 @@ struct HeadroomModelRefreshTests {
 
         await mixedModel.refresh(forceLive: false).value
         #expect(mixedModel.isStale == false)
+
+        // Case 3: the SAME seat that was busy fails on a subsequent plain recheck -> transitions to
+        // refreshFailed while preserving its 940 baseline and stops busy rechecks.
+        let sameSeatClient = ScriptedClient([
+            try makeAccount(
+                now: 1000, seats: ["a"],
+                scores: [seatEntry("a", age: 60, busy: true)],
+                busy: true, failed: false, age: 60
+            ),
+            try makeAccount(
+                now: 1003, seats: ["a"],
+                scores: [seatEntry("a", age: 63, failed: true)],
+                busy: false, failed: true, age: 63
+            ),
+            try makeAccount(
+                now: 1006, seats: ["a"],
+                scores: [seatEntry("a", age: 66)],
+                busy: false, failed: false, age: 66
+            ),
+            try makeAccount(
+                now: 1009, seats: ["a"],
+                scores: [seatEntry("a", age: 0)],
+                busy: false, failed: false, age: 0
+            ),
+        ])
+        let sameSeatModel = model(sameSeatClient, delays: Self.distantDelays)
+        await sameSeatModel.refresh(forceLive: true).value
+        #expect(sameSeatModel.staleReason == HeadroomModel.busyInProgressReason)
+        #expect(sameSeatModel.busyRecheckTask != nil)
+
+        await sameSeatModel.refresh(forceLive: false).value
+        #expect(sameSeatModel.staleReason == "Live refresh failed for a — showing cached data")
+        #expect(sameSeatModel.busyRecheckTask == nil, "a confirmed failure for the busy seat must end busy rechecks")
+
+        await sameSeatModel.refresh(forceLive: false).value
+        #expect(sameSeatModel.isStale == true, "same 940 reading stays stale even after failure cooldown")
+
+        await sameSeatModel.refresh(forceLive: false).value
+        #expect(sameSeatModel.isStale == false)
     }
 }
 
