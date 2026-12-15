@@ -385,7 +385,7 @@ def read_claude_live_cache(path, now):
 
 def claude_live_cmd(seat_cfg, cfg, account, account_of):
     """(argv, env) to run `claude -p /usage` for this seat and account. Never called for local seats."""
-    extra = ["-p", "/usage", "--setting-sources", "", "--strict-mcp-config"]
+    extra = ["-p", "/usage", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
     if seat_cfg["kind"] == "claude":
         base = list(seat_cfg.get("launcher") or ["claude"])
         env = None
