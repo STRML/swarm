@@ -427,8 +427,10 @@ class InitE2E(CliE2E):
         os.makedirs(self.bin)
         self.config = os.path.join(self.tmp, "nested", "dir", "config.yaml")
         self.env.update(HOME=self.home, THEBEES_CONFIG=self.config, PATH=self.bin)
+        self.env["THEBEES_RATINGS"] = os.path.join(self.tmp, "no-ratings.json")
         self.env.pop("THEBEES_HOME", None)
         self.rules = Path(self.env["CODEX_HOME"]) / "rules" / "default.rules"
+        self.install("thebees")
 
     def write_codex_catalog(self):
         self.write(
@@ -487,7 +489,7 @@ class InitE2E(CliE2E):
             with self.subTest(binaries=binaries):
                 shutil.rmtree(self.bin)
                 os.makedirs(self.bin)
-                self.install(*binaries)
+                self.install("thebees", *binaries)
                 self.init("--force")
                 self.assertEqual(self.starter_pick("worker")["harness"], worker)
                 self.assertEqual(self.starter_pick("deep")["harness"], deep)
@@ -500,12 +502,12 @@ class InitE2E(CliE2E):
             with self.subTest(binary=binary):
                 shutil.rmtree(self.bin)
                 os.makedirs(self.bin)
-                self.install(binary)
+                self.install("thebees", binary)
                 self.init("--force")
                 self.assertEqual(self.starter_pick("verifier-lite")["model"], model)
         shutil.rmtree(self.bin)
         os.makedirs(self.bin)
-        self.install("agy")
+        self.install("thebees", "agy")
         self.init("--force")
         with self.assertRaises(SystemExit) as caught:
             self.starter_pick("verifier-lite")
@@ -528,7 +530,7 @@ class InitE2E(CliE2E):
             with self.subTest(binary=binary):
                 shutil.rmtree(self.bin)
                 os.makedirs(self.bin)
-                self.install(binary)
+                self.install("thebees", binary)
                 self.init("--force")
                 self.assertEqual(self.starter_pick("simple")["model"], model)
 
@@ -565,7 +567,7 @@ class InitE2E(CliE2E):
         self.assertEqual(
             self.report(),
             {"config": self.config, "detected": ["agy"], "seats": ["agy", "cmd"],
-             "redis": {"url": URL, "ok": True}, "skills": [], "notes": []},
+             "redis": {"url": URL, "ok": True}, "skills": [], "notes": [], "swarm_alias": None},
         )
 
     def test_unreachable_redis_is_reported_and_the_config_still_written(self):

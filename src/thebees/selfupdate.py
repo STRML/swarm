@@ -13,6 +13,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from thebees import swarm_alias
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
@@ -424,6 +426,25 @@ def _emit_report(report, as_json):
         print("note:    running workers reload automatically on their next check")
 
 
+def _attach_swarm_alias(report):
+    try:
+        alias = swarm_alias.install_swarm_alias()
+    except Exception as exc:  # noqa: BLE001
+        alias = {"status": "note", "note": f"cannot install swarm alias: {exc}"}
+    if alias is not None:
+        report["swarm_alias"] = alias
+
+
+def _emit_swarm_alias(report, as_json):
+    if as_json:
+        return
+    alias = report.get("swarm_alias")
+    if alias and alias["status"] == "installed":
+        print(f"swarm alias: installed at {alias.get('path', 'thebees executable directory')}")
+    elif alias and alias["status"] == "note":
+        print(f"note:    {alias['note']}")
+
+
 def run(args):
     as_json = bool(getattr(args, "json", False))
     check_only = bool(getattr(args, "check", False))
@@ -485,7 +506,9 @@ def run(args):
                 "pinned_note": pinned_note,
                 "check": True,
             }
+            _attach_swarm_alias(report)
             _emit_report(report, as_json)
+            _emit_swarm_alias(report, as_json)
             return 0
         try:
             res = _run_cmd(cmd, timeout=INSTALL_TIMEOUT, env=_git_env())
@@ -502,7 +525,9 @@ def run(args):
             "check": False,
             "rebuild_command": shlex.join(cmd),
         }
+        _attach_swarm_alias(report)
         _emit_report(report, as_json)
+        _emit_swarm_alias(report, as_json)
         return 0
 
     try:
@@ -540,7 +565,9 @@ def run(args):
                 "check": True,
                 "editable": info.editable,
             }
+            _attach_swarm_alias(report)
             _emit_report(report, as_json)
+            _emit_swarm_alias(report, as_json)
             return 0
 
         status_out = _git_checked(info.repo, "status", "--porcelain", "--untracked-files=no", label="git status")
@@ -584,5 +611,7 @@ def run(args):
         "editable": info.editable,
         "rebuild_command": shlex.join(cmd),
     }
+    _attach_swarm_alias(report)
     _emit_report(report, as_json)
+    _emit_swarm_alias(report, as_json)
     return 0

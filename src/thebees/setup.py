@@ -9,7 +9,7 @@ import yaml
 
 from thebees import codex_rule
 from thebees import config as thebees_config
-from thebees import rates, store
+from thebees import rates, store, swarm_alias
 
 HARNESSES = ("claude", "codex", "omp", "agy")
 # Starter models, each at its vendor's API-default effort (never xhigh or max): the cheapest set from examples/config.yaml
@@ -208,6 +208,11 @@ def print_summary(report):
         print(f"skill:   {skill['link']}  {skill['status']}")
     for note in report["notes"]:
         print(f"note:    {note}")
+    alias = report.get("swarm_alias")
+    if alias and alias["status"] == "installed":
+        print(f"swarm alias: installed at {alias['path']}")
+    elif alias and alias["status"] == "note":
+        print(f"note:    {alias['note']}")
     if "codex_rule" in report:
         print(f"codex rule: {report['codex_rule']}")
 
@@ -218,6 +223,8 @@ def refuse(message):
 
 
 def run_init(args):
+    was_migrated = swarm_alias.migrated()
+    alias = swarm_alias.install_swarm_alias(was_migrated)
     existing = thebees_config.config_path()
     keep_config = thebees_config._path_present(existing) and not args.force
     detected = detected_harnesses()
@@ -228,6 +235,8 @@ def run_init(args):
         message = f"{existing} already exists; pass --force to write a new config"
         if notes:
             message += f"\nnote:    {notes[0]}"
+        if alias and alias["status"] == "note":
+            message += f"\nnote:    {alias['note']}"
         return refuse(message)
     rule_info = {}
     if args.codex_rule:
@@ -237,9 +246,11 @@ def run_init(args):
             return refuse(f"cannot update {codex_rule.rules_path()}: {exc}")
         if keep_config and not args.link_skills:
             if args.json:
-                print(json.dumps({"config": existing, **rule_info}, indent=2))
+                print(json.dumps({"config": existing, "swarm_alias": alias, **rule_info}, indent=2))
             else:
                 print(f"config:  kept {existing}")
+                if alias and alias["status"] == "note":
+                    print(f"note:    {alias['note']}")
                 print(f"codex rule: {rule_info['codex_rule']}")
             return 0
 
@@ -279,6 +290,7 @@ def run_init(args):
         "redis": redis_status(args.url),
         "skills": skills,
         "notes": notes,
+        "swarm_alias": alias,
         **config_info,
         **rule_info,
     }
