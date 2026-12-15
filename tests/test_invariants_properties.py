@@ -155,7 +155,14 @@ class QuorumScenario:
         self.states, self.members, self.log = {}, {}, []
         store.join_member(self.r, ROOM, "coord", role="coordinator")
         self.r.xadd(store.k_stream(ROOM), store.make_fields("coord", "all", "panel opened"))
-        self.r.hset(store.k_meta(ROOM), mapping={"title": "Fortress", "local_mode": rng.choice(("prefer", "only"))})
+        self.r.hset(
+            store.k_meta(ROOM),
+            mapping={
+                "title": "Fortress",
+                "local_mode": rng.choice(("prefer", "only")),
+                "panel_owner": panel_cmd._ensure_local_owner_id(),
+            },
+        )
         for track in rng.sample(TRACKS, rng.randint(1, len(TRACKS))):
             self.declare_track(track)
         if rng.random() < 0.2:
@@ -429,6 +436,11 @@ class VerdictQuorumProperties(PropertyCase):
     def setUp(self):
         super().setUp()
         self.r = fakeredis.FakeStrictRedis(server=fakeredis.FakeServer(), decode_responses=True)
+        self._state_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._state_tmp.cleanup)
+        env_patch = mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": self._state_tmp.name})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         for target, name, stub in (
             (panel, "hardened_git", FakeGit(REPO)),
             (thebees_config, "load", lambda: {}),

@@ -229,6 +229,29 @@ def k_moved(room, prefix=None):
     return _key("moved", room, prefix=prefix)
 
 
+def k_ancestors(room, prefix=None):
+    return _key("ancestors", room, prefix=prefix)
+
+
+def room_ancestors(r, room, prefix=None):
+    """Set of predecessor room names rolled into `room` (permanent ancestors plus live legacy redirects)."""
+    p = prefix or key_prefix()
+    ancestors = set(r.smembers(k_ancestors(room, p)))
+    moved_prefix = k_moved("", p)
+    for key in r.scan_iter(match=moved_prefix + "*", count=SCAN_COUNT):
+        old = key[len(moved_prefix):]
+        if old and old not in ancestors and moved_to(r, old, prefix=p) == room:
+            ancestors.add(old)
+    return ancestors
+
+
+def claim_panel_owner(r, room, owner, prefix=None):
+    """Atomically claim `panel_owner` on `room` if unset, returning the recorded owner id."""
+    meta_key = k_meta(room, prefix)
+    r.hsetnx(meta_key, "panel_owner", owner)
+    return r.hget(meta_key, "panel_owner")
+
+
 def k_spawn_lock(room, prefix=None):
     return _key("lock", "spawn", room, prefix=prefix)
 
@@ -1180,6 +1203,7 @@ def _resolve_query(sha, canon, ambiguous):
 
 
 PANEL_STATE_PREFIX = "panel_state:"
+PANEL_HANDOFF_PREFIX = "panel_handoff:"
 PANEL_REVIEW_PREFIX = "panel-review:"
 
 
@@ -1439,6 +1463,8 @@ local keys = agent_keys(p, room, {"member", "groups", "notes"})
 keys[#keys + 1] = stream
 local meta = p .. ":meta:" .. room
 if redis.call("EXISTS", meta) == 1 then keys[#keys + 1] = meta end
+local ancestors = p .. ":ancestors:" .. room
+if redis.call("EXISTS", ancestors) == 1 then keys[#keys + 1] = ancestors end
 for _, key in ipairs(keys) do
   redis.call("RENAME", key, aprefix .. key)
   redis.call("EXPIRE", aprefix .. key, retain)
@@ -1488,6 +1514,7 @@ if present > 0 and not force then return {"present", present} end
 local keys = agent_keys(p, room, {"member", "groups", "notes", "cursor", "presence"})
 keys[#keys + 1] = p .. ":stream:" .. room
 keys[#keys + 1] = p .. ":meta:" .. room
+keys[#keys + 1] = p .. ":ancestors:" .. room
 local removed = 0
 for _, key in ipairs(keys) do removed = removed + redis.call("UNLINK", key) end
 if removed == 0 then return {"absent"} end
@@ -1979,9 +2006,10 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
     snapshot_head = head[0][0] if head else "0-0"
     roster = [{**m, "notes": load_notes(r, old, m["agent"])[0]} for m in list_roster(r, old)]
     prior_archives = _room_archive_ids(r, old, p)
+    snap_meta = r.hgetall(k_meta(old, p))
     archiving = False
     try:
-        _open_successor(r, old, new, roster, p, snapshot_head)
+        _open_successor(r, old, new, roster, p, snapshot_head, snap_meta=snap_meta)
         r.set(k_moved(old, p), new, ex=max(retain_seconds, 1))
         archiving = True
         archived = archive_room(r, old, retain_seconds, force=True, prefix=p)
@@ -2000,20 +2028,105 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
             clear_room(r, new, force=True, prefix=p)
             return "failed", str(exc)
     r.xadd(k_stream(new, p), make_fields("thebees", "all", _pinned_summary(old, aid, roster), kind="fyi", topic="pinned"))
+    if aid and aid != "?":
+        _reconcile_rolled_meta(r, new, aid, snap_meta, p)
     _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p)
     _delete_room_cursors(r, old, p)
     return "ok", aid
 
 
-def _open_successor(r, old, new, roster, p, snapshot_head=None):
+def _is_carried_meta_field(field, value):
+    if field.startswith(PANEL_STATE_PREFIX) or field.startswith(PANEL_HANDOFF_PREFIX):
+        return True
+    return bool(value and field in ("title", "local_mode", "panel_owner"))
+
+
+def _is_panel_meta_field(field):
+    return field == "panel_owner" or field.startswith(PANEL_STATE_PREFIX) or field.startswith(PANEL_HANDOFF_PREFIX)
+
+
+def _can_apply_archived_field(field, cur_val, snap_val, final_val):
+    """Whether `k_meta(new)` still holds the exact pre-roll token so an archived roll-window delta applies safely."""
+    if field.startswith(PANEL_HANDOFF_PREFIX):
+        # Only reconcile deletions/updates of tokenized handoffs (`<sha>:<nonce>`) whose unique token is still unchanged;
+        # a bare legacy SHA or a fresh successor handoff has a different token and cannot be clobbered by ABA.
+        if snap_val is None:
+            return cur_val is None
+        return ":" in snap_val and cur_val == snap_val
+    return cur_val == snap_val
+
+
+def _reconcile_rolled_meta(r, new, aid, snap_meta, p):
+    """Apply roll-window panel meta additions, updates, and deletions from `archive_meta(aid)` onto `k_meta(new)`."""
+    final_meta = r.hgetall(archive_meta(aid, p))
+    changed = [
+        f for f in (snap_meta.keys() | final_meta.keys())
+        if _is_panel_meta_field(f) and final_meta.get(f) != snap_meta.get(f)
+    ]
+    if not changed:
+        return
+    new_meta_key = k_meta(new, p)
+    for field in changed:
+        snap_val = snap_meta.get(field)
+        final_val = final_meta.get(field)
+        for _ in range(8):
+            pipe = r.pipeline(transaction=True)
+            try:
+                pipe.watch(new_meta_key)
+                cur_val = pipe.hget(new_meta_key, field)
+                if field == "panel_owner":
+                    if cur_val is None and final_val:
+                        pipe.multi()
+                        pipe.hset(new_meta_key, field, final_val)
+                        pipe.execute()
+                    else:
+                        pipe.unwatch()
+                    break
+                if _can_apply_archived_field(field, cur_val, snap_val, final_val):
+                    pipe.multi()
+                    if final_val is None:
+                        pipe.hdel(new_meta_key, field)
+                    else:
+                        pipe.hset(new_meta_key, field, final_val)
+                    pipe.execute()
+                    break
+                if field.startswith(PANEL_STATE_PREFIX) and cur_val and final_val:
+                    cur_obj = parse_panel_state(cur_val)
+                    final_obj = parse_panel_state(final_val)
+                    snap_obj = parse_panel_state(snap_val) if snap_val else None
+                    if isinstance(cur_obj, dict) and isinstance(final_obj, dict):
+                        snap_wts = snap_obj.get("sha_wts", {}) if isinstance(snap_obj, dict) else {}
+                        final_wts = final_obj.get("sha_wts", {}) if isinstance(final_obj.get("sha_wts"), dict) else {}
+                        cur_wts = dict(cur_obj.get("sha_wts", {})) if isinstance(cur_obj.get("sha_wts"), dict) else {}
+                        added = {k: v for k, v in final_wts.items() if k not in snap_wts and k not in cur_wts}
+                        if added:
+                            cur_wts.update(added)
+                            cur_obj["sha_wts"] = cur_wts
+                            pipe.multi()
+                            pipe.hset(new_meta_key, field, json.dumps(cur_obj, sort_keys=True))
+                            pipe.execute()
+                            break
+                pipe.unwatch()
+                break
+            except redis.WatchError:
+                continue
+            finally:
+                pipe.reset()
+
+
+def _open_successor(r, old, new, roster, p, snapshot_head=None, snap_meta=None):
     stream = k_stream(new, p)
+    meta_src = snap_meta if snap_meta is not None else r.hgetall(k_meta(old, p))
+    ancestors = {old} | set(r.smembers(k_ancestors(old, p)))
     pipe = r.pipeline(transaction=True)
-    carried_meta = {
-        field: value for field, value in r.hgetall(k_meta(old, p)).items()
-        if field.startswith(PANEL_STATE_PREFIX) or (value and field in ("title", "local_mode"))
+    initial_meta = {
+        field: value for field, value in meta_src.items()
+        if _is_carried_meta_field(field, value)
     }
-    if carried_meta:
-        pipe.hset(k_meta(new, p), mapping=carried_meta)
+    if initial_meta:
+        pipe.hset(k_meta(new, p), mapping=initial_meta)
+    if ancestors:
+        pipe.sadd(k_ancestors(new, p), *ancestors)
     for member in roster:
         agent = member["agent"]
         fields = {k: v for k, v in r.hgetall(k_member(old, agent, p)).items() if k not in CARRY_FIELDS_SKIPPED}

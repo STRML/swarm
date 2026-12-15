@@ -115,9 +115,11 @@ git worktree add ../repo-worktrees/auth-db -b thebees/auth-db main
 
 3. **Write standalone brief files** for each worker containing: goal, owned files (and "do NOT touch" bounds),
    `plan-invariants.md` (if any), acceptance criteria, exact test/lint commands, commit expectations, a pre-`done`
-   self-deslop step (`thebees panel-check --base <base> --workspace .` to clear `slop_signals` before committing), and
-   instruction to finish with `thebees send --room "$R" --from <id> --to coordinator --kind done` naming its branch, full
-   HEAD SHA, and test output.
+   self-deslop step (`thebees panel-check --base <base> --workspace .` to clear `slop_signals` before committing),
+   instruction to write scratch/probe files with your file-write tool rather than a shell heredoc, and instruction to
+   finish with `thebees send --room "$R" --from <id> --to coordinator --kind done` naming its branch, full HEAD SHA, and
+   the output of the test command required by the brief on that exact HEAD (explicitly naming any failing, uncompiled,
+   or sandbox-blocked suite - never summarizing red or skipped suites as passing).
 
 4. **Spawn implementation workers ONLY** (do **not** spawn diff verifiers yet — Phase 2 verifiers must start cold once
    diffs exist). On macOS, run `thebees spawn` outside any Seatbelt sandbox (inside a sandbox it exits `4` before joining
@@ -145,9 +147,10 @@ thebees --room "$R" wait --as coordinator --wake-kinds question,verdict,done,sys
 Answer worker questions promptly; if a `system` post reports a crash, check `roster` / logs and respawn (respawning
 preserves the member's cursor).
 
-6. **Transition to Phase 2 (automatic):** As soon as a track's worker posts `--kind done` (verify `git status` is clean
-   and record its exact HEAD SHA), **immediately move that track into Phase 2** without waiting for user input. (Wait
-   for all tracks first if you are verifying a combined integration branch instead of per-track worktrees.)
+6. **Transition to Phase 2 (automatic):** As soon as a track's worker posts `--kind done` (verify `git status` is clean,
+   record its exact HEAD SHA, and reject any `done` post whose test output is red or not from that HEAD), **immediately
+   move that track into Phase 2** without waiting for user input. (Wait for all tracks first if you are verifying a
+   combined integration branch instead of per-track worktrees.)
 
 ---
 
@@ -258,10 +261,10 @@ git -C <repo> worktree remove <wt> || (trash <wt> && git -C <repo> worktree prun
 thebees done --room "$R" --from coordinator "Auth refactor landed and verified."
 ```
 
-Every remaining worker retires (`state=retired`) and exits cleanly. `thebees board` marks the room `✓ finished`. If your
-current working directory is not the tracks' repository, `thebees done`'s built-in `panel clean` skips tracks in other
-repos and leaves detached `panel-wt-*` worktrees behind — run `thebees panel clean --room "$R" --repo <repo>` for each
-target repo. Audit `git -C <repo> worktree list`, remove any remaining clean merged/retired worktrees (`git worktree
+Every remaining worker retires (`state=retired`) and exits cleanly. `thebees board` marks the room `✓ finished`.
+`thebees panel reverify` automatically prunes superseded `panel-wt-*` checkouts once no live verifier uses them, and
+`thebees done` cleans panel worktrees across every declared track repository (run `thebees panel clean --room "$R" --all-repos`
+manually if a swarm ends from inside a sandbox). Audit `git -C <repo> worktree list`, remove any remaining clean merged/retired worktrees (`git worktree
 remove` or `trash` + `git worktree prune`), prune temporary briefs, and report the complete, verified summary to the
 user.
 
