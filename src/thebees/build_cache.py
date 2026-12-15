@@ -30,6 +30,7 @@ import shutil
 import string
 import subprocess
 import sys
+import time
 
 try:
     import tomllib
@@ -354,14 +355,14 @@ def _cache_rel_ancestors(entry_path, root):
 
 
 def _tree_lock_file(real_root, rel_path, *, leaf=False):
-    """Lock filename under `<real_root>/.locks/`.
+    """Single-protocol v1 lock filename under `<real_root>/.locks/`.
 
-    Subtree locks use `<sha256(rel_path)[:24]>.lock` (preserving compatibility with single-path locks);
-    leaf-only locks use `leaf-<sha256(rel_path)[:24]>.lock`.
+    Subtree locks (`sub-<hash>.lock`) guard `rel_path` and every descendant; leaf locks (`leaf-<hash>.lock`)
+    guard direct use of `rel_path` so ancestor locks block child deletion without colliding with siblings.
     """
-    digest = hashlib.sha256(rel_path.encode("utf-8", "surrogateescape")).hexdigest()[:24]
-    name = f"leaf-{digest}.lock" if leaf else f"{digest}.lock"
-    return os.path.join(real_root, LOCK_DIR, name)
+    kind = "leaf" if leaf else "sub"
+    digest = hashlib.sha256(f"{kind}\x00{rel_path}".encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    return os.path.join(real_root, LOCK_DIR, f"{kind}-{digest}.lock")
 
 
 def _required_worker_lock_files(directory, root):
@@ -373,13 +374,31 @@ def _required_worker_lock_files(directory, root):
     return rr, sorted(set(files))
 
 
-def acquire_cache_locks(dirs, *, root):
-    """Acquire hierarchical shared flocks (`LOCK_SH`) outside cleanable targets for active worker cache dirs.
+CACHE_LOCK_TIMEOUT_SECONDS = 2.0
+
+
+def _flock_shared_bounded(fd, timeout=CACHE_LOCK_TIMEOUT_SECONDS):
+    """Acquire `LOCK_SH` with non-blocking retries up to `timeout` seconds; returns True on success."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.025)
+        except OSError:
+            return False
+
+
+def acquire_cache_locks(dirs, *, root, timeout=CACHE_LOCK_TIMEOUT_SECONDS):
+    """Acquire hierarchical shared flocks (`LOCK_SH|LOCK_NB`, bounded retry) outside cleanable targets.
 
     Takes subtree locks on every ancestor prefix down to each cache dir (so GC cannot delete a stamped parent
     containing a live nested cache) and a leaf lock on the cache dir itself (so GC cannot delete a nested
     child under a live parent cache) without blocking sibling workers. Acquisition is all-or-nothing per
-    directory: if any required lock fails, every FD obtained for that directory is released and omitted.
+    directory: if any required lock fails or times out, every FD obtained for that directory is released.
     """
     fds = []
     if not root or "\x00" in root:
@@ -412,10 +431,9 @@ def acquire_cache_locks(dirs, *, root):
             except OSError:
                 ok = False
                 break
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH)
+            if _flock_shared_bounded(fd, timeout=timeout):
                 batch.append((lp, fd))
-            except OSError:
+            else:
                 with contextlib.suppress(OSError):
                     os.close(fd)
                 ok = False
@@ -437,45 +455,40 @@ def release_cache_locks(fds):
             os.close(fd)
 
 
-def lock_workspace_caches(cfg, workspace, *, seat_kind=None):
-    """Touch and acquire shared `LOCK_SH` flocks on every build-cache dir used by `workspace`."""
+def lock_workspace_caches(cfg, workspace, *, seat_kind=None, timeout=CACHE_LOCK_TIMEOUT_SECONDS):
+    """Acquire shared `LOCK_SH` flocks BEFORE stamping `.last_used` for every cache dir used by `workspace`."""
     try:
-        _, writable = env_for_workspace(cfg, workspace, base_env={}, seat_kind=seat_kind, touch=True)
+        _, writable = env_for_workspace(cfg, workspace, base_env={}, seat_kind=seat_kind, touch=False)
     except RuntimeError:
         return []
     if not writable:
         return []
-    return acquire_cache_locks(writable, root=cache_root(cfg))
-
-
-def _descendant_lock_files(entry_path, real_root):
-    """Return existing subtree lock files for any `.last_used`-stamped descendants under `entry_path`."""
-    extra = []
-    for dirpath, dirnames, filenames in os.walk(entry_path, followlinks=False):
-        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
-        if dirpath == entry_path:
+    root = cache_root(cfg)
+    held = []
+    for d in writable:
+        fds = acquire_cache_locks([d], root=root, timeout=timeout)
+        if not fds:
             continue
-        if STAMP_FILE in filenames:
-            rel = os.path.relpath(os.path.realpath(dirpath), real_root)
-            lp = _tree_lock_file(real_root, rel, leaf=False)
-            if os.path.exists(lp):
-                extra.append(lp)
-    return extra
+        if _touch_stamp(d, root=root):
+            held.extend(fds)
+        else:
+            release_cache_locks(fds)
+    return held
 
 
 @contextlib.contextmanager
 def try_lock_cache_tree_exclusive(entry_path, *, root, create=True):
     """Try to acquire exclusive non-blocking flocks proving neither `entry_path`, any descendant, nor any
-    containing ancestor is in use by a live worker (including workers holding single-path `<hash>.lock`).
+    containing ancestor is in use by a live worker.
     """
     real_root, prefixes = _cache_rel_ancestors(entry_path, root)
     if not prefixes:
         yield False
         return
-    required_files = [_tree_lock_file(real_root, prefixes[-1], leaf=False)]
-    required_files.extend(_tree_lock_file(real_root, anc, leaf=True) for anc in prefixes[:-1])
-    required_files.extend(_descendant_lock_files(entry_path, real_root))
-    ordered_files = sorted(set(required_files))
+    ordered_files = sorted({
+        _tree_lock_file(real_root, prefixes[-1], leaf=False),
+        *(_tree_lock_file(real_root, anc, leaf=True) for anc in prefixes[:-1]),
+    })
 
     base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     flags = base_flags | (os.O_CREAT if create else 0)
@@ -538,8 +551,8 @@ def _worktree_lock_path(state_root, real_wt):
     return os.path.join(real_root, WORKTREE_LOCK_DIR, f"{digest}.lock")
 
 
-def lock_panel_worktree(workspace, state_root):
-    """Acquire a shared `LOCK_SH` flock pinning `workspace`'s `panel-wt-*` checkout locally across rolls/DBs."""
+def lock_panel_worktree(workspace, state_root, *, timeout=CACHE_LOCK_TIMEOUT_SECONDS):
+    """Acquire a bounded shared `LOCK_SH|LOCK_NB` flock pinning `workspace`'s `panel-wt-*` checkout locally."""
     wt_root = _panel_wt_root_for(workspace, state_root)
     if wt_root is None:
         return None
@@ -553,13 +566,11 @@ def lock_panel_worktree(workspace, state_root):
         fd = os.open(lock_path, flags, 0o600)
     except OSError:
         return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
+    if _flock_shared_bounded(fd, timeout=timeout):
         return fd
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        return None
+    with contextlib.suppress(OSError):
+        os.close(fd)
+    return None
 
 
 @contextlib.contextmanager

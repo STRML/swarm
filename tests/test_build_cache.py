@@ -327,6 +327,22 @@ class BuildCacheEnvTests(unittest.TestCase):
         finally:
             build_cache.release_cache_locks(fds)
 
+        # Fail-closed: if a worker cannot acquire cache locks (e.g. FD exhaustion / OSError), no cache env is injected.
+        w_stub = types.SimpleNamespace(
+            agent="builder",
+            room="r1",
+            url="redis://127.0.0.1:6379/0",
+            workspace=self.repo,
+            cfg=sym_cfg,
+            seat={"kind": "claude"},
+            _cache_locks={},
+        )
+        w_stub._ensure_cache_locks = worker.Worker._ensure_cache_locks.__get__(w_stub, worker.Worker)
+        with mock.patch.object(build_cache, "acquire_cache_locks", return_value=[]):
+            env_fail, writable_fail = worker._base_env_with_cache(w_stub, "sid-1")
+        self.assertNotIn("CARGO_TARGET_DIR", env_fail)
+        self.assertEqual(writable_fail, [])
+
 
 if __name__ == "__main__":
     unittest.main()

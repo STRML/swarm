@@ -1402,11 +1402,17 @@ class Worker:
         self._cache_locks = {}
         wt_lock = None
         try:
-            wt_lock = build_cache.lock_panel_worktree(getattr(self, "workspace", ""), store.state_root())
+            ws = getattr(self, "workspace", "")
+            sroot = store.state_root()
+            wt_lock = build_cache.lock_panel_worktree(ws, sroot)
+            if wt_lock is None and build_cache._panel_wt_root_for(ws, sroot) is not None:
+                sys.stderr.write(
+                    f"thebees worker: warning: could not acquire local worktree pin for {ws}\n"
+                )
             cfg = getattr(self, "cfg", None)
             _, writable = build_cache.env_for_workspace(
-                cfg, getattr(self, "workspace", ""), base_env={},
-                seat_kind=(getattr(self, "seat", None) or {}).get("kind"), touch=True,
+                cfg, ws, base_env={},
+                seat_kind=(getattr(self, "seat", None) or {}).get("kind"), touch=False,
             )
             self._ensure_cache_locks(writable, cfg)
             self.record_spawn_flags()
@@ -1426,19 +1432,28 @@ class Worker:
             self.unlock()
 
     def _ensure_cache_locks(self, writable_dirs, cfg):
-        """Acquire and retain `LOCK_SH` on any newly injected build-cache dirs for the worker's lifetime."""
+        """Acquire `LOCK_SH` BEFORE stamping `.last_used`; returns the subset of dirs successfully locked and stamped."""
         if not writable_dirs:
-            return
+            return []
         locks = getattr(self, "_cache_locks", None)
         if locks is None:
-            return
+            return []
         root = build_cache.cache_root(cfg)
+        locked = []
         for d in writable_dirs:
             if d in locks:
+                if build_cache._touch_stamp(d, root=root):
+                    locked.append(d)
                 continue
             fds = build_cache.acquire_cache_locks([d], root=root)
-            if fds:
+            if not fds:
+                continue
+            if build_cache._touch_stamp(d, root=root):
                 locks[d] = fds
+                locked.append(d)
+            else:
+                build_cache.release_cache_locks(fds)
+        return locked
 
     def refuse_if_not_local(self):
         """In a local-only room a worker whose seat or model is not local retires at once, with a post saying why."""
@@ -2170,17 +2185,23 @@ def _base_env_with_cache(w, sid):
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",
     )
+    ensure_locks = getattr(w, "_ensure_cache_locks", None)
+    cfg = getattr(w, "cfg", None)
     cache_env, writable_dirs = build_cache.env_for_workspace(
-        getattr(w, "cfg", None),
+        cfg,
         getattr(w, "workspace", ""),
         env,
         seat_kind=(getattr(w, "seat", None) or {}).get("kind"),
+        touch=not callable(ensure_locks),
     )
+    if callable(ensure_locks) and writable_dirs:
+        locked_dirs = set(ensure_locks(writable_dirs, cfg))
+        unlocked_dirs = set(writable_dirs) - locked_dirs
+        if unlocked_dirs:
+            cache_env = {k: v for k, v in cache_env.items() if v not in unlocked_dirs}
+            writable_dirs = [d for d in writable_dirs if d in locked_dirs]
     if cache_env:
         env.update(cache_env)
-    ensure_locks = getattr(w, "_ensure_cache_locks", None)
-    if callable(ensure_locks) and writable_dirs:
-        ensure_locks(writable_dirs, getattr(w, "cfg", None))
     return env, writable_dirs
 
 
