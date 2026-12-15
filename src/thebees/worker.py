@@ -2118,7 +2118,7 @@ def is_silent_reply(text):
 
 # ---- seats: (worker, prompt, session_id) -> (argv, stdin, env) ---------------
 
-def base_env(w, sid):
+def _base_env_with_cache(w, sid):
     extra_dirs = [os.path.dirname(sys.executable)]
     if os.environ.get("THEBEES_BIN"):
         extra_dirs.insert(0, os.path.dirname(os.path.abspath(os.environ["THEBEES_BIN"])))
@@ -2142,7 +2142,7 @@ def base_env(w, sid):
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",
     )
-    cache_env, _ = build_cache.env_for_workspace(
+    cache_env, writable_dirs = build_cache.env_for_workspace(
         getattr(w, "cfg", None),
         getattr(w, "workspace", ""),
         env,
@@ -2150,7 +2150,11 @@ def base_env(w, sid):
     )
     if cache_env:
         env.update(cache_env)
-    return env
+    return env, writable_dirs
+
+
+def base_env(w, sid):
+    return _base_env_with_cache(w, sid)[0]
 
 
 def isolated(seat):
@@ -2284,32 +2288,34 @@ def claude_seat(w, prompt, sid):
     return argv, prompt, env
 
 
-def codex_launch(w, sid):
-    env = base_env(w, sid)
+def _codex_launch_with_cache(w, sid):
+    env, writable_dirs = _base_env_with_cache(w, sid)
     head = launcher(w, "codex")
     if isolated(w.seat):
         env["CODEX_HOME"] = isolate.prepare_codex_home(w)
         head += isolate.codex_flags(w.seat["endpoint"])
         isolate.exempt_from_proxy(env, isolate.endpoint_host(w.seat["endpoint"]))
+    return head, env, writable_dirs
+
+
+def codex_launch(w, sid):
+    head, env, _ = _codex_launch_with_cache(w, sid)
     return head, env
 
 
 def codex_seat(w, prompt, sid):
-    head, env = codex_launch(w, sid)
+    head, env, writable_dirs = _codex_launch_with_cache(w, sid)
     model = ["-m", w.model] if w.model else []
     effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
     compact_tokens = 0 if thebees_config.is_local(w.seat) else int(getattr(w, "compact_tokens", 0) or 0)
     has_compact = any("model_auto_compact_token_limit=" in a for a in head)
     compact = ["-c", f"model_auto_compact_token_limit={compact_tokens}"] if compact_tokens > 0 and not has_compact else []
-    _, writable_dirs = build_cache.env_for_workspace(
-        getattr(w, "cfg", None), getattr(w, "workspace", ""), os.environ, seat_kind="codex", touch=False,
-    )
     if sid:
         # `codex exec resume` takes no -s and does not inherit the first turn's sandbox; without this a resumed
         # turn runs read-only and the worker cannot edit its worktree.
         sandbox = ["-c", 'sandbox_mode="workspace-write"']
         if writable_dirs:
-            sandbox += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps(writable_dirs)}"]
+            sandbox += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps(writable_dirs, ensure_ascii=False)}"]
         return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *sandbox, *model, *effort, *compact, sid, "-"], prompt, env
     add_dirs = [arg for d in writable_dirs for arg in ("--add-dir", d)]
     argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *add_dirs, *model, *effort, *compact, "-"]

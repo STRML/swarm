@@ -141,7 +141,7 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | `thebees ratings fetch` | Fill your private [ratings file](seats.md#ratings) from the Artificial Analysis API with your own key |
 | `thebees rates [--role ROLE]` | List API list prices per 1M tokens, lowest price per token first. Without `--role`, it lists your configured models and every other known one. `?` means no known price. With a [ratings file](seats.md#ratings) it also compares models |
 | `thebees doctor` | Check Redis, config, seat binaries on `PATH`, the probe of each local seat, and the optional rule for Codex seats |
-| `thebees gc [--dry-run] [--panels] [--caches] [--logs] [--max-age DAYS] [--all-caches] [--force] [--json]` | Reclaim orphaned/unreferenced `panel-wt-*` detached worktrees, stale shared build caches, and (opt-in `--logs`) old inactive room state directories while protecting live verifiers, active repo caches, live worker PIDs, and reserved state directories (`blocked`, `.headroom`) |
+| `thebees gc [--dry-run] [--panels] [--caches] [--logs] [--max-age DAYS] [--all-caches] [--force] [--json]` | Reclaim orphaned/unreferenced `panel-wt-*` detached worktrees and stale `.last_used`-stamped build caches (default: `--panels` + `--caches`; opt-in `--logs` cleans old inactive room state). Protects non-retired workers/verifiers, active panel heads, live worker PIDs, and reserved state dirs (`blocked`, `.headroom`); fails closed when Redis is unreachable unless `--force` is passed. Note: `THEBEES_STATE_DIR` is shared across Redis URLs using the same key prefix |
 
 ## Environment variables
 

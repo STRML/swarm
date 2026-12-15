@@ -139,14 +139,16 @@ vendor_penalty: 5
 # Optional failover for blocked role-spawned workers (off by default; see docs/seats.md#recover-a-blocked-seat):
 # failover: true               # move a blocked role worker to another seat in the same band (at most once per hour; pinned seats stay blocked)
 
-# Optional shared per-repo build cache across worktrees and panel-wt-* checkouts (off by default):
+# Optional shared per-repo build cache across worktrees (off by default).
+# `panel-wt-*` verifier checkouts use a separate `<repo_id>-panel` key so untrusted PR builds stay isolated
+# from the primary checkout and builder worktrees; concurrent Cargo builders serialize on Cargo's target lock:
 # build_cache:
 #   enabled: true              # inject CARGO_TARGET_DIR per repo (via git --git-common-dir) and optional sccache
 #   dir: ~/.cache/thebees/build
 #   cargo: true
 #   sccache: auto              # auto | true | false (skipped for Codex workspace-write Seatbelt seats)
 #   max_age_days: 14           # default age threshold for `thebees gc`
-#   env: {}                    # custom VAR: "{cache_dir}/tool/{repo_id}" templates
+#   env: {}                    # custom VAR: "{cache_dir}/tool/{repo_id}" templates (must stay inside cache_dir)
 
 # Extra flags passed to every `claude` seat (headless runs cannot answer prompts).
 claude_flags: >-

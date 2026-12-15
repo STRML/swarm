@@ -13,7 +13,7 @@ try:
 except ImportError:
     fakeredis = None
 
-from thebees import build_cache, cli, panel_cmd, store
+from thebees import build_cache, cli, gc, panel_cmd, store
 
 
 def _git(repo, *args):
@@ -33,6 +33,11 @@ def _init_repo(path):
     return _git(path, "rev-parse", "HEAD")
 
 
+def _age_path(path, seconds):
+    ts = time.time() - seconds
+    os.utime(path, (ts, ts))
+
+
 @unittest.skipIf(fakeredis is None, "fakeredis not installed")
 class ThebeesGcTests(unittest.TestCase):
     def setUp(self):
@@ -44,6 +49,8 @@ class ThebeesGcTests(unittest.TestCase):
         self.cfg_path = os.path.join(self.tmp, "config.yaml")
         os.makedirs(self.state, exist_ok=True)
         os.makedirs(self.cache, exist_ok=True)
+        with open(os.path.join(self.cache, build_cache.CACHE_ROOT_MARKER), "wb"):
+            pass
         with open(self.cfg_path, "w", encoding="utf-8") as handle:
             handle.write(f"build_cache:\n  enabled: true\n  dir: {self.cache}\n  max_age_days: 7\n")
         self.head = _init_repo(self.repo)
@@ -85,119 +92,292 @@ class ThebeesGcTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("--max-age", err)
 
-    def test_gc_removes_inactive_and_orphan_panels_but_protects_active_verifier(self):
+    def test_gc_removes_inactive_and_orphan_panels_protects_active_recent_locked_and_updates_redis(self):
         active_wt = os.path.join(self.state, "room-live", f"{panel_cmd.WORKTREE_PREFIX}t1-{self.head[:12]}")
         stale_wt = os.path.join(self.state, "room-done", f"{panel_cmd.WORKTREE_PREFIX}t2-{self.head[:12]}")
+        recent_wt = os.path.join(self.state, "room-done", f"{panel_cmd.WORKTREE_PREFIX}recent-{self.head[:12]}")
+        locked_wt = os.path.join(self.state, "room-done", f"{panel_cmd.WORKTREE_PREFIX}locked-{self.head[:12]}")
         orphan_wt = os.path.join(self.state, "room-dead", f"{panel_cmd.WORKTREE_PREFIX}orphan-deadbeef")
-        os.makedirs(os.path.dirname(active_wt), exist_ok=True)
-        os.makedirs(os.path.dirname(stale_wt), exist_ok=True)
-        os.makedirs(orphan_wt, exist_ok=True)
-        _git(self.repo, "worktree", "add", "-q", "--detach", active_wt, self.head)
-        _git(self.repo, "worktree", "add", "-q", "--detach", stale_wt, self.head)
+        for d in (os.path.dirname(active_wt), os.path.dirname(stale_wt), orphan_wt):
+            os.makedirs(d, exist_ok=True)
+        for wt in (active_wt, stale_wt, recent_wt, locked_wt):
+            _git(self.repo, "worktree", "add", "-q", "--detach", wt, self.head)
+        _git(self.repo, "worktree", "lock", locked_wt)
         with open(os.path.join(orphan_wt, "junk.bin"), "wb") as handle:
             handle.write(b"0" * 4096)
+        for old_wt in (stale_wt, locked_wt, orphan_wt):
+            _age_path(old_wt, 600)
 
-        # Register active verifier in Redis for room-live.
         store.join_member(
             self.r, "room-live", "v-exec", role="verifier", workspace=active_wt, harness="claude", model="m",
         )
         store.touch_presence(self.r, "room-live", "v-exec")
+        store.join_member(
+            self.r, "room-done", "v-old", role="verifier", workspace=stale_wt, harness="claude", model="m",
+        )
+        self.r.hset(store.k_member("room-done", "v-old"), "state", "retired")
+        other_sha = "f" * 40
+        self.r.hset(
+            store.k_meta("room-done"),
+            store.panel_state_field("t2"),
+            json.dumps({
+                "expected_lenses": ["executor"], "base_sha": self.head, "head_sha": other_sha,
+                "repo_root": self.repo, "sha_wts": {self.head: stale_wt, other_sha: "/tmp/keep"},
+            }),
+        )
 
-        # Dry run reports stale + orphan, leaves everything untouched.
         code, data, _, err = self.run_gc("--dry-run", "--panels")
         self.assertEqual(code, 0, err)
-        removed_paths = {x["path"] for x in data["removed"]}
-        self.assertEqual(removed_paths, {stale_wt, orphan_wt})
+        self.assertEqual({x["path"] for x in data["removed"]}, {stale_wt, orphan_wt})
         self.assertTrue(os.path.isdir(stale_wt) and os.path.isdir(orphan_wt) and os.path.isdir(active_wt))
 
-        # Real run removes stale + orphan and keeps active_wt.
         code, data, _, err = self.run_gc("--panels")
         self.assertEqual(code, 0, err)
         self.assertFalse(os.path.lexists(stale_wt))
         self.assertFalse(os.path.lexists(orphan_wt))
         self.assertTrue(os.path.isdir(active_wt))
+        self.assertTrue(os.path.isdir(recent_wt), "brand-new worktree must be kept during grace window")
+        self.assertTrue(os.path.isdir(locked_wt), "locked worktree must survive")
+        state_after = store.parse_panel_state(self.r.hget(store.k_meta("room-done"), store.panel_state_field("t2")))
+        self.assertEqual(state_after["sha_wts"], {other_sha: "/tmp/keep"})
         listed = _git(self.repo, "worktree", "list", "--porcelain")
         self.assertNotIn(os.path.realpath(stale_wt), listed)
         self.assertIn(os.path.realpath(active_wt), listed)
+        _git(self.repo, "worktree", "unlock", locked_wt)
 
-    def test_gc_prunes_old_caches_and_keeps_recent_and_active_caches(self):
+    def test_gc_fails_closed_on_redis_scan_errors_and_protects_online_pids_not_present_and_panel_heads(self):
+        live_pid_wt = os.path.join(self.state, "room-pid", f"{panel_cmd.WORKTREE_PREFIX}pid-{self.head[:12]}")
+        not_present_wt = os.path.join(self.state, "room-np", f"{panel_cmd.WORKTREE_PREFIX}np-{self.head[:12]}")
+        inflight_wt = os.path.join(self.state, "room-inflight", f"{panel_cmd.WORKTREE_PREFIX}inf-{self.head[:12]}")
+        for wt in (live_pid_wt, not_present_wt, inflight_wt):
+            os.makedirs(os.path.dirname(wt), exist_ok=True)
+            _git(self.repo, "worktree", "add", "-q", "--detach", wt, self.head)
+            _age_path(wt, 600)
+
+        with open(os.path.join(self.state, "room-pid", "v-chaos.pid"), "w", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()}\n")
+        with open(os.path.join(self.state, "room-np", "corrupt.pid"), "w", encoding="utf-8") as handle:
+            handle.write("999999999999999999999999\n")
+        store.join_member(
+            self.r, "room-np", "v-np", role="verifier", workspace=not_present_wt, harness="claude", model="m",
+        )
+        self.r.xadd(store.k_stream("room-inflight"), store.make_fields("coord", "all", "open"))
+        self.r.hset(
+            store.k_meta("room-inflight"),
+            store.panel_state_field("t1"),
+            json.dumps({
+                "expected_lenses": ["chaos"], "base_sha": self.head, "head_sha": self.head,
+                "repo_root": self.repo, "sha_wts": {self.head: inflight_wt},
+            }),
+        )
+
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["removed"], [])
+        for wt in (live_pid_wt, not_present_wt, inflight_wt):
+            self.assertTrue(os.path.isdir(wt), f"{wt} must be protected")
+
+        stale_cache = os.path.join(self.cache, "cargo", "stale-repo-1111111111")
+        os.makedirs(stale_cache, exist_ok=True)
+        stamp = os.path.join(stale_cache, build_cache.STAMP_FILE)
+        with open(stamp, "wb"):
+            pass
+        _age_path(stamp, 20 * 86400)
+
+        with mock.patch.object(store, "list_rooms", side_effect=RuntimeError("timeout")):
+            code, data, _, _ = self.run_gc()
+        self.assertEqual(code, 0)
+        self.assertFalse(data["redis_connected"])
+        self.assertEqual(data["removed"], [])
+        self.assertTrue(os.path.isdir(stale_cache))
+
+        # Per-room list_roster failure protects that room AND skips caches without --force.
+        self.r.xadd(store.k_stream("room-err"), store.make_fields("coord", "all", "open"))
+        err_wt = os.path.join(self.state, "room-err", f"{panel_cmd.WORKTREE_PREFIX}err-{self.head[:12]}")
+        os.makedirs(os.path.dirname(err_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", err_wt, self.head)
+        _age_path(err_wt, 600)
+        real_roster = store.list_roster
+
+        def fail_room_err(r, room, *a, **kw):
+            if room == "room-err":
+                raise RuntimeError("roster timeout")
+            return real_roster(r, room, *a, **kw)
+
+        with mock.patch.object(store, "list_roster", side_effect=fail_room_err):
+            code, data, _, _ = self.run_gc()
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.isdir(err_wt), "unreadable room worktree must survive")
+        self.assertTrue(os.path.isdir(stale_cache), "incomplete scan must skip cache GC without --force")
+
+    def test_gc_prunes_old_stamped_caches_honors_marker_custom_templates_and_offline_guard(self):
         old_cache = os.path.join(self.cache, "cargo", "old-repo-1111111111")
         recent_cache = os.path.join(self.cache, "cargo", "recent-repo-2222222222")
-        active_id, _ = build_cache.repo_identity(self.repo)
+        foreign_dir = os.path.join(self.cache, "foreign", "unrelated-app")
+        active_id, active_slug = build_cache.repo_identity(self.repo)
         active_cache = os.path.join(self.cache, "cargo", active_id)
 
         for d in (old_cache, recent_cache, active_cache):
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, "artifact.rlib"), "wb") as handle:
                 handle.write(b"x" * 2048)
-            stamp = os.path.join(d, build_cache.STAMP_FILE)
-            with open(stamp, "wb"):
+            with open(os.path.join(d, build_cache.STAMP_FILE), "wb"):
                 pass
+        os.makedirs(foreign_dir, exist_ok=True)
+        with open(os.path.join(foreign_dir, "precious.dat"), "wb") as handle:
+            handle.write(b"keep")
+        _age_path(foreign_dir, 30 * 86400)
+
+        # Custom templates: 1-level shared sccache, 2-level repo_slug, 3-level go/mod/{repo_id}.
+        with open(self.cfg_path, "w", encoding="utf-8") as handle:
+            handle.write(
+                f"build_cache:\n  enabled: true\n  dir: {self.cache}\n  max_age_days: 7\n"
+                "  env:\n"
+                "    SCCACHE_DIR: '{cache_dir}/sccache'\n"
+                "    UV_CACHE_DIR: '{cache_dir}/uv/{repo_slug}'\n"
+                "    GOMODCACHE: '{cache_dir}/go/mod/{repo_id}'\n"
+            )
+        cfg = {"build_cache": build_cache.parse_config({
+            "enabled": True, "dir": self.cache, "max_age_days": 7,
+            "env": {
+                "SCCACHE_DIR": "{cache_dir}/sccache",
+                "UV_CACHE_DIR": "{cache_dir}/uv/{repo_slug}",
+                "GOMODCACHE": "{cache_dir}/go/mod/{repo_id}",
+            },
+        })}
+        build_cache.env_for_workspace(cfg, self.repo, base_env={})
+        os.makedirs(os.path.join(self.cache, "sccache", "0"), exist_ok=True)
 
         old_ts = time.time() - 20 * 86400
-        os.utime(os.path.join(old_cache, build_cache.STAMP_FILE), (old_ts, old_ts))
-        os.utime(os.path.join(active_cache, build_cache.STAMP_FILE), (old_ts, old_ts))
+        for p in (
+            os.path.join(old_cache, build_cache.STAMP_FILE),
+            os.path.join(active_cache, build_cache.STAMP_FILE),
+            os.path.join(self.cache, "uv", active_slug, build_cache.STAMP_FILE),
+            os.path.join(self.cache, "go", "mod", active_id, build_cache.STAMP_FILE),
+        ):
+            os.utime(p, (old_ts, old_ts))
 
         store.join_member(
             self.r, "room-live", "builder", role="builder", workspace=self.repo, harness="codex", model="m",
         )
         store.touch_presence(self.r, "room-live", "builder")
 
+        # Offline Redis refuses cache GC without --force.
+        code, data, _, _ = self.run_gc("--caches", "--all-caches", redis_obj="FAIL")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["removed"], [])
+        self.assertTrue(os.path.isdir(old_cache))
+
+        # Missing root marker refuses cache GC even when Redis is up.
+        marker = os.path.join(self.cache, build_cache.CACHE_ROOT_MARKER)
+        os.unlink(marker)
+        code, data, _, _ = self.run_gc("--caches", "--all-caches")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["removed"], [])
+        self.assertTrue(os.path.isdir(old_cache))
+        with open(marker, "wb"):
+            pass
+
+        # Real run removes old_cache only; keeps recent, active cargo, active custom templates, and unstamped foreign dir.
         code, data, _, err = self.run_gc("--caches", "--max-age", "7")
         self.assertEqual(code, 0, err)
         self.assertEqual([x["path"] for x in data["removed"]], [old_cache])
         self.assertFalse(os.path.lexists(old_cache))
-        self.assertTrue(os.path.isdir(recent_cache), "recent cache is kept")
-        self.assertTrue(os.path.isdir(active_cache), "active repo cache is kept even if stamp is old")
+        self.assertTrue(os.path.isdir(recent_cache))
+        self.assertTrue(os.path.isdir(active_cache))
+        self.assertTrue(os.path.isdir(os.path.join(self.cache, "sccache", "0")))
+        self.assertTrue(os.path.isdir(os.path.join(self.cache, "uv", active_slug)))
+        self.assertTrue(os.path.isdir(os.path.join(self.cache, "go", "mod", active_id)))
+        self.assertTrue(os.path.isfile(os.path.join(foreign_dir, "precious.dat")), "unstamped foreign dir must survive")
 
-        # --all-caches removes recent_cache too, still keeping active_cache.
+        # --all-caches removes recent_cache too, still keeping active caches and unstamped foreign dir.
         code, data, _, err = self.run_gc("--caches", "--all-caches")
         self.assertEqual(code, 0, err)
         self.assertEqual([x["path"] for x in data["removed"]], [recent_cache])
         self.assertFalse(os.path.lexists(recent_cache))
         self.assertTrue(os.path.isdir(active_cache))
+        self.assertTrue(os.path.isdir(os.path.join(self.cache, "uv", active_slug)))
+        self.assertTrue(os.path.isfile(os.path.join(foreign_dir, "precious.dat")))
 
-    def test_gc_skips_panels_when_redis_down_unless_forced(self):
-        stale_wt = os.path.join(self.state, "room-x", f"{panel_cmd.WORKTREE_PREFIX}offline-123456")
-        os.makedirs(stale_wt, exist_ok=True)
+    def test_gc_bare_repo_worktree_and_offline_force_and_safe_rmtree_guards(self):
+        bare = os.path.join(self.tmp, "bare.git")
+        _git(self.tmp, "clone", "-q", "--bare", self.repo, bare)
+        bare_wt = os.path.join(self.state, "room-bare", f"{panel_cmd.WORKTREE_PREFIX}bare-{self.head[:12]}")
+        os.makedirs(os.path.dirname(bare_wt), exist_ok=True)
+        _git(bare, "worktree", "add", "-q", "--detach", bare_wt, self.head)
+        _age_path(bare_wt, 600)
+
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([x["path"] for x in data["removed"]], [bare_wt])
+        self.assertFalse(os.path.lexists(bare_wt))
+        self.assertNotIn("prunable", _git(bare, "worktree", "list", "--porcelain"))
+
+        # Offline without --force skips; with --force removes unless live PID is present.
+        offline_wt = os.path.join(self.state, "room-off", f"{panel_cmd.WORKTREE_PREFIX}offline-123456")
+        os.makedirs(offline_wt, exist_ok=True)
+        _age_path(offline_wt, 600)
         code, data, _, _ = self.run_gc("--panels", redis_obj="FAIL")
         self.assertEqual(code, 0)
         self.assertEqual(data["removed"], [])
-        self.assertTrue(os.path.isdir(stale_wt))
+        self.assertTrue(os.path.isdir(offline_wt))
 
         code, data, _, _ = self.run_gc("--panels", "--force", redis_obj="FAIL")
         self.assertEqual(code, 0)
-        self.assertEqual([x["path"] for x in data["removed"]], [stale_wt])
-        self.assertFalse(os.path.lexists(stale_wt))
+        self.assertEqual([x["path"] for x in data["removed"]], [offline_wt])
+        self.assertFalse(os.path.lexists(offline_wt))
 
-    def test_gc_logs_prunes_only_old_inactive_rooms_and_protects_reserved_dirs(self):
+        # Direct _safe_rmtree_inside safety boundary tests.
+        outside = os.path.join(self.tmp, "outside-keep")
+        os.makedirs(outside, exist_ok=True)
+        link = os.path.join(self.state, "sym-dir")
+        os.symlink(outside, link)
+        with self.assertRaises(ValueError):
+            gc._safe_rmtree_inside(link, self.state)
+        with self.assertRaises(ValueError):
+            gc._safe_rmtree_inside(outside, self.state)
+        self.assertTrue(os.path.isdir(outside))
+
+    def test_gc_logs_prunes_only_old_inactive_rooms_and_protects_reserved_active_panel_and_offline(self):
         old_room = os.path.join(self.state, "old-room")
+        active_room = os.path.join(self.state, "active-room")
+        panel_room = os.path.join(self.state, "panel-room")
         live_pid_room = os.path.join(self.state, "pid-room")
         blocked_dir = os.path.join(self.state, "blocked")
         headroom_dir = os.path.join(self.state, ".headroom")
-        for d in (old_room, live_pid_room, blocked_dir, headroom_dir):
+        for d in (old_room, active_room, panel_room, live_pid_room, blocked_dir, headroom_dir):
             os.makedirs(d, exist_ok=True)
+        os.makedirs(os.path.join(panel_room, f"{panel_cmd.WORKTREE_PREFIX}leftover"), exist_ok=True)
+        self.r.xadd(store.k_stream("active-room"), store.make_fields("coord", "all", "open"))
+
         old_log = os.path.join(old_room, "worker.log")
         with open(old_log, "w", encoding="utf-8") as handle:
             handle.write("done\n")
         pid_file = os.path.join(live_pid_room, "worker.pid")
         with open(pid_file, "w", encoding="utf-8") as handle:
             handle.write(f"{os.getpid()}\n")
-        block_file = os.path.join(blocked_dir, "claude.json")
-        with open(block_file, "w", encoding="utf-8") as handle:
-            handle.write("{}\n")
-        headroom_file = os.path.join(headroom_dir, "cache.json")
-        with open(headroom_file, "w", encoding="utf-8") as handle:
-            handle.write("{}\n")
         old_ts = time.time() - 30 * 86400
-        for p in (old_log, old_room, pid_file, live_pid_room, block_file, blocked_dir, headroom_file, headroom_dir):
+        for p in (old_log, old_room, active_room, panel_room, pid_file, live_pid_room, blocked_dir, headroom_dir):
             os.utime(p, (old_ts, old_ts))
+
+        # Offline refuses logs without --force.
+        code, data, _, _ = self.run_gc("--logs", "--max-age", "7", redis_obj="FAIL")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["removed"], [])
+        self.assertTrue(os.path.isdir(old_room))
+
+        # Default no-flag `thebees gc` cleans panels+caches, NOT logs.
+        code, data, _, err = self.run_gc()
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(old_room), "bare gc must not delete room logs without --logs")
 
         code, data, _, err = self.run_gc("--logs", "--max-age", "7")
         self.assertEqual(code, 0, err)
         self.assertEqual([x["path"] for x in data["removed"]], [old_room])
         self.assertFalse(os.path.lexists(old_room))
-        self.assertTrue(os.path.isdir(live_pid_room))
+        self.assertTrue(os.path.isdir(active_room), "active Redis room must survive")
+        self.assertTrue(os.path.isdir(panel_room), "room with panel-wt-* must survive")
+        self.assertTrue(os.path.isdir(live_pid_room), "live PID room must survive")
         self.assertTrue(os.path.isdir(blocked_dir), "reserved blocked/ directory must never be pruned")
         self.assertTrue(os.path.isdir(headroom_dir), "reserved .headroom/ directory must never be pruned")
 

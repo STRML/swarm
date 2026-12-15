@@ -283,7 +283,7 @@ thebees panel spawn --room "$R" --workspace <repo> --base main
 
 ### Setup
 
-Run `thebees doctor` before starting a new installation, `thebees gc --dry-run` / `thebees gc` to reclaim orphaned `panel-wt-*` checkouts and stale shared build caches (enable `build_cache.enabled: true` in `~/.config/thebees/config.yaml` to share `CARGO_TARGET_DIR` across worktrees and verifiers), and `thebees selfupdate` (`--check` first to preview) when updating
+Run `thebees doctor` before starting a new installation, `thebees gc --dry-run` / `thebees gc` to reclaim orphaned `panel-wt-*` checkouts and stale shared build caches (bare `thebees gc` deletes both; enable `build_cache.enabled: true` in `~/.config/thebees/config.yaml` to share `CARGO_TARGET_DIR` across worktrees with `panel-wt-*` isolated to `<repo_id>-panel`), and `thebees selfupdate` (`--check` first to preview) when updating
 a local git checkout or git install (running workers reload automatically after a rebuild). If a Codex seat needs the
 optional `thebees init --codex-rule`, ask the user before running it. The rule lets `send`, `poll`, `state`, `tail`,
 `roster`, `wait`, `search`, and `notes` run outside the Codex sandbox without review in every session using that

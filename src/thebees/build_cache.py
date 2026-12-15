@@ -2,14 +2,18 @@
 
 Worktrees and per-commit verifier checkouts (`panel-wt-*`) otherwise each build their own 4-17 GB
 `target/` directory. When `build_cache.enabled` is true in `~/.config/thebees/config.yaml`, thebees maps
-all checkouts of the same repository (primary checkout, `.worktrees/*`, and `panel-wt-*`) onto one
-shared per-repo cache directory under `build_cache.dir` (default `~/.cache/thebees/build`).
+checkouts of the same repository onto a shared per-repo cache directory under `build_cache.dir` (default
+`~/.cache/thebees/build`), isolating `panel-wt-*` verifier checkouts into a separate `<repo_id>-panel`
+key so untrusted PR builds do not share artifacts with the primary checkout or builder worktrees.
 
 Safety invariants:
 - Opt-in (`enabled: false` by default) and always disableable with `THEBEES_NO_BUILD_CACHE=1`.
-- Never overrides an environment variable already set in the caller's environment.
-- Never overrides an explicit `target-dir` configured in `<workspace>/.cargo/config.toml` or `.cargo/config`.
-- Never follows symlinks when creating or stamping cache paths.
+- Never overrides an environment variable already set in the caller's environment (including
+  `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`).
+- Never overrides an explicit `target-dir` configured in `.cargo/config(.toml)` (workspace, ancestors,
+  or `$CARGO_HOME`).
+- Never follows symlinks when creating or stamping cache paths (`O_NOFOLLOW` + per-component checks),
+  and stamps a `.thebees-build-cache` root marker so `thebees gc` only cleans owned cache roots.
 - For Codex seats under `workspace-write`, returns writable cache directories so the caller can grant
   write access (`--add-dir` / `sandbox_workspace_write.writable_roots`) and skips `RUSTC_WRAPPER=sccache`
   because Seatbelt blocks local sockets to `sccache-server`.
@@ -21,16 +25,29 @@ import math
 import os
 import re
 import shutil
+import string
+import subprocess
 import sys
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None
 
 from thebees import panel
 
 DEFAULT_MAX_AGE_DAYS = 14
 SCCACHE_MODES = ("auto", "true", "false")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-CARGO_TARGET_DIR_RE = re.compile(r"^\s*target-dir\s*=", re.MULTILINE)
+CARGO_TARGET_DIR_RE = re.compile(
+    r"""^\s*(?:build\s*\.\s*)?(?:"target-dir"|'target-dir'|target-dir)\s*=""",
+    re.MULTILINE,
+)
 SLUG_BAD_RE = re.compile(r"[^a-z0-9._-]+")
 STAMP_FILE = ".last_used"
+CACHE_ROOT_MARKER = ".thebees-build-cache"
+PANEL_WORKTREE_PREFIX = "panel-wt-"
+ALLOWED_TEMPLATE_FIELDS = frozenset({"cache_dir", "repo_id", "repo_slug"})
 
 _WARNED_MISSING_SCCACHE = False
 
@@ -56,6 +73,23 @@ def default_config():
     }
 
 
+def _validate_env_template(key, template):
+    if "\x00" in template:
+        raise SystemExit(f"thebees config: build_cache.env.{key} cannot contain NUL bytes")
+    try:
+        parsed = list(string.Formatter().parse(template))
+    except ValueError as exc:
+        raise SystemExit(f"thebees config: build_cache.env.{key} has invalid template syntax: {exc}") from None
+    for _, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if conversion or format_spec or field_name not in ALLOWED_TEMPLATE_FIELDS:
+            raise SystemExit(
+                f"thebees config: build_cache.env.{key} may only use "
+                f"{sorted(ALLOWED_TEMPLATE_FIELDS)!r} placeholders, got {{{field_name}}}"
+            )
+
+
 def parse_config(raw):
     """Validate and normalize the optional `build_cache:` section of config.yaml."""
     out = default_config()
@@ -73,7 +107,7 @@ def parse_config(raw):
                 raise SystemExit(f"thebees config: build_cache.{key} must be true or false, got {raw[key]!r}")
             out[key] = raw[key]
     if "dir" in raw and raw["dir"] is not None:
-        if not isinstance(raw["dir"], str) or not raw["dir"].strip():
+        if not isinstance(raw["dir"], str) or not raw["dir"].strip() or "\x00" in raw["dir"]:
             raise SystemExit(f"thebees config: build_cache.dir must be a non-empty path string, got {raw['dir']!r}")
         out["dir"] = os.path.abspath(os.path.expanduser(raw["dir"].strip()))
     if "sccache" in raw and raw["sccache"] is not None:
@@ -100,6 +134,7 @@ def parse_config(raw):
                 raise SystemExit(f"thebees config: build_cache.env key {k!r} is not a valid environment variable name")
             if not isinstance(v, str):
                 raise SystemExit(f"thebees config: build_cache.env.{k} must be a string, got {v!r}")
+            _validate_env_template(k, v)
             cleaned[k] = v
         out["env"] = cleaned
     return out
@@ -136,20 +171,60 @@ def repo_identity(workspace):
                 anchor = os.path.realpath(common)
                 parent = os.path.dirname(anchor) if os.path.basename(anchor) == ".git" else anchor
                 name_hint = os.path.basename(parent) or name_hint
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     slug = _safe_slug(name_hint)
     digest = hashlib.sha1(anchor.encode("utf-8", "replace")).hexdigest()[:10]
     return f"{slug}-{digest}", slug
 
 
+def is_panel_worktree(workspace):
+    """True when `workspace` is an immutable detached `panel-wt-*` verifier checkout."""
+    if not workspace or "\x00" in workspace:
+        return False
+    return os.path.basename(os.path.realpath(workspace)).startswith(PANEL_WORKTREE_PREFIX)
+
+
 def _has_cargo_project(workspace):
     return os.path.isfile(os.path.join(workspace, "Cargo.toml"))
 
 
+def _toml_pins_target_dir(text):
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+            build = data.get("build")
+            if isinstance(build, dict) and "target-dir" in build:
+                return True
+            return False
+        except tomllib.TOMLDecodeError:
+            pass
+    return bool(CARGO_TARGET_DIR_RE.search(text))
+
+
+def _cargo_config_candidates(workspace):
+    candidates = []
+    cur = os.path.realpath(workspace)
+    while True:
+        candidates.append(os.path.join(cur, ".cargo", "config.toml"))
+        candidates.append(os.path.join(cur, ".cargo", "config"))
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    cargo_home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+    cargo_home = os.path.expanduser(cargo_home)
+    candidates.append(os.path.join(cargo_home, "config.toml"))
+    candidates.append(os.path.join(cargo_home, "config"))
+    return candidates
+
+
 def _cargo_config_pins_target_dir(workspace):
-    for rel in (".cargo/config.toml", ".cargo/config"):
-        path = os.path.join(workspace, rel)
+    seen = set()
+    for path in _cargo_config_candidates(workspace):
+        if path in seen:
+            continue
+        seen.add(path)
         if not os.path.isfile(path) or os.path.islink(path):
             continue
         try:
@@ -157,53 +232,112 @@ def _cargo_config_pins_target_dir(workspace):
                 text = handle.read(65_536)
         except OSError:
             continue
-        if CARGO_TARGET_DIR_RE.search(text):
+        if _toml_pins_target_dir(text):
             return True
     return False
 
 
-def _touch_stamp(directory):
+def _resolve_strict_subpath(path, root):
+    """Return a symlink-free path strictly inside `root`, or None if it escapes or hits a symlink."""
+    if not isinstance(path, str) or not path or "\x00" in path or "\x00" in root:
+        return None
+    if os.path.islink(root):
+        return None
+    norm_root = os.path.normpath(os.path.abspath(root))
+    norm_path = os.path.normpath(os.path.abspath(path))
+    if not norm_path.startswith(norm_root + os.sep):
+        return None
+    rel = os.path.relpath(norm_path, norm_root)
+    parts = [p for p in rel.split(os.sep) if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    real_root = os.path.realpath(norm_root)
+    cur = real_root
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return None
+    if not os.path.realpath(cur).startswith(real_root + os.sep):
+        return None
+    return cur
+
+
+def _touch_file_nofollow(path):
+    flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     try:
-        if os.path.islink(directory):
-            return
-        os.makedirs(directory, exist_ok=True)
-        stamp = os.path.join(directory, STAMP_FILE)
-        if os.path.islink(stamp):
-            return
-        with open(stamp, "ab"):
-            pass
-        os.utime(stamp, None)
+        os.utime(fd, None)
+    finally:
+        os.close(fd)
+
+
+def _touch_stamp(directory, root=None):
+    try:
+        if root is not None:
+            safe_dir = _resolve_strict_subpath(directory, root)
+            if safe_dir is None:
+                return False
+            real_root = os.path.realpath(os.path.abspath(root))
+            if os.path.islink(real_root):
+                return False
+            os.makedirs(real_root, exist_ok=True)
+            _touch_file_nofollow(os.path.join(real_root, CACHE_ROOT_MARKER))
+            rel = os.path.relpath(safe_dir, real_root)
+            cur = real_root
+            for part in rel.split(os.sep):
+                cur = os.path.join(cur, part)
+                if os.path.islink(cur):
+                    return False
+                try:
+                    os.mkdir(cur)
+                except FileExistsError:
+                    if os.path.islink(cur) or not os.path.isdir(cur):
+                        return False
+            target = safe_dir
+        else:
+            if os.path.islink(directory):
+                return False
+            os.makedirs(directory, exist_ok=True)
+            target = directory
+        _touch_file_nofollow(os.path.join(target, STAMP_FILE))
+        return True
     except OSError:
-        pass
+        return False
 
 
-def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=True):
+def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=True, respect_disable_env=True):
     """Return `(extra_env, writable_dirs)` to inject for a worker/verifier in `workspace`.
 
     Never overwrites variables already present in `base_env`.
     """
     global _WARNED_MISSING_SCCACHE
-    if os.environ.get("THEBEES_NO_BUILD_CACHE") in ("1", "true", "TRUE", "yes"):
+    if respect_disable_env and os.environ.get("THEBEES_NO_BUILD_CACHE") in ("1", "true", "TRUE", "yes"):
         return {}, []
     bc = (cfg or {}).get("build_cache")
     if not isinstance(bc, dict) or not bc.get("enabled"):
         return {}, []
-    if not workspace or not os.path.isdir(workspace):
+    if not workspace or "\x00" in workspace or not os.path.isdir(workspace):
         return {}, []
 
     existing = base_env if base_env is not None else os.environ
     root = cache_root(cfg)
     repo_id, repo_slug = repo_identity(workspace)
+    cache_repo_id = f"{repo_id}-panel" if is_panel_worktree(workspace) else repo_id
     extra = {}
     writable = []
 
     if bc.get("cargo", True) and _has_cargo_project(workspace):
-        if not existing.get("CARGO_TARGET_DIR") and not _cargo_config_pins_target_dir(workspace):
-            target_dir = os.path.join(root, "cargo", repo_id)
-            if touch:
-                _touch_stamp(target_dir)
-            extra["CARGO_TARGET_DIR"] = target_dir
-            writable.append(target_dir)
+        if (
+            not existing.get("CARGO_TARGET_DIR")
+            and not existing.get("CARGO_BUILD_TARGET_DIR")
+            and not _cargo_config_pins_target_dir(workspace)
+        ):
+            raw_target = os.path.join(root, "cargo", cache_repo_id)
+            safe_target = _resolve_strict_subpath(raw_target, root)
+            if safe_target is not None:
+                if not touch or _touch_stamp(safe_target, root=root):
+                    extra["CARGO_TARGET_DIR"] = safe_target
+                    writable.append(safe_target)
 
         sccache_mode = bc.get("sccache", "auto")
         # Codex workspace-write Seatbelt blocks local sockets to sccache-server; skip RUSTC_WRAPPER there.
@@ -217,20 +351,28 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
 
     custom = bc.get("env") or {}
     if custom:
-        subs = {"cache_dir": root, "repo_id": repo_id, "repo_slug": repo_slug}
+        subs = {"cache_dir": root, "repo_id": cache_repo_id, "repo_slug": repo_slug}
         for key, template in custom.items():
             if existing.get(key) or key in extra:
                 continue
             try:
                 value = template.format(**subs)
-            except (KeyError, ValueError) as exc:
+            except (KeyError, ValueError, IndexError, AttributeError, TypeError) as exc:
                 sys.stderr.write(f"thebees build_cache: skipping build_cache.env.{key}: {exc}\n")
                 continue
-            extra[key] = value
-            if value.startswith(root + os.sep) or value == root:
-                if touch:
-                    _touch_stamp(value)
-                if value not in writable:
-                    writable.append(value)
+            safe_val = _resolve_strict_subpath(value, root)
+            if safe_val is not None:
+                if not touch or _touch_stamp(safe_val, root=root):
+                    extra[key] = safe_val
+                    if safe_val not in writable:
+                        writable.append(safe_val)
+            elif "{cache_dir}" in template or os.path.normpath(os.path.abspath(value)).startswith(
+                os.path.normpath(os.path.abspath(root)) + os.sep
+            ):
+                sys.stderr.write(
+                    f"thebees build_cache: skipping build_cache.env.{key}: path escapes cache_dir or traverses a symlink\n"
+                )
+            else:
+                extra[key] = value
 
     return extra, writable
