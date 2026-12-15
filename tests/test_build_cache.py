@@ -269,6 +269,34 @@ class BuildCacheEnvTests(unittest.TestCase):
         self.assertIn(roots_arg, argv_resume)
         self.assertNotIn("\\ud83e", roots_arg)
 
+    def test_symlinked_cargo_config_honored_and_panel_slug_isolated(self):
+        cfg = {
+            "build_cache": build_cache.parse_config({
+                "enabled": True,
+                "dir": self.cache,
+                "cargo": True,
+                "env": {"UV_CACHE_DIR": "{cache_dir}/uv/{repo_slug}"},
+            })
+        }
+        panel_wt = os.path.join(self.tmp, f"{build_cache.PANEL_WORKTREE_PREFIX}main-123456")
+        _git(self.repo, "worktree", "add", "-q", "--detach", panel_wt, "HEAD")
+        _, slug = build_cache.repo_identity(self.repo)
+        env_builder, _ = build_cache.env_for_workspace(cfg, self.wt, base_env={})
+        env_panel, _ = build_cache.env_for_workspace(cfg, panel_wt, base_env={})
+        self.assertEqual(env_builder["UV_CACHE_DIR"], os.path.join(os.path.realpath(self.cache), "uv", slug))
+        self.assertEqual(env_panel["UV_CACHE_DIR"], os.path.join(os.path.realpath(self.cache), "uv", f"{slug}-panel"))
+        self.assertNotEqual(env_builder["UV_CACHE_DIR"], env_panel["UV_CACHE_DIR"])
+
+        # Symlinked .cargo/config.toml pinning target-dir must suppress CARGO_TARGET_DIR injection.
+        real_cfg = os.path.join(self.tmp, "shared-cargo-config.toml")
+        with open(real_cfg, "w", encoding="utf-8") as handle:
+            handle.write('[build]\ntarget-dir = "/opt/pinned-target"\n')
+        dot_cargo = os.path.join(self.wt, ".cargo")
+        os.makedirs(dot_cargo, exist_ok=True)
+        os.symlink(real_cfg, os.path.join(dot_cargo, "config.toml"))
+        env_pinned, _ = build_cache.env_for_workspace(cfg, self.wt, base_env={})
+        self.assertNotIn("CARGO_TARGET_DIR", env_pinned)
+
 
 if __name__ == "__main__":
     unittest.main()

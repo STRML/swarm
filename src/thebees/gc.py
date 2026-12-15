@@ -26,6 +26,8 @@ import subprocess
 import sys
 import time
 
+from typing import NamedTuple
+
 import redis
 
 from thebees import build_cache, config as thebees_config, panel, panel_cmd, spawn, store
@@ -88,6 +90,43 @@ def _room_has_live_pid(room_dir):
     return False
 
 
+class _ActiveState(NamedTuple):
+    r: object
+    workspaces: set
+    rooms: set
+    repo_ids: set
+    cache_paths: set
+    protected_rooms: set
+    incomplete: bool
+    room_to_canonical: dict
+    room_family: dict
+
+
+def _room_family_has_live_pid(state_root, room_names):
+    for name in room_names:
+        if not isinstance(name, str) or not name or "\x00" in name:
+            continue
+        rdir = os.path.join(state_root, name)
+        if not os.path.islink(rdir) and os.path.isdir(rdir) and _room_has_live_pid(rdir):
+            return True
+    return False
+
+
+def _member_has_live_pid_in_rooms(state_root, room_names, agent):
+    if not isinstance(agent, str) or not agent or "\x00" in agent:
+        return False
+    for name in room_names:
+        if not isinstance(name, str) or not name or "\x00" in name:
+            continue
+        rdir = os.path.join(state_root, name)
+        if os.path.islink(rdir) or not os.path.isdir(rdir):
+            continue
+        pid_file = os.path.join(rdir, f"{agent}.pid")
+        if not os.path.islink(pid_file) and store.may_be_running(pid_file):
+            return True
+    return False
+
+
 def _record_active_workspace(cfg, ws, active_workspaces, active_repo_ids, active_cache_paths):
     if not isinstance(ws, str) or not ws or "\x00" in ws:
         return
@@ -100,7 +139,7 @@ def _record_active_workspace(cfg, ws, active_workspaces, active_repo_ids, active
         repo_id, _ = build_cache.repo_identity(real)
         active_repo_ids.add(repo_id)
         active_repo_ids.add(f"{repo_id}-panel")
-        _, writable = build_cache.env_for_workspace(cfg, real, touch=False, respect_disable_env=False)
+        _, writable = build_cache.env_for_workspace(cfg, real, base_env={}, touch=False, respect_disable_env=False)
         for path in writable:
             try:
                 active_cache_paths.add(os.path.realpath(path))
@@ -108,59 +147,74 @@ def _record_active_workspace(cfg, ws, active_workspaces, active_repo_ids, active
                 pass
 
 
-def _active_state(url, cfg=None):
-    """Return `(r_or_none, active_workspaces, active_rooms, active_repo_ids, active_cache_paths, protected_rooms, incomplete)`."""
-    try:
-        r = store.connect(url)
-    except Exception:  # noqa: BLE001
-        return None, set(), set(), set(), set(), set(), True
+def _active_state(url, cfg=None, *, r=None, state_root=None):
+    """Snapshot live rooms, ancestors, workspaces, caches, and scan completeness from Redis."""
+    if r is None:
+        try:
+            r = store.connect(url)
+        except Exception:  # noqa: BLE001
+            return _ActiveState(None, set(), set(), set(), set(), set(), True, {}, {})
 
+    sroot = state_root or os.path.realpath(store.state_root())
     active_workspaces = set()
     active_rooms = set()
     active_repo_ids = set()
     active_cache_paths = set()
     protected_rooms = set()
+    room_to_canonical = {}
+    room_family = {}
     incomplete = False
     try:
         rows = store.list_rooms(r)
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write(f"thebees gc: warning: Redis room scan failed ({store.terminal_line(str(exc))}); treating as offline\n")
-        return None, active_workspaces, active_rooms, active_repo_ids, active_cache_paths, protected_rooms, True
+        return _ActiveState(None, active_workspaces, active_rooms, active_repo_ids, active_cache_paths, protected_rooms, True, room_to_canonical, room_family)
 
     for row in rows:
         room = row["room"] if isinstance(row, dict) else str(row)
         active_rooms.add(room)
+        ancestors = set()
         try:
-            active_rooms.update(store.room_ancestors(r, room))
+            ancestors = set(store.room_ancestors(r, room))
         except Exception as exc:  # noqa: BLE001
             protected_rooms.add(room)
             incomplete = True
             sys.stderr.write(
                 f"thebees gc: warning: cannot read ancestors for room {store.terminal_line(room)} "
-                f"({store.terminal_line(str(exc))}); protecting room and caches\n"
+                f"({store.terminal_line(str(exc))}); protecting rooms and caches\n"
             )
+        family = {room} | ancestors
+        active_rooms.update(family)
+        for name in family:
+            room_to_canonical[name] = room
+            room_family.setdefault(name, set()).update(family)
+
         try:
             roster = store.list_roster(r, room)
         except Exception as exc:  # noqa: BLE001
-            protected_rooms.add(room)
+            protected_rooms.update(family)
             incomplete = True
             sys.stderr.write(
                 f"thebees gc: warning: cannot read roster for room {store.terminal_line(room)} "
-                f"({store.terminal_line(str(exc))}); protecting room and caches\n"
+                f"({store.terminal_line(str(exc))}); protecting rooms and caches\n"
             )
-            continue
-        for member in roster:
-            if member.get("state") == "retired":
-                continue
-            _record_active_workspace(cfg, member.get("workspace"), active_workspaces, active_repo_ids, active_cache_paths)
+            roster = None
+
+        if roster is not None:
+            for member in roster:
+                if member.get("state") == "retired":
+                    if not _member_has_live_pid_in_rooms(sroot, family, member.get("agent")):
+                        continue
+                _record_active_workspace(cfg, member.get("workspace"), active_workspaces, active_repo_ids, active_cache_paths)
+
         try:
             states = store.parse_panel_states(r, room)
         except Exception as exc:  # noqa: BLE001
-            protected_rooms.add(room)
+            protected_rooms.update(family)
             incomplete = True
             sys.stderr.write(
                 f"thebees gc: warning: cannot read panel state for room {store.terminal_line(room)} "
-                f"({store.terminal_line(str(exc))}); protecting room and caches\n"
+                f"({store.terminal_line(str(exc))}); protecting rooms and caches\n"
             )
             continue
         for state in states.values():
@@ -172,7 +226,10 @@ def _active_state(url, cfg=None):
                 _record_active_workspace(
                     cfg, sha_wts.get(head_sha), active_workspaces, active_repo_ids, active_cache_paths,
                 )
-    return r, active_workspaces, active_rooms, active_repo_ids, active_cache_paths, protected_rooms, incomplete
+    return _ActiveState(
+        r, active_workspaces, active_rooms, active_repo_ids, active_cache_paths,
+        protected_rooms, incomplete, room_to_canonical, room_family,
+    )
 
 
 def _worktree_gitdir(wt_path):
@@ -255,16 +312,31 @@ def _safe_rmtree_inside(path, boundary_root):
     shutil.rmtree(path)
 
 
-def _prune_redis_sha_wt(r, room, wt_path):
-    """Drop `wt_path` from any `panel_state:*` `sha_wts` in `room` via CAS without clobbering concurrent updates."""
+def _resolve_canonical_room(r, room, room_to_canonical):
+    if room in room_to_canonical:
+        return room_to_canonical[room]
     if r is None:
+        return room
+    try:
+        return store.moved_to(r, room)
+    except Exception:  # noqa: BLE001
+        return room
+
+
+def _prune_redis_sha_wt(r, room, wt_path):
+    """Drop `wt_path` from any `panel_state:*` `sha_wts` in `room` (following rolls) via CAS."""
+    if r is None:
+        return
+    try:
+        target = store.moved_to(r, room)
+    except Exception:  # noqa: BLE001
         return
     real_target = os.path.realpath(wt_path)
     try:
-        states = store.parse_panel_states(r, room)
+        states = store.parse_panel_states(r, target)
     except Exception:  # noqa: BLE001
         return
-    meta_key = store.k_meta(room)
+    meta_key = store.k_meta(target)
     try:
         existing_owner = r.hget(meta_key, "panel_owner")
     except Exception:  # noqa: BLE001
@@ -280,11 +352,18 @@ def _prune_redis_sha_wt(r, room, wt_path):
         if not isinstance(state, dict):
             continue
         field = store.panel_state_field(track)
+        cur_room = target
         for _ in range(8):
+            moved_key = store.k_moved(cur_room)
+            cur_meta = store.k_meta(cur_room)
             pipe = r.pipeline(transaction=True)
             try:
-                pipe.watch(meta_key)
-                raw = pipe.hget(meta_key, field)
+                pipe.watch(cur_meta, moved_key)
+                if pipe.exists(moved_key):
+                    pipe.unwatch()
+                    cur_room = store.moved_to(r, cur_room)
+                    continue
+                raw = pipe.hget(cur_meta, field)
                 current = store.parse_panel_state(raw)
                 if not isinstance(current, dict):
                     pipe.unwatch()
@@ -308,10 +387,11 @@ def _prune_redis_sha_wt(r, room, wt_path):
                     break
                 current["sha_wts"] = updated
                 pipe.multi()
-                pipe.hset(meta_key, field, json.dumps(current, sort_keys=True))
+                pipe.hset(cur_meta, field, json.dumps(current, sort_keys=True))
                 pipe.execute()
                 break
             except redis.WatchError:
+                cur_room = store.moved_to(r, cur_room)
                 continue
             except Exception:  # noqa: BLE001
                 break
@@ -325,13 +405,14 @@ def _workspace_uses_path(real_wt, active_workspaces):
 
 
 def _recorded_track_and_sha(r, room, wt_path, real_wt):
-    """Return `(track, expected_sha)` if `room` records `wt_path` in any `panel_state:*`, else `(None, None)`."""
+    """Return `(canonical_room, track, expected_sha)` if `room` (or its successor) records `wt_path`."""
     if r is None:
-        return None, None
+        return room, None, None
     try:
-        states = store.parse_panel_states(r, room)
+        canonical = store.moved_to(r, room)
+        states = store.parse_panel_states(r, canonical)
     except Exception:  # noqa: BLE001
-        return None, None
+        return room, None, None
     for track, state in states.items():
         if not isinstance(state, dict):
             continue
@@ -340,8 +421,8 @@ def _recorded_track_and_sha(r, room, wt_path, real_wt):
             continue
         for sha, path in sha_wts.items():
             if isinstance(path, str) and "\x00" not in path and (path == wt_path or os.path.realpath(path) == real_wt):
-                return track, sha
-    return None, None
+                return canonical, track, sha
+    return canonical, None, None
 
 
 def _current_head_sha(wt_path):
@@ -355,12 +436,12 @@ def _current_head_sha(wt_path):
     return sha if panel_cmd.FULL_SHA_RE.fullmatch(sha) else None
 
 
-def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, force):
+def _gc_panels(snap, state_root, cfg, url, *, dry_run, force):
     removed, skipped = [], []
-    if r is None and not force:
+    if (snap.r is None or snap.incomplete) and not force:
         skipped.append({
             "kind": "panel_worktree", "path": state_root, "bytes": 0,
-            "reason": "Redis unreachable (pass --force to clean panel worktrees offline)",
+            "reason": "Redis unreachable or scan incomplete (pass --force to clean panel worktrees offline)",
         })
         return removed, skipped
 
@@ -375,7 +456,9 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
         room_dir = os.path.join(state_root, room_name)
         if os.path.islink(room_dir) or not os.path.isdir(room_dir):
             continue
-        live_pids = _room_has_live_pid(room_dir)
+        canonical_room = _resolve_canonical_room(snap.r, room_name, snap.room_to_canonical)
+        family = {room_name, canonical_room} | snap.room_family.get(room_name, set()) | snap.room_family.get(canonical_room, set())
+        live_pids = _room_family_has_live_pid(state_root, family)
         try:
             entries = sorted(os.listdir(room_dir))
         except OSError:
@@ -387,14 +470,14 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
             if os.path.islink(wt_path) or not os.path.isdir(wt_path):
                 skipped.append({"kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0, "reason": "not a directory"})
                 continue
-            if room_name in protected_rooms and not force:
+            if (room_name in snap.protected_rooms or canonical_room in snap.protected_rooms) and not force:
                 skipped.append({
                     "kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0,
                     "reason": "room Redis state unreadable",
                 })
                 continue
             real_wt = os.path.realpath(wt_path)
-            if _workspace_uses_path(real_wt, active_workspaces):
+            if _workspace_uses_path(real_wt, snap.workspaces):
                 skipped.append({
                     "kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0,
                     "reason": "in use by active verifier",
@@ -424,7 +507,15 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
                 })
                 continue
 
+            dot_git = os.path.join(wt_path, ".git")
+            has_dot_git = os.path.lexists(dot_git)
             owner = _owner_repo_from_worktree(wt_path)
+            if has_dot_git and owner is None and not force:
+                skipped.append({
+                    "kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0,
+                    "reason": "unreadable or malformed .git metadata (pass --force to remove)",
+                })
+                continue
             owner_info = None
             if owner:
                 real_owner = os.path.realpath(owner)
@@ -433,7 +524,15 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
                 owner_info = repo_cache[real_owner]
 
             is_registered_wt = owner_info is not None and real_wt in owner_info[1]
-            rec_track, rec_sha = _recorded_track_and_sha(r, room_name, wt_path, real_wt)
+            if has_dot_git and not is_registered_wt and not force:
+                if owner and os.path.exists(owner):
+                    reason = "cannot inspect owning repository" if owner_info is None else "unregistered git checkout (pass --force to remove)"
+                else:
+                    reason = "owning repository missing; checkout cleanliness unverifiable (pass --force to remove)"
+                skipped.append({"kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0, "reason": reason})
+                continue
+
+            rec_room, rec_track, rec_sha = _recorded_track_and_sha(snap.r, canonical_room, wt_path, real_wt)
             expected_sha = rec_sha
             if is_registered_wt and not force:
                 if expected_sha and not panel_cmd._head_matches(wt_path, expected_sha):
@@ -460,15 +559,20 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
             if is_registered_wt:
                 git_cwd, wts = owner_info
                 lock_cm = (
-                    panel_cmd._track_lock(r, room_name, rec_track, git_cwd)
+                    panel_cmd._track_lock(snap.r, rec_room, rec_track, git_cwd)
                     if rec_track is not None
                     else contextlib.nullcontext()
                 )
                 try:
                     with lock_cm:
-                        if _room_has_live_pid(room_dir):
+                        if _room_family_has_live_pid(state_root, family):
                             skipped.append({**item, "reason": "room has live worker PID"})
                             continue
+                        if snap.r is not None and not force:
+                            fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
+                            if fresh.incomplete or _workspace_uses_path(real_wt, fresh.workspaces):
+                                skipped.append({**item, "reason": "became active during gc"})
+                                continue
                         if force:
                             removed_ok, err_msg = panel_cmd._remove_worktree(git_cwd, wt_path)
                         else:
@@ -479,20 +583,31 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
                             removed_ok, err_msg = panel_cmd._remove_clean_worktree(git_cwd, wt_path, target_sha)
                         if removed_ok:
                             repo_cache[os.path.realpath(owner)] = (git_cwd, wts - {real_wt})
-                            _prune_redis_sha_wt(r, room_name, wt_path)
+                            _prune_redis_sha_wt(snap.r, rec_room, wt_path)
                             removed.append(item)
                             continue
                 except panel_cmd.PanelError as exc:
                     skipped.append({**item, "reason": f"panel operation in progress: {exc}"})
                     continue
             if not removed_ok and os.path.exists(wt_path):
-                # Only fall back to rmtree when not listed by an existing repo (truly orphaned dir).
+                # Only fall back to rmtree for genuinely orphaned non-git directories (or missing-repo checkouts under --force).
                 if is_registered_wt:
                     skipped.append({**item, "reason": f"git worktree remove failed: {err_msg or 'unknown error'}"})
                     continue
                 if owner and owner_info is None and os.path.isdir(owner):
                     skipped.append({**item, "reason": "cannot inspect owning repository"})
                     continue
+                if _room_family_has_live_pid(state_root, family):
+                    skipped.append({**item, "reason": "room has live worker PID"})
+                    continue
+                if not force and os.path.lexists(dot_git):
+                    skipped.append({**item, "reason": "unverifiable git checkout (pass --force to remove)"})
+                    continue
+                if snap.r is not None and not force:
+                    fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
+                    if fresh.incomplete or _workspace_uses_path(real_wt, fresh.workspaces):
+                        skipped.append({**item, "reason": "became active during gc"})
+                        continue
                 try:
                     _safe_rmtree_inside(wt_path, state_root)
                     removed_ok = True
@@ -500,7 +615,7 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
                     skipped.append({**item, "reason": f"cannot remove orphan: {exc}"})
                     continue
             if removed_ok:
-                _prune_redis_sha_wt(r, room_name, wt_path)
+                _prune_redis_sha_wt(snap.r, rec_room, wt_path)
                 removed.append(item)
     return removed, skipped
 
@@ -542,9 +657,9 @@ def _cache_is_active(real_entry, entry_name, active_repo_ids, active_cache_paths
     return any(p == real_entry or p.startswith(prefix) for p in active_cache_paths)
 
 
-def _gc_caches(r, cache_dir, active_repo_ids, active_cache_paths, *, incomplete_scan, max_age_days, all_caches, dry_run, force):
+def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_caches, dry_run, force):
     removed, skipped = [], []
-    if (r is None or incomplete_scan) and not force:
+    if (snap.r is None or snap.incomplete) and not force:
         skipped.append({
             "kind": "build_cache", "path": cache_dir, "bytes": 0,
             "reason": "Redis unreachable or scan incomplete (pass --force to clean build caches offline)",
@@ -566,7 +681,7 @@ def _gc_caches(r, cache_dir, active_repo_ids, active_cache_paths, *, incomplete_
 
     for tool_name, entry_name, entry_path, mtime in _discover_stamped_caches(cache_dir):
         real_entry = os.path.realpath(entry_path)
-        if _cache_is_active(real_entry, entry_name, active_repo_ids, active_cache_paths):
+        if _cache_is_active(real_entry, entry_name, snap.repo_ids, snap.cache_paths):
             skipped.append({
                 "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
                 "bytes": 0, "reason": "in use by active worker",
@@ -587,6 +702,20 @@ def _gc_caches(r, cache_dir, active_repo_ids, active_cache_paths, *, incomplete_
         if dry_run:
             removed.append(item)
             continue
+        # Re-verify stamp mtime and live Redis state immediately before deleting.
+        stamp = os.path.join(entry_path, build_cache.STAMP_FILE)
+        try:
+            if os.path.islink(stamp) or os.lstat(stamp).st_mtime != mtime:
+                skipped.append({**item, "reason": "cache stamped concurrently during gc"})
+                continue
+        except OSError:
+            skipped.append({**item, "reason": "cache stamp vanished during gc"})
+            continue
+        if snap.r is not None and not force:
+            fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
+            if fresh.incomplete or _cache_is_active(real_entry, entry_name, fresh.repo_ids, fresh.cache_paths):
+                skipped.append({**item, "reason": "in use by active worker"})
+                continue
         try:
             _safe_rmtree_inside(entry_path, real_cache_dir)
             removed.append(item)
@@ -611,12 +740,12 @@ def _newest_mtime(room_dir):
     return newest
 
 
-def _gc_logs(r, state_root, active_rooms, protected_rooms, *, max_age_days, dry_run, force):
+def _gc_logs(snap, state_root, cfg, url, *, max_age_days, dry_run, force):
     removed, skipped = [], []
-    if r is None and not force:
+    if (snap.r is None or snap.incomplete) and not force:
         skipped.append({
             "kind": "room_state", "path": state_root, "bytes": 0,
-            "reason": "Redis unreachable (pass --force to clean room logs offline)",
+            "reason": "Redis unreachable or scan incomplete (pass --force to clean room logs offline)",
         })
         return removed, skipped
     if not os.path.isdir(state_root):
@@ -630,7 +759,7 @@ def _gc_logs(r, state_root, active_rooms, protected_rooms, *, max_age_days, dry_
         room_dir = os.path.join(state_root, room_name)
         if os.path.islink(room_dir) or not os.path.isdir(room_dir):
             continue
-        if room_name in active_rooms or room_name in protected_rooms:
+        if room_name in snap.rooms or room_name in snap.protected_rooms:
             skipped.append({"kind": "room_state", "room": room_name, "path": room_dir, "bytes": 0, "reason": "active room in Redis"})
             continue
         if _room_has_live_pid(room_dir):
@@ -658,6 +787,27 @@ def _gc_logs(r, state_root, active_rooms, protected_rooms, *, max_age_days, dry_
         if dry_run:
             removed.append(item)
             continue
+        # Re-verify directory mtime, PIDs, worktrees, and live Redis state immediately before deleting.
+        if _room_has_live_pid(room_dir) or _newest_mtime(room_dir) != mtime:
+            skipped.append({**item, "reason": "room state updated concurrently during gc"})
+            continue
+        try:
+            if any(name.startswith(panel_cmd.WORKTREE_PREFIX) for name in os.listdir(room_dir)):
+                skipped.append({**item, "reason": "still contains panel-wt-* worktree(s)"})
+                continue
+        except OSError:
+            continue
+        if snap.r is not None and not force:
+            fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
+            if (
+                fresh.incomplete
+                or room_name in fresh.rooms
+                or room_name in fresh.protected_rooms
+                or snap.r.exists(store.k_stream(room_name))
+                or snap.r.exists(store.k_meta(room_name))
+            ):
+                skipped.append({**item, "reason": "active room in Redis"})
+                continue
         try:
             _safe_rmtree_inside(room_dir, state_root)
             removed.append(item)
@@ -682,30 +832,25 @@ def run_gc(args):
     do_caches = args.caches or not explicit_targets
     do_logs = bool(args.logs)
 
-    r, active_workspaces, active_rooms, active_repo_ids, active_cache_paths, protected_rooms, incomplete = _active_state(
-        args.url, cfg,
-    )
     state_root = os.path.realpath(store.state_root())
     cache_dir = build_cache.cache_root(cfg)
+    snap = _active_state(args.url, cfg, state_root=state_root)
 
     removed, skipped = [], []
     if do_panels:
-        rem, sk = _gc_panels(
-            r, state_root, active_workspaces, protected_rooms, dry_run=args.dry_run, force=args.force,
-        )
+        rem, sk = _gc_panels(snap, state_root, cfg, args.url, dry_run=args.dry_run, force=args.force)
         removed.extend(rem)
         skipped.extend(sk)
     if do_caches:
         rem, sk = _gc_caches(
-            r, cache_dir, active_repo_ids, active_cache_paths,
-            incomplete_scan=incomplete, max_age_days=max_age, all_caches=args.all_caches,
-            dry_run=args.dry_run, force=args.force,
+            snap, cache_dir, cfg, args.url, state_root,
+            max_age_days=max_age, all_caches=args.all_caches, dry_run=args.dry_run, force=args.force,
         )
         removed.extend(rem)
         skipped.extend(sk)
     if do_logs:
         rem, sk = _gc_logs(
-            r, state_root, active_rooms, protected_rooms,
+            snap, state_root, cfg, args.url,
             max_age_days=max_age, dry_run=args.dry_run, force=args.force,
         )
         removed.extend(rem)
@@ -714,7 +859,7 @@ def run_gc(args):
     total_bytes = sum(item.get("bytes", 0) for item in removed)
     result = {
         "dry_run": bool(args.dry_run),
-        "redis_connected": r is not None,
+        "redis_connected": snap.r is not None,
         "state_root": state_root,
         "cache_dir": cache_dir,
         "max_age_days": max_age,
@@ -733,7 +878,7 @@ def run_gc(args):
                 tag = "would remove" if args.dry_run else "removed"
                 print(f"  {tag} [{item['kind']}] {_fmt_bytes(item['bytes']):>9}  {item['path']}")
             print(f"thebees gc: {verb} {_fmt_bytes(total_bytes)} across {len(removed)} item(s) ({len(skipped)} skipped)")
-        if (r is None or incomplete) and not args.force:
+        if (snap.r is None or snap.incomplete) and not args.force:
             print(
                 "thebees gc: warning: Redis unreachable or incomplete; offline cleanup skipped (pass --force to override)",
                 file=sys.stderr,

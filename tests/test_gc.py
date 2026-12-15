@@ -425,6 +425,104 @@ class ThebeesGcTests(unittest.TestCase):
         self.assertIn(dirty_wt, {x["path"] for x in data["removed"]})
         self.assertFalse(os.path.lexists(dirty_wt))
 
+    def test_gc_guards_malformed_dot_git_rolled_rooms_retired_live_pid_caller_env_and_concurrent_stamp(self):
+        # 1. Malformed .git file must not be treated as a plain orphan without --force.
+        bad_git_wt = os.path.join(self.state, "room-badgit", f"{panel_cmd.WORKTREE_PREFIX}bad-111111")
+        os.makedirs(bad_git_wt, exist_ok=True)
+        with open(os.path.join(bad_git_wt, ".git"), "w", encoding="utf-8") as handle:
+            handle.write("corrupted\n")
+        with open(os.path.join(bad_git_wt, "unsaved.txt"), "w", encoding="utf-8") as handle:
+            handle.write("keep\n")
+        _age_path(bad_git_wt, 600)
+
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["removed"], [])
+        self.assertTrue(os.path.isdir(bad_git_wt), "malformed .git worktree must not be deleted without --force")
+
+        # 2. Rolled room: live PID in successor protects old-room checkout even after member retires,
+        # and once idle, cleaning old-room checkout uses successor's track lock and prunes successor sha_wts.
+        old_room, new_room = "roll-old", "roll-new"
+        old_wt = os.path.join(self.state, old_room, f"{panel_cmd.WORKTREE_PREFIX}t1-{self.head[:12]}")
+        os.makedirs(os.path.dirname(old_wt), exist_ok=True)
+        os.makedirs(os.path.join(self.state, new_room), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", old_wt, self.head)
+        _age_path(old_wt, 600)
+        other_sha = "d" * 40
+        self.r.xadd(store.k_stream(new_room), store.make_fields("coord", "all", "rolled"))
+        self.r.sadd(store.k_ancestors(new_room), old_room)
+        store.join_member(self.r, new_room, "v-ret", role="verifier", workspace=old_wt, harness="claude", model="m")
+        self.r.hset(store.k_member(new_room, "v-ret"), "state", "retired")
+        self.r.hset(
+            store.k_meta(new_room),
+            store.panel_state_field("t1"),
+            json.dumps({
+                "expected_lenses": ["executor"], "base_sha": self.head, "head_sha": other_sha,
+                "repo_root": self.repo, "sha_wts": {self.head: old_wt, other_sha: "/tmp/keep"},
+            }),
+        )
+        succ_pid = os.path.join(self.state, new_room, "v-ret.pid")
+        with open(succ_pid, "w", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()}\n")
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(old_wt), "live PID in successor must protect retiring worker's old-room checkout")
+        os.unlink(succ_pid)
+
+        with panel_cmd._track_lock(self.r, new_room, "t1", self.repo):
+            code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(old_wt), "successor track lock must block cleaning ancestor checkout")
+
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertIn(old_wt, {x["path"] for x in data["removed"]})
+        self.assertFalse(os.path.lexists(old_wt))
+        succ_state = store.parse_panel_state(self.r.hget(store.k_meta(new_room), store.panel_state_field("t1")))
+        self.assertEqual(succ_state["sha_wts"], {other_sha: "/tmp/keep"})
+
+        # 3. Caller's exported UV_CACHE_DIR must not blind GC to active worker's configured cache,
+        # and a concurrent stamp update during sizing skips cache removal.
+        _, slug = build_cache.repo_identity(self.repo)
+        with open(self.cfg_path, "w", encoding="utf-8") as handle:
+            handle.write(
+                f"build_cache:\n  enabled: true\n  dir: {self.cache}\n  max_age_days: 7\n"
+                "  env:\n"
+                "    UV_CACHE_DIR: '{cache_dir}/uv/{repo_slug}'\n"
+            )
+        cfg = {"build_cache": build_cache.parse_config({
+            "enabled": True, "dir": self.cache, "max_age_days": 7,
+            "env": {"UV_CACHE_DIR": "{cache_dir}/uv/{repo_slug}"},
+        })}
+        build_cache.env_for_workspace(cfg, self.repo, base_env={})
+        uv_dir = os.path.join(self.cache, "uv", slug)
+        uv_stamp = os.path.join(uv_dir, build_cache.STAMP_FILE)
+        old_ts = time.time() - 20 * 86400
+        os.utime(uv_stamp, (old_ts, old_ts))
+        store.join_member(self.r, new_room, "w-uv", role="worker", workspace=self.repo, harness="claude", model="m")
+        with mock.patch.dict(os.environ, {"UV_CACHE_DIR": "/unrelated/shell/uv"}):
+            code, data, _, err = self.run_gc("--caches", "--all-caches")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(uv_dir), "unrelated caller UV_CACHE_DIR must not cause active worker cache deletion")
+
+        raced_cache = os.path.join(self.cache, "cargo", "raced-1111111111")
+        os.makedirs(raced_cache, exist_ok=True)
+        raced_stamp = os.path.join(raced_cache, build_cache.STAMP_FILE)
+        with open(raced_stamp, "wb"):
+            pass
+        os.utime(raced_stamp, (old_ts, old_ts))
+        orig_dir_bytes = gc._dir_bytes
+
+        def stamp_during_size(path):
+            if os.path.realpath(path) == os.path.realpath(raced_cache):
+                os.utime(raced_stamp, None)
+            return orig_dir_bytes(path)
+
+        with mock.patch.object(gc, "_dir_bytes", side_effect=stamp_during_size):
+            code, data, _, err = self.run_gc("--caches", "--all-caches")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(raced_cache), "concurrently stamped cache must survive gc")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -225,7 +225,7 @@ def _cargo_config_pins_target_dir(workspace):
         if path in seen:
             continue
         seen.add(path)
-        if not os.path.isfile(path) or os.path.islink(path):
+        if not os.path.isfile(path):
             continue
         try:
             with open(path, encoding="utf-8", errors="replace") as handle:
@@ -322,7 +322,9 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
     existing = base_env if base_env is not None else os.environ
     root = cache_root(cfg)
     repo_id, repo_slug = repo_identity(workspace)
-    cache_repo_id = f"{repo_id}-panel" if is_panel_worktree(workspace) else repo_id
+    is_panel = is_panel_worktree(workspace)
+    cache_repo_id = f"{repo_id}-panel" if is_panel else repo_id
+    cache_repo_slug = f"{repo_slug}-panel" if is_panel else repo_slug
     extra = {}
     writable = []
 
@@ -351,7 +353,7 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
 
     custom = bc.get("env") or {}
     if custom:
-        subs = {"cache_dir": root, "repo_id": cache_repo_id, "repo_slug": repo_slug}
+        subs = {"cache_dir": root, "repo_id": cache_repo_id, "repo_slug": cache_repo_slug}
         for key, template in custom.items():
             if existing.get(key) or key in extra:
                 continue
