@@ -29,7 +29,7 @@ CODEX_MAX_LINES = 512
 ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CLAUDE_USAGE_RE = re.compile(
-    r"^Current (session|week \([^)]*\)):\s*(\d+(?:\.\d+)?)% used(?:\s*[·•-]\s*resets\s+(.+?)\s*\(([^)]+)\))?",
+    r"^Current (session|week \([^)]*\)):\s*(\d+(?:\.\d+)?)% used(?:[^\n]*?[·•-]\s*resets\s+(.+?)\s*\(([^)]+)\))?",
     re.M | re.I,
 )
 LIMIT_NAME_RE = re.compile(r"[^a-z0-9._-]+")

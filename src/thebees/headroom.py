@@ -218,6 +218,19 @@ def join_notes(*notes):
     return "; ".join(n for n in notes if n)
 
 
+def fill_missing_resets(limits, donor, now):
+    """Each period in limits that lacks resets_at takes the donor's (the status line's epoch) while that reset is still ahead."""
+    out = dict(limits or {})
+    for key, period in out.items():
+        source = (donor or {}).get(key)
+        if not isinstance(period, dict) or not isinstance(source, dict) or period.get("resets_at") is not None:
+            continue
+        reset = source.get("resets_at")
+        if finite(reset) and reset > now:
+            out[key] = {**period, "resets_at": reset}
+    return out
+
+
 def claude_extra_limits(best_limits, live_limits, now):
     """Named model limits (such as Fable's weekly limit) from the live read, overlaid by any in the winning read."""
     merged = {**(live_limits or {}), **(best_limits or {})}
@@ -331,6 +344,8 @@ def read_claude(
         note = f"no status line cache at {path}; wrap your status line with `thebees headroom tee`"
         return {**missing(join_notes(note, refresh_note)), "refresh_status": refresh_status}
 
+    best_limits = fill_missing_resets(best_limits, session_limits, now)
+    live_limits = fill_missing_resets(live_limits, session_limits, now)
     windows = [w for key, hours in CLAUDE_WINDOWS if (w := named_window(key, best_limits.get(key), hours, now))]
     extra = claude_extra_limits(best_limits, live_limits, now)
     base_note = "" if windows else "no rate_limits in the status line cache"
