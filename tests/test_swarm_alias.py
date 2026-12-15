@@ -54,6 +54,16 @@ class SwarmAliasInitE2E(unittest.TestCase):
         self.assertIsNone(json.loads(result.stdout).get("swarm_alias"))
         self.assertNotIn("swarm alias", result.stdout)
 
+    def test_thebees_only_files_are_not_a_swarm_footprint(self):
+        for name in ("config.yaml", "board.json", "ratings.json", "lenses/custom.md"):
+            self.write(f".config/thebees/{name}")
+        Path(self.state, "thebees").mkdir(parents=True)
+        for _ in range(2):
+            result = self.init("--force", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIsNone(json.loads(result.stdout).get("swarm_alias"))
+        self.assertFalse(self.alias.exists())
+
     def test_each_legacy_footprint_installs_executable_working_shim(self):
         footprints = {
             "state": lambda: Path(self.state, "swarm").mkdir(parents=True),

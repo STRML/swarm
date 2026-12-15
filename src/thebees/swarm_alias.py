@@ -6,7 +6,6 @@ import stat
 import sys
 import tempfile
 
-from thebees import config, lenses, ratings, settings, store
 
 MARKER = "# swarm was renamed to thebees. This shim keeps old commands working."
 SHIM = """#!/bin/sh
@@ -16,20 +15,21 @@ exec thebees "$@"
 """
 
 
+def legacy_paths():
+    """Paths only a pre-rename swarm install creates; the thebees fallbacks read these same paths."""
+    xdg_state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return (
+        os.path.join(xdg_state, "swarm"),
+        os.path.expanduser("~/.config/swarm"),
+        os.path.join(xdg_config, "swarm"),
+        os.path.expanduser("~/.config/messagebus/swarm.yaml"),
+    )
+
+
 def migrated():
-    """Return whether any path still used as a swarm fallback exists."""
-    try:
-        candidates = (
-            store.legacy_state_root(),
-            config.config_path(),
-            settings.default_path(),
-            ratings.default_path(),
-            *lenses._user_lenses_dirs()[1:],
-        )
-        messagebus = os.path.expanduser("~/.config/messagebus/swarm.yaml")
-        return any(path and os.path.lexists(path) for path in (*candidates, messagebus))
-    except Exception:  # noqa: BLE001
-        return False
+    """Return whether this machine ran swarm before the rename."""
+    return any(os.path.lexists(path) for path in legacy_paths())
 
 
 def _is_our_shim(path):
