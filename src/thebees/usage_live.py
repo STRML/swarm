@@ -595,17 +595,23 @@ def claude_live_paths(cache_root, account):
     )
 
 
-def read_claude_live_cache(path, now):
-    """(limits dict, age_s) from a saved live Claude reading, or (None, inf)."""
+def read_claude_live_cache_ts(path, now):
+    """(limits dict, age_s, file_mtime) from one opened fd so mtime and payload match the same file version."""
     try:
-        age = max(0.0, now - os.path.getmtime(path))
         with open(path, encoding="utf-8") as f:
+            st_mtime = os.fstat(f.fileno()).st_mtime
             data = json.load(f)
     except (OSError, ValueError):
-        return None, float("inf")
+        return None, float("inf"), None
     limits = data.get("rate_limits") if isinstance(data, dict) else None
     if not isinstance(limits, dict) or not limits:
-        return None, float("inf")
+        return None, float("inf"), None
+    return limits, max(0.0, now - st_mtime), st_mtime
+
+
+def read_claude_live_cache(path, now):
+    """(limits dict, age_s) from a saved live Claude reading, or (None, inf)."""
+    limits, age, _ = read_claude_live_cache_ts(path, now)
     return limits, age
 
 

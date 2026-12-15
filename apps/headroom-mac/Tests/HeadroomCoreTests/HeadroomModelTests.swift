@@ -1870,8 +1870,9 @@ struct ContractTests {
                 .replacingOccurrences(of: #""command":"codex-work""#, with: #""command":"CODEX_HOME=~/'work team=dev' codex""#),
             accountJSON(id: "codex:~/.codex", name: "codex", vendor: "openai", readingAt: 990, now: 1000)
                 .replacingOccurrences(of: #""command":"codex""#, with: #""command":"env -u CODEX_HOME codex""#),
+            accountJSON(id: "agy:pool-work team:Gemini Models", name: "agy", vendor: "google", readingAt: 990, now: 1000),
         ])
-        #expect(try HeadroomEnvelope.decode(from: Data(allowedProfileCmds.utf8)).get().accounts.count == 4)
+        #expect(try HeadroomEnvelope.decode(from: Data(allowedProfileCmds.utf8)).get().accounts.count == 5)
 
         let suite = "com.strml.headroom.tests.sanitize.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }

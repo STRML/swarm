@@ -294,10 +294,10 @@ def read_claude(
     for cdir in cache_dirs():
         path = os.path.join(cdir, "claude", f"{account}.json")
         try:
-            st_mtime = os.path.getmtime(path)
-            age = max(0.0, now - st_mtime)
             with open(path, encoding="utf-8") as f:
+                st_mtime = os.fstat(f.fileno()).st_mtime
                 data = json.load(f)
+            age = max(0.0, now - st_mtime)
             if not isinstance(data, dict):
                 raise AttributeError("not a table")
             raw_limits = data.get("rate_limits")
@@ -320,11 +320,9 @@ def read_claude(
     live_limits, live_age, live_ts = None, float("inf"), None
     for cdir in cache_dirs():
         live_path = usage_live.claude_live_paths(cdir, account)[0]
-        cand_limits, cand_age = usage_live.read_claude_live_cache(live_path, now)
-        if cand_limits:
-            cand_ts = mtime(live_path) or (now - cand_age)
-            if live_limits is None or cand_ts > live_ts:
-                live_limits, live_age, live_ts = cand_limits, cand_age, cand_ts
+        cand_limits, cand_age, cand_ts = usage_live.read_claude_live_cache_ts(live_path, now)
+        if cand_limits and cand_ts is not None and (live_limits is None or cand_ts > live_ts):
+            live_limits, live_age, live_ts = cand_limits, cand_age, cand_ts
 
     if live_limits and (not session_limits or live_ts >= session_ts):
         best_limits, best_age, best_ts, best_source = live_limits, live_age, live_ts, "live"
@@ -352,9 +350,14 @@ def read_claude(
             timeout=LIVE_READ_TIMEOUT, deadline=deadline, refresh_s=cadence, force=force, started_at=started_at, cancel=cancel,
         )
         if new_limits:
-            live_limits = new_limits
             live_path = usage_live.claude_live_paths(cache_dir(), account)[0]
-            best_limits, best_age, best_ts, best_source = new_limits, 0.0, (mtime(live_path) or time.time()), "live"
+            disk_limits, _, disk_ts = usage_live.read_claude_live_cache_ts(live_path, now)
+            if disk_limits is not None and disk_ts is not None and refresh_status in ("refreshed", "fresh"):
+                live_limits = disk_limits
+                best_limits, best_age, best_ts, best_source = disk_limits, 0.0, disk_ts, "live"
+            else:
+                live_limits = new_limits
+                best_limits, best_age, best_ts, best_source = new_limits, 0.0, time.time(), "live"
     elif not thebees_config.is_local(seat_cfg):
         _, failed_path, lock_path = usage_live.claude_live_paths(cache_dir(), account)
         if usage_live.is_refresh_locked(lock_path):
@@ -593,10 +596,10 @@ def agy_cache_paths(command):
 
 def _read_cached_text_ts(path, now):
     try:
-        st_mtime = os.path.getmtime(path)
-        age = max(0.0, now - st_mtime)
         with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read(), age, st_mtime
+            st_mtime = os.fstat(f.fileno()).st_mtime
+            text = f.read()
+        return text, max(0.0, now - st_mtime), st_mtime
     except OSError:
         return "", float("inf"), None
 
@@ -687,7 +690,10 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
             except OSError as exc:
                 return stdout, 0.0, f"cannot write cache {cache}: {exc.strerror or exc}", "failed", time.time()
             usage_live.clear_failure(failed)
-            return stdout, 0.0, "", "refreshed", (mtime(cache) or time.time())
+            written_text, _, written_ts = _read_cached_text_ts(cache, now)
+            if written_text and written_ts is not None:
+                return written_text, 0.0, "", "refreshed", written_ts
+            return stdout, 0.0, "", "refreshed", time.time()
 
         with usage_live.try_refresh_lock(lock_path) as (acquired, lock_err):
             if lock_err:

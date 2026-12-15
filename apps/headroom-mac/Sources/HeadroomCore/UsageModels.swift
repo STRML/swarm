@@ -289,7 +289,7 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
         }
         if namespace.hasPrefix("pool-") || namespace.hasPrefix("invalid-") {
             let suffix = namespace.hasPrefix("pool-") ? namespace.dropFirst(5) : namespace.dropFirst(8)
-            return !suffix.isEmpty && !suffix.contains("=") && !suffix.contains(where: \.isWhitespace)
+            return !suffix.isEmpty && !suffix.contains("=") && !suffix.contains(" -")
         }
         return false
     }
