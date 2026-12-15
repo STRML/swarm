@@ -381,6 +381,50 @@ class ThebeesGcTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(blocked_dir), "reserved blocked/ directory must never be pruned")
         self.assertTrue(os.path.isdir(headroom_dir), "reserved .headroom/ directory must never be pruned")
 
+    def test_gc_preserves_dirty_panel_worktrees_without_force_and_respects_panel_track_lock(self):
+        dirty_wt = os.path.join(self.state, "room-dirty", f"{panel_cmd.WORKTREE_PREFIX}t1-{self.head[:12]}")
+        os.makedirs(os.path.dirname(dirty_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", dirty_wt, self.head)
+        with open(os.path.join(dirty_wt, "notes.tmp"), "w", encoding="utf-8") as handle:
+            handle.write("unsaved\n")
+        _age_path(dirty_wt, 600)
+
+        code, dry, _, err = self.run_gc("--dry-run", "--panels")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(dry["removed"], [])
+        self.assertTrue(any("local changes" in s["reason"] for s in dry["skipped"]))
+
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["removed"], [])
+        self.assertTrue(os.path.isdir(dirty_wt), "dirty worktree must survive non-force gc")
+
+        # Held panel track lock skips cleaning that track's worktree.
+        clean_wt = os.path.join(self.state, "room-lock", f"{panel_cmd.WORKTREE_PREFIX}lk-{self.head[:12]}")
+        os.makedirs(os.path.dirname(clean_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", clean_wt, self.head)
+        _age_path(clean_wt, 600)
+        other_sha = "e" * 40
+        self.r.hset(
+            store.k_meta("room-lock"),
+            store.panel_state_field("lk"),
+            json.dumps({
+                "expected_lenses": ["executor"], "base_sha": self.head, "head_sha": other_sha,
+                "repo_root": self.repo, "sha_wts": {self.head: clean_wt, other_sha: "/tmp/keep"},
+            }),
+        )
+        with panel_cmd._track_lock(self.r, "room-lock", "lk", self.repo):
+            code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["removed"], [])
+        self.assertTrue(os.path.isdir(clean_wt), "worktree under active panel track lock must survive")
+
+        # --force removes the dirty worktree cleanly.
+        code, data, _, err = self.run_gc("--panels", "--force")
+        self.assertEqual(code, 0, err)
+        self.assertIn(dirty_wt, {x["path"] for x in data["removed"]})
+        self.assertFalse(os.path.lexists(dirty_wt))
+
 
 if __name__ == "__main__":
     unittest.main()

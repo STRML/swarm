@@ -16,6 +16,7 @@ Safe by design:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -129,6 +130,15 @@ def _active_state(url, cfg=None):
     for row in rows:
         room = row["room"] if isinstance(row, dict) else str(row)
         active_rooms.add(room)
+        try:
+            active_rooms.update(store.room_ancestors(r, room))
+        except Exception as exc:  # noqa: BLE001
+            protected_rooms.add(room)
+            incomplete = True
+            sys.stderr.write(
+                f"thebees gc: warning: cannot read ancestors for room {store.terminal_line(room)} "
+                f"({store.terminal_line(str(exc))}); protecting room and caches\n"
+            )
         try:
             roster = store.list_roster(r, room)
         except Exception as exc:  # noqa: BLE001
@@ -255,6 +265,17 @@ def _prune_redis_sha_wt(r, room, wt_path):
     except Exception:  # noqa: BLE001
         return
     meta_key = store.k_meta(room)
+    try:
+        existing_owner = r.hget(meta_key, "panel_owner")
+    except Exception:  # noqa: BLE001
+        return
+    if existing_owner is not None:
+        try:
+            local_owner = panel_cmd._read_local_owner_id()
+        except panel_cmd.PanelError:
+            return
+        if existing_owner != local_owner:
+            return
     for track, state in states.items():
         if not isinstance(state, dict):
             continue
@@ -301,6 +322,37 @@ def _prune_redis_sha_wt(r, room, wt_path):
 def _workspace_uses_path(real_wt, active_workspaces):
     prefix = real_wt + os.sep
     return any(ws == real_wt or ws.startswith(prefix) for ws in active_workspaces)
+
+
+def _recorded_track_and_sha(r, room, wt_path, real_wt):
+    """Return `(track, expected_sha)` if `room` records `wt_path` in any `panel_state:*`, else `(None, None)`."""
+    if r is None:
+        return None, None
+    try:
+        states = store.parse_panel_states(r, room)
+    except Exception:  # noqa: BLE001
+        return None, None
+    for track, state in states.items():
+        if not isinstance(state, dict):
+            continue
+        sha_wts = state.get("sha_wts")
+        if not isinstance(sha_wts, dict):
+            continue
+        for sha, path in sha_wts.items():
+            if isinstance(path, str) and "\x00" not in path and (path == wt_path or os.path.realpath(path) == real_wt):
+                return track, sha
+    return None, None
+
+
+def _current_head_sha(wt_path):
+    try:
+        res = panel.hardened_git(wt_path, ["rev-parse", "HEAD"], timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    sha = res.stdout.decode("ascii", "replace").strip()
+    return sha if panel_cmd.FULL_SHA_RE.fullmatch(sha) else None
 
 
 def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, force):
@@ -380,6 +432,23 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
                     repo_cache[real_owner] = _load_owner_worktrees(real_owner)
                 owner_info = repo_cache[real_owner]
 
+            is_registered_wt = owner_info is not None and real_wt in owner_info[1]
+            rec_track, rec_sha = _recorded_track_and_sha(r, room_name, wt_path, real_wt)
+            expected_sha = rec_sha
+            if is_registered_wt and not force:
+                if expected_sha and not panel_cmd._head_matches(wt_path, expected_sha):
+                    skipped.append({
+                        "kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0,
+                        "reason": "worktree has a modified HEAD (pass --force to remove)",
+                    })
+                    continue
+                if not panel_cmd._is_clean(wt_path, include_ignored=True):
+                    skipped.append({
+                        "kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0,
+                        "reason": "worktree has local changes (pass --force to remove)",
+                    })
+                    continue
+
             size = _dir_bytes(wt_path)
             item = {"kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": size}
             if dry_run:
@@ -388,15 +457,37 @@ def _gc_panels(r, state_root, active_workspaces, protected_rooms, *, dry_run, fo
 
             removed_ok = False
             err_msg = ""
-            if owner_info is not None:
+            if is_registered_wt:
                 git_cwd, wts = owner_info
-                if real_wt in wts:
-                    removed_ok, err_msg = panel_cmd._remove_worktree(git_cwd, wt_path)
-                    if removed_ok:
-                        repo_cache[os.path.realpath(owner)] = (git_cwd, wts - {real_wt})
+                lock_cm = (
+                    panel_cmd._track_lock(r, room_name, rec_track, git_cwd)
+                    if rec_track is not None
+                    else contextlib.nullcontext()
+                )
+                try:
+                    with lock_cm:
+                        if _room_has_live_pid(room_dir):
+                            skipped.append({**item, "reason": "room has live worker PID"})
+                            continue
+                        if force:
+                            removed_ok, err_msg = panel_cmd._remove_worktree(git_cwd, wt_path)
+                        else:
+                            target_sha = expected_sha or _current_head_sha(wt_path)
+                            if not target_sha:
+                                skipped.append({**item, "reason": "cannot resolve worktree HEAD"})
+                                continue
+                            removed_ok, err_msg = panel_cmd._remove_clean_worktree(git_cwd, wt_path, target_sha)
+                        if removed_ok:
+                            repo_cache[os.path.realpath(owner)] = (git_cwd, wts - {real_wt})
+                            _prune_redis_sha_wt(r, room_name, wt_path)
+                            removed.append(item)
+                            continue
+                except panel_cmd.PanelError as exc:
+                    skipped.append({**item, "reason": f"panel operation in progress: {exc}"})
+                    continue
             if not removed_ok and os.path.exists(wt_path):
                 # Only fall back to rmtree when not listed by an existing repo (truly orphaned dir).
-                if owner_info is not None and real_wt in owner_info[1]:
+                if is_registered_wt:
                     skipped.append({**item, "reason": f"git worktree remove failed: {err_msg or 'unknown error'}"})
                     continue
                 if owner and owner_info is None and os.path.isdir(owner):
