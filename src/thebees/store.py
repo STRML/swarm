@@ -2006,10 +2006,11 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
     snapshot_head = head[0][0] if head else "0-0"
     roster = [{**m, "notes": load_notes(r, old, m["agent"])[0]} for m in list_roster(r, old)]
     prior_archives = _room_archive_ids(r, old, p)
-    snap_meta = r.hgetall(k_meta(old, p))
+    pre_meta = r.hgetall(k_meta(old, p))
     archiving = False
     try:
-        _open_successor(r, old, new, roster, p, snapshot_head, snap_meta=snap_meta)
+        copied_meta = _open_successor(r, old, new, roster, p, snapshot_head)
+        snap_meta = copied_meta if isinstance(copied_meta, dict) else pre_meta
         r.set(k_moved(old, p), new, ex=max(retain_seconds, 1))
         archiving = True
         archived = archive_room(r, old, retain_seconds, force=True, prefix=p)
@@ -2114,9 +2115,9 @@ def _reconcile_rolled_meta(r, new, aid, snap_meta, p):
                 pipe.reset()
 
 
-def _open_successor(r, old, new, roster, p, snapshot_head=None, snap_meta=None):
+def _open_successor(r, old, new, roster, p, snapshot_head=None):
     stream = k_stream(new, p)
-    meta_src = snap_meta if snap_meta is not None else r.hgetall(k_meta(old, p))
+    meta_src = r.hgetall(k_meta(old, p))
     ancestors = {old} | set(r.smembers(k_ancestors(old, p)))
     pipe = r.pipeline(transaction=True)
     initial_meta = {
@@ -2152,6 +2153,7 @@ def _open_successor(r, old, new, roster, p, snapshot_head=None, snap_meta=None):
     for member in roster:
         pipe.set(k_cursor(new, member["agent"], p), start)
     pipe.execute()
+    return meta_src
 
 
 def busy_rooms(r, rooms, now_ms, limit=BUSY_DAY_POSTS, prefix=None):
