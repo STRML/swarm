@@ -423,6 +423,12 @@ def claude_login(seat_cfg, cfg, account, account_of):
     return ["claude"], env
 
 
+def safe_exe(word):
+    """Display name for an executable in error notes; redacts inline KEY=VALUE secret typos."""
+    text = str(word)
+    return "<redacted>" if "=" in text else text
+
+
 def ask_claude(argv, timeout, env=None, now=None, cancel=None):
     """Run `claude -p /usage` (zero tokens, no model turn). Returns (limits, error_reason)."""
     if cancel is not None and cancel.is_set():
@@ -437,13 +443,13 @@ def ask_claude(argv, timeout, env=None, now=None, cancel=None):
     except subprocess.TimeoutExpired:
         return {}, f"live read timed out after {timeout:g}s"
     except OSError as exc:
-        return {}, f"cannot run {argv[0]}: {exc.strerror or exc}"
+        return {}, f"cannot run {safe_exe(argv[0])}: {exc.strerror or exc}"
     if cancel is not None and cancel.is_set():
         return {}, "cancelled"
     if overflow:
         return {}, f"live read output exceeded {MAX_LIVE_STDOUT // 1024} KB"
     if returncode:
-        return {}, f"{argv[0]} exited {returncode}"
+        return {}, f"{safe_exe(argv[0])} exited {returncode}"
     limits = parse_claude_usage(stdout, now)
     if not limits:
         return {}, "no usage limits reported"
@@ -507,8 +513,13 @@ def refresh_claude(
 # ---- Codex live usage --------------------------------------------------------------------------------
 
 def codex_home_for(seat_cfg):
-    configured = launcher_env_var(seat_cfg.get("launcher") or [], "CODEX_HOME")
-    return os.path.normpath(os.path.expanduser(configured) if configured else thebees_config.codex_home())
+    launcher = seat_cfg.get("launcher") or []
+    if launcher_unsets(launcher, "CODEX_HOME"):
+        raw = os.path.expanduser("~/.codex")
+    else:
+        configured = launcher_env_var(launcher, "CODEX_HOME")
+        raw = os.path.expanduser(configured) if configured else thebees_config.codex_home()
+    return os.path.realpath(os.path.normpath(raw))
 
 
 def codex_live_cmd(seat_cfg, cfg):
@@ -652,7 +663,7 @@ def ask_codex(argv, timeout, env=None, cancel=None):
                 with REGISTRY_LOCK:
                     LIVE_PROCS.discard(proc)
     except OSError as exc:
-        return None, f"cannot run {argv[0]}: {exc.strerror or exc}"
+        return None, f"cannot run {safe_exe(argv[0])}: {exc.strerror or exc}"
     if cancel is not None and cancel.is_set():
         return None, "cancelled"
     if timed_out.is_set():
@@ -660,7 +671,7 @@ def ask_codex(argv, timeout, env=None, cancel=None):
     if overflow:
         return None, f"live read output exceeded {MAX_LIVE_STDOUT // 1024} KB"
     if reply is None:
-        return None, f"{argv[0]} gave no rateLimits reply"
+        return None, f"{safe_exe(argv[0])} gave no rateLimits reply"
     parsed = parse_codex_result(reply.get("result"))
     if parsed is None:
         return None, "no rateLimits in codex app-server reply"

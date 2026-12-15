@@ -200,7 +200,7 @@ public final class ThebeesClient: QuotaClient, @unchecked Sendable {
             timeout: environmentTimeout,
             workingDirectory: homeURL
         )
-        guard case .exited(0) = run.ending else { return nil }
+        guard case .exited(0) = run.ending, !run.stdoutTruncated else { return nil }
         return Self.parseEnvironment(run.stdout)
     }
 
@@ -209,7 +209,8 @@ public final class ThebeesClient: QuotaClient, @unchecked Sendable {
     static func parseEnvironment(_ output: String) -> [String: String]? {
         let records = output.split(separator: "\0", omittingEmptySubsequences: false)
         guard let begin = records.firstIndex(where: { $0 == environmentBegin }),
-              let end = records[records.index(after: begin)...].firstIndex(where: { $0 == environmentEnd }) else {
+              let end = records[records.index(after: begin)...].firstIndex(where: { $0 == environmentEnd }),
+              end < records.index(before: records.endIndex) else {
             return nil
         }
         var values: [String: String] = [:]

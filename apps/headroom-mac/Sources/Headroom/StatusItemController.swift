@@ -251,6 +251,7 @@ final class StatusItemController: NSObject {
         let img = MenuBarIconRenderer.render(snapshot: model.snapshot, preferences: model.preferences)
         img.accessibilityDescription = "Headroom subscription usage"
         statusItem.button?.image = img
+        let prefix = model.isStale ? "Headroom (stale)" : "Headroom"
         if model.preferences.iconMode.isDualMode {
             let accounts = model.snapshot.resolvedDualSlots(preferredIDs: model.preferences.dualSeatIDs).map(\.account)
             if !accounts.isEmpty {
@@ -262,20 +263,24 @@ final class StatusItemController: NSObject {
                     let shown = Int(mode.displayPercent(fromUsed: used).rounded())
                     return "\(account.name) \(shown)% \(mode.shortLabel)"
                 }
-                statusItem.button?.toolTip = "Headroom · " + parts.joined(separator: " · ")
+                statusItem.button?.toolTip = "\(prefix) · " + parts.joined(separator: " · ")
             } else {
-                statusItem.button?.toolTip = "Headroom"
+                statusItem.button?.toolTip = prefix
             }
-        } else if let best = model.snapshot.bestAccount {
+        } else if let best = model.snapshot.bestAccount, !model.isStale {
             statusItem.button?.toolTip = "Headroom · Best: \(best.name) (\(best.badgeText))"
+        } else if let best = model.snapshot.bestAccount {
+            statusItem.button?.toolTip = "Headroom (stale) · Last best: \(best.name) (\(best.badgeText))"
         } else {
-            statusItem.button?.toolTip = "Headroom"
+            statusItem.button?.toolTip = prefix
         }
     }
 
     private func trackObservation() {
         withObservationTracking {
             _ = model.snapshot
+            _ = model.isStale
+            _ = model.lastError
             _ = model.speedSnapshot
             _ = model.speedExpanded
             _ = model.speedSortOrder

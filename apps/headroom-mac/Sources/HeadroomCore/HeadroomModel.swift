@@ -336,7 +336,13 @@ public final class HeadroomModel {
         var sawBusy = false
         for account in envelope.accounts where forced {
             guard let cause = Self.staleCause(of: account), let at = readingAt[account.id] else { continue }
-            staleReadings[account.id] = StaleReading(cause: cause, readingAt: at)
+            let mergedAt: TimeInterval?
+            if let existing = staleReadings[account.id]?.readingAt, let incoming = at {
+                mergedAt = max(existing, incoming)
+            } else {
+                mergedAt = staleReadings[account.id]?.readingAt ?? at
+            }
+            staleReadings[account.id] = StaleReading(cause: cause, readingAt: mergedAt)
             sawBusy = sawBusy || cause == .busyElsewhere
         }
 

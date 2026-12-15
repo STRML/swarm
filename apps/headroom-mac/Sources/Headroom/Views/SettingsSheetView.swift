@@ -166,7 +166,7 @@ struct SettingsSheetView: View {
             Picker("", selection: dualSeatBinding(slot: slot)) {
                 Text(slot == 0 ? "Auto (1st)" : "Auto (2nd)").tag("")
                 if !hasSelected {
-                    Text(selectedID).tag(selectedID)
+                    Text("Unavailable account").tag(selectedID)
                 }
                 ForEach(availableAccounts) { account in
                     Text(account.name).tag(account.id)

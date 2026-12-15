@@ -385,6 +385,38 @@ struct ThebeesClientTests {
                 == ["A": "x__HEADROOM_ENV_END__", "B": "__HEADROOM_ENV_BEGIN__", "PATH": "/a"],
             "a marker inside a value is not a record, so it cannot cut the frame short"
         )
+        #expect(
+            ThebeesClient.parseEnvironment("\0__HEADROOM_ENV_BEGIN__\0PATH=/a\0__HEADROOM_ENV_END__") == nil,
+            "the end sentinel must itself be NUL-terminated so truncation mid-marker cannot match"
+        )
+    }
+
+    @Test("Row 2: a truncated login-shell capture is refused and not cached")
+    func truncatedLoginShellCaptureIsRefused() async throws {
+        let cli = try FakeCLI()
+        let noisyShell = cli.root.appendingPathComponent("noisy-login-shell")
+        let body = #"""
+        #!/bin/bash
+        dir="$(dirname "$0")"
+        echo call >> "$dir/noisy-calls"
+        printf '\0__HEADROOM_ENV_BEGIN__\0PATH=/usr/bin:/bin\0THEBEES_CONFIG=%s\0__HEADROOM_ENV_END__\0' "$dir/config.yaml"
+        dd if=/dev/zero bs=65536 count=66 2>/dev/null | tr '\0' 'A'
+        """#
+        try Data("\(body)\n".utf8).write(to: noisyShell)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: noisyShell.path)
+
+        let client = ThebeesClient(
+            homeURL: cli.home,
+            baseEnvironment: ["PATH": "/usr/bin:/bin", "HOME": cli.home.path],
+            shellPath: noisyShell.path,
+            environmentTimeout: 10,
+            commandTimeout: 10
+        )
+        let first = await client.fetch(forceLive: false, thebeesPath: cli.thebeesPath)
+        let second = await client.fetch(forceLive: false, thebeesPath: cli.thebeesPath)
+        #expect(first.usedFallbackEnvironment == true)
+        #expect(second.usedFallbackEnvironment == true)
+        #expect(cli.lines("noisy-calls").count == 2, "a truncated capture must not be cached")
     }
 
     private static let probeProfile = #"""
@@ -579,6 +611,27 @@ struct ThebeesClientTests {
         #expect(result.ending == expected)
         #expect(ContinuousClock.now - started < .seconds(10))
         await waitUntil("the grandchild sleep is gone") { kill(sleepPid, 0) == -1 && errno == ESRCH }
+    }
+
+    @Test("Row 3: timeout sends SIGTERM to the whole process group before escalating to SIGKILL")
+    func sigtermReachesWholeProcessGroupBeforeSigkill() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("headroom-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let marker = scratch.appendingPathComponent("term-received")
+
+        let started = ContinuousClock.now
+        let script = #"sh -c 'trap "echo term > \"$1\"; exit 0" TERM; sleep 30 & wait' sh "$1" & wait"#
+        let result = await ProcessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", script, "sh", marker.path],
+            environment: ["PATH": "/usr/bin:/bin"],
+            timeout: 1
+        )
+        #expect(result.ending == .timedOut)
+        #expect(ContinuousClock.now - started < .seconds(2.5), "clean SIGTERM exit must not wait for SIGKILL")
+        let content = try String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(content == "term")
     }
 
     @Test("interpret checks exit status 2 strictly and decodes the last non-empty stdout line")
@@ -1018,6 +1071,39 @@ struct HeadroomModelRefreshTests {
         #expect(model.lastError == nil)
         #expect(model.snapshot.accounts.first?.name == "from-forced")
         #expect(model.isRefreshing == false)
+    }
+
+    @Test("Row 7: a later busy response with a nil or older reading never lowers the freshness baseline")
+    func busyBaselineNeverRegresses() async {
+        // 940 -> nil -> 940 must stay stale (nil must not reset baseline so 940 looks "new").
+        let nilClient = ScriptedClient([
+            reading(at: 940, now: 1000, busy: true),
+            reading(at: nil, now: 1002, busy: true),
+            reading(at: 940, now: 1004),
+            reading(at: 941, now: 1006),
+        ])
+        let nilModel = model(nilClient, delays: Self.distantDelays)
+        await nilModel.refresh(forceLive: true).value
+        await nilModel.refresh(forceLive: true).value
+        await nilModel.refresh(forceLive: false).value
+        #expect(nilModel.isStale == true, "returning to 940 after a nil busy snapshot is not a fresh reading")
+        await nilModel.refresh(forceLive: false).value
+        #expect(nilModel.isStale == false)
+
+        // 940 -> 900 -> 940 must stay stale (an older 900 reading must not replace the 940 baseline).
+        let olderClient = ScriptedClient([
+            reading(at: 940, now: 1000, busy: true),
+            reading(at: 900, now: 1002, busy: true),
+            reading(at: 940, now: 1004),
+            reading(at: 941, now: 1006),
+        ])
+        let olderModel = model(olderClient, delays: Self.distantDelays)
+        await olderModel.refresh(forceLive: true).value
+        await olderModel.refresh(forceLive: true).value
+        await olderModel.refresh(forceLive: false).value
+        #expect(olderModel.isStale == true, "returning to 940 after an older 900 busy snapshot is not a fresh reading")
+        await olderModel.refresh(forceLive: false).value
+        #expect(olderModel.isStale == false)
     }
 }
 
@@ -1462,5 +1548,44 @@ struct ContractTests {
         let shared = try #require(accounts.first { $0.seats.count > 1 }, "row 12: seats sharing one account")
         #expect(shared.subtitle == shared.seats.joined(separator: ", "))
         #expect(accounts.contains { $0.rolled }, "row 13: a rolled window")
+    }
+
+    @Test("Legacy unsafe agy IDs and non-profile KEY=VAL commands are rejected, and unsafe pins are dropped")
+    func rejectsLegacyUnsafePayloadAndSanitizesPins() throws {
+        let legacyID = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "agy:env API_KEY=sk-x agy:Gemini Models", name: "agy", vendor: "google", readingAt: 990, now: 1000),
+        ])
+        #expect(HeadroomEnvelope.decode(from: Data(legacyID.utf8)) == .failure(.needsThebeesUpdate))
+
+        let secretCmd = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "claude:claude", name: "claude", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"claude""#, with: #""command":"API_KEY=sk-x claude""#),
+        ])
+        #expect(HeadroomEnvelope.decode(from: Data(secretCmd.utf8)) == .failure(.needsThebeesUpdate))
+
+        let allowedProfileCmds = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "claude:work", name: "claude-work", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"claude-work""#, with: #""command":"CLAUDE_CONFIG_DIR=~/.claude-work claude""#),
+            accountJSON(id: "codex:~/.codex-work", name: "codex-work", vendor: "openai", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"codex-work""#, with: #""command":"CODEX_HOME=~/.codex-work codex""#),
+        ])
+        #expect(try HeadroomEnvelope.decode(from: Data(allowedProfileCmds.utf8)).get().accounts.count == 2)
+
+        let suite = "com.strml.headroom.tests.sanitize.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(
+            ["agy:env API_KEY=sk-x agy:Gemini Models", "codex:~/.codex"],
+            forKey: "headroom.dualSeatIDs"
+        )
+        let loaded = UserDefaultsPreferencesStore(suiteName: suite).load()
+        #expect(loaded.dualSeatIDs == ["", "codex:~/.codex"])
+
+        defaults.set(
+            ["agy:default:Gemini Models", "claude:TOKEN=secret"],
+            forKey: "headroom.dualSeatIDs"
+        )
+        let loadedSecond = UserDefaultsPreferencesStore(suiteName: suite).load()
+        #expect(loadedSecond.dualSeatIDs == ["agy:default:Gemini Models"])
     }
 }

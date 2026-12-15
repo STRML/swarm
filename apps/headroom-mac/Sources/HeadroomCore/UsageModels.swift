@@ -246,10 +246,31 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
             return .failure(.needsAppUpdate)
         }
         do {
-            return .success(try decoder.decode(HeadroomEnvelope.self, from: data))
+            let envelope = try decoder.decode(HeadroomEnvelope.self, from: data)
+            if envelope.accounts.contains(where: { !Self.isSafeAccount($0) }) {
+                return .failure(.needsThebeesUpdate)
+            }
+            return .success(envelope)
         } catch {
             return .failure(.invalidOutput(Self.describe(error)))
         }
+    }
+
+    private static func isSafeAccount(_ account: AccountReading) -> Bool {
+        if account.id.hasPrefix("agy:") {
+            let rest = account.id.dropFirst(4)
+            let safePrefix = rest.hasPrefix("default:") || rest.hasPrefix("cmd-")
+                || rest.hasPrefix("pool-") || rest.hasPrefix("invalid-")
+            if !safePrefix { return false }
+        }
+        if let command = account.command {
+            for token in command.split(whereSeparator: \.isWhitespace) where token.contains("=") {
+                if !token.hasPrefix("CLAUDE_CONFIG_DIR=") && !token.hasPrefix("CODEX_HOME=") {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     private static func describe(_ error: any Error) -> String {

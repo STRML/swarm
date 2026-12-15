@@ -224,7 +224,11 @@ class CommandLineTest(ContractCase):
         self.use(SECTION)
         path = self.env["THEBEES_CONFIG"]
         legacy = os.path.join(self.home, ".config", "swarm", "config.yaml")
-        for value, expected in ((path, path), (os.path.relpath(path), path), ("", legacy)):
+        for value, expected in (
+            (path, os.path.realpath(path)),
+            (os.path.relpath(path), os.path.realpath(path)),
+            ("", os.path.realpath(legacy)),
+        ):
             with self.subTest(value=value):
                 write(legacy, SECTION, time.time())
                 self.assertEqual(self.envelope("--cloud-only", env={"THEBEES_CONFIG": value})["config_path"], expected)
@@ -254,10 +258,24 @@ class CommandLineTest(ContractCase):
     def test_a_command_that_is_no_list_on_a_borrowed_agy_meter_does_not_abort_the_report(self):
         self.use(SECTION + "seats:\n  claude: {kind: claude}\n  tool: {kind: cmd, command: 123, meter: agy}\n")
         self.limits(week=40)
+        put_quota(["agy"], time.time(), week_free=80)
         for flags in (("--cloud-only",), ("--cloud-only", "--refresh")):
             with self.subTest(flags=flags):
-                states = {name: account["state"] for name, account in self.accounts(*flags).items()}
-                self.assertEqual(states, {"claude": "ok", "tool": "failed"})
+                accounts = self.accounts(*flags)
+                self.assertEqual({name: account["state"] for name, account in accounts.items()}, {"claude": "ok", "tool": "failed"})
+                self.assertEqual(accounts["tool"]["id"], "agy:invalid-tool:Gemini Models")
+                self.assertIsNone(accounts["tool"]["command"])
+
+    def test_config_path_resolves_symlinks_before_dotdot(self):
+        nested = os.path.join(self.tmp, "nested", "test")
+        os.makedirs(nested, exist_ok=True)
+        real_cfg = os.path.join(self.tmp, "nested", "config.yaml")
+        write(real_cfg, SECTION + "seats:\n  claude: {kind: claude}\n", time.time())
+        link = os.path.join(self.tmp, "link")
+        os.symlink(nested, link)
+        via_link = os.path.join(link, "..", "config.yaml")
+        found = self.envelope("--cloud-only", env={"THEBEES_CONFIG": via_link})
+        self.assertEqual(found["config_path"], os.path.realpath(real_cfg))
 
 
 class StopTest(ContractCase):
@@ -549,6 +567,36 @@ class ReserveTest(ContractCase):
         self.use(SECTION + "seats:\n  claude: {kind: claude, reserve_pct: 80}\n  omp: {kind: omp, meter: claude, account: claude}\n"
                  + ROUTES % ("claude, omp", ""))
         self.limits(week=10, age_s=7200)
+        self.assert_nothing_to_pick()
+
+    def test_a_pick_waits_for_the_new_reading_of_an_alias_without_reserve(self):
+        report = self.script("report-floor.txt", self.claude_report(week=99, session=20), executable=False)
+        self.fake_claude("claude", body=f'sleep 1; cat "{report}"\n')
+        self.use(SECTION + "seats:\n  claude: {kind: claude}\n  omp: {kind: omp, meter: claude, account: claude}\n"
+                 + ROUTES % ("claude, omp", ""))
+        self.limits(week=10, age_s=7200)
+        self.assert_nothing_to_pick()
+
+    def test_symlinked_codex_home_shares_account_and_reserve(self):
+        real_home = os.path.join(self.tmp, "real-codex")
+        link_home = os.path.join(self.tmp, "link-codex")
+        os.makedirs(os.path.join(real_home, "sessions", "2026", "12", "15"), exist_ok=True)
+        os.symlink(real_home, link_home)
+        now = time.time()
+        event = {"timestamp": iso(now - 30), "payload": {"rate_limits": {
+            "primary": {"used_percent": 10, "window_minutes": 300, "resets_at": now + 2 * HOUR},
+            "secondary": {"used_percent": 30, "window_minutes": 10080, "resets_at": now + 3 * DAY},
+        }}}
+        write(os.path.join(real_home, "sessions", "2026", "12", "15", "rollout.jsonl"), json.dumps(event) + "\n", now - 30)
+        self.use(
+            SECTION + "seats:\n"
+            f"  real: {{kind: codex, launcher: [env, 'CODEX_HOME={real_home}', codex], reserve_pct: 80}}\n"
+            f"  link: {{kind: codex, launcher: [env, 'CODEX_HOME={link_home}', codex]}}\n"
+            + ROUTES % ("real, link", "")
+        )
+        found = self.envelope("--cloud-only")
+        self.assertEqual([(a["seats"], a["reason"]) for a in found["accounts"]], [(["real", "link"], "reserve")])
+        self.assertEqual({found["seats"][n]["score"] for n in ("real", "link")}, {"reserved"})
         self.assert_nothing_to_pick()
 
     def test_one_wrapper_at_the_reserve_holds_every_wrapper_on_the_account(self):
@@ -875,23 +923,80 @@ class AccountTest(ContractCase):
         self.use(
             SECTION + "seats:\n"
             f"  claude: {{kind: claude, launcher: [env, ANTHROPIC_API_KEY={secret}, claude, --token, {secret}]}}\n"
+            f"  claude-typo: {{kind: claude, account: typo, launcher: ['ANTHROPIC_API_KEY={secret}', claude]}}\n"
             f"  codex: {{kind: codex, launcher: [env, OPENAI_API_KEY={secret}, codex, -c, 'key={secret}']}}\n"
+            f"  codex-typo: {{kind: codex, launcher: ['OPENAI_API_KEY={secret}', codex]}}\n"
             f"  agy: {{kind: agy, command: [env, GEMINI_API_KEY={secret}, agy]}}\n"
             f"  pooled: {{kind: agy, pool: p, command: [agy-a, {secret}]}}\n"
             f"  pooled-too: {{kind: agy, pool: p, command: [agy-b, {secret}]}}\n"
             f"  inline: {{kind: agy, command: ['KEY={secret}']}}\n"
             f"  tool: {{kind: cmd, meter: {{command: [no-such-meter, {secret}]}}}}\n"
+            f"  tool-typo: {{kind: cmd, meter: {{command: ['KEY={secret}', tool]}}}}\n"
         )
-        for flags in (("--cloud-only", "--json"), ("--cloud-only", "--refresh", "--json"), ("--cloud-only",), ("refresh",)):
+        for flags in (("--cloud-only", "--json"), ("--cloud-only", "--refresh", "--json"), ("--cloud-only",), ("refresh",), ("refresh", "--json")):
             with self.subTest(flags=flags):
                 res = self.thebees("headroom", *flags)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertNotIn(secret, res.stdout + res.stderr)
         commands = {name: account["command"] for name, account in self.accounts("--cloud-only").items()}
         self.assertEqual(commands, {
-            "claude": "env -u CLAUDE_CONFIG_DIR claude", "codex": f"CODEX_HOME={self.codex} codex",
-            "agy": None, "pooled": None, "inline": None, "tool": None,
+            "claude": "env -u CLAUDE_CONFIG_DIR claude",
+            "claude-typo": "CLAUDE_CONFIG_DIR=~/.typo claude",
+            "codex": f"CODEX_HOME={os.path.realpath(self.codex)} codex",
+            "agy": None, "pooled": None, "inline": None, "tool": None, "tool-typo": None,
         })
+
+    def test_codex_launcher_unset_ignores_inherited_codex_home(self):
+        cfg = {"seats": {"c": {"kind": "codex", "launcher": ["env", "-u", "CODEX_HOME", "codex"]}}, "headroom": None}
+        with mock.patch.dict(os.environ, {"CODEX_HOME": "/tmp/alternate-codex"}):
+            self.assertEqual(headroom.meter_key(cfg, "c"), "codex:~/.codex")
+            self.assertEqual(headroom.interactive_command(cfg, "c"), "env -u CODEX_HOME codex")
+
+    def test_pooled_account_draws_winning_seat_and_handles_mixed_blocked_and_overdue(self):
+        now = time.time()
+        self.use(
+            SECTION + "seats:\n"
+            "  a: {kind: agy, pool: p, command: [agy-a]}\n"
+            "  b: {kind: agy, pool: p, command: [agy-b]}\n"
+        )
+        put_quota(["agy-a"], now, week_free=40, age_s=201)
+        put_quota(["agy-b"], now, week_free=90, age_s=10)
+        acct = self.accounts("--cloud-only")["a"]
+        self.assertEqual(acct["windows"][0]["used"], 10.0)
+        self.assertAlmostEqual(acct["age_s"], 10.0, delta=5.0)
+        self.assertEqual(acct["score"], acct["seat_scores"][1]["score"])
+
+        # A throttled + B ok-but-blocked -> account must be blocked and NOT best.
+        put_quota(["agy-a"], now, week_free=2, age_s=10)
+        block("b")
+        found = self.envelope("--cloud-only")
+        self.assertTrue(found["accounts"][0]["blocked"])
+        self.assertIsNone(found["best"])
+
+        # Overdue mark on unblocked seat does not print "blocked:" in note.
+        block("b", overdue=True)
+        put_quota(["agy-a"], now, week_free=90, age_s=10)
+        found = self.envelope("--cloud-only")
+        self.assertFalse(found["accounts"][0]["blocked"])
+        self.assertNotIn("blocked:", found["accounts"][0]["note"])
+
+    def test_pooled_busy_sibling_keeps_oldest_affected_age(self):
+        cfg = {
+            "seats": {
+                "a": {"kind": "agy", "pool": "p", "command": ["agy-a"]},
+                "b": {"kind": "agy", "pool": "p", "command": ["agy-b"]},
+            },
+            "models": [],
+            "headroom": {"daily_pct": 14.0, "floor_pct": 5.0},
+        }
+        w = [{"length_h": 168.0, "used": 20.0, "left_h": 72.0, "resets_at": 2000.0, "rolled": False}]
+        rows = {
+            "a": {"kind": "agy", "meter": "agy", "score": 20.0, "failed": False, "rolled": False, "age_s": 1.0, "source": "live", "note": "", "windows": w, "limits": {}, "reason": None, "status": "fresh"},
+            "b": {"kind": "agy", "meter": "agy", "score": 20.0, "failed": False, "rolled": False, "age_s": 60.0, "source": "live", "note": "", "windows": w, "limits": {}, "reason": None, "status": "busy"},
+        }
+        acct = headroom.account_row(cfg, "agy:pool-p:Gemini Models", ["a", "b"], rows, set())
+        self.assertTrue(acct["busy"])
+        self.assertEqual(acct["age_s"], 60.0)
 
     def test_agy_accounts_whose_names_hold_colons_never_share_an_id_or_a_reserve(self):
         pooled = "kind: agy, pool: '%s', meter: {agy: '%s'}, command: [%s]"

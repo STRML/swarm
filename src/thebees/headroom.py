@@ -678,13 +678,22 @@ def remember_failure(path):
     return ""
 
 
+def has_invalid_agy_command(seat_cfg):
+    command = seat_cfg.get("command")
+    return command is not None and not (isinstance(command, list) and command and all(isinstance(w, str) for w in command))
+
+
 def agy_command(seat_cfg):
     command = seat_cfg.get("command")
-    return [str(word) for word in command] if isinstance(command, list) and command else ["agy"]
+    if has_invalid_agy_command(seat_cfg):
+        return None
+    return list(command) if command else ["agy"]
 
 
 def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, force=False, started_at=None, cancel=None):
     command = agy_command(seat_cfg)
+    if command is None:
+        return {**broken("seat command must be a non-empty list of strings"), "refresh_status": "failed"}
     cfg_refresh = refresh_seconds(cfg) if refresh_s is None else refresh_s
     can_live = (cfg_refresh > 0) if allow_live is None else allow_live
     max_age = cfg_refresh if (refresh_s is not None and can_live) else (min(AGY_CACHE_SECS, cfg_refresh) if cfg_refresh > 0 else 0)
@@ -723,29 +732,30 @@ def meter_marker(command):
 def run_command(command, cancel=None):
     """(score, note) from a meter command's last output line: a JSON number, null, "throttled" or "reserved". A note means it failed."""
     junk = "not a number, null, \"throttled\" or \"reserved\""
+    label = usage_live.safe_exe(command[0])
     try:
         out = run_bounded(list(command), COMMAND_TIMEOUT, cancel=cancel)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"meter {command[0]} did not run: {type(exc).__name__}"
+        return None, f"meter {label} did not run: {type(exc).__name__}"
     lines = out.stdout.strip().splitlines()
     if out.returncode or not lines:
-        return None, f"meter {command[0]} exited {out.returncode}" + ("" if lines else " with no output")
+        return None, f"meter {label} exited {out.returncode}" + ("" if lines else " with no output")
     try:
         value = json.loads(lines[-1])
     except ValueError:
-        return None, f"meter {command[0]} printed {lines[-1][:40]!r}, {junk}"
+        return None, f"meter {label} printed {lines[-1][:40]!r}, {junk}"
     if value is None or value in ("throttled", RESERVED):
         return value, ""
     if finite(value):
         return float(value), ""
-    return None, f"meter {command[0]} printed {lines[-1][:40]!r}, {junk}"
+    return None, f"meter {label} printed {lines[-1][:40]!r}, {junk}"
 
 
 def read_command(command, now, cancel=None):
     """(score, note, failed). A command that failed is not run again for COMMAND_FAIL_SECS. A cancelled one did not fail."""
     marker = meter_marker(command)
     if now - mtime(marker) < COMMAND_FAIL_SECS:
-        return None, f"meter {command[0]} failed recently; it is remembered for {COMMAND_FAIL_SECS}s before it is run again", True
+        return None, f"meter {usage_live.safe_exe(command[0])} failed recently; it is remembered for {COMMAND_FAIL_SECS}s before it is run again", True
     value, note = run_command(command, cancel)
     if cancel is not None and cancel.is_set():
         return None, "", False
@@ -784,10 +794,14 @@ def agy_account_id(cfg, name, pool_name):
 
     A command may hold a credential, so any but a bare `agy` is named by its hash. The part before the first `:` never
     contains another `:`, so no two accounts share an id."""
+    if has_invalid_agy_command(cfg["seats"][name]):
+        safe = str(name).replace("%", "%25").replace(":", "%3A")
+        return f"invalid-{safe}:{pool_name}"
     ordered = [
         (other, thebees_config.pool(cfg, other), tuple(agy_command(seat)))
         for other, seat in cfg["seats"].items()
-        if not thebees_config.is_local(seat) and meter_of(seat)[0] == "agy" and (meter_of(seat)[1] or AGY_POOL) == pool_name
+        if not thebees_config.is_local(seat) and not has_invalid_agy_command(seat)
+        and meter_of(seat)[0] == "agy" and (meter_of(seat)[1] or AGY_POOL) == pool_name
     ]
     by_seat = {seat: (pool_id, cmd) for seat, pool_id, cmd in ordered}
     comp, queue = {name}, [name]
@@ -830,7 +844,10 @@ def meter_key(cfg, name):
 def tilde(path):
     """`path` with the home directory written as `~`."""
     home = os.path.expanduser("~")
-    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+    for prefix in dict.fromkeys((home, os.path.realpath(home))):
+        if path == prefix or path.startswith(prefix + os.sep):
+            return "~" + path[len(prefix):]
+    return path
 
 
 def reserve_of(cfg, name):
@@ -1013,7 +1030,8 @@ def refresh_target_key(cfg, name):
     if meter == "codex":
         return (meter_key(cfg, name), tuple(usage_live.codex_live_cmd(seat_cfg, cfg)))
     if meter == "agy":
-        return ("agy", tuple(agy_command(seat_cfg)))
+        cmd = agy_command(seat_cfg)
+        return ("agy", tuple(cmd)) if cmd else ("agy-invalid", name)
     return (meter_key(cfg, name) or name,)
 
 
@@ -1111,6 +1129,8 @@ def login_command(binary, variable, home):
     home = tilde(os.path.normpath(os.path.expanduser(home)))
     if home == f"~/.{binary}":
         return f"env -u {variable} {binary}"
+    if home == "~":
+        return f"{variable}=~ {binary}"
     quoted = "~/" + shlex.quote(home[2:]) if home.startswith("~/") else shlex.quote(home)
     return f"{variable}={quoted} {binary}"
 
@@ -1135,6 +1155,8 @@ def codex_command(_cfg, seat_cfg):
 
 def agy_login_command(_cfg, seat_cfg):
     command = agy_command(seat_cfg)
+    if not command:
+        return None
     return shlex.quote(command[0]) if len(command) == 1 and "=" not in command[0] else None
 
 
@@ -1171,11 +1193,17 @@ def longest_used(windows):
 
 
 def shown_seat(scored, rows):
-    """The seat whose reading stands for the account: the fullest one once any is at the reserve, else the most telling
-    one, and of those one that is not blocked."""
+    """The seat whose reading stands for the account: the fullest reserved seat if any is at reserve, else the
+    highest-scoring usable (ok and unblocked) seat, else the highest-scoring blocked ok seat, else best non-ok."""
     reserved = [s for s in scored if s["reason"] == "reserve"]
     if reserved:
         return max(reserved, key=lambda s: longest_used(rows[s["seat"]]["windows"]))
+    usable = [s for s in scored if s["state"] == "ok" and not s["blocked"]]
+    if usable:
+        return max(usable, key=lambda s: s["score"])
+    ok_seats = [s for s in scored if s["state"] == "ok"]
+    if ok_seats:
+        return max(ok_seats, key=lambda s: s["score"])
     return min(scored, key=lambda s: (STATES.index(s["state"]), s["blocked"]))
 
 
@@ -1187,13 +1215,30 @@ def account_note(shown, names, rows):
     return join_notes(note, *(f"{name}: {rows[name]['note']}" for name in names if rows[name]["status"] == "failed"))
 
 
+def account_age(shown_row, names, rows, busy, refresh_failed):
+    """Age of the account reading. When any sibling is busy or failed a refresh, report the oldest affected sibling's
+    age (or None if uncached) so another sibling's fresh cache cannot mask a stale affected cache."""
+    if not (busy or refresh_failed):
+        return shown_row["age_s"]
+    affected = [rows[name] for name in names if rows[name]["status"] in ("busy", "failed")]
+    if not affected:
+        return shown_row["age_s"]
+    if any(r["age_s"] is None for r in affected):
+        return None
+    return max(r["age_s"] for r in affected)
+
+
 def account_row(cfg, key, names, rows, blocked):
     """One account for display, from the readings of its seats."""
     scored = [seat_score(cfg, name, rows[name], name in blocked) for name in names]
     shown = shown_seat(scored, rows)
     row, lead = rows[shown["seat"]], names[0]
-    ready = [s for s in scored if s["state"] == shown["state"] == "ok"]
-    ranked = [s["score"] for s in ready if not s["blocked"]] or [s["score"] for s in ready]
+    busy = any(rows[name]["status"] == "busy" for name in names)
+    refresh_failed = any(rows[name]["status"] == "failed" for name in names)
+    if shown["state"] == "ok":
+        acct_blocked = shown["blocked"]
+    else:
+        acct_blocked = all(s["blocked"] for s in scored)
     return {
         "id": key,
         "name": lead,
@@ -1207,13 +1252,13 @@ def account_row(cfg, key, names, rows, blocked):
         "limits": {name: {**limit, "score": number(limit["score"])} for name, limit in row["limits"].items()},
         "state": shown["state"],
         "reason": shown["reason"],
-        "score": max(ranked, default=None),
+        "score": shown["score"] if shown["state"] == "ok" else None,
         "reserve_pct": shown["reserve_pct"],
-        "blocked": all(s["blocked"] for s in scored),
-        "busy": any(rows[name]["status"] == "busy" for name in names),
-        "refresh_failed": any(rows[name]["status"] == "failed" for name in names),
+        "blocked": acct_blocked,
+        "busy": busy,
+        "refresh_failed": refresh_failed,
         "rolled": row["rolled"],
-        "age_s": row["age_s"],
+        "age_s": account_age(row, names, rows, busy, refresh_failed),
         "source": row["source"],
         "note": account_note(shown["seat"], names, rows),
         "command": interactive_command(cfg, lead),
@@ -1280,7 +1325,7 @@ def envelope(cfg, rows, now):
     return {
         "schema": SCHEMA,
         "now": now,
-        "config_path": os.path.abspath(thebees_config.config_path()),
+        "config_path": os.path.realpath(thebees_config.config_path()),
         "daily_pct": daily,
         "floor_pct": floor,
         "refresh_minutes": refresh_minutes(cfg),
@@ -1506,8 +1551,10 @@ def print_table(seats):
 def show_blocks(marks, rows):
     for name, found in marks.items():
         if name in rows:
-            reasons = "; ".join(dict.fromkeys(mark.reason for _, mark in found))
-            rows[name]["note"] = join_notes(f"blocked: {reasons}", rows[name]["note"])
+            active = [mark.reason for _, mark in found if not mark.overdue()]
+            if active:
+                reasons = "; ".join(dict.fromkeys(active))
+                rows[name]["note"] = join_notes(f"blocked: {reasons}", rows[name]["note"])
 
 
 def run_refresh(args):

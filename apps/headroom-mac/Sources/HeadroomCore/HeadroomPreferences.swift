@@ -159,8 +159,20 @@ public struct HeadroomPreferences: Equatable, Sendable {
         return String(singleLine.prefix(maxDualTitleLength))
     }
 
+    private static func isSafeAccountPin(_ id: String) -> Bool {
+        guard !id.isEmpty else { return false }
+        if id.hasPrefix("agy:") {
+            let rest = id.dropFirst(4)
+            return rest.hasPrefix("default:") || rest.hasPrefix("cmd-") || rest.hasPrefix("pool-") || rest.hasPrefix("invalid-")
+        }
+        return !id.contains("=")
+    }
+
     private static func normalizedDualSeatIDs(_ raw: [String]) -> [String] {
-        let trimmed = raw.prefix(2).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let trimmed = raw.prefix(2).map { item -> String in
+            let clean = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            return isSafeAccountPin(clean) ? clean : ""
+        }
         if trimmed.allSatisfy(\.isEmpty) { return [] }
         if trimmed.count == 2 && trimmed[1].isEmpty {
             return [trimmed[0]]

@@ -48,7 +48,7 @@ struct MatrixView: View {
                 }
                 AccountRowView(
                     account: account,
-                    isBest: model.snapshot.isBest(account),
+                    isBest: !model.isStale && model.snapshot.isBest(account),
                     now: now,
                     displayMode: model.preferences.displayMode,
                     isFocused: model.focusedSeatID == account.id,
