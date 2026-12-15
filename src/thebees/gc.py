@@ -816,7 +816,7 @@ def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_cache
                 "bytes": 0, "reason": f"recent ({age_days:.1f}d < {max_age_days:g}d)",
             })
             continue
-        with build_cache.try_lock_cache_exclusive(entry_path, root=real_cache_dir, create=not dry_run) as exclusive:
+        with build_cache.try_lock_cache_tree_exclusive(entry_path, root=real_cache_dir, create=not dry_run) as exclusive:
             if not exclusive:
                 skipped.append({
                     "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,

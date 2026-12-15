@@ -1419,7 +1419,7 @@ class Worker:
             self.alert_cancelled.set()
             if self.alert_thread:
                 self.alert_thread.join(timeout=CHILD_CLEANUP_TIMEOUT + 1)
-            build_cache.release_cache_locks(list(self._cache_locks.values()))
+            build_cache.release_cache_locks([fd for fds in self._cache_locks.values() for fd in fds])
             self._cache_locks.clear()
             if wt_lock is not None:
                 build_cache.release_cache_locks([wt_lock])
@@ -1438,7 +1438,7 @@ class Worker:
                 continue
             fds = build_cache.acquire_cache_locks([d], root=root)
             if fds:
-                locks[d] = fds[0]
+                locks[d] = fds
 
     def refuse_if_not_local(self):
         """In a local-only room a worker whose seat or model is not local retires at once, with a post saying why."""

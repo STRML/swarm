@@ -654,6 +654,25 @@ class ThebeesGcTests(unittest.TestCase):
         finally:
             build_cache.release_cache_locks(fds)
 
+        # 3b. Nested child cache lock protects stamped parent without blocking sibling cleanup.
+        parent_cache = os.path.join(self.cache, "nested-parent")
+        child_cache = os.path.join(parent_cache, "mod", "live-repo-5555555555")
+        sibling_cache = os.path.join(self.cache, "unused-sibling", "old-repo-6666666666")
+        for d in (parent_cache, child_cache, sibling_cache):
+            os.makedirs(d, exist_ok=True)
+            st = os.path.join(d, build_cache.STAMP_FILE)
+            with open(st, "wb"):
+                pass
+            os.utime(st, (old_ts, old_ts))
+        nested_fds = build_cache.acquire_cache_locks([child_cache], root=self.cache)
+        try:
+            code, _, _, err = self.run_gc("--caches", "--all-caches", "--force", redis_obj="FAIL")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(os.path.isdir(child_cache), "nested live cache must protect its stamped parent")
+            self.assertFalse(os.path.lexists(sibling_cache), "unrelated sibling cache must still be pruned")
+        finally:
+            build_cache.release_cache_locks(nested_fds)
+
         # 4. Quarantine .pruning-panel-wt-* dir prevents `gc --logs` from wiping room directory.
         quar_room = os.path.join(self.state, "room-quarantine")
         quar_dir = os.path.join(quar_room, ".pruning-panel-wt-main-123456789abc")

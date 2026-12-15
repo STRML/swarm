@@ -339,19 +339,32 @@ def _touch_stamp(directory, root=None):
         return False
 
 
-def _cache_lock_path(entry_path, root):
-    """External lock path `<real_root>/.locks/<sha256(rel_path)[:24]>.lock` outside cleanable targets."""
+def _cache_rel_ancestors(entry_path, root):
+    """Return ordered list of relative path prefixes from top-most child of `root` down to `entry_path`."""
     safe_dir = _resolve_strict_subpath(entry_path, root)
     if safe_dir is None:
-        return None
+        return None, None
     real_root = os.path.realpath(os.path.abspath(root))
     rel = os.path.relpath(safe_dir, real_root)
-    digest = hashlib.sha256(rel.encode("utf-8", "surrogateescape")).hexdigest()[:24]
-    return os.path.join(real_root, LOCK_DIR, f"{digest}.lock")
+    parts = [p for p in rel.split(os.sep) if p and p != "."]
+    if not parts:
+        return None, None
+    prefixes = [os.sep.join(parts[: idx + 1]) for idx in range(len(parts))]
+    return real_root, prefixes
+
+
+def _cache_lock_path(real_root, kind, rel_path):
+    digest = hashlib.sha256(f"{kind}\x00{rel_path}".encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    return os.path.join(real_root, LOCK_DIR, f"{kind}-{digest}.lock")
 
 
 def acquire_cache_locks(dirs, *, root):
-    """Acquire shared kernel flocks (`LOCK_SH`) outside cleanable targets for active worker cache dirs."""
+    """Acquire hierarchical shared flocks (`LOCK_SH`) outside cleanable targets for active worker cache dirs.
+
+    Takes `sub` locks on every ancestor prefix down to each cache dir (so GC cannot delete a stamped parent
+    containing a live nested cache) and a `leaf` lock on the cache dir itself (so GC cannot delete a nested
+    child under a live parent cache) without blocking sibling workers.
+    """
     fds = []
     if not root or "\x00" in root:
         return fds
@@ -361,14 +374,31 @@ def acquire_cache_locks(dirs, *, root):
     real_root = os.path.realpath(norm_root)
     lock_dir = os.path.join(real_root, LOCK_DIR)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    needed = []
+    seen = set()
     for directory in dirs:
-        lock_path = _cache_lock_path(directory, root)
-        if lock_path is None:
+        rr, prefixes = _cache_rel_ancestors(directory, root)
+        if not prefixes:
             continue
+        for pref in prefixes:
+            lp = _cache_lock_path(rr, "sub", pref)
+            if lp not in seen:
+                seen.add(lp)
+                needed.append(lp)
+        leaf_lp = _cache_lock_path(rr, "leaf", prefixes[-1])
+        if leaf_lp not in seen:
+            seen.add(leaf_lp)
+            needed.append(leaf_lp)
+    if not needed:
+        return fds
+    try:
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(lock_dir):
+            return fds
+    except OSError:
+        return fds
+    for lock_path in sorted(needed):
         try:
-            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
-            if os.path.islink(lock_dir):
-                continue
             fd = os.open(lock_path, flags, 0o600)
         except OSError:
             continue
@@ -401,19 +431,27 @@ def lock_workspace_caches(cfg, workspace, *, seat_kind=None):
 
 
 @contextlib.contextmanager
-def try_lock_cache_exclusive(entry_path, *, root, create=True):
-    """Try to acquire an exclusive non-blocking flock on the external lock file for `entry_path`.
+def try_lock_cache_tree_exclusive(entry_path, *, root, create=True):
+    """Try to acquire exclusive non-blocking flocks proving neither `entry_path`, any descendant, nor any
+    containing ancestor is in use by a live worker.
 
-    Yields True when no worker holds `LOCK_SH` (holding `LOCK_EX` for the block), or False when busy.
+    Acquires `LOCK_EX|LOCK_NB` on `sub(entry_path)` (blocks if `entry_path` or any descendant is locked by a
+    worker) and on `leaf(anc)` for every proper ancestor of `entry_path` under `root` (blocks if a worker
+    directly uses an ancestor containing `entry_path`, without colliding with sibling caches).
     """
-    lock_path = _cache_lock_path(entry_path, root)
-    if lock_path is None:
+    real_root, prefixes = _cache_rel_ancestors(entry_path, root)
+    if not prefixes:
         yield False
         return
+    lock_paths = [_cache_lock_path(real_root, "sub", prefixes[-1])]
+    for anc in prefixes[:-1]:
+        lock_paths.append(_cache_lock_path(real_root, "leaf", anc))
+    lock_paths.sort()
+
     base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     flags = base_flags | (os.O_CREAT if create else 0)
     if create:
-        lock_dir = os.path.dirname(lock_path)
+        lock_dir = os.path.join(real_root, LOCK_DIR)
         try:
             os.makedirs(lock_dir, mode=0o700, exist_ok=True)
             if os.path.islink(lock_dir):
@@ -422,32 +460,36 @@ def try_lock_cache_exclusive(entry_path, *, root, create=True):
         except OSError:
             yield False
             return
+
+    held = []
     try:
-        fd = os.open(lock_path, flags, 0o600)
-    except FileNotFoundError:
-        if not create:
-            yield True
-            return
-        yield False
-        return
-    except OSError:
-        yield False
-        return
-    locked = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except BlockingIOError:
-            yield False
-            return
+        for lock_path in lock_paths:
+            try:
+                fd = os.open(lock_path, flags, 0o600)
+            except FileNotFoundError:
+                if not create:
+                    continue
+                yield False
+                return
+            except OSError:
+                yield False
+                return
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                yield False
+                return
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                yield False
+                return
+            held.append(fd)
         yield True
     finally:
-        if locked:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        release_cache_locks(held)
 
 
 def _panel_wt_root_for(workspace, state_root):
