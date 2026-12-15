@@ -211,7 +211,7 @@ private struct AccountRowView: View {
 
     private static func verdict(_ seat: SeatScoreSummary) -> String {
         if let score = seat.score {
-            let rounded = Int(score.rounded())
+            let rounded = UsageFormatting.roundedInt(score)
             return rounded > 0 ? "+\(rounded)%" : "\(rounded)%"
         }
         return seat.reason == .reserve ? "reserve" : seat.state.rawValue

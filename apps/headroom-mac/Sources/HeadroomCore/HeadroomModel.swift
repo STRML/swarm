@@ -149,7 +149,7 @@ public final class HeadroomModel {
 
     public var subtitleLine: String {
         if let best = snapshot.bestAccount {
-            guard let score = best.score.map({ Int($0.rounded()) }) else {
+            guard let score = best.score.map(UsageFormatting.roundedInt) else {
                 return "Spend \(best.name) next"
             }
             if score > 0 { return "Spend \(best.name) next · ~\(score)% would go unused at reset" }

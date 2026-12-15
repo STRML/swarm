@@ -193,7 +193,7 @@ Seats that read the same account share a row: `seats` names them, and `seat_scor
 holds the refresh lock, so the row shows the cached reading. `note` is for people to read. `command` opens the account by hand.
 
 The `id` is the meter and the login behind it: `claude:<account>`, `codex:<CODEX_HOME>` with the home directory as `~`,
-`agy:<command>:<pool>` or `command:<seat>`.
+`agy:<command>:<pool>` (or `agy:pool:<pool>:<meter pool>` when seats sharing a `pool:` run distinct wrapper commands), or `command:<seat>`.
 
 ### Commands
 

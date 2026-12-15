@@ -210,9 +210,11 @@ public final class ThebeesClient: QuotaClient, @unchecked Sendable {
         let override = thebeesPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !override.isEmpty {
             let path = expandingTilde(override)
+            guard path.hasPrefix("/") else { return nil }
             return Self.isExecutableFile(path) ? path : nil
         }
         return Self.pathEntries(environment["PATH"])
+            .filter { $0.hasPrefix("/") }
             .map { "\($0)/thebees" }
             .first(where: Self.isExecutableFile)
     }

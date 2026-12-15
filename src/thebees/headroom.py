@@ -776,6 +776,33 @@ def refresh_seconds(cfg):
     return refresh_minutes(cfg) * 60.0
 
 
+def agy_account_id(cfg, name, pool_name):
+    """Canonical agy account id within `pool_name`: links seats sharing a config `pool` or identical `agy_command`."""
+    ordered = [
+        (other, thebees_config.pool(cfg, other), tuple(agy_command(seat)))
+        for other, seat in cfg["seats"].items()
+        if not thebees_config.is_local(seat) and meter_of(seat)[0] == "agy" and (meter_of(seat)[1] or AGY_POOL) == pool_name
+    ]
+    by_seat = {seat: (pool_id, cmd) for seat, pool_id, cmd in ordered}
+    comp, queue = {name}, [name]
+    while queue:
+        cur = queue.pop()
+        cur_pool, cur_cmd = by_seat[cur]
+        for other, other_pool, other_cmd in ordered:
+            if other not in comp and (other_pool == cur_pool or other_cmd == cur_cmd):
+                comp.add(other)
+                queue.append(other)
+    members = [(seat, pool_id, cmd) for seat, pool_id, cmd in ordered if seat in comp]
+    cmds = {cmd for _, _, cmd in members}
+    if len(cmds) == 1:
+        return f"{shlex.join(members[0][2])}:{pool_name}"
+    pool_counts = {}
+    for _, pool_id, _ in members:
+        pool_counts[pool_id] = pool_counts.get(pool_id, 0) + 1
+    shared_pool = next((pool_id for _, pool_id, _ in members if pool_counts[pool_id] > 1), members[0][1])
+    return f"pool:{shared_pool}:{pool_name}"
+
+
 def meter_key(cfg, name):
     """The account a seat's meter reads, as `<meter>:<id>`: the same for every seat that shares it, None without a meter."""
     seat_cfg = cfg["seats"][name]
@@ -786,12 +813,8 @@ def meter_key(cfg, name):
         return None
     account = {
         "claude": lambda: claude_account(seat_cfg),
-        "codex": lambda: tilde(usage_live.codex_home_for(seat_cfg)),
-        "agy": lambda: (
-            f"pool:{seat_cfg['pool']}:{argument or AGY_POOL}"
-            if seat_cfg.get("pool")
-            else f"{shlex.join(agy_command(seat_cfg))}:{argument or AGY_POOL}"
-        ),
+        "codex": lambda: tilde(os.path.normpath(usage_live.codex_home_for(seat_cfg))),
+        "agy": lambda: agy_account_id(cfg, name, argument or AGY_POOL),
     }.get(meter, lambda: name)()
     return f"{meter}:{account}"
 
@@ -1031,7 +1054,7 @@ def claude_command(seat_cfg):
 
 
 def codex_command(seat_cfg):
-    home = tilde(usage_live.codex_home_for(seat_cfg))
+    home = tilde(os.path.normpath(usage_live.codex_home_for(seat_cfg)))
     if home == "~/.codex":
         return "codex"
     quoted = "~/" + shlex.quote(home[2:]) if home.startswith("~/") else shlex.quote(home)
@@ -1050,7 +1073,7 @@ def interactive_command(cfg, name):
 
 def seat_score(cfg, name, row, blocked):
     _, floor = settings(cfg)
-    reserve = reserve_of(cfg, name)
+    reserve = 0.0 if meter_of(cfg["seats"][name])[0] == "command" else reserve_of(cfg, name)
     return {
         "seat": name,
         "score": number(row["score"]),
@@ -1125,11 +1148,24 @@ def vendor_rows(accounts):
     return [{"vendor": vendor, "account_id": (top_account(group) or least_used(group))["id"]} for vendor, group in groups.items()]
 
 
+def seat_is_blocked(cfg, name, found):
+    """True when active (non-overdue) marks leave no model on `name` usable by `config.choose`."""
+    active = [(key, mark) for key, mark in found if not mark.overdue()]
+    if not active:
+        return False
+    if any(key.scope != "plan" for key, _ in active):
+        return True
+    served = [entry for entry in cfg.get("models") or () if name in (entry.get("seats") or ())]
+    if not served:
+        return False
+    return all(thebees_config.applicable_marks(cfg, name, entry["model"], active) for entry in served)
+
+
 def envelope(cfg, rows, now):
     """What `thebees headroom --json` prints: `accounts` for the Headroom app to draw, `seats` for scripts."""
     marks = thebees_config.blocks_for(cfg)
     show_blocks(marks, rows)
-    blocked = {name for name, found in marks.items() if any(not mark.overdue() for _, mark in found)}
+    blocked = {name for name, found in marks.items() if seat_is_blocked(cfg, name, found)}
     accounts = account_rows(cfg, rows, blocked)
     daily, floor = settings(cfg)
     return {

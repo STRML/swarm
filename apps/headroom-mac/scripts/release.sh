@@ -5,6 +5,10 @@
 set -euo pipefail
 
 version="${1:?usage: scripts/release.sh <version>}"
+if [[ ! "$version" =~ ^[A-Za-z0-9._-]+$ || "$version" == "." || "$version" == ".." || "$version" == *".."* ]]; then
+  echo "release.sh: invalid version: $version" >&2
+  exit 2
+fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 identity="${SIGN_IDENTITY:-Developer ID Application: Samuel Reed (HYBSCYDCMB)}"
 app="$root/build/Headroom.app"

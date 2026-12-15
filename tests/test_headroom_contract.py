@@ -492,6 +492,122 @@ class AccountTest(ContractCase):
         ])
         self.assertEqual({found["seats"][name]["score"] for name in ("agy", "agy-worker")}, {"reserved"})
 
+    def test_agy_mixed_pool_and_distinct_explicit_pools_share_reserve(self):
+        # Mixed implicit/explicit pool with same command (documented `pool: agy` form)
+        self.use(
+            SECTION
+            + "seats:\n"
+            + "  agy: {kind: agy, writes: true, command: [agy], reserve_pct: 80}\n"
+            + "  agy-worker: {kind: agy, writes: true, command: [agy], pool: agy}\n"
+            + ROUTES % ("agy, agy-worker", "")
+        )
+        put_quota(["agy"], time.time(), week_free=75)
+        found = self.envelope("--cloud-only")
+        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:agy:Gemini Models", ["agy", "agy-worker"])])
+        self.assertEqual({found["seats"][n]["score"] for n in ("agy", "agy-worker")}, {"reserved"})
+        self.assertNotEqual(self.thebees("headroom", "--pick", "worker").returncode, 0)
+
+        # Mixed implicit/explicit pool with distinct wrapper commands
+        self.use(
+            SECTION
+            + "seats:\n"
+            + "  agy: {kind: agy, writes: true, command: [agy-a], reserve_pct: 80}\n"
+            + "  agy-worker: {kind: agy, writes: true, command: [agy-b], pool: agy}\n"
+            + ROUTES % ("agy, agy-worker", "")
+        )
+        put_quota(["agy-a"], time.time(), week_free=75)
+        put_quota(["agy-b"], time.time(), week_free=75)
+        found = self.envelope("--cloud-only")
+        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:pool:agy:Gemini Models", ["agy", "agy-worker"])])
+        self.assertEqual({found["seats"][n]["score"] for n in ("agy", "agy-worker")}, {"reserved"})
+        self.assertNotEqual(self.thebees("headroom", "--pick", "worker").returncode, 0)
+
+        # Two different explicit pools on the same agy command still share one account & reserve
+        self.use(
+            SECTION
+            + "seats:\n"
+            + "  a: {kind: agy, writes: true, command: [agy], pool: p1, reserve_pct: 80}\n"
+            + "  b: {kind: agy, writes: true, command: [agy], pool: p2}\n"
+            + ROUTES % ("a, b", "")
+        )
+        found = self.envelope("--cloud-only")
+        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:agy:Gemini Models", ["a", "b"])])
+        self.assertEqual({found["seats"][n]["score"] for n in ("a", "b")}, {"reserved"})
+        self.assertNotEqual(self.thebees("headroom", "--pick", "worker").returncode, 0)
+
+    def test_codex_home_trailing_slash_shares_account_and_reserve(self):
+        cdir = os.path.join(self.home, ".codex")
+        self.use(
+            SECTION
+            + "seats:\n"
+            + f"  a: {{kind: codex, launcher: [env, 'CODEX_HOME={cdir}', codex], reserve_pct: 80}}\n"
+            + f"  b: {{kind: codex, launcher: [env, 'CODEX_HOME={cdir}/', codex]}}\n"
+        )
+        found = self.envelope("--cloud-only")
+        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("codex:~/.codex", ["a", "b"])])
+        self.assertEqual({s["reserve_pct"] for s in found["accounts"][0]["seat_scores"]}, {80.0})
+
+    def test_plan_block_only_blocks_account_when_all_served_models_are_blocked(self):
+        self.use(
+            SECTION
+            + "seats:\n  claude: {kind: claude}\n"
+            + "roles:\n  worker: {min: 40, max: 60}\n"
+            + "models:\n"
+            + "  - {model: m, index: 50, seats: [claude]}\n"
+            + "  - {model: other, index: 50, seats: [claude]}\n"
+        )
+        self.limits(week=20, days=2)
+        blocks.write(blocks.Key("plan", "claude", "other"), blocks.Mark.new(blocks.Fatal("plan", "plan blocked")))
+        found = self.envelope("--cloud-only")
+        self.assertFalse(found["accounts"][0]["blocked"])
+        self.assertEqual(found["best"], "claude:claude")
+        picked = self.thebees("headroom", "--pick", "worker")
+        self.assertEqual(picked.returncode, 0, picked.stderr)
+        self.assertEqual(json.loads(picked.stdout)["model"], "m")
+
+        blocks.write(blocks.Key("plan", "claude", "m"), blocks.Mark.new(blocks.Fatal("plan", "plan blocked")))
+        found = self.envelope("--cloud-only")
+        self.assertTrue(found["accounts"][0]["blocked"])
+        self.assertIsNone(found["best"])
+
+    def test_cloud_only_never_calls_redis_connect(self):
+        self.use(
+            SECTION
+            + "seats:\n  claude: {kind: claude}\n  box: {kind: cmd, local: true, probe: 'http://127.0.0.1:9/v1/models'}\n"
+        )
+        self.limits(week=20, days=2)
+        with (
+            mock.patch.object(headroom, "connect_if_local", side_effect=AssertionError("cloud-only must skip Redis")),
+            mock.patch.object(headroom.store, "connect", side_effect=AssertionError("cloud-only must skip Redis")),
+        ):
+            found = self.envelope("--cloud-only")
+        self.assertEqual([a["id"] for a in found["accounts"]], ["claude:claude"])
+
+    def test_command_meter_ignores_reserve_pct_in_account_display(self):
+        meter = self.script("meter-res.py", "print(10)\n")
+        self.use(SECTION + f"seats:\n  tool: {{kind: cmd, reserve_pct: 50, meter: {{command: ['{sys.executable}', '{meter}']}}}}\n")
+        tool = self.accounts("--cloud-only")["tool"]
+        self.assertEqual((tool["state"], tool["score"], tool["reserve_pct"]), ("ok", 10.0, None))
+        self.assertIsNone(tool["seat_scores"][0]["reserve_pct"])
+
+    def test_shared_account_is_busy_when_any_sibling_seat_is_busy(self):
+        cfg = {
+            "seats": {
+                "a": {"kind": "claude", "account": "shared"},
+                "b": {"kind": "claude", "account": "shared"},
+            },
+            "models": [],
+            "headroom": {"daily_pct": 14.0, "floor_pct": 5.0},
+        }
+        base_row = {
+            "kind": "claude", "meter": "claude", "score": 20.0, "failed": False, "rolled": False,
+            "age_s": 5.0, "source": "live", "note": "", "windows": [{"length_h": 168.0, "used": 20.0, "left_h": 72.0, "resets_at": 2000.0, "rolled": False}],
+            "limits": {}, "reason": None,
+        }
+        rows = {"a": {**base_row, "status": "fresh"}, "b": {**base_row, "status": "busy"}}
+        acct = headroom.account_row(cfg, "claude:shared", ["a", "b"], rows, set())
+        self.assertTrue(acct["busy"])
+
     def test_a_vendor_with_no_ready_account_shows_its_least_used_one_then_its_first(self):
         self.use(SECTION + "seats:\n  none: {kind: claude, account: none}\n  worn: {kind: claude, account: worn}\n"
                  "  fresher: {kind: claude, account: fresher}\n")

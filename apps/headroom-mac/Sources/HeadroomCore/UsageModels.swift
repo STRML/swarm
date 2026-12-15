@@ -2,28 +2,14 @@ import Foundation
 
 /// Display names for the open `vendor` string `thebees` reports. Unknown vendors still render.
 public enum VendorDisplay {
-    private struct Brand {
-        let name: String
-        let shortCode: String
-        let symbol: String
-    }
-
-    private static let brands: [String: Brand] = [
-        "anthropic": Brand(name: "Claude", shortCode: "C", symbol: "c.circle.fill"),
-        "openai": Brand(name: "Codex", shortCode: "O", symbol: "terminal.fill"),
-        "google": Brand(name: "Antigravity", shortCode: "G", symbol: "sparkles"),
+    private static let names: [String: String] = [
+        "anthropic": "Claude",
+        "openai": "Codex",
+        "google": "Antigravity",
     ]
 
     public static func displayName(_ vendor: String) -> String {
-        brands[vendor]?.name ?? vendor.capitalized
-    }
-
-    public static func shortCode(_ vendor: String) -> String {
-        brands[vendor]?.shortCode ?? String(vendor.prefix(1)).uppercased()
-    }
-
-    public static func symbolName(_ vendor: String) -> String {
-        brands[vendor]?.symbol ?? "circle.dotted"
+        names[vendor] ?? vendor.capitalized
     }
 }
 
@@ -168,7 +154,7 @@ public struct AccountReading: Identifiable, Equatable, Hashable, Sendable, Decod
         switch state {
         case .ok:
             guard let score else { return "ok" }
-            let rounded = Int(score.rounded())
+            let rounded = UsageFormatting.roundedInt(score)
             return rounded > 0 ? "+\(rounded)%" : "\(rounded)%"
         case .throttled:
             return isReserved ? "reserve" : "throttled"
@@ -361,10 +347,17 @@ public struct HeadroomSnapshot: Equatable, Sendable {
 }
 
 public enum UsageFormatting {
+    public static func roundedInt(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        let clamped = min(max(value, -999_999), 999_999)
+        return Int(clamped.rounded())
+    }
+
     public static func countdown(until resetsAt: TimeInterval?, now: TimeInterval) -> String {
-        guard let resetsAt else { return "—" }
-        let seconds = Int(resetsAt - now)
-        if seconds <= 0 { return "now" }
+        guard let resetsAt, resetsAt.isFinite, now.isFinite else { return "—" }
+        let delta = resetsAt - now
+        if delta <= 0 { return "now" }
+        let seconds = Int(min(delta, 365.0 * 10.0 * 86_400.0))
         if seconds < 3600 {
             return "\(max(1, seconds / 60))m"
         }
@@ -380,7 +373,7 @@ public enum UsageFormatting {
 
     public static func age(_ seconds: TimeInterval?) -> String {
         guard let seconds, seconds.isFinite else { return "stale" }
-        let s = max(0, Int(seconds))
+        let s = Int(min(max(0, seconds), 365.0 * 10.0 * 86_400.0))
         if s < 60 { return "just now" }
         if s < 7200 { return "\(s / 60)m ago" }
         return "\(s / 3600)h ago"

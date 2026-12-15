@@ -1,5 +1,8 @@
 name: Headroom macOS app
 
+permissions:
+  contents: read
+
 # Runs when the app or the Python side of its JSON contract changes.
 on:
   push:

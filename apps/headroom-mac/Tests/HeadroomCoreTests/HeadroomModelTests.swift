@@ -340,6 +340,86 @@ struct ThebeesClientTests {
         #expect(ThebeesClient.parseEnvironment("__HEADROOM_ENV_BEGIN__\0PATH=/a\0") == nil)
         #expect(ThebeesClient.parseEnvironment("__HEADROOM_ENV_BEGIN__\0HOME=/x\0__HEADROOM_ENV_END__\0") == nil)
     }
+
+    @Test("Relative PATH entries and relative thebeesPath are rejected against CWD hijacking")
+    func rejectsRelativeBinaryPaths() async throws {
+        let cli = try FakeCLI()
+        let cwdDir = cli.root.appendingPathComponent("cwd")
+        try FileManager.default.createDirectory(at: cwdDir, withIntermediateDirectories: true)
+        let localBin = cwdDir.appendingPathComponent("thebees")
+        try "#!/bin/sh\necho hijacked\n".write(to: localBin, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: localBin.path)
+
+        let prevCWD = FileManager.default.currentDirectoryPath
+        #expect(FileManager.default.changeCurrentDirectoryPath(cwdDir.path))
+        defer { _ = FileManager.default.changeCurrentDirectoryPath(prevCWD) }
+
+        let client = ThebeesClient(
+            homeURL: cli.home,
+            baseEnvironment: ["PATH": ".:./bin", "HOME": cli.home.path],
+            shellPath: "/nonexistent/login-shell",
+            developerDirectories: []
+        )
+        #expect(await client.fetch(forceLive: false, thebeesPath: "").result == .failure(.notFound))
+        #expect(await client.fetch(forceLive: false, thebeesPath: "./thebees").result == .failure(.notFound))
+        #expect(await client.fetch(forceLive: false, thebeesPath: "thebees").result == .failure(.notFound))
+    }
+
+    @Test("ProcessRunner uses unlinked fds, caps stdout, and escalates SIGKILL on TERM-ignoring children")
+    func processRunnerHardening() async {
+        // Unlinked fds: while child runs, no headroom-run-* directory exists in temporaryDirectory.
+        let tmp = FileManager.default.temporaryDirectory.path
+        let probe = await ProcessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "ls -1d \"\(tmp)\"/headroom-run-* 2>/dev/null || echo CLEAN"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            timeout: 5
+        )
+        #expect(probe.ending == .exited(0))
+        #expect(probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "CLEAN")
+
+        // Bounded output cap: 4 KiB stdout is truncated to maxOutputBytes.
+        let capped = await ProcessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "dd if=/dev/zero bs=4096 count=1 2>/dev/null | tr '\\0' 'A'"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            timeout: 5,
+            maxOutputBytes: 64
+        )
+        #expect(capped.ending == .exited(0))
+        #expect(capped.stdout.count == 64)
+
+        // SIGKILL escalation on a child that traps SIGTERM.
+        let stub = await ProcessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "trap '' TERM; sleep 30"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            timeout: 0.2,
+            killGraceSeconds: 0.2
+        )
+        #expect(stub.ending == .timedOut)
+    }
+
+    @Test("interpret checks exit status 2 strictly and decodes the last non-empty stdout line")
+    func interpretStatusAndLastLine() throws {
+        let wrongCode = ProcessResult(
+            ending: .exited(1),
+            stdout: "",
+            stderr: "thebees: error: unrecognized arguments: --cloud-only\n"
+        )
+        #expect(
+            ThebeesClient.interpret(wrongCode)
+                == .failure(.cliFailed("thebees: error: unrecognized arguments: --cloud-only"))
+        )
+
+        let noisy = ProcessResult(
+            ending: .exited(0),
+            stdout: "warning: shell profile noise\n\(envelopeJSON(now: 1000, accounts: [accountJSON(id: "claude:c", name: "c", readingAt: 990, now: 1000)]))\n",
+            stderr: ""
+        )
+        let decoded = try ThebeesClient.interpret(noisy).get()
+        #expect(decoded.accounts.map(\.id) == ["claude:c"])
+    }
 }
 
 // MARK: - HeadroomModel coalescing and the busy freshness proof (row 7)
@@ -507,6 +587,67 @@ struct HeadroomModelRefreshTests {
         #expect(model.isStale == false)
         #expect(model.busyRecheckTask == nil)
         #expect(client.calls == [true])
+    }
+
+    @Test("Row 7: busy clears only when EVERY busy account advances, not just one")
+    func busyRequiresEveryAccountToAdvance() async throws {
+        func pair(aAt: TimeInterval, bAt: TimeInterval, now: TimeInterval, busy: Bool = false) throws -> QuotaFetch {
+            let json = envelopeJSON(now: now, accounts: [
+                accountJSON(id: "claude:a", name: "a", readingAt: aAt, now: now, busy: busy),
+                accountJSON(id: "claude:b", name: "b", readingAt: bAt, now: now, busy: busy),
+            ])
+            return QuotaFetch(result: .success(try HeadroomEnvelope.decode(from: Data(json.utf8)).get()))
+        }
+        let client = ScriptedClient(
+            [
+                try pair(aAt: 940, bAt: 940, now: 1000, busy: true),
+                try pair(aAt: 1005, bAt: 940, now: 1003),
+                try pair(aAt: 1005, bAt: 1008, now: 1013),
+            ],
+            holding: [2]
+        )
+        let model = model(client)
+        await model.refresh(forceLive: true).value
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason)
+        let recheck = model.busyRecheckTask
+
+        await waitUntil("second recheck started") { client.calls.count == 3 }
+        #expect(model.snapshot.collectedAt == 1003)
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason, "only account a advanced; b is still at 940")
+
+        client.release(2)
+        await recheck?.value
+        #expect(model.isStale == false)
+    }
+
+    @Test("Row 7: a cancelled plain refresh returning late with an error cannot clobber an in-flight ⌘R")
+    func cancelledPlainErrorDoesNotClobberForced() async {
+        let client = ScriptedClient(
+            [
+                QuotaFetch(result: .failure(.cliFailed("late plain failure"))),
+                reading(at: 990, now: 1000, name: "from-forced"),
+            ],
+            holding: [0, 1]
+        )
+        let model = model(client)
+
+        let plain = model.refresh(forceLive: false)
+        await waitUntil("plain call in flight") { client.calls.count == 1 }
+        let forced = model.refresh(forceLive: true)
+        await waitUntil("forced call in flight") { client.calls.count == 2 }
+
+        // Release the stale plain call while forced is STILL in flight.
+        client.release(0)
+        await plain.value
+        #expect(model.lastError == nil, "stale plain failure must not overwrite lastError")
+        #expect(model.isRefreshing == true, "stale plain completion must not clear isRefreshing")
+        #expect(model.refresh(forceLive: false) == forced, "stale plain completion must not clear refreshTask")
+
+        client.release(1)
+        await forced.value
+        #expect(model.lastError == nil)
+        #expect(model.snapshot.accounts.first?.name == "from-forced")
+        #expect(model.isRefreshing == false)
     }
 }
 
@@ -780,11 +921,35 @@ struct ContractTests {
         #expect(future.badgeText == "no data")
 
         #expect(VendorDisplay.displayName("mistral") == "Mistral")
-        #expect(VendorDisplay.shortCode("mistral") == "M")
-        #expect(VendorDisplay.symbolName("mistral") == "circle.dotted")
         #expect(VendorDisplay.displayName("anthropic") == "Claude")
-        #expect(VendorDisplay.shortCode("openai") == "O")
-        #expect(VendorDisplay.symbolName("google") == "sparkles")
+        #expect(VendorDisplay.displayName("openai") == "Codex")
+        #expect(VendorDisplay.displayName("google") == "Antigravity")
+    }
+
+    @Test("Extreme scores outside Int range clamp safely instead of trapping")
+    @MainActor
+    func clampsExtremeScoresWithoutOverflow() async throws {
+        let huge = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "command:big", name: "big", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""score":1.7"#, with: #""score":1e300"#),
+            accountJSON(id: "command:neg", name: "neg", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""score":1.7"#, with: #""score":-1e300"#),
+        ]).replacingOccurrences(of: #""best":null"#, with: #""best":"command:big""#)
+        let envelope = try HeadroomEnvelope.decode(from: Data(huge.utf8)).get()
+        #expect(envelope.accounts[0].badgeText == "+999999%")
+        #expect(envelope.accounts[1].badgeText == "-999999%")
+
+        let model = HeadroomModel(
+            client: ScriptedClient([QuotaFetch(result: .success(envelope))]),
+            speed: NoSpeedEnvironment(),
+            store: InMemoryPreferencesStore(HeadroomPreferences(refreshCadence: .manual))
+        )
+        await model.refresh(forceLive: false).value
+        #expect(model.subtitleLine.contains("999999%"))
+        #expect(UsageFormatting.roundedInt(.infinity) == 0)
+        #expect(UsageFormatting.roundedInt(.nan) == 0)
+        #expect(UsageFormatting.countdown(until: 1e30, now: 1000) != "—")
+        #expect(UsageFormatting.age(1e30) != "stale")
     }
 
     @Test("best and vendors[] are looked up by account id, exactly as thebees chose them")

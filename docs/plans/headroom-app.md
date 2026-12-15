@@ -1,7 +1,5 @@
 # Move the Headroom menu bar app into thebees, display only
 
-Status: draft rev 4 (2026-12-15). Sam approved the direction: "you could move headroom into thebees", "swift should only be for the display portion of the app. logic can stay in py".
-
 ## Goal
 
 One quota implementation. `thebees`' Python meters (`src/thebees/headroom.py`, `src/thebees/usage_live.py`, `src/thebees/config.py`) are the only code that reads Claude, Codex, and agy quotas, applies reserve and block rules, scores seats, groups accounts, picks the best account and per-vendor representatives, and caches readings. The Swift menu bar app draws what `thebees headroom --cloud-only --json` returns and holds zero parsing, collecting, grouping, sorting, or scoring logic.
@@ -59,7 +57,7 @@ One helper `headroom.meter_key(cfg, name)` defines `accounts[].id`, `seats[name]
 
 - `claude`: `"claude:<claude_account>"` (e.g. `claude:claude`, `claude:claude-rush`)
 - `codex`: `"codex:<codex_home>"` with `$HOME` collapsed to `~` (e.g. `codex:~/.codex`, `codex:~/.codex-work`); `refresh_target_key` extends with `tuple(codex_live_cmd)`
-- `agy`: `"agy:pool:<pool>:<meter_pool>"` when the seat sets an explicit `pool:` (grouping wrapper seats that share one subscription pool, e.g. `agy` + `agy-worker`), else `"agy:<shlex.join(command)>:<meter_pool>"` (e.g. `agy:agy:Gemini Models`, `agy:env HOME=/tmp/a agy:Gemini Models`). Injective over full argv when unpooled so distinct wrapper commands/envs never merge (matching `agy_cache_paths` at `headroom.py:546`), while explicit `pool:` and identical-command aliases group cleanly. `refresh_target_key` stays `("agy", tuple(command))` so one `agy -p /quota` refreshes all pools for that command.
+- `agy`: `"agy:<shlex.join(command)>:<meter_pool>"` when seats sharing the account run the same command, or `"agy:pool:<pool>:<meter_pool>"` when seats sharing a resolved `pool:` run distinct wrapper commands (e.g. `agy` + `agy-worker`). Connected components within each `meter_pool` link seats sharing either `config.pool()` or `agy_command`, so mixed implicit/explicit pools and identical-command aliases always share one account and reserve, while distinct unpooled wrapper commands stay separate. `refresh_target_key` stays `("agy", tuple(command))` so one `agy -p /quota` refreshes all pools for that command.
 - `command`: `"command:<seat_name>"`
 - `local` or `meter is None`: `None` (excluded from `accounts`)
 
@@ -164,13 +162,9 @@ Keep `seats[name]` minimal: existing keys plus `account_id` and `resets_at` insi
 | 13 | Window with a past reset | Rolled window (`used: 0`, next `resets_at`, `rolled: true`) in both `windows` and `limits` | Python E2E + golden fixture |
 | 14 | Golden JSON drifts from `thebees` output | Python test regenerates with fixed `now` and diffs `tests/fixtures/headroom-readings.json`; Swift test decodes that exact file; macOS CI triggers on fixture + `headroom.py` + `config.py` + app + workflow | Contract tests on both sides + `.github/workflows/headroom-mac.yml` path filter |
 
-## Steps
+## Follow-up
 
-1. **Track A (`thebees` Python contract + docs):** implement `reserve_pct` validation + `RESERVED` sentinel/hard exclusion in `config.py`, `meter_key()` (with full-argv `agy` key), reserve-first spendable-slice `score()`, `WINDOW_KEYS` (`resets_at` in `summarize` + `scored_limits`), `--cloud-only`, `--refresh`, `schema: 1` envelope (`now`, `best`, `vendors[]`, vendor-grouped `accounts[]`), red E2E tests for failure rows 4, 5, 7-14, deterministic golden fixture `tests/fixtures/headroom-readings.json`, and doc/skill/codemap updates (`skills/headroom/SKILL.md`, `docs/seats.md`, `docs/setup.md`, `examples/picker.py`, `examples/config.yaml`, `codemaps/routing.md`, `codemaps/cli.md`).
-2. **Import app files:** copy tracked files from `STRML/headroom` `origin/main` (`f47bfd3`) into `apps/headroom-mac/` on the feature branch.
-3. **Track B (Swift display-only app + macOS CI):** implement `ThebeesClient` (retryable login-shell env capture, exit-2 old-CLI detection, 20 s timeout), `schema: 1` `UsageModels` (ignoring `seats`), `SpeedEnvironment`, trimmed `HeadroomModel` (coalescing + timestamp-verified `busy` re-read) and `SettingsSheetView`, switch views & `MenuBarIconRenderer` (`vendors[]`) to decoded `HeadroomSnapshot`, delete Swift logic/tests, add `HeadroomModelTests` + golden contract test + `apps/headroom-mac/README.md` migration notes + `.github/workflows/headroom-mac.yml`.
-4. **Verify & ship:** run Python suite + `swift test` + cold `thebees` diff verification panel + review gate (`omp-review.sh` / `codex-review.sh`), install via `apps/headroom-mac/scripts/install.sh`, verify menu bar matches `thebees headroom --cloud-only` seat-for-seat under the same login env on this Mac, open PR and merge.
-5. **Archive `STRML/headroom`:** update its README to point to `STRML/thebees/apps/headroom-mac` and archive (explicitly ask Sam before executing).
+- Archive `STRML/headroom` with a README pointer to `STRML/thebees/apps/headroom-mac` once merged (outward-facing; requires explicit user approval before archiving).
 
 ## Out of scope
 

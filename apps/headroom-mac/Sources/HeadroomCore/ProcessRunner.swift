@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct ProcessResult: Sendable {
@@ -14,38 +15,35 @@ struct ProcessResult: Sendable {
 }
 
 enum ProcessRunner {
+    static let defaultMaxOutputBytes = 4 * 1024 * 1024
+
     /// Runs a child off the caller's thread and stops it on timeout or task cancellation.
-    /// Output goes to scratch files, so a grandchild holding the descriptors cannot stall the read.
-    /// The files are owner-only: a login-shell capture writes the whole environment through them.
+    /// Output goes to unlinked owner-only fds, so a grandchild holding descriptors cannot stall the read
+    /// and no directory entries ever remain on disk while secrets are written or on early termination.
     static func run(
         executable: String,
         arguments: [String],
         environment: [String: String],
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        maxOutputBytes: Int = defaultMaxOutputBytes,
+        killGraceSeconds: TimeInterval = 2
     ) async -> ProcessResult {
-        let fm = FileManager.default
-        let scratch = fm.temporaryDirectory.appendingPathComponent("headroom-run-\(UUID().uuidString)")
-        let outURL = scratch.appendingPathComponent("stdout")
-        let errURL = scratch.appendingPathComponent("stderr")
-        defer { try? fm.removeItem(at: scratch) }
-
-        let child: Child
+        let outHandle: FileHandle
+        let errHandle: FileHandle
         do {
-            try fm.createDirectory(
-                at: scratch,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            child = try Child(
-                executable: executable,
-                arguments: arguments,
-                environment: environment,
-                stdout: outURL,
-                stderr: errURL
-            )
+            (outHandle, errHandle) = try makeUnlinkedPair()
         } catch {
             return ProcessResult(ending: .launchFailed(error.localizedDescription), stdout: "", stderr: "")
         }
+
+        let child = Child(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            stdout: outHandle,
+            stderr: errHandle,
+            killGraceSeconds: killGraceSeconds
+        )
 
         let ending = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<ProcessResult.Ending, Never>) in
@@ -58,19 +56,70 @@ enum ProcessRunner {
             child.stop(because: .cancelled)
         }
 
-        return ProcessResult(
-            ending: ending,
-            stdout: (try? String(decoding: Data(contentsOf: outURL), as: UTF8.self)) ?? "",
-            stderr: (try? String(decoding: Data(contentsOf: errURL), as: UTF8.self)) ?? ""
+        let stdout = readBounded(fd: outHandle.fileDescriptor, maxBytes: maxOutputBytes)
+        let stderr = readBounded(fd: errHandle.fileDescriptor, maxBytes: maxOutputBytes)
+        return ProcessResult(ending: ending, stdout: stdout, stderr: stderr)
+    }
+
+    /// Creates two 0o600 files inside a 0o700 `mkdtemp` directory and immediately unlinks both files
+    /// plus the directory before returning the open descriptors.
+    private static func makeUnlinkedPair() throws -> (FileHandle, FileHandle) {
+        let base = FileManager.default.temporaryDirectory.path
+        let template = base.hasSuffix("/") ? "\(base)headroom-run-XXXXXX" : "\(base)/headroom-run-XXXXXX"
+        var buffer = Array(template.utf8CString)
+        guard let dirPtr = mkdtemp(&buffer) else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let dirPath = String(cString: dirPtr)
+        defer { _ = rmdir(dirPath) }
+
+        let outPath = "\(dirPath)/stdout"
+        let errPath = "\(dirPath)/stderr"
+        let outFD = open(outPath, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard outFD >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        _ = unlink(outPath)
+
+        let errFD = open(errPath, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard errFD >= 0 else {
+            let saved = errno
+            _ = close(outFD)
+            throw POSIXError(POSIXErrorCode(rawValue: saved) ?? .EIO)
+        }
+        _ = unlink(errPath)
+
+        return (
+            FileHandle(fileDescriptor: outFD, closeOnDealloc: true),
+            FileHandle(fileDescriptor: errFD, closeOnDealloc: true)
         )
+    }
+
+    private static func readBounded(fd: Int32, maxBytes: Int) -> String {
+        guard maxBytes > 0, lseek(fd, 0, SEEK_SET) == 0 else { return "" }
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: min(65_536, maxBytes))
+        while data.count < maxBytes {
+            let want = min(chunk.count, maxBytes - data.count)
+            let count = chunk.withUnsafeMutableBytes { buf in
+                Darwin.read(fd, buf.baseAddress, want)
+            }
+            if count > 0 {
+                data.append(chunk, count: count)
+            } else if count < 0 && errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// `Process` is not Sendable; every touch of it happens under the lock.
     private final class Child: @unchecked Sendable {
-        private static let killGraceSeconds: TimeInterval = 2
-
         private let lock = NSLock()
         private let process = Process()
+        private let killGraceSeconds: TimeInterval
         private var launched = false
         private var stopReason: ProcessResult.Ending?
 
@@ -78,23 +127,18 @@ enum ProcessRunner {
             executable: String,
             arguments: [String],
             environment: [String: String],
-            stdout: URL,
-            stderr: URL
-        ) throws {
-            for url in [stdout, stderr] {
-                guard FileManager.default.createFile(
-                    atPath: url.path,
-                    contents: nil,
-                    attributes: [.posixPermissions: 0o600]
-                ) else { throw CocoaError(.fileWriteUnknown) }
-            }
+            stdout: FileHandle,
+            stderr: FileHandle,
+            killGraceSeconds: TimeInterval
+        ) {
+            self.killGraceSeconds = killGraceSeconds
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
             process.environment = environment
             process.currentDirectoryURL = FileManager.default.temporaryDirectory
             process.standardInput = FileHandle.nullDevice
-            process.standardOutput = try FileHandle(forWritingTo: stdout)
-            process.standardError = try FileHandle(forWritingTo: stderr)
+            process.standardOutput = stdout
+            process.standardError = stderr
         }
 
         func launch(onEnd: @escaping @Sendable (ProcessResult.Ending) -> Void) {
@@ -125,7 +169,7 @@ enum ProcessRunner {
         private func terminate() {
             process.terminate()
             let pid = process.processIdentifier
-            DispatchQueue.global().asyncAfter(deadline: .now() + Self.killGraceSeconds) { [self] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + killGraceSeconds) { [self] in
                 lock.withLock {
                     if process.isRunning { kill(pid, SIGKILL) }
                 }
