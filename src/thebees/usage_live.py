@@ -26,7 +26,7 @@ LIVE_READ_TIMEOUT = 8
 LIVE_FAIL_SECS = 60
 MAX_LIVE_STDOUT = 256 * 1024
 CODEX_MAX_LINES = 512
-ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir", "-P", "-S")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CLAUDE_USAGE_RE = re.compile(
     r"^Current (session|week \([^)]*\)):\s*(\d+(?:\.\d+)?)% used(?:[^\n]*?[·•-]\s*resets\s+(.+?)\s*\(([^)]+)\))?",
@@ -260,60 +260,97 @@ def clear_failure(path):
 
 # ---- launcher helpers --------------------------------------------------------------------------------
 
+def _parse_env_launcher(launcher):
+    """Parse an `env ...` launcher into (cleared_all, unset_vars, assigned_vars, binary_index).
+
+    Matches POSIX / BSD `env` semantics: options precede `NAME=VALUE` words, `--` ends options, and
+    attached `-uNAME` / `--unset=NAME` / `-iuNAME` are handled alongside `-u NAME` / `--unset NAME`.
+    """
+    cleared = False
+    unsets = set()
+    assigned = {}
+    i = 1
+    while i < len(launcher):
+        word = launcher[i]
+        if word == "--":
+            i += 1
+            break
+        if word in ("-", "-i", "--ignore-environment"):
+            cleared = True
+            unsets.clear()
+            i += 1
+            continue
+        if word in ("-u", "--unset") and i + 1 < len(launcher):
+            unsets.add(launcher[i + 1])
+            i += 2
+            continue
+        if word.startswith("--unset="):
+            unsets.add(word[8:])
+            i += 1
+            continue
+        if word in ENV_OPTIONS_WITH_VALUE:
+            i += 2
+            continue
+        if word.startswith("--"):
+            i += 1
+            continue
+        if word.startswith("-") and len(word) > 1:
+            j = 1
+            while j < len(word):
+                ch = word[j]
+                if ch == "i":
+                    cleared = True
+                    unsets.clear()
+                    j += 1
+                elif ch == "u":
+                    if j + 1 < len(word):
+                        unsets.add(word[j + 1:])
+                    elif i + 1 < len(launcher):
+                        i += 1
+                        unsets.add(launcher[i])
+                    break
+                elif ch in ("C", "P", "S"):
+                    if j + 1 >= len(word) and i + 1 < len(launcher):
+                        i += 1
+                    break
+                else:
+                    j += 1
+            i += 1
+            continue
+        break
+    while i < len(launcher) and "=" in launcher[i]:
+        k, _, v = launcher[i].partition("=")
+        assigned[k] = v
+        i += 1
+    return cleared, unsets, assigned, i
+
+
 def launcher_binary(launcher):
     """The program a launcher runs: its first word, after `env`, its options and any VAR=value words."""
     if not launcher:
         return None
-    i = 0
     if os.path.basename(launcher[0]) == "env":
-        i = 1
-        while i < len(launcher) and (launcher[i].startswith("-") or "=" in launcher[i]):
-            i += 2 if launcher[i] in ENV_OPTIONS_WITH_VALUE else 1
-    return launcher[i] if i < len(launcher) else None
+        _, _, _, i = _parse_env_launcher(launcher)
+        return launcher[i] if i < len(launcher) else None
+    return launcher[0]
 
 
 def launcher_env_effect(launcher, var):
-    """Effective ('set', value), ('unset', None), or ('inherit', None) for `var` after `env` options left-to-right."""
+    """Effective ('set', value), ('unset', None), or ('inherit', None) for `var` under POSIX/BSD `env` semantics."""
     if not launcher:
         return "inherit", None
-    state, value = "inherit", None
     if os.path.basename(launcher[0]) == "env":
-        i = 1
-        while i < len(launcher):
-            word = launcher[i]
-            if word == "--":
-                break
-            if word in ("-i", "--ignore-environment", "-"):
-                state, value = "unset", None
-                i += 1
-                continue
-            if word in ("-u", "--unset") and i + 1 < len(launcher):
-                if launcher[i + 1] == var:
-                    state, value = "unset", None
-                i += 2
-                continue
-            if word == f"--unset={var}":
-                state, value = "unset", None
-                i += 1
-                continue
-            if word in ENV_OPTIONS_WITH_VALUE:
-                i += 2
-                continue
-            if word.startswith("-"):
-                i += 1
-                continue
-            if "=" in word:
-                k, _, v = word.partition("=")
-                if k == var:
-                    state, value = "set", v
-                i += 1
-                continue
-            break
-    else:
-        prefix = f"{var}="
-        for part in launcher:
-            if part.startswith(prefix):
-                state, value = "set", part.partition("=")[2]
+        cleared, unsets, assigned, _ = _parse_env_launcher(launcher)
+        if var in assigned:
+            return "set", assigned[var]
+        if cleared or var in unsets:
+            return "unset", None
+        return "inherit", None
+    prefix = f"{var}="
+    state, value = "inherit", None
+    for part in launcher:
+        if part.startswith(prefix):
+            state, value = "set", part.partition("=")[2]
     return state, value
 
 

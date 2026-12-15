@@ -261,9 +261,16 @@ public final class HeadroomModel {
     }
 
     /// `readingAt` is when the reading the forced response carried was taken; `nil` means it had none.
+    /// When per-seat freshness flags are present on a multi-seat account, `seatBaselines` pins every
+    /// affected sibling seat so another seat's newer cache cannot mask an unchanged sibling cache.
+    private struct SeatBaseline {
+        let readingAt: TimeInterval?
+    }
+
     private struct StaleReading {
         let cause: StaleCause
         let readingAt: TimeInterval?
+        var seatBaselines: [String: SeatBaseline]
     }
 
     /// Names of the accounts on screen whose forced live refresh failed and has not been superseded.
@@ -319,30 +326,65 @@ public final class HeadroomModel {
         return nil
     }
 
-    /// Drops each tracked reading the envelope proves newer. An account the envelope omits, or returns
-    /// with the same reading, proves nothing and stays tracked. Only a forced response adds entries.
-    /// A tracked account that is off screen marks the panel stale only while the checkpoints still run,
-    /// so one removed from the config cannot pin the stale banner for good.
+    private static func maxReadingAt(_ existing: TimeInterval?, _ incoming: TimeInterval?) -> TimeInterval? {
+        if let existing, let incoming { return max(existing, incoming) }
+        return existing ?? incoming
+    }
+
+    /// Drops each tracked reading the envelope proves newer. An account (or affected sibling seat) the
+    /// envelope omits, or returns with the same reading, proves nothing and stays tracked. Only a forced
+    /// response adds entries. A tracked account that is off screen marks the panel stale only while the
+    /// checkpoints still run, so one removed from the config cannot pin the stale banner for good.
     private func reconcileStaleReadings(with envelope: HeadroomEnvelope, forced: Bool) {
-        let readingAt = Dictionary(
-            envelope.accounts.map { ($0.id, Self.readingAt($0, now: envelope.now)) },
+        let byID = Dictionary(
+            envelope.accounts.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        staleReadings = staleReadings.filter { id, stale in
-            guard let newReadingAt = readingAt[id] else { return true }
-            return !Self.hasAdvanced(from: stale.readingAt, to: newReadingAt)
+        var next: [String: StaleReading] = [:]
+        for (id, var stale) in staleReadings {
+            guard let account = byID[id] else {
+                next[id] = stale
+                continue
+            }
+            if !stale.seatBaselines.isEmpty {
+                let seatReadingAt = Dictionary(
+                    account.seatScores.map { ($0.seat, $0.ageSeconds.map { envelope.now - $0 }) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                stale.seatBaselines = stale.seatBaselines.filter { seat, baseline in
+                    guard let current = seatReadingAt[seat] else { return true }
+                    return !Self.hasAdvanced(from: baseline.readingAt, to: current)
+                }
+                if !stale.seatBaselines.isEmpty {
+                    next[id] = stale
+                }
+            } else if !Self.hasAdvanced(from: stale.readingAt, to: Self.readingAt(account, now: envelope.now)) {
+                next[id] = stale
+            }
         }
+        staleReadings = next
 
         var sawBusy = false
         for account in envelope.accounts where forced {
-            guard let cause = Self.staleCause(of: account), let at = readingAt[account.id] else { continue }
-            let mergedAt: TimeInterval?
-            if let existing = staleReadings[account.id]?.readingAt, let incoming = at {
-                mergedAt = max(existing, incoming)
-            } else {
-                mergedAt = staleReadings[account.id]?.readingAt ?? at
+            guard let cause = Self.staleCause(of: account) else { continue }
+            let mergedAccountAt = Self.maxReadingAt(
+                staleReadings[account.id]?.readingAt,
+                Self.readingAt(account, now: envelope.now)
+            )
+            let affectedSeats = account.seatScores.filter { $0.busy || $0.refreshFailed }
+            var baselines = staleReadings[account.id]?.seatBaselines ?? [:]
+            if !affectedSeats.isEmpty {
+                for seat in affectedSeats {
+                    let incoming = seat.ageSeconds.map { envelope.now - $0 }
+                    let prior = baselines[seat.seat]?.readingAt
+                    baselines[seat.seat] = SeatBaseline(readingAt: Self.maxReadingAt(prior, incoming))
+                }
             }
-            staleReadings[account.id] = StaleReading(cause: cause, readingAt: mergedAt)
+            staleReadings[account.id] = StaleReading(
+                cause: cause,
+                readingAt: mergedAccountAt,
+                seatBaselines: baselines
+            )
             sawBusy = sawBusy || cause == .busyElsewhere
         }
 

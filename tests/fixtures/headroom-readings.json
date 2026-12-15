@@ -39,7 +39,10 @@
           "reason": null,
           "weight": 1,
           "reserve_pct": null,
-          "blocked": false
+          "blocked": false,
+          "age_s": 120.0,
+          "busy": false,
+          "refresh_failed": false
         }
       ],
       "windows": [
@@ -107,7 +110,10 @@
           "reason": null,
           "weight": 1,
           "reserve_pct": 80.0,
-          "blocked": false
+          "blocked": false,
+          "age_s": 120.0,
+          "busy": false,
+          "refresh_failed": false
         }
       ],
       "windows": [
@@ -158,7 +164,10 @@
           "reason": "reserve",
           "weight": 1,
           "reserve_pct": 80.0,
-          "blocked": false
+          "blocked": false,
+          "age_s": 120.0,
+          "busy": false,
+          "refresh_failed": false
         }
       ],
       "windows": [
@@ -209,7 +218,10 @@
           "reason": null,
           "weight": 1,
           "reserve_pct": null,
-          "blocked": true
+          "blocked": true,
+          "age_s": 120.0,
+          "busy": false,
+          "refresh_failed": false
         }
       ],
       "windows": [
@@ -261,7 +273,10 @@
           "reason": null,
           "weight": 1,
           "reserve_pct": null,
-          "blocked": false
+          "blocked": false,
+          "age_s": 60.0,
+          "busy": false,
+          "refresh_failed": false
         },
         {
           "seat": "agy-worker",
@@ -270,7 +285,10 @@
           "reason": null,
           "weight": 0.5,
           "reserve_pct": null,
-          "blocked": false
+          "blocked": false,
+          "age_s": 60.0,
+          "busy": false,
+          "refresh_failed": false
         }
       ],
       "windows": [
@@ -321,7 +339,10 @@
           "reason": "meter_failed",
           "weight": 1,
           "reserve_pct": null,
-          "blocked": false
+          "blocked": false,
+          "age_s": null,
+          "busy": false,
+          "refresh_failed": true
         }
       ],
       "windows": [],

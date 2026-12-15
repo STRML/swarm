@@ -611,6 +611,29 @@ struct ThebeesClientTests {
         #expect(leaked.ending == .exited(0))
         #expect(leaked.stdout == "ok\n")
         #expect(ContinuousClock.now - started < .seconds(2))
+
+        // A chatty grandchild that keeps writing continuously after the leader exits 0 hits the hard post-exit bound.
+        let chattyPidFile = privateTmp.appendingPathComponent("chatty.pid")
+        let chattyStart = ContinuousClock.now
+        let chattyScript = #"""
+        /usr/bin/python3 -c 'import os, sys, time
+        with open(sys.argv[1], "w") as f: f.write(str(os.getpid()))
+        for _ in range(500):
+            sys.stdout.write("x"); sys.stdout.flush(); time.sleep(0.005)' "$1" &
+        exit 0
+        """#
+        let chatty = await ProcessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", chattyScript, "sh", chattyPidFile.path],
+            environment: ["PATH": "/usr/bin:/bin"],
+            timeout: 0.25,
+            maxOutputBytes: 64
+        )
+        if let pid = Int32(((try? String(contentsOf: chattyPidFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) {
+            kill(pid, SIGKILL)
+        }
+        #expect(chatty.ending == .exited(0))
+        #expect(ContinuousClock.now - chattyStart < .seconds(1), "active grandchild writes must not extend completion indefinitely")
     }
 
     @Test(
@@ -1134,6 +1157,40 @@ struct HeadroomModelRefreshTests {
         #expect(olderModel.isStale == true, "returning to 940 after an older 900 busy snapshot is not a fresh reading")
         await olderModel.refresh(forceLive: false).value
         #expect(olderModel.isStale == false)
+    }
+
+    @Test("Row 7: a pooled sibling that unlocks without writing keeps the account stale even when another seat has a newer cache")
+    func pooledSiblingUnlockWithoutWriteStaysStale() async throws {
+        func pooled(now: TimeInterval, aAge: TimeInterval, bAge: TimeInterval, bBusy: Bool) throws -> QuotaFetch {
+            let acctAge = bBusy ? bAge : aAge
+            let json = #"""
+            {"schema":1,"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
+             "accounts":[{"id":"agy:pool-p:Gemini Models","name":"a","subtitle":"a, b","vendor":"google","kind":"agy","meter":"agy",
+              "seats":["a","b"],
+              "seat_scores":[
+                {"seat":"a","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(aAge),"busy":false,"refresh_failed":false},
+                {"seat":"b","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(bAge),"busy":\#(bBusy),"refresh_failed":false}
+              ],
+              "windows":[{"length_h":168,"used":10,"left_h":100,"resets_at":\#(now + 360_000),"rolled":false}],
+              "limits":{},"state":"ok","reason":null,"score":10,"reserve_pct":null,"blocked":false,"busy":\#(bBusy),
+              "refresh_failed":false,"rolled":false,"age_s":\#(acctAge),"source":"live","note":"","command":"agy"}]}
+            """#
+            return QuotaFetch(result: .success(try HeadroomEnvelope.decode(from: Data(json.utf8)).get()))
+        }
+        let client = ScriptedClient([
+            try pooled(now: 1000, aAge: 0, bAge: 60, bBusy: true),
+            try pooled(now: 1003, aAge: 3, bAge: 63, bBusy: false), // B unlocked without writing; account age switched to A's 3s
+            try pooled(now: 1006, aAge: 6, bAge: 0, bBusy: false),  // B finally refreshed
+        ])
+        let model = model(client, delays: Self.distantDelays)
+        await model.refresh(forceLive: true).value
+        #expect(model.isStale == true)
+
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == true, "B's reading stayed at 940; A's newer reading must not clear B's stale baseline")
+
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == false, "once B advances past 940, stale clears")
     }
 }
 

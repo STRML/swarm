@@ -351,8 +351,15 @@ def read_claude(
         if new_limits:
             live_limits = new_limits
             best_limits, best_age, best_source = new_limits, 0.0, "live"
-    elif not thebees_config.is_local(seat_cfg) and usage_live.is_refresh_locked(usage_live.claude_live_paths(cache_dir(), account)[2]):
-        refresh_status = "busy"
+    elif not thebees_config.is_local(seat_cfg):
+        _, failed_path, lock_path = usage_live.claude_live_paths(cache_dir(), account)
+        if usage_live.is_refresh_locked(lock_path):
+            refresh_status = "busy"
+        elif can_live:
+            reading_ts = (now - best_age) if best_limits else 0.0
+            recent = usage_live.read_failure(failed_path, now) if mtime(failed_path) > reading_ts else None
+            if recent is not None:
+                refresh_note, refresh_status = f"live refresh failed recently: {recent}", "failed"
 
     if best_limits is None:
         if session_corrupt:
@@ -502,8 +509,15 @@ def read_codex(
             live_ts, live_limits = fresh
             readings.append((live_ts, "", live_ts, order, live_limits, "live"))
             readings.sort(key=lambda reading: (reading[0], reading[1], reading[2], reading[3]))
-    elif not thebees_config.is_local(seat_cfg) and usage_live.is_refresh_locked(usage_live.codex_live_paths(cache_dir(), home, argv)[2]):
-        refresh_status = "busy"
+    elif not thebees_config.is_local(seat_cfg):
+        _, failed_path, lock_path = usage_live.codex_live_paths(cache_dir(), home, argv)
+        if usage_live.is_refresh_locked(lock_path):
+            refresh_status = "busy"
+        elif can_live:
+            reading_ts = readings[-1][0] if readings else 0.0
+            recent = usage_live.read_failure(failed_path, now) if mtime(failed_path) > reading_ts else None
+            if recent is not None:
+                refresh_note, refresh_status = f"live refresh failed recently: {recent}", "failed"
 
     if not readings:
         note = f"no rate_limits in recent Codex sessions under {home}"
@@ -1196,6 +1210,9 @@ def seat_score(cfg, name, row, blocked):
         "weight": cfg["seats"][name].get("weight", 1),
         "reserve_pct": reserve if reserve > floor else None,
         "blocked": blocked,
+        "age_s": row["age_s"],
+        "busy": row["status"] == "busy",
+        "refresh_failed": row["status"] == "failed",
     }
 
 

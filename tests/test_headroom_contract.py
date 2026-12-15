@@ -34,7 +34,7 @@ ACCOUNT_KEYS = {
     "id", "name", "subtitle", "vendor", "kind", "meter", "seats", "seat_scores", "windows", "limits", "state", "reason", "score",
     "reserve_pct", "blocked", "busy", "refresh_failed", "rolled", "age_s", "source", "note", "command",
 }
-SEAT_SCORE_KEYS = {"seat", "score", "state", "reason", "weight", "reserve_pct", "blocked"}
+SEAT_SCORE_KEYS = {"seat", "score", "state", "reason", "weight", "reserve_pct", "blocked", "age_s", "busy", "refresh_failed"}
 WINDOW_KEYS = {"length_h", "used", "left_h", "resets_at", "rolled"}
 SEAT_KEYS = {"kind", "meter", "score", "failed", "rolled", "age_s", "source", "note", "windows", "limits", "account_id"}
 GOLDEN_CONFIG = """\
@@ -953,18 +953,28 @@ class AccountTest(ContractCase):
     def test_codex_launcher_unset_ignores_inherited_codex_home(self):
         alt = os.path.join(self.home, "alt-codex")
         os.makedirs(alt, exist_ok=True)
-        for launcher, expected_key, expected_cmd in (
-            (["env", "-u", "CODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex"),
-            (["env", "-i", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex"),
-            (["env", f"CODEX_HOME={alt}", "-u", "CODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex"),
-            (["env", "-u", "CODEX_HOME", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex"),
-            (["env", "-i", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex"),
+        probe = self.script("probe-codex-home.py", "import os; print(os.environ.get('CODEX_HOME', '<unset>'))\n")
+        for launcher, expected_key, expected_cmd, expected_env in (
+            (["env", "-u", "CODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex", "<unset>"),
+            (["env", "-uCODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex", "<unset>"),
+            (["env", "-iuCODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex", "<unset>"),
+            (["env", "-i", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex", "<unset>"),
+            (["env", "-u", "CODEX_HOME", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
+            (["env", "-uCODEX_HOME", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
+            (["env", "-i", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
         ):
             with self.subTest(launcher=launcher):
                 cfg = {"seats": {"c": {"kind": "codex", "launcher": launcher}}, "headroom": None}
+                child_env = {**os.environ, "CODEX_HOME": "/tmp/inherited-codex"}
                 with mock.patch.dict(os.environ, {"CODEX_HOME": "/tmp/inherited-codex"}):
                     self.assertEqual(headroom.meter_key(cfg, "c"), expected_key)
                     self.assertEqual(headroom.interactive_command(cfg, "c"), expected_cmd)
+                # Verify against the real OS `env` binary so our parser matches actual runtime behavior.
+                actual = subprocess.run(
+                    [*launcher[:-1], sys.executable, probe],
+                    env=child_env, capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                self.assertEqual(actual, expected_env)
 
     def test_pooled_account_draws_winning_seat_and_handles_mixed_blocked_and_overdue(self):
         now = time.time()
@@ -1026,12 +1036,40 @@ class AccountTest(ContractCase):
                 self.assertGreaterEqual(plain["age_s"], 50.0)
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        # Once B finishes refreshing, a plain read clears busy and reports fresh age.
+        # If B unlocks without writing (e.g. cancelled), seat_scores still exposes B's old age
+        # so the app can prove B has not advanced.
+        unlocked = self.accounts("--cloud-only")["a"]
+        by_seat = {s["seat"]: s for s in unlocked["seat_scores"]}
+        self.assertGreaterEqual(by_seat["b"]["age_s"], 50.0)
+        self.assertLess(by_seat["a"]["age_s"], 10.0)
+        # Once B finishes refreshing, a plain read clears busy and reports fresh age for both seats.
         put_quota([agy_b], time.time(), week_free=85, age_s=0)
         cleared = self.accounts("--cloud-only")["a"]
         self.assertFalse(cleared["busy"])
         self.assertFalse(cleared["refresh_failed"])
         self.assertLess(cleared["age_s"], 10.0)
+        self.assertLess({s["seat"]: s for s in cleared["seat_scores"]}["b"]["age_s"], 10.0)
+
+    def test_pooled_codex_failed_launcher_stays_failed_within_cadence(self):
+        now = time.time()
+        self.fake_codex(live=self.codex_live())
+        bad_codex = self.script("bin/bad-codex", "#!/bin/sh\nexit 3\n")
+        self.put_codex_rollout([(self.stamp(60), {"secondary": {"used_percent": 90, "window_minutes": 10080, "resets_at": now + DAY}})])
+        self.use(
+            SECTION + "seats:\n"
+            "  a: {kind: codex}\n"
+            f"  b: {{kind: codex, launcher: ['{bad_codex}']}}\n"
+        )
+        forced = self.accounts("--cloud-only", "--refresh")["a"]
+        self.assertTrue(forced["refresh_failed"])
+        self.assertGreaterEqual(forced["age_s"], 50.0)
+        # Next plain read within cadence must still surface B's recent failure and old age.
+        plain = self.accounts("--cloud-only")["a"]
+        self.assertTrue(plain["refresh_failed"])
+        self.assertGreaterEqual(plain["age_s"], 50.0)
+        by_seat = {s["seat"]: s for s in plain["seat_scores"]}
+        self.assertTrue(by_seat["b"]["refresh_failed"])
+        self.assertGreaterEqual(by_seat["b"]["age_s"], 50.0)
 
     def test_agy_accounts_whose_names_hold_colons_never_share_an_id_or_a_reserve(self):
         pooled = "kind: agy, pool: '%s', meter: {agy: '%s'}, command: [%s]"

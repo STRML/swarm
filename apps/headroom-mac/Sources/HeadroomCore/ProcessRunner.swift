@@ -101,9 +101,10 @@ enum ProcessRunner {
 
     /// Drains one pipe read end in a fixed 64 KB buffer, retaining at most `maxBytes + 1` bytes in RAM
     /// and discarding any overflow without writing to disk. Once the leader exits, stops within 50 ms
-    /// if no more bytes arrive so a grandchild holding the descriptor open cannot stall completion.
+    /// when idle or 250 ms hard wall-clock even if a grandchild keeps writing continuously.
     private final class PipeDrain: @unchecked Sendable {
         private static let postExitIdleTimeout: TimeInterval = 0.05
+        private static let postExitHardTimeout: TimeInterval = 0.25
 
         private let readFD: Int32
         private let maxBytes: Int
@@ -138,6 +139,10 @@ enum ProcessRunner {
                 var chunk = [UInt8](repeating: 0, count: 65_536)
                 var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
                 while true {
+                    if let exitedAt = lock.withLock({ childExitedAt }),
+                       ProcessInfo.processInfo.systemUptime - exitedAt >= Self.postExitHardTimeout {
+                        break
+                    }
                     let ready = Darwin.poll(&pfd, 1, 20)
                     if ready > 0 {
                         if (pfd.revents & Int16(POLLIN)) != 0 {

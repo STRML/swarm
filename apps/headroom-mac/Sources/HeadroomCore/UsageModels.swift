@@ -92,10 +92,19 @@ public struct SeatScoreSummary: Equatable, Hashable, Sendable, Decodable {
     public var weight: Double
     public var reservePct: Double?
     public var blocked: Bool
+    public var ageSeconds: TimeInterval?
+    private var busyFlag: Bool?
+    private var refreshFailedFlag: Bool?
+
+    public var busy: Bool { busyFlag ?? false }
+    public var refreshFailed: Bool { refreshFailedFlag ?? false }
 
     enum CodingKeys: String, CodingKey {
         case seat, score, state, reason, weight, blocked
         case reservePct = "reserve_pct"
+        case ageSeconds = "age_s"
+        case busyFlag = "busy"
+        case refreshFailedFlag = "refresh_failed"
     }
 }
 
