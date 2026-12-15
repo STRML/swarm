@@ -787,7 +787,11 @@ def meter_key(cfg, name):
     account = {
         "claude": lambda: claude_account(seat_cfg),
         "codex": lambda: tilde(usage_live.codex_home_for(seat_cfg)),
-        "agy": lambda: f"{shlex.join(agy_command(seat_cfg))}:{argument or AGY_POOL}",
+        "agy": lambda: (
+            f"pool:{seat_cfg['pool']}:{argument or AGY_POOL}"
+            if seat_cfg.get("pool")
+            else f"{shlex.join(agy_command(seat_cfg))}:{argument or AGY_POOL}"
+        ),
     }.get(meter, lambda: name)()
     return f"{meter}:{account}"
 

@@ -59,7 +59,7 @@ One helper `headroom.meter_key(cfg, name)` defines `accounts[].id`, `seats[name]
 
 - `claude`: `"claude:<claude_account>"` (e.g. `claude:claude`, `claude:claude-rush`)
 - `codex`: `"codex:<codex_home>"` with `$HOME` collapsed to `~` (e.g. `codex:~/.codex`, `codex:~/.codex-work`); `refresh_target_key` extends with `tuple(codex_live_cmd)`
-- `agy`: `"agy:<shlex.join(command)>:<pool>"` (e.g. `agy:agy:Gemini Models`, `agy:env HOME=/tmp/a agy:Gemini Models`). Injective over full argv so distinct wrapper commands/envs never merge (matching `agy_cache_paths` at `headroom.py:546`), while identical-command aliases still group. `refresh_target_key` stays `("agy", tuple(command))` so one `agy -p /quota` refreshes all pools for that command.
+- `agy`: `"agy:pool:<pool>:<meter_pool>"` when the seat sets an explicit `pool:` (grouping wrapper seats that share one subscription pool, e.g. `agy` + `agy-worker`), else `"agy:<shlex.join(command)>:<meter_pool>"` (e.g. `agy:agy:Gemini Models`, `agy:env HOME=/tmp/a agy:Gemini Models`). Injective over full argv when unpooled so distinct wrapper commands/envs never merge (matching `agy_cache_paths` at `headroom.py:546`), while explicit `pool:` and identical-command aliases group cleanly. `refresh_target_key` stays `("agy", tuple(command))` so one `agy -p /quota` refreshes all pools for that command.
 - `command`: `"command:<seat_name>"`
 - `local` or `meter is None`: `None` (excluded from `accounts`)
 

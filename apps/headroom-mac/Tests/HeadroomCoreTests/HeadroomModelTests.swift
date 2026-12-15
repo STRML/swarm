@@ -868,13 +868,7 @@ struct ContractTests {
         #expect(model.lastError == nil)
     }
 
-    @Test(
-        "Rows 10, 12, 13, 14: the golden fixture thebees generates decodes and keeps its invariants",
-        .enabled(
-            if: FileManager.default.fileExists(atPath: ContractTests.goldenFixtureURL.path),
-            "Golden fixture pending Track A merge"
-        )
-    )
+    @Test("Rows 10, 12, 13, 14: the golden fixture thebees generates decodes and keeps its invariants")
     func decodesGoldenFixture() throws {
         let text = try String(contentsOf: Self.goldenFixtureURL, encoding: .utf8)
         let envelope = try HeadroomEnvelope.decode(from: Data(text.utf8)).get()

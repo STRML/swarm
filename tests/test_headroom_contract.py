@@ -473,6 +473,25 @@ class AccountTest(ContractCase):
         self.assertEqual(found["best"], "agy:env HOME=/tmp/b agy:Gemini Models")
         self.assertEqual(found["vendors"], [{"vendor": "google", "account_id": found["best"]}])
 
+    def test_agy_seats_with_explicit_pool_group_across_distinct_wrappers(self):
+        seat_cmd, worker_cmd = ["agy-seat-wrapper"], ["agy-worker-wrapper"]
+        self.use(
+            SECTION
+            + "seats:\n"
+            + f"  agy: {{kind: agy, pool: agy, command: {seat_cmd}, reserve_pct: 80}}\n"
+            + f"  agy-worker: {{kind: agy, pool: agy, command: {worker_cmd}}}\n"
+            + f"  agy-claude: {{kind: agy, pool: agy-claude, command: {seat_cmd}, meter: {{agy: Claude and GPT models}}}}\n"
+            + f"  agy-claude-worker: {{kind: agy, pool: agy-claude, command: {worker_cmd}, meter: {{agy: Claude and GPT models}}}}\n"
+        )
+        put_quota(seat_cmd, time.time(), week_free=75)
+        put_quota(worker_cmd, time.time(), week_free=75)
+        found = self.envelope("--cloud-only")
+        self.assertEqual([(account["id"], account["seats"]) for account in found["accounts"]], [
+            ("agy:pool:agy:Gemini Models", ["agy", "agy-worker"]),
+            ("agy:pool:agy-claude:Claude and GPT models", ["agy-claude", "agy-claude-worker"]),
+        ])
+        self.assertEqual({found["seats"][name]["score"] for name in ("agy", "agy-worker")}, {"reserved"})
+
     def test_a_vendor_with_no_ready_account_shows_its_least_used_one_then_its_first(self):
         self.use(SECTION + "seats:\n  none: {kind: claude, account: none}\n  worn: {kind: claude, account: worn}\n"
                  "  fresher: {kind: claude, account: fresher}\n")
