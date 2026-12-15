@@ -130,7 +130,7 @@ class GoldenTest(unittest.TestCase):
 
     def test_every_object_has_exactly_the_contract_keys(self):
         self.assertEqual(set(self.envelope), {
-            "schema", "now", "config_path", "daily_pct", "floor_pct", "refresh_minutes", "best", "vendors", "accounts", "seats",
+            "schema", "now", "config_path", "configured", "daily_pct", "floor_pct", "refresh_minutes", "best", "vendors", "accounts", "seats",
         })
         self.assertEqual((self.envelope["schema"], self.envelope["now"]), (1, NOW))
         for name, account in self.accounts.items():
@@ -263,7 +263,7 @@ class CommandLineTest(ContractCase):
             with self.subTest(flags=flags):
                 accounts = self.accounts(*flags)
                 self.assertEqual({name: account["state"] for name, account in accounts.items()}, {"claude": "ok", "tool": "failed"})
-                self.assertEqual(accounts["tool"]["id"], "agy:invalid-tool:Gemini Models")
+                self.assertEqual(accounts["tool"]["id"], f"agy:invalid-{digest(['invalid', 'tool'])}:Gemini Models")
                 self.assertIsNone(accounts["tool"]["command"])
 
     def test_config_path_resolves_symlinks_before_dotdot(self):
@@ -415,6 +415,7 @@ class CloudOnlyTest(ContractCase):
     def test_without_a_config_file_the_default_metered_seats_are_listed(self):
         self.assertFalse(os.path.exists(self.env["THEBEES_CONFIG"]))
         found = self.envelope("--cloud-only")
+        self.assertFalse(found["configured"])
         self.assertEqual([(a["name"], a["state"], a["reason"], a["windows"]) for a in found["accounts"]], [
             ("claude", "unknown", "no_data", []), ("codex", "unknown", "no_data", []), ("agy", "failed", "meter_failed", []),
         ])
@@ -742,11 +743,20 @@ class AccountTest(ContractCase):
         put_quota(seat_cmd, time.time(), week_free=75)
         put_quota(worker_cmd, time.time(), week_free=75)
         found = self.envelope("--cloud-only")
+        self.assertTrue(found["configured"])
         self.assertEqual([(account["id"], account["seats"]) for account in found["accounts"]], [
-            ("agy:pool-agy:Gemini Models", ["agy", "agy-worker"]),
-            ("agy:pool-agy-claude:Claude and GPT models", ["agy-claude", "agy-claude-worker"]),
+            (f"agy:pool-{digest(['pool', 'agy'])}:Gemini Models", ["agy", "agy-worker"]),
+            (f"agy:pool-{digest(['pool', 'agy-claude'])}:Claude and GPT models", ["agy-claude", "agy-claude-worker"]),
         ])
         self.assertEqual({found["seats"][name]["score"] for name in ("agy", "agy-worker")}, {"reserved"})
+
+        # Pool names with `=` or spaces still hash cleanly into the strict pool-<12hex> namespace.
+        self.use(
+            SECTION + "seats:\n"
+            "  a: {kind: agy, pool: 'team=prod', command: [agy-x]}\n"
+            "  b: {kind: agy, pool: 'team=prod', command: [agy-y]}\n"
+        )
+        self.assertEqual(headroom.meter_key(self.cfg(), "a"), f"agy:pool-{digest(['pool', 'team=prod'])}:Gemini Models")
 
     def test_agy_mixed_pool_and_distinct_explicit_pools_share_reserve(self):
         # Mixed implicit/explicit pool with same command (documented `pool: agy` form)
@@ -774,7 +784,7 @@ class AccountTest(ContractCase):
         put_quota(["agy-a"], time.time(), week_free=75)
         put_quota(["agy-b"], time.time(), week_free=75)
         found = self.envelope("--cloud-only")
-        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:pool-agy:Gemini Models", ["agy", "agy-worker"])])
+        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [(f"agy:pool-{digest(['pool', 'agy'])}:Gemini Models", ["agy", "agy-worker"])])
         self.assertEqual({found["seats"][n]["score"] for n in ("agy", "agy-worker")}, {"reserved"})
         self.assertNotEqual(self.thebees("headroom", "--pick", "worker").returncode, 0)
 
@@ -983,6 +993,7 @@ class AccountTest(ContractCase):
             f"  claude: {{kind: claude, launcher: [env, ANTHROPIC_API_KEY={secret}, claude, --token, {secret}]}}\n"
             f"  claude-typo: {{kind: claude, account: typo, launcher: ['ANTHROPIC_API_KEY={secret}', claude]}}\n"
             f"  claude-oneword: {{kind: claude, launcher: ['/opt/bin/claude-work --token={secret}']}}\n"
+            f"  claude-tabword: {{kind: claude, launcher: [\"/opt/bin/claude-work\\t--token {secret}\"]}}\n"
             f"  codex: {{kind: codex, launcher: [env, OPENAI_API_KEY={secret}, codex, -c, 'key={secret}']}}\n"
             f"  codex-typo: {{kind: codex, launcher: ['OPENAI_API_KEY={secret}', codex]}}\n"
             f"  agy: {{kind: agy, command: [env, GEMINI_API_KEY={secret}, agy]}}\n"

@@ -21,6 +21,7 @@ private func accountJSON(
     note: String = ""
 ) -> String {
     let age = readingAt.map { String(now - $0) } ?? "null"
+    let readingAtJSON = readingAt.map { String($0) } ?? "null"
     let windows = readingAt == nil
         ? "[]"
         : #"[{"length_h":168,"used":40,"left_h":100,"resets_at":\#(now + 360_000),"rolled":false}]"#
@@ -28,7 +29,7 @@ private func accountJSON(
     return #"{"id":"\#(id)","name":"\#(name)","subtitle":"","vendor":"\#(vendor)","kind":"claude","#
         + #""meter":"claude","seats":["\#(name)"],"seat_scores":[],"windows":\#(windows),"limits":{},"#
         + #""state":\#(state),"reserve_pct":null,"blocked":false,"busy":\#(busy),"rolled":false,"#
-        + #""age_s":\#(age),"source":"live","note":"\#(note)","command":"\#(name)""#
+        + #""age_s":\#(age),"reading_at":\#(readingAtJSON),"source":"live","note":"\#(note)","command":"\#(name)""#
         + (refreshFailed.map { #","refresh_failed":\#($0)"# } ?? "") + "}"
 }
 
@@ -1000,6 +1001,28 @@ struct HeadroomModelRefreshTests {
         await recheck?.value
         #expect(client.calls == [true, false, false], "one fresh post-checkpoint read ran once the slow one ended")
         #expect(model.isStale == false)
+
+        // Same invariant when the final checkpoint joins an ordinary panel-open refresh (not checkpoint 1).
+        let openClient = ScriptedClient(
+            [
+                reading(at: 940, now: 1000, busy: true),
+                reading(at: 940, now: 1003, busy: true), // checkpoint 1 finishes fast, still busy
+                reading(at: 940, now: 1005, busy: true), // panel-open ordinary refresh held across final checkpoint
+                reading(at: 1012, now: 1014),            // fresh read after panel-open refresh finishes clears stale
+            ],
+            holding: [2]
+        )
+        let openModel = self.model(openClient, delays: [.milliseconds(20), .milliseconds(160)])
+        await openModel.refresh(forceLive: true).value
+        let openRecheck = openModel.busyRecheckTask
+        await waitUntil("checkpoint 1 finished") { openClient.calls.count == 2 && !openModel.isRefreshing }
+        _ = openModel.refresh(forceLive: false) // simulate panel open starting a slow ordinary refresh
+        await waitUntil("panel-open refresh in flight") { openClient.calls.count == 3 }
+        try await Task.sleep(for: .milliseconds(200))
+        openClient.release(2)
+        await openRecheck?.value
+        #expect(openClient.calls == [true, false, false, false], "final checkpoint must run a fresh read after joining a panel-open refresh")
+        #expect(openModel.isStale == false)
     }
 
     @Test("Row 7: an older schema-1 CLI that omits refresh_failed still marks a failed forced refresh stale via note")
@@ -1104,7 +1127,7 @@ struct HeadroomModelRefreshTests {
         let model = model(client)
         await model.refresh(forceLive: true).value
         #expect(model.isStale == false)
-        #expect(model.subtitleLine == "No readings yet · run thebees init")
+        #expect(model.subtitleLine == "No readings yet — run a session or refresh")
     }
 
     @Test("Settings opens the config thebees reported, and the client's own guess only before any report")
@@ -1240,15 +1263,15 @@ struct HeadroomModelRefreshTests {
             let acctAge = bBusy ? bAge : aAge
             let json = #"""
             {"schema":1,"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
-             "accounts":[{"id":"agy:pool-p:Gemini Models","name":"a","subtitle":"a, b","vendor":"google","kind":"agy","meter":"agy",
+             "accounts":[{"id":"agy:pool-0123456789ab:Gemini Models","name":"a","subtitle":"a, b","vendor":"google","kind":"agy","meter":"agy",
               "seats":["a","b"],
               "seat_scores":[
-                {"seat":"a","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(aAge),"busy":false,"refresh_failed":false},
-                {"seat":"b","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(bAge),"busy":\#(bBusy),"refresh_failed":false}
+                {"seat":"a","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(aAge),"reading_at":\#(now - aAge),"busy":false,"refresh_failed":false},
+                {"seat":"b","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(bAge),"reading_at":\#(now - bAge),"busy":\#(bBusy),"refresh_failed":false}
               ],
               "windows":[{"length_h":168,"used":10,"left_h":100,"resets_at":\#(now + 360_000),"rolled":false}],
               "limits":{},"state":"ok","reason":null,"score":10,"reserve_pct":null,"blocked":false,"busy":\#(bBusy),
-              "refresh_failed":false,"rolled":false,"age_s":\#(acctAge),"source":"live","note":"","command":"agy"}]}
+              "refresh_failed":false,"rolled":false,"age_s":\#(acctAge),"reading_at":\#(now - acctAge),"source":"live","note":"","command":"agy"}]}
             """#
             return QuotaFetch(result: .success(try HeadroomEnvelope.decode(from: Data(json.utf8)).get()))
         }
@@ -1270,18 +1293,18 @@ struct HeadroomModelRefreshTests {
 
     @Test("Row 7: removing a failed sibling clears stale, and clearing the last busy sibling exposes a remaining failure")
     func removedSiblingClearsStaleAndMixedBusyFailedTransitionsCleanly() async throws {
-        func seatEntry(_ seat: String, age: TimeInterval, busy: Bool = false, failed: Bool = false) -> String {
-            #"{"seat":"\#(seat)","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(age),"busy":\#(busy),"refresh_failed":\#(failed)}"#
+        func seatEntry(_ seat: String, now: TimeInterval, age: TimeInterval, busy: Bool = false, failed: Bool = false) -> String {
+            #"{"seat":"\#(seat)","score":10,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":\#(age),"reading_at":\#(now - age),"busy":\#(busy),"refresh_failed":\#(failed)}"#
         }
         func makeAccount(now: TimeInterval, seats: [String], scores: [String], busy: Bool, failed: Bool, age: TimeInterval) throws -> QuotaFetch {
             let seatsList = seats.map { #""\#($0)""# }.joined(separator: ",")
             let json = #"""
             {"schema":1,"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"vendors":[],"seats":{},
-             "accounts":[{"id":"agy:pool-p:Gemini Models","name":"a","subtitle":"\#(seats.joined(separator: ", "))","vendor":"google","kind":"agy","meter":"agy",
+             "accounts":[{"id":"agy:pool-0123456789ab:Gemini Models","name":"a","subtitle":"\#(seats.joined(separator: ", "))","vendor":"google","kind":"agy","meter":"agy",
               "seats":[\#(seatsList)],"seat_scores":[\#(scores.joined(separator: ","))],
               "windows":[{"length_h":168,"used":10,"left_h":100,"resets_at":\#(now + 360_000),"rolled":false}],
               "limits":{},"state":"ok","reason":null,"score":10,"reserve_pct":null,"blocked":false,"busy":\#(busy),
-              "refresh_failed":\#(failed),"rolled":false,"age_s":\#(age),"source":"live","note":"","command":"agy"}]}
+              "refresh_failed":\#(failed),"rolled":false,"age_s":\#(age),"reading_at":\#(now - age),"source":"live","note":"","command":"agy"}]}
             """#
             return QuotaFetch(result: .success(try HeadroomEnvelope.decode(from: Data(json.utf8)).get()))
         }
@@ -1290,12 +1313,12 @@ struct HeadroomModelRefreshTests {
         let removeClient = ScriptedClient([
             try makeAccount(
                 now: 1000, seats: ["a", "b"],
-                scores: [seatEntry("a", age: 0), seatEntry("b", age: 60, failed: true)],
+                scores: [seatEntry("a", now: 1000, age: 0), seatEntry("b", now: 1000, age: 60, failed: true)],
                 busy: false, failed: true, age: 60
             ),
             try makeAccount(
                 now: 1005, seats: ["a"],
-                scores: [seatEntry("a", age: 0)],
+                scores: [seatEntry("a", now: 1005, age: 0)],
                 busy: false, failed: false, age: 0
             ),
         ])
@@ -1309,17 +1332,17 @@ struct HeadroomModelRefreshTests {
         let mixedClient = ScriptedClient([
             try makeAccount(
                 now: 1000, seats: ["a", "b"],
-                scores: [seatEntry("a", age: 60, failed: true), seatEntry("b", age: 60, busy: true)],
+                scores: [seatEntry("a", now: 1000, age: 60, failed: true), seatEntry("b", now: 1000, age: 60, busy: true)],
                 busy: true, failed: true, age: 60
             ),
             try makeAccount(
                 now: 1003, seats: ["a", "b"],
-                scores: [seatEntry("a", age: 63, failed: true), seatEntry("b", age: 0)],
+                scores: [seatEntry("a", now: 1003, age: 63, failed: true), seatEntry("b", now: 1003, age: 0)],
                 busy: false, failed: true, age: 63
             ),
             try makeAccount(
                 now: 1006, seats: ["a", "b"],
-                scores: [seatEntry("a", age: 0), seatEntry("b", age: 3)],
+                scores: [seatEntry("a", now: 1006, age: 0), seatEntry("b", now: 1006, age: 3)],
                 busy: false, failed: false, age: 0
             ),
         ])
@@ -1340,22 +1363,22 @@ struct HeadroomModelRefreshTests {
         let sameSeatClient = ScriptedClient([
             try makeAccount(
                 now: 1000, seats: ["a"],
-                scores: [seatEntry("a", age: 60, busy: true)],
+                scores: [seatEntry("a", now: 1000, age: 60, busy: true)],
                 busy: true, failed: false, age: 60
             ),
             try makeAccount(
                 now: 1003, seats: ["a"],
-                scores: [seatEntry("a", age: 63, failed: true)],
+                scores: [seatEntry("a", now: 1003, age: 63, failed: true)],
                 busy: false, failed: true, age: 63
             ),
             try makeAccount(
                 now: 1006, seats: ["a"],
-                scores: [seatEntry("a", age: 66)],
+                scores: [seatEntry("a", now: 1006, age: 66)],
                 busy: false, failed: false, age: 66
             ),
             try makeAccount(
                 now: 1009, seats: ["a"],
-                scores: [seatEntry("a", age: 0)],
+                scores: [seatEntry("a", now: 1009, age: 0)],
                 busy: false, failed: false, age: 0
             ),
         ])
@@ -1527,27 +1550,27 @@ struct ContractTests {
        "limits":{"sonnet":{"length_h":168,"used":20.5,"left_h":46,"resets_at":1165600,"rolled":false,"score":52.1},
                  "fable":{"length_h":168,"used":0,"left_h":168,"resets_at":1604800,"rolled":true,"score":null}},
        "state":"ok","reason":null,"score":12.5,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
-       "age_s":42.5,"source":"live","note":"","command":"claude"},
+       "age_s":42.5,"reading_at":999957.5,"source":"live","note":"","command":"claude"},
       {"id":"claude:claude-team","name":"claude-team","subtitle":"","vendor":"anthropic","kind":"claude","meter":"claude",
        "seats":["claude-team"],
        "seat_scores":[{"seat":"claude-team","score":null,"state":"throttled","reason":"reserve","weight":0.5,"reserve_pct":80,"blocked":false}],
        "windows":[{"length_h":168,"used":81,"left_h":30,"resets_at":1108000,"rolled":false}],
        "limits":{},
        "state":"throttled","reason":"reserve","score":null,"reserve_pct":80,"blocked":false,"busy":true,"rolled":false,
-       "age_s":300,"source":"session","note":"19% left is inside the 80% reserve","command":"claude-team"},
+       "age_s":300,"reading_at":999700,"source":"session","note":"19% left is inside the 80% reserve","command":"claude-team"},
       {"id":"claude:claude-old","name":"claude-old","subtitle":"","vendor":"anthropic","kind":"claude","meter":"claude",
        "seats":["claude-old"],
        "seat_scores":[{"seat":"claude-old","score":30,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":true}],
        "windows":[{"length_h":168,"used":0,"left_h":168,"resets_at":1604800,"rolled":true}],
        "limits":{},
        "state":"ok","reason":null,"score":30,"reserve_pct":null,"blocked":true,"busy":false,"rolled":true,
-       "age_s":90000,"source":"session","note":"blocked until 2026-12-20: rate limited","command":"claude-old"},
+       "age_s":90000,"reading_at":910000,"source":"session","note":"blocked until 2026-12-20: rate limited","command":"claude-old"},
       {"id":"codex:~/.codex","name":"codex","subtitle":"","vendor":"openai","kind":"codex","meter":"codex",
        "seats":["codex"],
        "seat_scores":[{"seat":"codex","score":null,"state":"failed","reason":"meter_failed","weight":1,"reserve_pct":null,"blocked":false}],
        "windows":[],"limits":{},
        "state":"failed","reason":"meter_failed","score":null,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
-       "age_s":null,"source":null,"note":"codex app-server gave no rate limits","command":"codex"},
+       "age_s":null,"reading_at":null,"source":null,"note":"codex app-server gave no rate limits","command":"codex"},
       {"id":"agy:default:Gemini Models","name":"agy","subtitle":"agy, agy-worker","vendor":"google","kind":"agy","meter":"agy",
        "seats":["agy","agy-worker"],
        "seat_scores":[{"seat":"agy","score":8,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false},
@@ -1555,14 +1578,14 @@ struct ContractTests {
        "windows":[{"length_h":168,"used":45,"left_h":83,"resets_at":1298800,"rolled":false}],
        "limits":{},
        "state":"ok","reason":null,"score":8,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
-       "age_s":180,"source":"live","note":"","command":"agy"},
+       "age_s":180,"reading_at":999820,"source":"live","note":"","command":"agy"},
       {"id":"command:le-chat","name":"le-chat","subtitle":"","vendor":"mistral","kind":"cmd","meter":"command",
        "seats":["le-chat"],
        "seat_scores":[{"seat":"le-chat","score":null,"state":"paused","reason":"quota_holiday","weight":1,"reserve_pct":null,"blocked":false}],
        "windows":[{"length_h":24,"used":99,"left_h":2,"resets_at":null,"rolled":false}],
        "limits":{},
        "state":"paused","reason":"quota_holiday","score":null,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
-       "age_s":5,"source":"live","note":"","command":null}
+       "age_s":5,"reading_at":999995,"source":"live","note":"","command":null}
      ]}
     """#
 
@@ -1766,6 +1789,9 @@ struct ContractTests {
             bare("codex:~/.codex", "codex", "openai"),
             failedAgy,
         ]).replacingOccurrences(
+            of: #""schema":1,"#,
+            with: #""schema":1,"configured":false,"#
+        ).replacingOccurrences(
             of: #""vendors":[]"#,
             with: #""vendors":[{"vendor":"anthropic","account_id":"claude:claude"},"#
                 + #"{"vendor":"openai","account_id":"codex:~/.codex"},"#
@@ -1790,8 +1816,9 @@ struct ContractTests {
         #expect(model.subtitleLine == "No readings yet · run thebees init")
         #expect(model.lastError == nil)
 
-        // A single configured failing meter (no unknown accounts) must NOT be misdiagnosed as first run.
+        // A single configured failing meter must NOT be misdiagnosed as first run.
         let singleFailedJSON = envelopeJSON(now: 1000, accounts: [failedAgy])
+            .replacingOccurrences(of: #""schema":1,"#, with: #""schema":1,"configured":true,"#)
         let singleFailedEnv = try HeadroomEnvelope.decode(from: Data(singleFailedJSON.utf8)).get()
         let failedModel = HeadroomModel(
             client: ScriptedClient([QuotaFetch(result: .success(singleFailedEnv))]),
@@ -1801,6 +1828,21 @@ struct ContractTests {
         await failedModel.refresh(forceLive: false).value
         #expect(failedModel.snapshot.needsSetup == false)
         #expect(failedModel.subtitleLine == "All meters failed — check login or config")
+
+        // Configured Claude (unknown, no cache) + configured Agy (failed) must NOT be misdiagnosed as first run.
+        let mixedConfiguredJSON = envelopeJSON(now: 1000, accounts: [
+            bare("claude:claude", "claude", "anthropic"),
+            failedAgy,
+        ]).replacingOccurrences(of: #""schema":1,"#, with: #""schema":1,"configured":true,"#)
+        let mixedConfiguredEnv = try HeadroomEnvelope.decode(from: Data(mixedConfiguredJSON.utf8)).get()
+        let mixedConfiguredModel = HeadroomModel(
+            client: ScriptedClient([QuotaFetch(result: .success(mixedConfiguredEnv))]),
+            speed: NoSpeedEnvironment(),
+            store: InMemoryPreferencesStore(HeadroomPreferences(refreshCadence: .manual))
+        )
+        await mixedConfiguredModel.refresh(forceLive: false).value
+        #expect(mixedConfiguredModel.snapshot.needsSetup == false)
+        #expect(mixedConfiguredModel.subtitleLine == "Meter failed — check login or config")
     }
 
     @Test("Rows 10, 12, 13, 14: the golden fixture thebees generates decodes and keeps its invariants")
@@ -1856,10 +1898,27 @@ struct ContractTests {
         ])
         #expect(HeadroomEnvelope.decode(from: Data(oneWordSecretCmd.utf8)) == .failure(.needsThebeesUpdate))
 
+        let tabSecretCmd = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "claude:claude", name: "claude", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"claude""#, with: #""command":"'/opt/bin/claude-work\t--token DEMO'""#),
+        ])
+        #expect(HeadroomEnvelope.decode(from: Data(tabSecretCmd.utf8)) == .failure(.needsThebeesUpdate))
+
+        let missingReadingAt = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "claude:claude", name: "claude", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""reading_at":990.0,"#, with: ""),
+        ])
+        #expect(HeadroomEnvelope.decode(from: Data(missingReadingAt.utf8)) == .failure(.needsThebeesUpdate))
+
         let spoofedCmdPrefixID = envelopeJSON(now: 1000, accounts: [
             accountJSON(id: "agy:cmd-quota --token DEMO:Gemini Models", name: "agy", vendor: "google", readingAt: 990, now: 1000),
         ])
         #expect(HeadroomEnvelope.decode(from: Data(spoofedCmdPrefixID.utf8)) == .failure(.needsThebeesUpdate))
+
+        let spoofedPoolPrefixID = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: #"agy:pool-quota\t--token DEMO:Gemini Models"#, name: "agy", vendor: "google", readingAt: 990, now: 1000),
+        ])
+        #expect(HeadroomEnvelope.decode(from: Data(spoofedPoolPrefixID.utf8)) == .failure(.needsThebeesUpdate))
 
         let allowedProfileCmds = envelopeJSON(now: 1000, accounts: [
             accountJSON(id: "claude:work", name: "claude-work", readingAt: 990, now: 1000)
@@ -1870,7 +1929,7 @@ struct ContractTests {
                 .replacingOccurrences(of: #""command":"codex-work""#, with: #""command":"CODEX_HOME=~/'work team=dev' codex""#),
             accountJSON(id: "codex:~/.codex", name: "codex", vendor: "openai", readingAt: 990, now: 1000)
                 .replacingOccurrences(of: #""command":"codex""#, with: #""command":"env -u CODEX_HOME codex""#),
-            accountJSON(id: "agy:pool-work team:Gemini Models", name: "agy", vendor: "google", readingAt: 990, now: 1000),
+            accountJSON(id: "agy:pool-0123456789ab:Gemini Models", name: "agy", vendor: "google", readingAt: 990, now: 1000),
         ])
         #expect(try HeadroomEnvelope.decode(from: Data(allowedProfileCmds.utf8)).get().accounts.count == 5)
 
@@ -1878,7 +1937,7 @@ struct ContractTests {
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.set(
-            ["agy:cmd-quota --token DEMO:Gemini Models", "codex:~/work=dev"],
+            ["agy:pool-quota\t--token DEMO:Gemini Models", "codex:~/work=dev"],
             forKey: "headroom.dualSeatIDs"
         )
         let loaded = UserDefaultsPreferencesStore(suiteName: suite).load()

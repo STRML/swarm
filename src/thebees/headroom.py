@@ -845,11 +845,11 @@ def refresh_seconds(cfg):
 def agy_account_id(cfg, name, pool_name):
     """Canonical agy account id within `pool_name`: links seats sharing a config `pool` or identical `agy_command`.
 
-    A command may hold a credential, so any but a bare `agy` is named by its hash. The part before the first `:` never
-    contains another `:`, so no two accounts share an id."""
+    Every non-default namespace is a 12-hex SHA-1 digest (`cmd-`, `pool-`, or `invalid-`), so neither credentials nor
+    arbitrary pool punctuation can ever collide or disagree with the app's strict ID grammar."""
     if has_invalid_agy_command(cfg["seats"][name]):
-        safe = str(name).replace("%", "%25").replace(":", "%3A")
-        return f"invalid-{safe}:{pool_name}"
+        digest = hashlib.sha1(f"invalid\0{name}".encode()).hexdigest()[:12]
+        return f"invalid-{digest}:{pool_name}"
     ordered = [
         (other, thebees_config.pool(cfg, other), tuple(agy_command(seat)))
         for other, seat in cfg["seats"].items()
@@ -875,7 +875,8 @@ def agy_account_id(cfg, name, pool_name):
     for _, pool_id, _ in members:
         pool_counts[pool_id] = pool_counts.get(pool_id, 0) + 1
     shared_pool = next((pool_id for _, pool_id, _ in members if pool_counts[pool_id] > 1), members[0][1])
-    return f"pool-{str(shared_pool).replace('%', '%25').replace(':', '%3A')}:{pool_name}"
+    digest = hashlib.sha1(f"pool\0{shared_pool}".encode()).hexdigest()[:12]
+    return f"pool-{digest}:{pool_name}"
 
 
 def meter_key(cfg, name):
@@ -1194,13 +1195,14 @@ def login_command(binary, variable, home):
 
 
 def _is_safe_wrapper_word(word):
-    """True when a single executable word contains no embedded flags or basename KEY=VAL secrets."""
+    """True when a single executable word contains no control chars, embedded flags, or basename KEY=VAL secrets."""
     if not word or word.startswith("-"):
         return False
-    base = os.path.basename(word)
-    if "=" in base:
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in word):
         return False
-    if " -" in word:
+    if "=" in os.path.basename(word):
+        return False
+    if re.search(r"\s-", word):
         return False
     return True
 
@@ -1420,6 +1422,7 @@ def envelope(cfg, rows, now, *, config_path=None):
         "schema": SCHEMA,
         "now": now,
         "config_path": resolved_config,
+        "configured": os.path.exists(resolved_config),
         "daily_pct": daily,
         "floor_pct": floor,
         "refresh_minutes": refresh_minutes(cfg),

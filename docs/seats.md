@@ -178,6 +178,7 @@ Both flags shape the report only. With `tee`, `detect`, `refresh` or `--pick` th
 | `schema` | `1`. It changes only when a key is removed, renamed or changes type |
 | `now` | The epoch second every age and countdown is measured from |
 | `config_path` | The absolute path of the config file in effect, whether or not it exists |
+| `configured` | `true` when `config_path` exists on disk, `false` when running on built-in defaults |
 | `daily_pct`, `floor_pct`, `refresh_minutes` | The `headroom:` settings in effect |
 | `best` | The `id` of the account with the highest score that is ready and not blocked, or `null` |
 | `vendors` | `[{vendor, account_id}]`: the account that stands for each vendor. That is its best ready account, else its least used, else its first |
@@ -196,7 +197,8 @@ Seats that read the same account share a row: `seats` names them, and `seat_scor
 
 `blocked` is separate from `state`: every seat on the account has a block mark that is not overdue. `busy` means another process
 holds the refresh lock, so the row shows the cached reading. `refresh_failed` means the last live read of one of the seats failed. The
-row can still be `ok` on its cached windows, and `note` says what failed. `note` is for people to read.
+row can still be `ok` on its cached windows, and `note` says what failed. `reading_at` is the unclipped epoch timestamp of the reading
+(`null` when there is none), alongside `age_s` (clipped at `>= 0`). `note` is for people to read.
 
 `command` opens the account by hand, or is `null` when there is no command to show. It names only the login:
 `CLAUDE_CONFIG_DIR=~/.claude-work claude`, `CODEX_HOME=~/.codex-work codex`, a bare `claude-*` wrapper, or a one-word agy command. The
@@ -210,7 +212,8 @@ or `command:<seat>`. An agy id ends in the meter's pool, such as `Gemini Models`
 |---|---|
 | `agy:default:<meter pool>` | The command is a bare `agy` |
 | `agy:cmd-<hash>:<meter pool>` | Any other command, as the first 12 hex digits of its SHA-1, so the words never appear |
-| `agy:pool-<pool>:<meter pool>` | Seats that share a `pool:` run different commands. A `:` in the pool's name prints as `%3A` |
+| `agy:pool-<hash>:<meter pool>` | Seats that share a `pool:` run different commands, hashed to 12 hex digits |
+| `agy:invalid-<hash>:<meter pool>` | A malformed `command` config on an agy seat, hashed to 12 hex digits |
 
 A `command` on an agy seat must be a non-empty list of strings.
 

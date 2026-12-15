@@ -235,6 +235,10 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
     public var accounts: [AccountReading]
     /// The absolute config file `thebees` read for this report.
     public var configPath: String?
+    private var configuredFlag: Bool?
+
+    /// True when `thebees` loaded an existing config file; false on built-in defaults (first run).
+    public var configured: Bool { configuredFlag ?? true }
 
     enum CodingKeys: String, CodingKey {
         case schema, now, best, vendors, accounts
@@ -242,6 +246,7 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
         case floorPct = "floor_pct"
         case refreshMinutes = "refresh_minutes"
         case configPath = "config_path"
+        case configuredFlag = "configured"
     }
 
     private struct SchemaProbe: Decodable {
@@ -265,7 +270,7 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
         }
         do {
             let envelope = try decoder.decode(HeadroomEnvelope.self, from: data)
-            if envelope.accounts.contains(where: { !Self.isSafeAccount($0) }) {
+            if envelope.accounts.contains(where: { !Self.isSafeAccount($0) || !Self.hasUnclippedTimestamps($0) }) {
                 return .failure(.needsThebeesUpdate)
             }
             return .success(envelope)
@@ -274,22 +279,25 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
         }
     }
 
-    /// Validates `agy:` account IDs against the hashed/escaped schema-1 namespaces so legacy raw-command IDs
-    /// (including `agy:cmd-quota --token DEMO:Gemini Models`) are rejected both on decode and when loading pins.
+    /// Requires unclipped `reading_at` epochs whenever an account or seat reports an `age_s`,
+    /// refusing older CLIs that only exposed clipped ages.
+    private static func hasUnclippedTimestamps(_ account: AccountReading) -> Bool {
+        if account.ageSeconds != nil && account.readingAt == nil { return false }
+        return account.seatScores.allSatisfy { $0.ageSeconds == nil || $0.readingAt != nil }
+    }
+
+    /// Validates `agy:` account IDs against the exact closed schema-1 grammar (`default` or a 12–16 hex
+    /// SHA-1 digest for `cmd-`, `pool-`, or `invalid-`), rejecting every legacy raw-command or unhashed ID.
     static func isSafeAgyAccountID(_ id: String) -> Bool {
         guard id.hasPrefix("agy:") else { return true }
         let rest = id.dropFirst(4)
         guard let colon = rest.firstIndex(of: ":") else { return false }
         let namespace = rest[..<colon]
         if namespace == "default" { return true }
-        if namespace.hasPrefix("cmd-") {
-            let digest = namespace.dropFirst(4)
+        for prefix in ["cmd-", "pool-", "invalid-"] where namespace.hasPrefix(prefix) {
+            let digest = namespace.dropFirst(prefix.count)
             return (12...16).contains(digest.count)
                 && digest.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
-        }
-        if namespace.hasPrefix("pool-") || namespace.hasPrefix("invalid-") {
-            let suffix = namespace.hasPrefix("pool-") ? namespace.dropFirst(5) : namespace.dropFirst(8)
-            return !suffix.isEmpty && !suffix.contains("=") && !suffix.contains(" -")
         }
         return false
     }
@@ -304,13 +312,20 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
         return true
     }
 
-    /// Accepts only the exact interactive command shapes `thebees` emits (no arbitrary launcher flags or secrets).
+    /// Accepts only the exact interactive command shapes `thebees` emits (no control chars, flags, or secrets).
     private static func isSafeCommand(_ command: String) -> Bool {
         guard let words = parseShellWords(command), !words.isEmpty else { return false }
         if words.count == 1 {
             let word = words[0]
             if word.hasPrefix("-") { return false }
-            if word.contains(" -") { return false }
+            if word.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                return false
+            }
+            var prevWhitespace = false
+            for ch in word {
+                if prevWhitespace && ch == "-" { return false }
+                prevWhitespace = ch.isWhitespace
+            }
             if let eq = word.firstIndex(of: "="), !word[..<eq].contains("/") {
                 return false
             }
@@ -401,6 +416,7 @@ public struct HeadroomSnapshot: Equatable, Sendable {
     public let floorPct: Double
     public let refreshMinutes: Double
     public let configPath: String?
+    public let configured: Bool
 
     public init(envelope: HeadroomEnvelope) {
         let byID = Dictionary(envelope.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -414,6 +430,7 @@ public struct HeadroomSnapshot: Equatable, Sendable {
         floorPct = envelope.floorPct
         refreshMinutes = envelope.refreshMinutes
         configPath = envelope.configPath
+        configured = envelope.configured
     }
 
     public static let empty = HeadroomSnapshot(envelope: HeadroomEnvelope(
@@ -444,12 +461,10 @@ public struct HeadroomSnapshot: Equatable, Sendable {
         newestAgeSeconds.map { $0 + max(0, now - collectedAt) }
     }
 
-    /// True only on a first run with no readings yet (all accounts empty in `.unknown`/`.failed`
-    /// and at least one `.unknown` no-data account), never when all configured meters failed.
+    /// True only when `thebees` has no config file yet (`configured == false`) and no account has
+    /// any cached windows. Configured setups with failing or uncached meters are never misdiagnosed as first run.
     public var needsSetup: Bool {
-        !accounts.isEmpty
-            && accounts.allSatisfy { $0.windows.isEmpty && ($0.state == .unknown || $0.state == .failed) }
-            && accounts.contains { $0.state == .unknown }
+        !configured && !accounts.isEmpty && accounts.allSatisfy { $0.windows.isEmpty }
     }
 
     /// Count of contiguous vendor runs, i.e. one more than the dividers the matrix draws.

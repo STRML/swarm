@@ -2,6 +2,7 @@
   "schema": 1,
   "now": 1765800000.0,
   "config_path": "/Users/me/.config/thebees/config.yaml",
+  "configured": true,
   "daily_pct": 14.0,
   "floor_pct": 5.0,
   "refresh_minutes": 10.0,

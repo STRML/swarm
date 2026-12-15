@@ -6,48 +6,48 @@ public enum DemoData {
 
     /// A `schema: 1` envelope shaped exactly like `thebees headroom --cloud-only --json`.
     public static let envelopeJSON = """
-    {"schema":1,"now":1796410800,"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":"codex:~/.codex",\
+    {"schema":1,"now":1796410800,"configured":true,"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":"codex:~/.codex",\
     "vendors":[{"vendor":"google","account_id":"agy:default:Gemini Models"},\
     {"vendor":"anthropic","account_id":"claude:claude"},{"vendor":"openai","account_id":"codex:~/.codex"}],\
     "accounts":[\
     {"id":"agy:default:Gemini Models","name":"agy","subtitle":"agy, agy-worker","vendor":"google","kind":"agy",\
     "meter":"agy","seats":["agy","agy-worker"],"seat_scores":[\
-    {"seat":"agy","score":6.6,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false},\
-    {"seat":"agy-worker","score":3.3,"state":"ok","reason":null,"weight":0.5,"reserve_pct":null,"blocked":false}],\
+    {"seat":"agy","score":6.6,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":180,"reading_at":1796410620,"busy":false,"refresh_failed":false},\
+    {"seat":"agy-worker","score":3.3,"state":"ok","reason":null,"weight":0.5,"reserve_pct":null,"blocked":false,"age_s":180,"reading_at":1796410620,"busy":false,"refresh_failed":false}],\
     "windows":[{"length_h":168,"used":45,"left_h":83,"resets_at":1796709600,"rolled":false},\
     {"length_h":5,"used":5,"left_h":3.37,"resets_at":1796422932,"rolled":false}],"limits":{},\
     "state":"ok","reason":null,"score":6.6,"reserve_pct":null,"blocked":false,"busy":false,"refresh_failed":false,"rolled":false,\
-    "age_s":180,"source":"live","note":"","command":"agy"},\
+    "age_s":180,"reading_at":1796410620,"source":"live","note":"","command":"agy"},\
     {"id":"claude:claude","name":"claude","subtitle":"","vendor":"anthropic","kind":"claude","meter":"claude",\
     "seats":["claude"],"seat_scores":[\
-    {"seat":"claude","score":12.6,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false}],\
+    {"seat":"claude","score":12.6,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":180,"reading_at":1796410620,"busy":false,"refresh_failed":false}],\
     "windows":[{"length_h":168,"used":81,"left_h":10.92,"resets_at":1796450112,"rolled":false}],\
     "limits":{"sonnet":{"length_h":168,"used":18,"left_h":10.92,"resets_at":1796450112,"rolled":false,"score":75.6}},\
     "state":"ok","reason":null,"score":12.6,"reserve_pct":null,"blocked":false,"busy":false,"refresh_failed":false,"rolled":false,\
-    "age_s":180,"source":"session","note":"","command":"claude"},\
+    "age_s":180,"reading_at":1796410620,"source":"session","note":"","command":"claude"},\
     {"id":"claude:claude-pro","name":"claude-pro","subtitle":"","vendor":"anthropic","kind":"claude",\
     "meter":"claude","seats":["claude-pro"],"seat_scores":[\
-    {"seat":"claude-pro","score":-10.2,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false}],\
+    {"seat":"claude-pro","score":-10.2,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":220,"reading_at":1796410580,"busy":false,"refresh_failed":false}],\
     "windows":[{"length_h":168,"used":91,"left_h":32.9,"resets_at":1796529240,"rolled":false}],\
     "limits":{"sonnet":{"length_h":168,"used":23,"left_h":32.9,"resets_at":1796529240,"rolled":false,"score":57.8}},\
     "state":"ok","reason":null,"score":-10.2,"reserve_pct":null,"blocked":false,"busy":false,"refresh_failed":false,"rolled":false,\
-    "age_s":220,"source":"live","note":"","command":"claude-pro"},\
+    "age_s":220,"reading_at":1796410580,"source":"live","note":"","command":"claude-pro"},\
     {"id":"claude:claude-team","name":"claude-team","subtitle":"","vendor":"anthropic","kind":"claude",\
     "meter":"claude","seats":["claude-team"],"seat_scores":[\
     {"seat":"claude-team","score":null,"state":"throttled","reason":"reserve","weight":0.5,"reserve_pct":80,\
-    "blocked":false}],\
+    "blocked":false,"age_s":420,"reading_at":1796410380,"busy":false,"refresh_failed":false}],\
     "windows":[{"length_h":5,"used":1,"left_h":4.25,"resets_at":1796426100,"rolled":false},\
     {"length_h":168,"used":81,"left_h":12.92,"resets_at":1796457312,"rolled":false}],\
     "limits":{"sonnet":{"length_h":168,"used":29,"left_h":12.92,"resets_at":1796457312,"rolled":false,"score":63.5}},\
     "state":"throttled","reason":"reserve","score":null,"reserve_pct":80,"blocked":false,"busy":false,\
-    "rolled":false,"age_s":420,"source":"live","note":"19% left is inside the 80% reserve",\
+    "rolled":false,"age_s":420,"reading_at":1796410380,"source":"live","note":"19% left is inside the 80% reserve",\
     "command":"claude-team"},\
     {"id":"codex:~/.codex","name":"codex","subtitle":"","vendor":"openai","kind":"codex","meter":"codex",\
     "seats":["codex"],"seat_scores":[\
-    {"seat":"codex","score":14.0,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false}],\
+    {"seat":"codex","score":14.0,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false,"age_s":220,"reading_at":1796410580,"busy":false,"refresh_failed":false}],\
     "windows":[{"length_h":168,"used":1,"left_h":145.7,"resets_at":1796935320,"rolled":false}],"limits":{},\
     "state":"ok","reason":null,"score":14.0,"reserve_pct":null,"blocked":false,"busy":false,"refresh_failed":false,"rolled":false,\
-    "age_s":220,"source":"session","note":"","command":"codex"}]}
+    "age_s":220,"reading_at":1796410580,"source":"session","note":"","command":"codex"}]}
     """
 }
 

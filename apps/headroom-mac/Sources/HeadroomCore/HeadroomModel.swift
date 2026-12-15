@@ -180,6 +180,12 @@ public final class HeadroomModel {
         if snapshot.accounts.allSatisfy({ $0.state == .failed }) {
             return "All meters failed — check login or config"
         }
+        if snapshot.accounts.contains(where: { $0.state == .failed }) {
+            return "Meter failed — check login or config"
+        }
+        if snapshot.accounts.allSatisfy({ $0.windows.isEmpty && $0.state == .unknown }) {
+            return "No readings yet — run a session or refresh"
+        }
         return "Every account is throttled, reserved, or blocked"
     }
 
@@ -327,12 +333,12 @@ public final class HeadroomModel {
         return nil
     }
 
-    private static func readingAt(_ account: AccountReading, now: TimeInterval) -> TimeInterval? {
-        account.readingAt ?? account.ageSeconds.map { now - $0 }
+    private static func readingAt(_ account: AccountReading) -> TimeInterval? {
+        account.readingAt
     }
 
-    private static func seatReadingAt(_ seat: SeatScoreSummary, now: TimeInterval) -> TimeInterval? {
-        seat.readingAt ?? seat.ageSeconds.map { now - $0 }
+    private static func seatReadingAt(_ seat: SeatScoreSummary) -> TimeInterval? {
+        seat.readingAt
     }
 
     /// Fresh only when the reading moved strictly past the one the busy response carried.
@@ -379,7 +385,7 @@ public final class HeadroomModel {
                 for (seatName, baseline) in stale.seatBaselines {
                     // Drop seats that are no longer configured on this present account.
                     guard let seat = seatByName[seatName] else { continue }
-                    let current = Self.seatReadingAt(seat, now: envelope.now)
+                    let current = Self.seatReadingAt(seat)
                     if Self.hasAdvanced(from: baseline.readingAt, to: current) { continue }
                     if baseline.cause == .busyElsewhere && !seat.busy && seat.refreshFailed {
                         if !account.windows.isEmpty {
@@ -393,7 +399,7 @@ public final class HeadroomModel {
                     stale.seatBaselines = updated
                     next[id] = stale
                 }
-            } else if !Self.hasAdvanced(from: stale.readingAt, to: Self.readingAt(account, now: envelope.now)) {
+            } else if !Self.hasAdvanced(from: stale.readingAt, to: Self.readingAt(account)) {
                 if stale.cause == .busyElsewhere && !account.busy && account.refreshFailed {
                     if !account.windows.isEmpty {
                         next[id] = StaleReading(cause: .refreshFailed, readingAt: stale.readingAt, seatBaselines: [:])
@@ -410,14 +416,14 @@ public final class HeadroomModel {
             guard let cause = Self.staleCause(of: account) else { continue }
             let mergedAccountAt = Self.maxReadingAt(
                 staleReadings[account.id]?.readingAt,
-                Self.readingAt(account, now: envelope.now)
+                Self.readingAt(account)
             )
             let affectedSeats = account.seatScores.filter { $0.busy || ($0.refreshFailed && !account.windows.isEmpty) }
             var baselines = staleReadings[account.id]?.seatBaselines ?? [:]
             if !affectedSeats.isEmpty {
                 for seat in affectedSeats {
                     let seatCause: StaleCause = seat.busy ? .busyElsewhere : .refreshFailed
-                    let incoming = Self.seatReadingAt(seat, now: envelope.now)
+                    let incoming = Self.seatReadingAt(seat)
                     let prior = baselines[seat.seat]?.readingAt
                     baselines[seat.seat] = SeatBaseline(cause: seatCause, readingAt: Self.maxReadingAt(prior, incoming))
                 }
@@ -441,25 +447,26 @@ public final class HeadroomModel {
     }
 
     /// Starts a plain re-read at each checkpoint, measured from now. Only the last read is awaited, so
-    /// a slow early read cannot stack overlapping runs, and if the final checkpoint joined an earlier
-    /// slow read that still returned busy, one fresh post-checkpoint read runs before giving up.
+    /// a slow early read cannot stack overlapping runs, and if the final checkpoint joined ANY read that
+    /// was already in flight before the checkpoint fired (whether an earlier checkpoint or a panel-open
+    /// refresh) and the account is still busy once it finishes, one fresh post-checkpoint read runs.
     private func startBusyRechecks() {
         busyRecheckTask?.cancel()
         let checkpoints = busyRecheckDelays
         busyRecheckTask = Task { [weak self] in
             let start = ContinuousClock.now
-            var lastTask: Task<Void, Never>?
             for (index, checkpoint) in checkpoints.enumerated() {
                 try? await Task.sleep(until: start + checkpoint)
                 guard !Task.isCancelled, let self else { return }
+                let preExisting = self.refreshTask
                 let read = self.refresh(forceLive: false)
                 if index == checkpoints.count - 1 {
+                    let reusedEarlierRead = (preExisting != nil && read == preExisting)
                     await read.value
-                    if !Task.isCancelled, self.hasBusyReading, read == lastTask {
+                    if !Task.isCancelled, self.hasBusyReading, reusedEarlierRead {
                         await self.refresh(forceLive: false).value
                     }
                 }
-                lastTask = read
             }
             guard !Task.isCancelled, let self else { return }
             self.busyRecheckTask = nil
