@@ -315,17 +315,22 @@ class BuildCacheEnvTests(unittest.TestCase):
         env_mono, _ = build_cache.env_for_workspace(cfg, mono, base_env={})
         self.assertIn("CARGO_TARGET_DIR", env_mono)
 
-        # Literal absolute cache path outside _panel is refused for panel verifiers.
+        # Literal and relative cache paths outside _panel are refused for panel verifiers.
         lit_cfg = {
             "build_cache": build_cache.parse_config({
                 "enabled": True, "dir": self.cache, "cargo": False,
-                "env": {"LIT_CACHE": os.path.join(real_cache, "uv", "shared")},
+                "env": {
+                    "LIT_CACHE": os.path.join(real_cache, "uv", "shared"),
+                    "REL_CACHE": "../shared",
+                },
             })
         }
         env_lit_builder, _ = build_cache.env_for_workspace(lit_cfg, self.wt, base_env={})
         env_lit_panel, _ = build_cache.env_for_workspace(lit_cfg, panel_wt, base_env={})
         self.assertIn("LIT_CACHE", env_lit_builder)
+        self.assertIn("REL_CACHE", env_lit_builder)
         self.assertNotIn("LIT_CACHE", env_lit_panel, "panel verifier must never share literal non-_panel cache path")
+        self.assertNotIn("REL_CACHE", env_lit_panel, "panel verifier must never share relative non-_panel cache path")
 
         # Non-zero git rev-parse exit in a git workspace skips cache injection instead of inventing a hash.
         bad_git = types.SimpleNamespace(returncode=128, stdout=b"", stderr=b"fatal")

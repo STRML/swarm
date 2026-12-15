@@ -761,7 +761,15 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
                         writable.append(resolved_under_root)
             elif (
                 "{cache_dir}" in template
-                or (is_panel and os.path.isabs(value))
+                or (
+                    is_panel
+                    and (
+                        os.path.isabs(value)
+                        or os.sep in value
+                        or (os.altsep and os.altsep in value)
+                        or value in (".", "..")
+                    )
+                )
                 or os.path.normpath(os.path.abspath(value)).startswith(
                     os.path.normpath(os.path.abspath(root)) + os.sep
                 )

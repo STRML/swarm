@@ -803,11 +803,17 @@ def _gc_panels(snap, state_root, cfg, url, *, dry_run, force):
     return removed, skipped
 
 
-def _cache_referenced_in_snapshot(real_entry, entry_name, snap):
-    if entry_name in snap.repo_ids:
-        return True
+def _cache_snapshot_status(real_entry, entry_name, snap):
+    """Return `'direct'` if `real_entry` (or an ancestor) is directly active, `'descendant'` if only a child is, else None."""
+    if entry_name in snap.repo_ids or real_entry in snap.cache_paths:
+        return "direct"
+    for p in snap.cache_paths:
+        if real_entry.startswith(p + os.sep):
+            return "direct"
     prefix = real_entry + os.sep
-    return any(p == real_entry or p.startswith(prefix) for p in snap.cache_paths)
+    if any(p.startswith(prefix) for p in snap.cache_paths):
+        return "descendant"
+    return None
 
 
 def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_caches, dry_run, force):
@@ -840,14 +846,18 @@ def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_cache
         or `"descend_children"` (stale and not leaf-locked, blocked solely by a locked descendant).
         """
         real_entry = os.path.realpath(entry_path)
-        if _cache_referenced_in_snapshot(real_entry, entry_name, snap):
+        age_days = max(0.0, (now - mtime) / 86400.0)
+        is_recent = not all_caches and mtime > cutoff
+        snap_status = _cache_snapshot_status(real_entry, entry_name, snap)
+        if snap_status is not None:
             skipped.append({
                 "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
                 "bytes": 0, "reason": "in use by active worker",
             })
+            if snap_status == "descendant" and not is_recent:
+                return "descend_children"
             return "keep_subtree"
-        age_days = max(0.0, (now - mtime) / 86400.0)
-        if not all_caches and mtime > cutoff:
+        if is_recent:
             skipped.append({
                 "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
                 "bytes": 0, "reason": f"recent ({age_days:.1f}d < {max_age_days:g}d)",
@@ -880,8 +890,11 @@ def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_cache
                 return "keep_subtree"
             if snap.r is not None and not force:
                 fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
-                if fresh.incomplete or _cache_referenced_in_snapshot(real_entry, entry_name, fresh):
+                fresh_status = _cache_snapshot_status(real_entry, entry_name, fresh)
+                if fresh.incomplete or fresh_status is not None:
                     skipped.append({**item, "reason": "in use by active worker"})
+                    if not fresh.incomplete and fresh_status == "descendant":
+                        return "descend_children"
                     return "keep_subtree"
             try:
                 _safe_rmtree_inside(entry_path, real_cache_dir)

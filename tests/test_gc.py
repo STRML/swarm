@@ -699,6 +699,29 @@ class ThebeesGcTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isdir(old_nested), "old nested dir inside a recently used cache must survive")
 
+        # 3d. Stamped parent with an active Redis nested cache still reclaims unused stale sibling under --all-caches.
+        _, slug = build_cache.repo_identity(self.repo)
+        with open(self.cfg_path, "w", encoding="utf-8") as handle:
+            handle.write(
+                f"build_cache:\n  enabled: true\n  dir: {self.cache}\n  max_age_days: 7\n"
+                "  env:\n"
+                "    UV_CACHE_DIR: '{cache_dir}/snap-parent/{repo_slug}'\n"
+            )
+        snap_parent = os.path.join(self.cache, "snap-parent")
+        snap_live = os.path.join(snap_parent, slug)
+        snap_old = os.path.join(snap_parent, "unused-old-sibling")
+        for d in (snap_parent, snap_live, snap_old):
+            os.makedirs(d, exist_ok=True)
+            st = os.path.join(d, build_cache.STAMP_FILE)
+            with open(st, "wb"):
+                pass
+            os.utime(st, (old_ts, old_ts))
+        store.join_member(self.r, "room-snap-sib", "w-live", role="worker", workspace=self.repo, harness="claude", model="m")
+        code, _, _, err = self.run_gc("--caches", "--all-caches")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(snap_live), "active nested Redis cache must survive")
+        self.assertFalse(os.path.lexists(snap_old), "unused stale sibling under Redis-active parent must be pruned")
+
         # 4. Quarantine .pruning-panel-wt-* dir prevents `gc --logs` from wiping room directory.
         quar_room = os.path.join(self.state, "room-quarantine")
         quar_dir = os.path.join(quar_room, ".pruning-panel-wt-main-123456789abc")
