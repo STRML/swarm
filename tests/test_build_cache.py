@@ -306,13 +306,26 @@ class BuildCacheEnvTests(unittest.TestCase):
         self.assertEqual(env_nested["UV_CACHE_DIR"], env_panel["UV_CACHE_DIR"])
         self.assertEqual(env_nested["CARGO_TARGET_DIR"], env_panel["CARGO_TARGET_DIR"])
 
-        # Monorepo child Cargo.toml is detected without a root Cargo.toml.
+        # Monorepo deeply nested Cargo.toml (depth > 3) is detected without a root Cargo.toml.
         mono = os.path.join(self.tmp, "monorepo")
-        os.makedirs(os.path.join(mono, "rust"), exist_ok=True)
-        with open(os.path.join(mono, "rust", "Cargo.toml"), "w", encoding="utf-8") as handle:
+        deep_crate = os.path.join(mono, "a", "b", "c", "d")
+        os.makedirs(deep_crate, exist_ok=True)
+        with open(os.path.join(deep_crate, "Cargo.toml"), "w", encoding="utf-8") as handle:
             handle.write('[package]\nname = "mono"\nversion = "0.1.0"\n')
         env_mono, _ = build_cache.env_for_workspace(cfg, mono, base_env={})
         self.assertIn("CARGO_TARGET_DIR", env_mono)
+
+        # Literal absolute cache path outside _panel is refused for panel verifiers.
+        lit_cfg = {
+            "build_cache": build_cache.parse_config({
+                "enabled": True, "dir": self.cache, "cargo": False,
+                "env": {"LIT_CACHE": os.path.join(real_cache, "uv", "shared")},
+            })
+        }
+        env_lit_builder, _ = build_cache.env_for_workspace(lit_cfg, self.wt, base_env={})
+        env_lit_panel, _ = build_cache.env_for_workspace(lit_cfg, panel_wt, base_env={})
+        self.assertIn("LIT_CACHE", env_lit_builder)
+        self.assertNotIn("LIT_CACHE", env_lit_panel, "panel verifier must never share literal non-_panel cache path")
 
         # Non-zero git rev-parse exit in a git workspace skips cache injection instead of inventing a hash.
         bad_git = types.SimpleNamespace(returncode=128, stdout=b"", stderr=b"fatal")

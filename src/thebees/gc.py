@@ -834,28 +834,34 @@ def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_cache
     skip_names = (build_cache.STAMP_FILE, build_cache.LOCK_DIR, build_cache.CACHE_ROOT_MARKER)
 
     def try_clean_stamped(entry_path, entry_name, tool_name, mtime):
-        """Attempt to clean one `.last_used`-stamped cache dir; returns True if removed (so caller skips children)."""
+        """Attempt to clean one `.last_used`-stamped cache dir.
+
+        Returns `"removed"`, `"keep_subtree"` (recent, active, or directly leaf-locked — do not descend),
+        or `"descend_children"` (stale and not leaf-locked, blocked solely by a locked descendant).
+        """
         real_entry = os.path.realpath(entry_path)
         if _cache_referenced_in_snapshot(real_entry, entry_name, snap):
             skipped.append({
                 "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
                 "bytes": 0, "reason": "in use by active worker",
             })
-            return False
+            return "keep_subtree"
         age_days = max(0.0, (now - mtime) / 86400.0)
         if not all_caches and mtime > cutoff:
             skipped.append({
                 "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
                 "bytes": 0, "reason": f"recent ({age_days:.1f}d < {max_age_days:g}d)",
             })
-            return False
+            return "keep_subtree"
         with build_cache.try_lock_cache_tree_exclusive(entry_path, root=real_cache_dir, create=not dry_run) as exclusive:
             if not exclusive:
                 skipped.append({
                     "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
                     "bytes": 0, "reason": "in use by live worker (cache lock held)",
                 })
-                return False
+                if build_cache.is_cache_leaf_locked(entry_path, root=real_cache_dir):
+                    return "keep_subtree"
+                return "descend_children"
             size = _dir_bytes(entry_path)
             item = {
                 "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
@@ -863,27 +869,27 @@ def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_cache
             }
             if dry_run:
                 removed.append(item)
-                return True
+                return "removed"
             stamp = os.path.join(entry_path, build_cache.STAMP_FILE)
             try:
                 if os.path.islink(stamp) or os.lstat(stamp).st_mtime != mtime:
                     skipped.append({**item, "reason": "cache stamped concurrently during gc"})
-                    return False
+                    return "keep_subtree"
             except OSError:
                 skipped.append({**item, "reason": "cache stamp vanished during gc"})
-                return False
+                return "keep_subtree"
             if snap.r is not None and not force:
                 fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
                 if fresh.incomplete or _cache_referenced_in_snapshot(real_entry, entry_name, fresh):
                     skipped.append({**item, "reason": "in use by active worker"})
-                    return False
+                    return "keep_subtree"
             try:
                 _safe_rmtree_inside(entry_path, real_cache_dir)
                 removed.append(item)
-                return True
+                return "removed"
             except (OSError, ValueError) as exc:
                 skipped.append({**item, "reason": f"cannot remove: {exc}"})
-                return False
+                return "keep_subtree"
 
     stack = [cache_dir]
     while stack:
@@ -906,9 +912,8 @@ def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_cache
                     continue
                 rel = os.path.relpath(child, cache_dir)
                 tool = rel.split(os.sep, 1)[0]
-                if not try_clean_stamped(child, name, tool, mtime):
-                    # Stamped parent was kept (e.g., locked descendant); still inspect nested children so
-                    # unused stamped siblings can be reclaimed while leaf(parent) locks protect live parents.
+                outcome = try_clean_stamped(child, name, tool, mtime)
+                if outcome == "descend_children":
                     stack.append(child)
             else:
                 stack.append(child)

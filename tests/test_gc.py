@@ -685,6 +685,20 @@ class ThebeesGcTests(unittest.TestCase):
         finally:
             build_cache.release_cache_locks(nested_fds)
 
+        # 3c. Recently-stamped parent protects older nested cache inside it (do not descend into recent caches).
+        recent_parent = os.path.join(self.cache, "recent-parent")
+        old_nested = os.path.join(recent_parent, "old-inner")
+        os.makedirs(old_nested, exist_ok=True)
+        with open(os.path.join(recent_parent, build_cache.STAMP_FILE), "wb"):
+            pass
+        old_inner_stamp = os.path.join(old_nested, build_cache.STAMP_FILE)
+        with open(old_inner_stamp, "wb"):
+            pass
+        os.utime(old_inner_stamp, (old_ts, old_ts))
+        code, _, _, err = self.run_gc("--caches", "--max-age", "7", "--force", redis_obj="FAIL")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(old_nested), "old nested dir inside a recently used cache must survive")
+
         # 4. Quarantine .pruning-panel-wt-* dir prevents `gc --logs` from wiping room directory.
         quar_room = os.path.join(self.state, "room-quarantine")
         quar_dir = os.path.join(quar_room, ".pruning-panel-wt-main-123456789abc")

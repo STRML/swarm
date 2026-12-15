@@ -217,8 +217,8 @@ def is_panel_worktree(workspace):
 _CARGO_SKIP_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", ".tox", "__pycache__"})
 
 
-def _has_cargo_project(workspace, *, max_depth=3):
-    """True when `workspace`, an ancestor up to its git root, or a nested crate subdir has `Cargo.toml`."""
+def _has_cargo_project(workspace):
+    """True when `workspace`, an ancestor up to its git root, or any nested crate subdir has `Cargo.toml`."""
     real_ws = os.path.realpath(workspace)
     cur = real_ws
     while True:
@@ -230,11 +230,9 @@ def _has_cargo_project(workspace, *, max_depth=3):
         if parent == cur:
             break
         cur = parent
-    stack = [(real_ws, 0)]
+    stack = [real_ws]
     while stack:
-        folder, depth = stack.pop()
-        if depth >= max_depth:
-            continue
+        folder = stack.pop()
         try:
             with os.scandir(folder) as it:
                 for entry in it:
@@ -248,7 +246,7 @@ def _has_cargo_project(workspace, *, max_depth=3):
                         continue
                     if os.path.isfile(os.path.join(entry.path, "Cargo.toml")):
                         return True
-                    stack.append((entry.path, depth + 1))
+                    stack.append(entry.path)
         except OSError:
             continue
     return False
@@ -513,6 +511,33 @@ def lock_workspace_caches(cfg, workspace, *, seat_kind=None, timeout=CACHE_LOCK_
     return held
 
 
+def is_cache_leaf_locked(entry_path, *, root):
+    """True if `entry_path` itself (or any proper ancestor) has an active direct `leaf` lock."""
+    real_root, prefixes = _cache_rel_ancestors(entry_path, root)
+    if not prefixes:
+        return True
+    base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for pref in prefixes:
+        lp = _tree_lock_file(real_root, pref, leaf=True)
+        try:
+            fd = os.open(lp, base_flags, 0o600)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                return True
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return False
+
+
 @contextlib.contextmanager
 def try_lock_cache_tree_exclusive(entry_path, *, root, create=True):
     """Try to acquire exclusive non-blocking flocks proving neither `entry_path`, any descendant, nor any
@@ -707,7 +732,8 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
     custom = bc.get("env") or {}
     if custom:
         template_vars = {"cache_dir": scope_root, "repo_id": repo_id, "repo_slug": repo_slug}
-        panel_prefix = os.path.realpath(os.path.abspath(root)) + os.sep + PANEL_CACHE_SUBDIR
+        real_root = os.path.realpath(os.path.abspath(root))
+        panel_prefix = real_root + os.sep + PANEL_CACHE_SUBDIR
         for key, template in custom.items():
             if existing.get(key) or key in extra:
                 continue
@@ -716,19 +742,29 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
             except (KeyError, ValueError, IndexError, AttributeError, TypeError) as exc:
                 sys.stderr.write(f"thebees build_cache: skipping build_cache.env.{key}: {exc}\n")
                 continue
-            safe_val = _resolve_strict_subpath(value, root)
-            if safe_val is not None:
-                if not is_panel and (safe_val == panel_prefix or safe_val.startswith(panel_prefix + os.sep)):
+            resolved_under_root = _resolve_strict_subpath(value, root)
+            if resolved_under_root is not None:
+                in_panel_ns = resolved_under_root == panel_prefix or resolved_under_root.startswith(panel_prefix + os.sep)
+                if is_panel and not in_panel_ns:
+                    sys.stderr.write(
+                        f"thebees build_cache: skipping build_cache.env.{key}: panel verifier path must stay inside {PANEL_CACHE_SUBDIR}\n"
+                    )
+                    continue
+                if not is_panel and in_panel_ns:
                     sys.stderr.write(
                         f"thebees build_cache: skipping build_cache.env.{key}: reserved {PANEL_CACHE_SUBDIR} namespace\n"
                     )
                     continue
-                if not touch or _touch_stamp(safe_val, root=root):
-                    extra[key] = safe_val
-                    if safe_val not in writable:
-                        writable.append(safe_val)
-            elif "{cache_dir}" in template or os.path.normpath(os.path.abspath(value)).startswith(
-                os.path.normpath(os.path.abspath(root)) + os.sep
+                if not touch or _touch_stamp(resolved_under_root, root=root):
+                    extra[key] = resolved_under_root
+                    if resolved_under_root not in writable:
+                        writable.append(resolved_under_root)
+            elif (
+                "{cache_dir}" in template
+                or (is_panel and os.path.isabs(value))
+                or os.path.normpath(os.path.abspath(value)).startswith(
+                    os.path.normpath(os.path.abspath(root)) + os.sep
+                )
             ):
                 sys.stderr.write(
                     f"thebees build_cache: skipping build_cache.env.{key}: path escapes cache_dir or traverses a symlink\n"
