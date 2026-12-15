@@ -375,9 +375,9 @@ class SwarmAliasSelfUpdateE2E(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, "2222222222222222222222222222222222222222\trefs/heads/main\n", "")
             if "thebees.swarm_alias" in cmd:
                 calls.append(cmd)
-                # -I would load the venv's installed thebees; run this worktree's code under test.
+                # -E would load the venv's installed thebees; run this worktree's code under test.
                 env = dict(os.environ, PYTHONPATH=os.pathsep.join((os.path.abspath("src"), os.path.abspath("."))))
-                cmd = [part for part in cmd if part != "-I"]
+                cmd = [part for part in cmd if part != "-E"]
                 return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
             if "status" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -400,7 +400,7 @@ class SwarmAliasSelfUpdateE2E(unittest.TestCase):
         alias = Path(self.bin, "swarm")
         self.assertIn(f"swarm alias: installed at {alias}", out)
         self.assertIn(f"exec {self.thebees} ", alias.read_text())
-        self.assertEqual(self.calls[0][:3], [sys.executable, "-I", "-m"])
+        self.assertEqual(self.calls[0][:3], [sys.executable, "-E", "-m"])
 
     def test_local_checkout_selfupdate_installs_too(self):
         with mock.patch.object(selfupdate, "_verify_thebees_repo", return_value=None):
