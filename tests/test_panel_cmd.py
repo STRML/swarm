@@ -1278,10 +1278,10 @@ class PanelRetargetTests(PanelCase):
         head_c = chaos_change(self.repo, "c")
         wt_c = self.wt(head_c)
 
-        real_remove = panel_cmd._remove_worktree
+        real_remove = panel_cmd._remove_clean_worktree
 
-        def concurrent_remove(repo_root, path, **kwargs):
-            ok, err = real_remove(repo_root, path, **kwargs)
+        def concurrent_remove(repo_root, path, expected_sha):
+            ok, err = real_remove(repo_root, path, expected_sha)
             if path == wt_a:
                 newer = self.state_of()
                 newer["head_sha"] = head_c
@@ -1289,7 +1289,7 @@ class PanelRetargetTests(PanelCase):
                 self.r.hset(store.k_meta(self.room), store.panel_state_field(""), json.dumps(newer))
             return ok, err
 
-        with mock.patch.object(panel_cmd, "_remove_worktree", side_effect=concurrent_remove):
+        with mock.patch.object(panel_cmd, "_remove_clean_worktree", side_effect=concurrent_remove):
             code, out, _, err = self.reverify(head_b)
         self.assertEqual(code, 0, err)
         self.assertEqual(out["pruned"], [wt_a])
@@ -1298,25 +1298,161 @@ class PanelRetargetTests(PanelCase):
         self.assertEqual(after["sha_wts"].get(head_c), wt_c)
         self.assertNotIn(head_a, after["sha_wts"])
 
-        # If head_sha flips back to head_b BEFORE _remove_worktree runs, wt_b must not be removed.
         wt_b = self.wt(head_b)
         self.idle("v-executor")
-        real_clean = panel_cmd._is_clean
+        real_prob = panel_cmd._recorded_path_problem
 
-        def flip_head_before_delete(path, **kwargs):
-            ok = real_clean(path, **kwargs)
+        def flip_head_before_delete(path, *args, **kwargs):
+            res = real_prob(path, *args, **kwargs)
             if path == wt_b:
                 cur = self.state_of()
                 cur["head_sha"] = head_b
                 self.r.hset(store.k_meta(self.room), store.panel_state_field(""), json.dumps(cur))
-            return ok
+            return res
 
         head_d = chaos_change(self.repo, "d-flip")
-        with mock.patch.object(panel_cmd, "_is_clean", side_effect=flip_head_before_delete):
+        with mock.patch.object(panel_cmd, "_recorded_path_problem", side_effect=flip_head_before_delete):
             code, out, _, err = self.reverify(head_d)
         self.assertEqual(code, 0, err)
         self.assertNotIn(wt_b, out["pruned"])
         self.assertTrue(os.path.isdir(wt_b), "worktree that became head_sha before delete must survive")
+
+    def test_round5_hardening_guards(self):
+        write(self.repo, ".gitignore", "*.local\n")
+        head_a = commit(self.repo, "add ignore", **{"src/app.py": "x = 10\n"})
+        self.assertEqual(self.spawn_panel("--lenses", "executor")[0], 0)
+        self.idle("v-executor")
+        wt_a = self.wt(head_a)
+
+        # 1. Symlinked room directory cannot cross-delete another room's worktree even with --force.
+        sym_room = "room-symlink-attack"
+        os.symlink(os.path.join(self.state, self.room), os.path.join(self.state, sym_room))
+        store.join_member(self.r, sym_room, "coord", role="coordinator")
+        self.r.hset(
+            store.k_meta(sym_room),
+            mapping={
+                "panel_owner": panel_cmd._ensure_local_owner_id(),
+                store.panel_state_field(""): json.dumps(self.state_of()),
+            },
+        )
+        code, _, _, err = run_panel("clean", "--room", sym_room, "--repo", self.repo, "--force")
+        self.assertEqual(code, 1)
+        self.assertTrue(os.path.isdir(wt_a), "symlinked room dir must not delete victim room worktree")
+
+        # 2. Foreign fresh state dir refusal writes zero files and legacy room without local checkout refuses.
+        fresh_foreign = os.path.join(self.tmp, "never-created-state")
+        with mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": fresh_foreign}):
+            code, _, _, err = self.reverify(chaos_change(self.repo, "b-foreign"))
+            self.assertEqual(code, 2)
+            self.assertFalse(os.path.exists(fresh_foreign), "foreign refusal must not create state dir or owner file")
+
+        legacy_room = "legacy-remote-room"
+        store.join_member(self.r, legacy_room, "coord", role="coordinator")
+        legacy_state = {
+            "expected_lenses": ["executor"],
+            "base_sha": self.state_of()["base_sha"],
+            "head_sha": head_a,
+            "repo_root": self.repo,
+            "sha_wts": {head_a: "/other-host/state/legacy-remote-room/panel-wt-main-aaaaaaaaaaaa"},
+        }
+        self.r.hset(store.k_meta(legacy_room), store.panel_state_field(""), json.dumps(legacy_state))
+        code, _, _, err = run_panel("clean", "--room", legacy_room, "--all-repos")
+        self.assertEqual(code, 1)
+        self.assertIn("outside this THEBEES_STATE_DIR", err)
+        self.assertIsNone(self.r.hget(store.k_meta(legacy_room), "panel_owner"))
+
+        # 3. Retiring member with live PID stays protected during prune.
+        pid_file = store.room_file(self.room, "retiring-helper.pid")
+        os.makedirs(os.path.dirname(pid_file), exist_ok=True)
+        with open(pid_file, "w") as handle:
+            handle.write(f"{os.getpid()}\n")
+        store.join_member(self.r, self.room, "retiring-helper", role="worker", harness="claude", model="m", workspace=wt_a)
+        self.r.hset(store.k_member(self.room, "retiring-helper"), "state", "retired")
+        head_b = chaos_change(self.repo, "b-retiring")
+        code, out, _, err = self.reverify(head_b)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(wt_a, out["pruned"])
+        self.assertTrue(os.path.isdir(wt_a), "live PID of retiring member must protect worktree")
+        os.unlink(pid_file)
+
+        # 4. Non-waking fyi post on panel-review topic does not suppress actual waking review post.
+        self.idle("v-executor")
+        head_c = chaos_change(self.repo, "c-fyi")
+        store.append_post(
+            self.r, self.room,
+            store.make_fields("coordinator", "v-executor", "fyi note", kind="fyi", topic=store.panel_review_topic(head_c)),
+        )
+        code, out, _, err = self.reverify(head_c)
+        self.assertEqual(code, 0, err)
+        msgs = [store.fields_to_msg(mid, f) for mid, f in self.r.xrange(store.k_stream(self.room))]
+        waking = [
+            m for m in msgs
+            if m["kind"] == "msg" and m["to"] == "v-executor" and m["topic"] == store.panel_review_topic(head_c)
+        ]
+        self.assertEqual(len(waking), 1, "fyi post must not suppress the waking review request")
+
+        # 5. Dead replacement left in working state recovers on retry.
+        self.idle("v-executor")
+        head_d = chaos_change(self.repo, "d-working-crash")
+        wt_d = self.wt(head_d)
+        orig_fake = spawn.run_restart
+
+        def crash_in_working(args, *, before_launch=None):
+            self.r.hset(store.k_member(args.room, args.agent), mapping={"workspace": args.workspace, "state": "working"})
+            before_launch()
+            return 1
+
+        with mock.patch.object(spawn, "run_restart", side_effect=crash_in_working):
+            code, _, _, _ = self.reverify(head_d)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.r.hget(store.k_member(self.room, "v-executor"), "state"), "working")
+        code, out, _, err = self.reverify(head_d)
+        self.assertEqual(code, 0, err)
+        self.assertIn("v-executor", out["retargeted"])
+
+        # 6. Predecessor room survives k_moved expiry and roll-window meta updates/deletions reconcile.
+        old_room = self.room
+        new_room = self.room + "-rolled"
+        self.r.hset(store.k_meta(old_room), panel_cmd._handoff_field("v-ghost"), head_a)
+        orig_archive = store.archive_room
+
+        def mutate_in_roll_window(r, rm, retain, **kw):
+            r.hdel(store.k_meta(rm), panel_cmd._handoff_field("v-ghost"))
+            r.hset(store.k_meta(rm), panel_cmd._handoff_field("v-live"), head_d)
+            return orig_archive(r, rm, retain, **kw)
+
+        with mock.patch.object(store, "archive_room", side_effect=mutate_in_roll_window):
+            status, _ = store.roll_room(self.r, old_room, new_room, 3600)
+        self.assertEqual(status, "ok")
+        self.room = new_room
+        self.assertIsNone(self.r.hget(store.k_meta(new_room), panel_cmd._handoff_field("v-ghost")))
+        self.assertEqual(self.r.hget(store.k_meta(new_room), panel_cmd._handoff_field("v-live")), head_d)
+        self.r.delete(store.k_moved(old_room))
+        roots = panel_cmd._room_state_roots(self.r, new_room, os.path.realpath(self.state))
+        self.assertIn(os.path.realpath(os.path.join(self.state, old_room)), roots)
+
+        # 7. Concurrent ignored file created during _remove_clean_worktree is preserved and worktree restored.
+        self.idle("v-executor")
+        head_e = chaos_change(self.repo, "e-concurrent-ignore")
+        wt_e = self.wt(head_e)
+        code, _, _, err = self.reverify(head_e)
+        self.assertEqual(code, 0, err)
+        orig_unlink = os.unlink
+        injected = {"done": False}
+
+        def drop_ignored_mid_remove(target):
+            if not injected["done"] and ".pruning-" in target and target.endswith("app.py"):
+                injected["done"] = True
+                staging_root = target.rsplit(os.sep + "src" + os.sep, 1)[0]
+                write(staging_root, "late.local", "precious-ignored\n")
+            return orig_unlink(target)
+
+        with mock.patch.object(os, "unlink", side_effect=drop_ignored_mid_remove):
+            removed, reason = panel_cmd._remove_clean_worktree(self.repo, wt_e, head_e)
+        self.assertFalse(removed)
+        self.assertEqual(reason, "has local changes")
+        self.assertTrue(os.path.isfile(os.path.join(wt_e, "late.local")), "concurrent ignored file must survive")
+        self.assertTrue(os.path.isfile(os.path.join(wt_e, "src", "app.py")), "tracked files must be restored")
 
 
 class PanelCleanTests(PanelCase):
