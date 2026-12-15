@@ -60,7 +60,7 @@ class _MockHub:
                 "topic": fields.pop("topic", ""),
                 "body": fields.pop("body", ""),
                 "refs": fields.pop("refs", {}),
-                "ts": fields.pop("ts", time.time()),
+                "ts": fields.pop("ts", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
                 **fields,
             }
             self.messages.setdefault(room, []).append(msg)
@@ -210,9 +210,75 @@ class QueensBoardPureUnitTests(unittest.TestCase):
         self.assertIn("chx-coordinator", short)
 
 
+    def test_hub_host_strips_userinfo_and_brackets_ipv6(self):
+        self.assertEqual(queens_board.hub_host("https://alice:s3cr3t@queens.example.com:8443/v1"), "queens.example.com:8443")
+        self.assertEqual(queens_board.hub_host("https://token@queens.example.com"), "queens.example.com")
+        self.assertEqual(queens_board.hub_host("http://[::1]:9000"), "[::1]:9000")
+
+    def test_parse_ts_ms_and_safe_int_reject_malformed_and_overflow_inputs(self):
+        for bad in ("inf", "-inf", "nan", float("inf"), float("-inf"), float("nan"), 1e309, 99999999999999999999, "-5", -10, True, False, {}, []):
+            self.assertEqual(queens_board.parse_ts_ms(bad), 0, f"expected 0 for {bad!r}")
+        self.assertEqual(queens_board._safe_int(True), 0)
+        self.assertEqual(queens_board._safe_int("bad"), 0)
+        self.assertEqual(queens_board._safe_int("42"), 42)
+        post = queens_board.QueenPost.from_raw({"id": True, "ts": "inf", "from": "alice:api", "body": "x"})
+        self.assertEqual(post.msg_id, 0)
+        self.assertGreater(post.ms, 0)
+        self.assertLessEqual(post.ms, queens_board.MAX_TS_MS)
+        txt = queens_board.render_queen_preview({"queen_id": "alice:api", "repos": 123, "touching": "not-a-list"}, [], 80, 10, time.time())
+        self.assertIn("alice:api", txt.plain)
+
+    def test_parse_queens_compose_rejects_empty_targets_no_broadcast_downgrade(self):
+        for bad in ("@, secret", "/to , secret", "/to @ secret", "/to a,,b secret"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                queens_board.parse_queens_compose(bad, ["alice:api"])
+
+    def test_run_queens_board_validates_room_interval_and_tty(self):
+        import argparse
+        client = queens.Client("http://127.0.0.1:1")
+        for bad_room in ("", "../bad", "room?x=1"):
+            args = argparse.Namespace(room=bad_room, interval=2.0, bell=False)
+            with self.assertRaises(queens.QueensError) as ctx:
+                queens_board.run_queens_board(client, args, {}, [])
+            self.assertEqual(ctx.exception.code, 2)
+        for bad_int in (0, -1.0, float("nan"), float("inf"), True):
+            args = argparse.Namespace(room=None, interval=bad_int, bell=False)
+            with self.assertRaises(queens.QueensError) as ctx:
+                queens_board.run_queens_board(client, args, {}, [])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_whitespace_collision_preserves_distinct_queens_and_overlaps(self):
+        st = queens_board.QueensBoardState("repo:org/app", "https://queens.example.com")
+        snap = queens_board.RoomSnapshot(
+            room="repo:org/app",
+            queens=[
+                {"queen_id": "alice:api", "owner": "alice@example.com", "status": "working", "env": "staging", "touching": ["src/a.py"]},
+                {"queen_id": "alice:api ", "owner": "mallory@example.com", "status": "done", "env": "", "touching": []},
+                {"queen_id": "bob:pay", "owner": "bob@example.com", "status": "working", "env": "staging", "touching": ["src/a.py"]},
+            ],
+            all_queens=[],
+            posts=[],
+            last_id=0,
+            rooms=[],
+        )
+        st.apply(snap)
+        self.assertEqual(len(st.queens), 3)
+        self.assertEqual(st.queens["alice:api"]["owner"], "alice@example.com")
+        self.assertIn("alice@example.com", st.display_id("alice:api"))
+        self.assertIn("mallory@example.com", st.display_id("alice:api "))
+        alerts = queens_board.detect_overlaps(list(st.queens.values()))
+        self.assertTrue(any("src/a.py" in a for a in alerts))
+        self.assertTrue(any("env:staging" in a for a in alerts))
+
 
 class QueensBoardPilotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        for var in ("THEBEES_AGENT", "SWARM_AGENT"):
+            prev = os.environ.pop(var, None)
+            if prev is not None:
+                self.addCleanup(os.environ.__setitem__, var, prev)
+            else:
+                self.addCleanup(os.environ.pop, var, None)
         self.hub = _MockHub()
         self.hub.seed_queen(
             "alice:api",
@@ -329,7 +395,7 @@ class QueensBoardPilotTests(unittest.IsolatedAsyncioTestCase):
             qcfg={"id": "sam:tester"},
             paths=[self.state_path],
             interval=0,
-            copier=lambda text: copied.append(text) or None,
+            copier=lambda text: (copied.append(text) is None, None),
         )
         async with app.run_test(size=SIZE) as pilot:
             await self._wait(pilot, lambda: app.board_screen is not None and app.board_screen.state.loaded)
@@ -356,12 +422,17 @@ class QueensBoardPilotTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(scr.state.filter_kind)
             self.assertEqual(len(scr.state.visible()), 2)
 
-            # Copy selected message body (`c`)
+            # Copy selected message body (`c`) verifies (ok, err) tuple contract
             await pilot.press("c")
             await pilot.pause(0.05)
             self.assertEqual(len(copied), 1)
             self.assertIn("integration suite", copied[0])
-
+            self.assertIn("Copied message #2", scr.query_one("#status").content.plain)
+            scr.copier = lambda _text: (False, "no pbcopy")
+            await pilot.press("c")
+            await pilot.pause(0.05)
+            self.assertIn("Copy failed: no pbcopy", scr.query_one("#status").content.plain)
+            scr.copier = lambda text: (copied.append(text) is None, None)
             # Zoom message inspector (`z`) and unwind (`escape`)
             await pilot.press("z")
             await pilot.pause(0.05)
@@ -378,21 +449,19 @@ class QueensBoardPilotTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.05)
             self.assertIs(app.screen, scr)
 
-            # Worker guard blocks compose when THEBEES_AGENT is set
-            old_agent = os.environ.get("THEBEES_AGENT")
-            os.environ["THEBEES_AGENT"] = "w1"
-            try:
-                await pilot.press("m")
-                await pilot.pause(0.05)
-                self.assertFalse(scr.state.composing)
-                self.assertIn("coordinator-only", scr.query_one("#status").content.plain)
-            finally:
-                if old_agent is None:
-                    os.environ.pop("THEBEES_AGENT", None)
-                else:
-                    os.environ["THEBEES_AGENT"] = old_agent
-
-            # Coordinator compose posts a live message to the hub and polls it back
+            # Worker guard blocks BOTH THEBEES_AGENT and legacy SWARM_AGENT (action_compose + _send_message)
+            for var in ("THEBEES_AGENT", "SWARM_AGENT"):
+                os.environ[var] = "w1"
+                try:
+                    await pilot.press("m")
+                    await pilot.pause(0.05)
+                    self.assertFalse(scr.state.composing, f"{var} must block action_compose")
+                    self.assertIn("coordinator-only", scr.query_one("#status").content.plain)
+                    scr._send_message("bypass attempt")
+                    await pilot.pause(0.05)
+                    self.assertEqual(len(self.hub.messages["repo:org/app"]), 2, f"{var} must block _send_message")
+                finally:
+                    os.environ.pop(var, None)
             await pilot.press("m")
             await pilot.pause(0.05)
             self.assertTrue(scr.state.composing)
@@ -407,6 +476,58 @@ class QueensBoardPilotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(newest.refs, {"sha": "deadbeef"})
             self.assertEqual(newest.body, "all checks green")
 
+
+    async def test_picker_handles_whitespace_collision_malformed_counts_and_latest_preview(self):
+        self.hub.seed_queen("alice:api ", owner="mallory@example.com", repos=["org/app"], status="working", summary="clone")
+        for i in range(20):
+            self.hub.seed_message("repo:org/app", sender="alice:api", body=f"msg-seq-{i}")
+        self.hub.messages["repo:org/app "] = list(self.hub.messages["repo:org/app"][:1])
+
+        app = queens_board.QueensApp(self.client, interval=0)
+        async with app.run_test(size=SIZE) as pilot:
+            await self._wait(pilot, lambda: app.picker is not None and app.picker.loaded)
+            picker = app.picker
+            assert picker is not None
+            self.assertGreaterEqual(picker.query_one("#rooms-table").row_count, 3)
+            self.assertGreaterEqual(picker.query_one("#queens-table").row_count, 3)
+            await self._wait(pilot, lambda: any("msg-seq-19" in p.body for p in picker._preview_posts))
+            self.assertIn("msg-seq-19", picker.query_one("#preview").content.plain)
+
+    async def test_compose_fail_closed_on_symlink_state_oversize_and_bad_hub_response(self):
+        target = Path(self.tmpdir.name) / "real.json"
+        target.write_text('{"queens": {}}', encoding="utf-8")
+        sym_path = Path(self.tmpdir.name) / "sym.json"
+        sym_path.symlink_to(target)
+
+        app = queens_board.QueensApp(
+            self.client,
+            room="repo:org/app",
+            qcfg={"id": "sam:tester"},
+            paths=[sym_path],
+            interval=0,
+        )
+        async with app.run_test(size=SIZE) as pilot:
+            await self._wait(pilot, lambda: app.board_screen is not None and app.board_screen.state.loaded)
+            scr = app.board_screen
+            assert scr is not None
+            before = len(self.hub.messages["repo:org/app"])
+            scr._send_message("should fail on symlink state")
+            await self._wait(pilot, lambda: "Send failed:" in scr.query_one("#status").content.plain)
+            self.assertEqual(len(self.hub.messages["repo:org/app"]), before)
+
+            scr._send_message("x" * (queens.MAX_SEND_BODY_BYTES + 10))
+            await pilot.pause(0.05)
+            self.assertIn("byte limit", scr.query_one("#status").content.plain)
+            self.assertEqual(len(self.hub.messages["repo:org/app"]), before)
+
+            scr.paths = [self.state_path]
+            orig_call = self.client.call
+            self.client.call = lambda m, p, payload=None: {"id": False, "room": "wrong"} if m == "POST" else orig_call(m, p, payload)
+            try:
+                scr._send_message("bad response test")
+                await self._wait(pilot, lambda: "invalid hub response" in scr.query_one("#status").content.plain)
+            finally:
+                self.client.call = orig_call
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,9 @@ env/file overlap detection, live comms bus, search/filters, and optional coordin
 from __future__ import annotations
 
 import argparse
-import os
+import math
 import re
+import sys
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import DataTable, Input, Rule, Static, TabbedContent, TabPane
 
-from thebees import personality, queens
+from thebees import personality, queens, store
 from thebees.board import (
     AVATAR_MIN_COLW,
     AVATAR_WIDTH,
@@ -62,7 +63,10 @@ from thebees.board import (
     Panel,
     ago,
     avatar_lines,
+    card_at,
+    card_width,
     clamp,
+    comms_bus_view,
     copy_to_clipboard,
     ease_out,
     ellipsize,
@@ -82,10 +86,10 @@ from thebees.board import (
 QUEENS_TAB_ICON = "👑"
 TRUST_REMINDER = "untrusted peer guidance — verify git SHAs & cluster state yourself"
 DEFAULT_POLL_INTERVAL = 2.0
+BOARD_HTTP_TIMEOUT = 5.0
 MESSAGE_PAGE_LIMIT = 200
-PREVIEW_LIMIT = 12
+MAX_TS_MS = 4_102_444_800_000  # 2100-01-01T00:00:00Z — safe for time.localtime on all platforms
 BLOCKED_HEX = "#f85149"
-
 QUEENS_KIND_TAGS = {
     "fyi": ("ℹ fyi", BLUE),
     "question": ("? question", "bold #e3b341"),
@@ -100,7 +104,6 @@ SEARCH_HINT = "search room messages · enter locks · n/N next/prev · esc clear
 PICKER_SEARCH_HINT = "filter rooms or queens · enter locks · esc clears"
 PICKER_HINTS = "1 rooms · 2 queens · / find · enter open · r refresh · ? help · q quit"
 BOARD_HINTS = "esc back · 1-9 queen · / find · m msg · p sender · K kind · c copy · f follow · z zoom · [ ] rooms · ? help"
-SOLO_HINTS = "esc unwind · 1-9 queen · / find · m msg · p sender · K kind · c copy · f follow · z zoom · r refresh · ? help · q quit"
 BLOCKED_WHILE_INPUT = frozenset({
     "compose", "copy", "expand", "filter_sender", "filter_kind", "help", "leave", "move",
     "move_horiz", "page", "picker", "refresh", "search", "search_next", "select_unit",
@@ -159,42 +162,78 @@ BOARD_HELP = (
     )),
 )
 
-
-def _clean(value: object) -> str:
-    return queens.clean(value) if value is not None else ""
-
-
 def _field(value: object) -> str:
     return queens.field(value) if value is not None else ""
 
 
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else default
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except (ValueError, OverflowError):
+            return default
+    return default
+
+
+def _clamp_ts_ms(ms: int) -> int:
+    return ms if 0 < ms <= MAX_TS_MS else 0
+
+
 def parse_ts_ms(value: object) -> int:
-    """Convert epoch seconds/ms or ISO-8601 timestamp into epoch milliseconds (0 if unknown)."""
+    """Convert epoch seconds/ms or ISO-8601 timestamp into safe epoch milliseconds (0 if invalid)."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if value <= 0:
+        if not math.isfinite(value) or value <= 0:
             return 0
-        return int(value * 1000) if value < 1e11 else int(value)
+        try:
+            ms = int(value * 1000) if value < 1e11 else int(value)
+        except (ValueError, OverflowError):
+            return 0
+        return _clamp_ts_ms(ms)
     if isinstance(value, str) and value.strip():
         text = value.strip()
         try:
             num = float(text)
-            return int(num * 1000) if num < 1e11 else int(num)
-        except ValueError:
+            if math.isfinite(num) and num > 0:
+                ms = int(num * 1000) if num < 1e11 else int(num)
+                return _clamp_ts_ms(ms)
+            return 0
+        except (ValueError, OverflowError):
             pass
         try:
             iso = text[:-1] + "+00:00" if text.endswith("Z") else text
             dt = datetime.fromisoformat(iso)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            return int(dt.timestamp() * 1000)
-        except ValueError:
+            return _clamp_ts_ms(int(dt.timestamp() * 1000))
+        except (ValueError, OverflowError, OSError):
             return 0
     return 0
 
 
 def hub_host(url: str) -> str:
+    """Return sanitized host[:port] without leaking any URL userinfo credentials."""
     parsed = urllib.parse.urlparse(url)
-    return parsed.netloc or url
+    host = parsed.hostname
+    if not host:
+        return _field(url)
+    formatted = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    return _field(f"{formatted}:{port}" if port is not None else formatted)
+
+
+def _raw_id(value: object) -> str:
+    if not isinstance(value, str) or not _field(value):
+        return ""
+    return queens.clean(value).replace("\n", "").replace("\r", "")
 
 def short_queen(qid: str, max_w: int) -> str:
     """Truncate a long `owner:name` queen id while keeping the `:name` coordinator suffix legible."""
@@ -215,18 +254,18 @@ def queen_rooms(rec: dict) -> list[str]:
     raw_rooms = rec.get("rooms")
     if isinstance(raw_rooms, list):
         for r in raw_rooms:
-            s = _field(r)
+            s = _raw_id(r)
             if s and s not in out:
                 out.append(s)
     raw_repos = rec.get("repos")
     if isinstance(raw_repos, list):
         for repo in raw_repos:
-            s = _field(repo)
+            s = _raw_id(repo)
             if s:
                 rn = f"repo:{s}"
                 if rn not in out:
                     out.append(rn)
-    env = _field(rec.get("env"))
+    env = _raw_id(rec.get("env"))
     if env:
         en = f"env:{env}"
         if en not in out:
@@ -238,7 +277,6 @@ def queen_in_room(rec: dict, room: str) -> bool:
     if not room:
         return True
     return room in queen_rooms(rec)
-
 
 def detect_overlaps(queen_records: list[dict]) -> list[str]:
     """Return human-readable conflict/overlap alerts when 2+ queens share touching paths or an env."""
@@ -300,11 +338,8 @@ class QueenPost:
 
     @classmethod
     def from_raw(cls, raw: dict, fallback_room: str = "") -> QueenPost:
-        raw_id = raw.get("id", 0)
-        try:
-            msg_id = int(raw_id)
-        except (TypeError, ValueError):
-            msg_id = 0
+        parsed_id = queens._int_id(raw.get("id"))
+        msg_id = parsed_id if parsed_id is not None else 0
         raw_to = raw.get("to")
         if isinstance(raw_to, list):
             to_list = tuple(_field(x) for x in raw_to if _field(x))
@@ -327,16 +362,18 @@ class QueenPost:
             or parse_ts_ms(raw.get("timestamp"))
             or int(time.time() * 1000)
         )
+        raw_body = raw.get("body")
+        body = "" if raw_body is None else queens.clean(raw_body)
         return cls(
             msg_id=msg_id,
-            room=_field(raw.get("room")) or fallback_room,
-            sender=_field(raw.get("from")) or "unknown",
+            room=_field(raw.get("room")) or _field(fallback_room),
+            sender=_raw_id(raw.get("from")) or "unknown",
             owner=_field(raw.get("owner")),
             to=to_list,
             cc=cc_list,
             kind=_field(raw.get("kind")).lower() or "fyi",
             topic=_field(raw.get("topic")),
-            body=_clean(raw.get("body", "")),
+            body=body,
             refs=refs,
             ms=ms,
         )
@@ -346,12 +383,6 @@ class QueenPost:
         if not self.to:
             return "all"
         return ",".join(self.to)
-
-    @property
-    def seq(self) -> int:
-        return self.msg_id
-
-
 @dataclass
 class HubSnapshot:
     rooms: list[dict] = field(default_factory=list)
@@ -368,12 +399,16 @@ class RoomSnapshot:
     rooms: list[dict] = field(default_factory=list)
 
 
+def _room_sort_key(r: dict) -> tuple[int, int, str]:
+    return (-_safe_int(r.get("queens")), -_safe_int(r.get("last_id")), _field(r.get("room")))
+
+
 def fetch_hub_snapshot(client: queens.Client) -> HubSnapshot:
     rooms_data = client.call("GET", "/v1/rooms")
     queens_data = client.call("GET", "/v1/queens")
     rooms_list = queens._expect_dict_list(rooms_data, "rooms")
     queens_list = queens._expect_dict_list(queens_data, "queens")
-    rooms_list.sort(key=lambda r: (-int(r.get("queens") or 0), -int(r.get("last_id") or 0), _field(r.get("room"))))
+    rooms_list.sort(key=_room_sort_key)
     queens_list.sort(key=lambda q: (_field(q.get("status")) != "working", _field(q.get("queen_id"))))
     return HubSnapshot(rooms=rooms_list, queens=queens_list)
 
@@ -384,18 +419,26 @@ def fetch_room_snapshot(client: queens.Client, room: str, after: int = 0, limit:
     all_queens.sort(key=lambda q: (_field(q.get("status")) != "working", _field(q.get("queen_id"))))
     room_queens = [q for q in all_queens if queen_in_room(q, room)]
 
+    rooms_data = client.call("GET", "/v1/rooms")
+    rooms_list = queens._expect_dict_list(rooms_data, "rooms")
+    rooms_list.sort(key=_room_sort_key)
+
+    query_after = after
+    if query_after <= 0:
+        room_meta = next((r for r in rooms_list if _raw_id(r.get("room")) == room), None)
+        known_last = _safe_int(room_meta.get("last_id")) if room_meta else 0
+        if known_last > limit:
+            query_after = known_last - limit
+
     params: dict[str, object] = {"limit": limit}
-    if after > 0:
-        params["after"] = after
+    if query_after > 0:
+        params["after"] = query_after
     msg_data = client.call("GET", f"{queens.room_path(room)}/messages?{urllib.parse.urlencode(params)}")
     raw_msgs = queens._expect_dict_list(msg_data, "messages")
     posts = [QueenPost.from_raw(m, fallback_room=room) for m in raw_msgs]
     posts.sort(key=lambda p: p.msg_id)
-    new_last = max((p.msg_id for p in posts), default=after)
+    new_last = max((p.msg_id for p in posts), default=query_after)
 
-    rooms_data = client.call("GET", "/v1/rooms")
-    rooms_list = queens._expect_dict_list(rooms_data, "rooms")
-    rooms_list.sort(key=lambda r: (-int(r.get("queens") or 0), -int(r.get("last_id") or 0), _field(r.get("room"))))
     return RoomSnapshot(
         room=room,
         queens=room_queens,
@@ -406,13 +449,29 @@ def fetch_room_snapshot(client: queens.Client, room: str, after: int = 0, limit:
     )
 
 
-def fetch_room_preview(client: queens.Client, room: str, limit: int = PREVIEW_LIMIT) -> dict:
-    params = urllib.parse.urlencode({"limit": max(limit, 1)})
-    msg_data = client.call("GET", f"{queens.room_path(room)}/messages?{params}")
+def fetch_room_preview(client: queens.Client, room: str, limit: int = 12, *, last_id: int = 0) -> dict:
+    eff_limit = max(limit, 1)
+    params: dict[str, object] = {"limit": eff_limit}
+    if last_id > eff_limit:
+        params["after"] = last_id - eff_limit
+    msg_data = client.call("GET", f"{queens.room_path(room)}/messages?{urllib.parse.urlencode(params)}")
     raw_msgs = queens._expect_dict_list(msg_data, "messages")
     posts = [QueenPost.from_raw(m, fallback_room=room) for m in raw_msgs]
     posts.sort(key=lambda p: p.msg_id)
-    return {"room": room, "posts": posts[-limit:]}
+    return {"room": room, "posts": posts[-eff_limit:]}
+
+
+def _parse_targets(raw_value: str, directive: str) -> list[str]:
+    pieces = raw_value.split(",")
+    targets: list[str] = []
+    for piece in pieces:
+        cleaned = piece.strip().lstrip("@").strip()
+        if not cleaned:
+            raise ValueError(f"invalid {directive} recipient {raw_value!r}")
+        targets.append(cleaned)
+    if any(t.lower() == "all" for t in targets):
+        return []
+    return targets
 
 
 def parse_queens_compose(line: str, default_to: list[str]) -> dict:
@@ -439,8 +498,7 @@ def parse_queens_compose(line: str, default_to: list[str]) -> dict:
         head = parts[0]
         tail = parts[1].strip() if len(parts) > 1 else ""
         if head.startswith("@") and len(head) > 1 and not head.startswith("@@"):
-            raw_targets = [t.strip().lstrip("@") for t in head[1:].split(",") if t.strip()]
-            to = [] if any(t.lower() == "all" for t in raw_targets) else raw_targets
+            to = _parse_targets(head[1:], "@")
             rest = tail
             continue
         if head in ("/to", "/kind", "/topic", "/ref"):
@@ -450,8 +508,7 @@ def parse_queens_compose(line: str, default_to: list[str]) -> dict:
             val = val_parts[0]
             rest = val_parts[1].strip() if len(val_parts) > 1 else ""
             if head == "/to":
-                raw_targets = [t.strip().lstrip("@") for t in val.split(",") if t.strip()]
-                to = [] if any(t.lower() == "all" for t in raw_targets) else raw_targets
+                to = _parse_targets(val, "/to")
             elif head == "/kind":
                 val_low = val.lower()
                 if val_low not in queens.KINDS:
@@ -473,7 +530,6 @@ def parse_queens_compose(line: str, default_to: list[str]) -> dict:
         raise ValueError("add a message body after directives")
     return {"to": to, "kind": kind, "topic": topic, "refs": refs, "body": rest}
 
-
 class QueensBoardState:
     """Pure state model for a single Queens room board — compatible with board.py rendering helpers."""
 
@@ -482,7 +538,6 @@ class QueensBoardState:
         self.hub_url = hub_url
         self.bell = bell
         self.queens: dict[str, dict] = {}
-        self.all_queens: list[dict] = []
         self.other_queens_count = 0
         self.posts: list[QueenPost] = []
         self._post_ids: set[int] = set()
@@ -586,19 +641,25 @@ class QueensBoardState:
                 seen.append(p.sender)
         return seen
 
+    def display_id(self, raw_qid: str) -> str:
+        base = _field(raw_qid)
+        colliders = [k for k in self.queens if _field(k) == base]
+        if len(colliders) > 1 and raw_qid in self.queens:
+            owner = _field(self.queens[raw_qid].get("owner"))
+            return f"{base} [{owner}]" if owner else f"{base} #{colliders.index(raw_qid) + 1}"
+        return base
+
     def apply(self, snap: RoomSnapshot, now: float | None = None) -> list[QueenPost]:
         now = time.time() if now is None else now
         was_loaded = self.loaded
         self.loaded = True
         self.error = ""
-        self.all_queens = list(snap.all_queens)
-        self.queens = {_field(q.get("queen_id")): q for q in snap.queens if _field(q.get("queen_id"))}
+        self.queens = {_raw_id(q.get("queen_id")): q for q in snap.queens if _raw_id(q.get("queen_id"))}
         self.other_queens_count = max(len(snap.all_queens) - len(self.queens), 0)
         if snap.rooms:
-            self.rooms_order = [_field(r.get("room")) for r in snap.rooms if _field(r.get("room"))]
+            self.rooms_order = [_raw_id(r.get("room")) for r in snap.rooms if _raw_id(r.get("room"))]
         if self.room and self.room not in self.rooms_order:
             self.rooms_order.append(self.room)
-
         added: list[QueenPost] = []
         for p in snap.posts:
             if p.msg_id not in self._post_ids:
@@ -613,7 +674,7 @@ class QueensBoardState:
                     self.recent_posts[p.msg_id] = now
                     self.recent_speakers[p.sender] = now
                 newest = added[-1]
-                self.last_beam = (newest.sender, newest.to_display, now)
+                self.last_beam = (_field(newest.sender), newest.to_display, now)
         else:
             self.last_id = max(self.last_id, snap.last_id)
 
@@ -824,7 +885,7 @@ def header_text(state: QueensBoardState, width: int, now: float) -> Text:
     radar_style = GREEN if working else (DIM if state.loaded else BLUE)
     text = Text(f"{QUEENS_TAB_ICON} ")
     text.append(radar + " ", style=radar_style)
-    text.append(state.room, style="bold #f0f6fc")
+    text.append(_field(state.room), style="bold #f0f6fc")
     text.append(f"  {plural(len(state.queens), 'queen')}", style=GREEN if state.queens else DIM)
     if state.other_queens_count:
         text.append(f" (+{state.other_queens_count} hub)", style=DIM)
@@ -839,12 +900,12 @@ def header_text(state: QueensBoardState, width: int, now: float) -> Text:
         text.append(" · ", style=DIM)
         text.append("🔔", style=GOLD)
     if state.filter_sender:
-        text.append(f" · from:{state.filter_sender}", style=f"bold {GOLD}")
+        text.append(f" · from:{_field(state.filter_sender)}", style=f"bold {GOLD}")
     if state.filter_kind:
-        text.append(f" · kind:{state.filter_kind}", style=f"bold {GOLD}")
+        text.append(f" · kind:{_field(state.filter_kind)}", style=f"bold {GOLD}")
     if state.search_query:
         n_m = len(state.search_matches())
-        text.append(f" · /{state.search_query} ({n_m})", style=f"bold {GOLD}")
+        text.append(f" · /{_field(state.search_query)} ({n_m})", style=f"bold {GOLD}")
     host = hub_host(state.hub_url)
     gap = width - text.cell_len - len(host) - 1
     if gap >= 2:
@@ -885,8 +946,7 @@ def queen_card_lines(state: QueensBoardState, name: str, colw: int, selected: bo
         name_row.append(f"{slot} ", style=DIM)
     if not show_avatar:
         name_row.append(state.glyph(name) + " ", style=Style(color=state.color(name), bold=True))
-    name_row.append(ellipsize(name, max(text_w - name_row.cell_len, 4)), style=Style(color=state.color(name), bold=True))
-
+    name_row.append(ellipsize(state.display_id(name), max(text_w - name_row.cell_len, 4)), style=Style(color=state.color(name), bold=True))
     status_row = Text(pad).append_text(queen_status_text(rec, now))
 
     meta_parts = []
@@ -922,20 +982,22 @@ def queen_card_lines(state: QueensBoardState, name: str, colw: int, selected: bo
             line.stylize(bg)
     return lines
 
+def _touching_text(raw_touching: object, overlaps: set[str]) -> Text:
+    out = Text()
+    items = raw_touching if isinstance(raw_touching, list) else []
+    if not items:
+        out.append("-", style=DIM)
+        return out
+    for idx, raw_p in enumerate(items):
+        p = _field(raw_p)
+        if idx:
+            out.append(", ", style=DIM)
+        out.append(p, style=f"bold {GOLD}" if p.strip("/") in overlaps else BLUE)
+    return out
 
-def card_width(width: int) -> int:
-    return max((width - (CARD_COLUMNS - 1) * 2) // CARD_COLUMNS, 12)
 
-
-def card_at(state: QueensBoardState, width: int, x: int, y: int) -> str | None:
-    colw = card_width(width)
-    col, dx = divmod(x, colw + 2)
-    row, dy = divmod(y, CARD_LINES + 1)
-    if col >= CARD_COLUMNS or dx >= colw or row >= state.roster_rows or dy >= CARD_LINES:
-        return None
-    names = state.active()
-    index = (state.roster_top + row) * CARD_COLUMNS + col
-    return names[index] if index < len(names) else None
+def _env_branch_text(env: str, branch: str) -> str:
+    return " · ".join(filter(None, (f"env:{env}" if env else "", branch))) or "-"
 
 
 def roster_view(state: QueensBoardState, width: int, now: float) -> Text:
@@ -943,7 +1005,7 @@ def roster_view(state: QueensBoardState, width: int, now: float) -> Text:
     if not names:
         if state.other_queens_count:
             return Text(
-                f"no queens in {state.room} ({plural(state.other_queens_count, 'queen')} active elsewhere on hub)",
+                f"no queens in {_field(state.room)} ({plural(state.other_queens_count, 'queen')} active elsewhere on hub)",
                 style=DIM,
             )
         return Text("no active queens in this room yet", style=DIM)
@@ -981,21 +1043,11 @@ def detail_view(state: QueensBoardState, width: int, now: float) -> Text:
             out.append(ellipsize(value or "-", val_w), style="#c9d1d9")
         return fit(out, max(width, 1))
 
-    touching_text = Text()
-    if info["touching"]:
-        for idx, raw_p in enumerate(info["touching"]):
-            p = _field(raw_p)
-            if idx:
-                touching_text.append(", ", style=DIM)
-            is_conflict = p.strip("/") in overlaps
-            touching_text.append(p, style=f"bold {GOLD}" if is_conflict else BLUE)
-    else:
-        touching_text.append("-", style=DIM)
-
-    repos_str = ", ".join(_field(r) for r in info["repos"]) or "-"
-    env_branch = " · ".join(filter(None, (f"env:{info['env']}" if info["env"] else "", info["branch"]))) or "-"
+    touching_text = _touching_text(info["touching"], overlaps)
+    repos_str = ", ".join(_field(r) for r in info["repos"] if _field(r)) or "-"
+    env_branch = _env_branch_text(info["env"], info["branch"])
     lines = [
-        row("Queen", Text(name, style=Style(color=state.color(name), bold=True)).append("  ").append_text(queen_status_text(rec, now))),
+        row("Queen", Text(state.display_id(name), style=Style(color=state.color(name), bold=True)).append("  ").append_text(queen_status_text(rec, now))),
         row("Owner", info["owner"] or "-"),
         row("Runtime", runtime_text(info, val_w)),
         row("Env / Branch", env_branch),
@@ -1004,54 +1056,6 @@ def detail_view(state: QueensBoardState, width: int, now: float) -> Text:
         row("Summary", info["summary"] or "-"),
     ]
     return Text("\n").join(lines)
-
-
-def comms_bus_view(state: QueensBoardState, width: int, now: float) -> Text:
-    width = max(width, 20)
-    if state.last_beam and (now - state.last_beam[2]) < BEAM_SECONDS:
-        sender, to, ts = state.last_beam
-        progress = ease_out((now - ts) / BEAM_SECONDS)
-        fade = 1.0 - clamp((now - ts) / BEAM_SECONDS, 0.0, 1.0) ** 2
-        s_color = state.color(sender)
-        first_to = to.split(",")[0]
-        r_color = state.color(first_to) if state.knows(first_to) else BLUE
-
-        label = Text(" ")
-        label.append(ellipsize(sender, 16), style=Style(color=s_color, bold=True))
-        label.append(" ▸ ", style=lerp_hex(RAIL_HEX, GOLD, 0.5 + 0.5 * fade))
-        label.append(ellipsize(to, 18), style=r_color)
-        label.append(" ")
-
-        rail_w = max(width - label.cell_len, 8)
-        left_w = min(2, rail_w // 4)
-        right_w = max(rail_w - left_w, 4)
-        head_pos = int(progress * (right_w - 1))
-        right = Text()
-        for i in range(right_w):
-            d = head_pos - i
-            if d == 0:
-                right.append("●", style=Style(color=lerp_hex(r_color, "#ffffff", 0.55 * fade), bold=True))
-            elif 1 <= d <= 8:
-                t = 1.0 - d / 9.0
-                ch = "▸" if d <= 2 else ("═" if d <= 5 else "─")
-                right.append(ch, style=lerp_hex(RAIL_HEX, lerp_hex(s_color, r_color, t), t * fade))
-            else:
-                right.append("─", style=RAIL_HEX)
-        return fit(Text("─" * left_w, style=RAIL_HEX).append_text(label).append_text(right), width)
-
-    if any(state.is_working(n) for n in state.active()):
-        pos = int((now * 14) % width)
-        out = Text()
-        for i in range(width):
-            dist = min(abs(i - pos), width - abs(i - pos))
-            if dist <= 3:
-                t = (1.0 - dist / 4.0) * 0.65
-                out.append("━" if dist == 0 else "─", style=lerp_hex(RAIL_HEX, BLUE, t))
-            else:
-                out.append("─", style=RAIL_HEX)
-        return out
-    return Text("─" * width, style=RAIL_HEX)
-
 
 def posts_label(state: QueensBoardState) -> Text:
     vis = state.visible()
@@ -1066,8 +1070,9 @@ def post_row(post: QueenPost, state: QueensBoardState, width: int, selected: boo
     line = Text()
     line.append(f"#{post.msg_id:<4d} ", style=DIM)
     line.append(f"{hhmmss(post.ms)} ", style=DIM)
+    sender_disp = _field(post.sender)
     line.append(state.glyph(post.sender) + " ", style=Style(color=state.color(post.sender), bold=True))
-    line.append(short_queen(post.sender, 20), style=Style(color=state.color(post.sender), bold=True))
+    line.append(short_queen(sender_disp, 20), style=Style(color=state.color(post.sender), bold=True))
     if post.to:
         line.append(" → ", style=DIM)
         to_label = ",".join(short_queen(t, 14) for t in post.to)
@@ -1152,7 +1157,7 @@ def message_view(state: QueensBoardState, width: int, height: int, now: float) -
     meta_lines: list[Text] = []
 
     hdr = Text("From ", style=DIM)
-    hdr.append(post.sender, style=Style(color=state.color(post.sender), bold=True))
+    hdr.append(_field(post.sender), style=Style(color=state.color(post.sender), bold=True))
     if post.owner:
         hdr.append(f" ({post.owner})", style=DIM)
     hdr.append("  →  ", style=DIM)
@@ -1200,12 +1205,12 @@ def footer_status(state: QueensBoardState, now: float) -> Text:
         return Text(f"Connecting to {hub_host(state.hub_url)}...", style=BLUE)
     post = state.selected_post()
     if post is None:
-        return Text(f"Room {state.room} · {plural(len(state.queens), 'queen')} active · no messages", style=DIM)
+        return Text(f"Room {_field(state.room)} · {plural(len(state.queens), 'queen')} active · no messages", style=DIM)
     vis = state.visible()
     n = state.sel + 1
     owner_part = f" ({post.owner})" if post.owner else ""
     return Text(
-        f"Message {n}/{len(vis)} (#{post.msg_id} by {post.sender}{owner_part} at {hhmmss(post.ms)}, {ago(post.ms, now)})",
+        f"Message {n}/{len(vis)} (#{post.msg_id} by {_field(post.sender)}{owner_part} at {hhmmss(post.ms)}, {ago(post.ms, now)})",
         style="#c9d1d9",
     )
 
@@ -1240,7 +1245,7 @@ def render_room_preview(
     height = max(height, 2)
     lines: list[Text] = []
 
-    hdr = Text(f"Preview · {room}", style=f"bold {BLUE}")
+    hdr = Text(f"Preview · {_field(room)}", style=f"bold {BLUE}")
     hdr.append(f" · {plural(len(room_queens), 'queen')}", style=GREEN if room_queens else DIM)
     if room_queens:
         hdr.append(" · ", style=DIM)
@@ -1265,7 +1270,7 @@ def render_room_preview(
         for post in posts[-rem:]:
             col = PALETTE[member_hash(post.sender) % len(PALETTE)]
             row = Text(f"#{post.msg_id:<3d} {hhmmss(post.ms)} ", style=DIM)
-            row.append(short_queen(post.sender, 18), style=Style(color=col, bold=True))
+            row.append(short_queen(_field(post.sender), 18), style=Style(color=col, bold=True))
             row.append(" ")
             row.append_text(queens_kind_tag(post.kind))
             if post.topic:
@@ -1297,23 +1302,16 @@ def render_queen_preview(rec: dict, all_queens: list[dict], width: int, height: 
             out.append(v or "-", style="#c9d1d9")
         return fit(out, width)
 
-    repos = ", ".join(_field(r) for r in (rec.get("repos") or []) if _field(r))
+    raw_repos = rec.get("repos") if isinstance(rec.get("repos"), list) else []
+    repos = ", ".join(_field(r) for r in raw_repos if _field(r))
     rt = runtime_text({"model": _field(rec.get("model")), "harness": _field(rec.get("harness"))}, max(width - 14, 12))
-    touching_t = Text()
-    raw_t = rec.get("touching") if isinstance(rec.get("touching"), list) else []
-    if raw_t:
-        for idx, p in enumerate(raw_t):
-            fp = _field(p)
-            if idx:
-                touching_t.append(", ", style=DIM)
-            touching_t.append(fp, style=f"bold {GOLD}" if fp.strip("/") in overlaps else BLUE)
-    else:
-        touching_t.append("-", style=DIM)
+    touching_t = _touching_text(rec.get("touching"), overlaps)
+    env_branch = _env_branch_text(_field(rec.get("env")), _field(rec.get("branch")))
 
     lines.extend([
         field_line("Owner", _field(rec.get("owner"))),
         field_line("Runtime", rt),
-        field_line("Env/Branch", " · ".join(filter(None, (f"env:{_field(rec.get('env'))}" if _field(rec.get("env")) else "", _field(rec.get("branch")))))),
+        field_line("Env/Branch", env_branch),
         field_line("Repos", repos),
         field_line("Touching", touching_t),
         field_line("Summary", _field(rec.get("summary"))),
@@ -1392,7 +1390,6 @@ class QueensBoardScreen(Screen):
         interval: float = DEFAULT_POLL_INTERVAL,
         bell: bool = False,
         copier=None,
-        can_pick: bool = False,
     ) -> None:
         super().__init__()
         self.client = client
@@ -1400,7 +1397,6 @@ class QueensBoardScreen(Screen):
         self.paths = paths if paths is not None else queens.state_paths(self.qcfg)
         self.interval = interval
         self.copier = copier or copy_to_clipboard
-        self.can_pick = can_pick
         self.state = QueensBoardState(room, client.url, bell=bell)
         self.polling = False
         self.searching = False
@@ -1432,7 +1428,7 @@ class QueensBoardScreen(Screen):
             with Vertical(id="foot"):
                 yield Rule()
                 yield Panel(id="status")
-                yield Static(Text(BOARD_HINTS if self.can_pick else SOLO_HINTS, style=DIM), id="hints")
+                yield Static(Text(BOARD_HINTS, style=DIM), id="hints")
 
     def on_mount(self) -> None:
         self.query_one("#banner").display = False
@@ -1677,7 +1673,7 @@ class QueensBoardScreen(Screen):
 
     def action_filter_sender(self) -> None:
         self.state.cycle_sender_filter()
-        self.say(f"Filter sender: {self.state.filter_sender or 'all'}", BLUE)
+        self.say(f"Filter sender: {_field(self.state.filter_sender) if self.state.filter_sender else 'all'}", BLUE)
         self.render_all()
 
     def action_filter_kind(self) -> None:
@@ -1711,8 +1707,8 @@ class QueensBoardScreen(Screen):
         else:
             self.say("Nothing selected to copy", DIM)
             return
-        err = self.copier(payload)
-        self.say(f"Copy failed: {err}" if err else f"Copied {what}", ERROR_STYLE if err else GREEN)
+        ok, err = self.copier(payload)
+        self.say(f"Copied {what}" if ok else f"Copy failed: {_field(err) or 'clipboard error'}", GREEN if ok else ERROR_STYLE)
 
     def action_refresh(self) -> None:
         self.poll()
@@ -1722,11 +1718,11 @@ class QueensBoardScreen(Screen):
         self.app.push_screen(HelpModal("Queens Board Help", BOARD_HELP))
 
     def action_picker(self) -> None:
-        if self.can_pick and hasattr(self.app, "open_picker"):
+        if isinstance(self.app, QueensApp):
             self.app.open_picker()
 
     def action_step_room(self, delta: int) -> None:
-        if not self.can_pick or not self.state.rooms_order or not hasattr(self.app, "open_room"):
+        if not self.state.rooms_order or not isinstance(self.app, QueensApp):
             return
         order = self.state.rooms_order
         idx = order.index(self.state.room) if self.state.room in order else 0
@@ -1742,7 +1738,7 @@ class QueensBoardScreen(Screen):
             self._close_search(clear=True)
             return
         if self.state.escape():
-            if self.can_pick and hasattr(self.app, "open_picker"):
+            if isinstance(self.app, QueensApp):
                 self.app.open_picker()
             return
         self.render_all()
@@ -1773,13 +1769,13 @@ class QueensBoardScreen(Screen):
 
     # --- Compose ---
     def _update_compose_to(self) -> None:
-        target = ",".join(self.state.compose_to) if self.state.compose_to else "all"
+        target = ",".join(_field(t) for t in self.state.compose_to) if self.state.compose_to else "all"
         self.query_one("#compose-to", Panel).update(
             Text("to ", style=DIM).append(target, style=f"bold {GOLD}").append(" › ", style=DIM)
         )
 
     def action_compose(self) -> None:
-        if os.environ.get("THEBEES_AGENT"):
+        if store.worker_agent_env():
             self.say("Worker seats cannot post to Queens (coordinator-only)", ERROR_STYLE)
             return
         self.state.open_compose()
@@ -1797,47 +1793,60 @@ class QueensBoardScreen(Screen):
         self.render_all()
 
     def _resolve_sender(self) -> str:
-        try:
-            with queens._lock_stores(self.paths, mode="read"):
-                stores = queens._load_stores(self.paths)
-                resolved, _ = queens._resolve_queen_across_stores(stores, None, self.qcfg, allow_multi=False)
-                if resolved:
-                    return resolved
-        except Exception:
-            pass
+        with queens._lock_stores(self.paths, mode="read"):
+            stores = queens._load_stores(self.paths)
+            resolved, _ = queens._resolve_queen_across_stores(stores, None, self.qcfg, allow_multi=False)
+            if resolved:
+                return resolved
         return queens.default_id(self.qcfg)
 
     def _send_message(self, line: str) -> None:
+        if store.worker_agent_env():
+            self.say("Worker seats cannot post to Queens (coordinator-only)", ERROR_STYLE)
+            return
         try:
             parsed = parse_queens_compose(line, self.state.compose_to)
         except ValueError as exc:
-            self.say(str(exc), ERROR_STYLE)
+            self.say(_field(str(exc)), ERROR_STYLE)
+            return
+        if len(parsed["body"].encode("utf-8")) > queens.MAX_SEND_BODY_BYTES:
+            self.say(f"Message body exceeds {queens.MAX_SEND_BODY_BYTES} byte limit", ERROR_STYLE)
             return
         room = self.state.room
-        sender = self._resolve_sender()
-        payload = {
-            "from": sender,
-            "to": parsed["to"],
-            "cc": [],
-            "kind": parsed["kind"],
-            "topic": parsed["topic"],
-            "body": parsed["body"],
-            "refs": parsed["refs"],
-        }
         self._close_compose()
-        self.say(f"Sending to {room}...", BLUE)
-        self.run_worker(lambda: self._post_thread(room, payload), thread=True, group="queens-send")
+        self.say(f"Sending to {_field(room)}...", BLUE)
+        self.run_worker(lambda: self._post_thread(room, parsed), thread=True, group="queens-send")
 
-    def _post_thread(self, room: str, payload: dict) -> None:
+    def _post_thread(self, room: str, parsed: dict) -> None:
         try:
+            sender = self._resolve_sender()
+            payload = {
+                "from": sender,
+                "to": parsed["to"],
+                "cc": [],
+                "kind": parsed["kind"],
+                "topic": parsed["topic"],
+                "body": parsed["body"],
+                "refs": parsed["refs"],
+            }
             res = self.client.call("POST", f"{queens.room_path(room)}/messages", payload)
+            msg_id = queens._int_id(res.get("id")) if isinstance(res, dict) else None
+            if (
+                not isinstance(res, dict)
+                or msg_id is None
+                or res.get("room") != room
+                or not isinstance(res.get("owner"), str)
+                or not res["owner"].strip()
+                or not isinstance(res.get("ts"), str)
+                or not res["ts"].strip()
+            ):
+                raise queens.QueensError(1, "invalid hub response: incomplete message record")
         except Exception as exc:
             self.app.call_from_thread(self.say, f"Send failed: {_field(str(exc))}", ERROR_STYLE)
             return
-        msg_id = res.get("id", "?") if isinstance(res, dict) else "?"
         self.app.call_from_thread(self._on_sent, msg_id)
 
-    def _on_sent(self, msg_id: object) -> None:
+    def _on_sent(self, msg_id: int) -> None:
         self.say(f"Sent message #{msg_id}", GREEN)
         self.state.follow = True
         self.poll()
@@ -2002,9 +2011,9 @@ class QueensPickerScreen(Screen):
         self.error = ""
         if not self.seen_last_ids:
             for r in snap.rooms:
-                rn = _field(r.get("room"))
+                rn = _raw_id(r.get("room"))
                 if rn:
-                    self.seen_last_ids[rn] = int(r.get("last_id") or 0)
+                    self.seen_last_ids[rn] = _safe_int(r.get("last_id"))
         self.rooms = snap.rooms
         self.queens = snap.queens
         self.render_all()
@@ -2027,12 +2036,16 @@ class QueensPickerScreen(Screen):
             ).lower()
         ]
 
-    def selected_room(self) -> str | None:
+    def selected_room_record(self) -> dict | None:
         rows = self.filtered_rooms()
         rt = self.query_one("#rooms-table", DataTable)
         if not rows or not (0 <= rt.cursor_row < len(rows)):
             return None
-        return _field(rows[rt.cursor_row].get("room"))
+        return rows[rt.cursor_row]
+
+    def selected_room(self) -> str | None:
+        rec = self.selected_room_record()
+        return _raw_id(rec.get("room")) if rec else None
 
     def selected_queen(self) -> dict | None:
         rows = self.filtered_queens()
@@ -2062,13 +2075,14 @@ class QueensPickerScreen(Screen):
         rows = self.filtered_rooms()
         keep_idx = 0
         for idx, r in enumerate(rows):
-            name = _field(r.get("room"))
-            if name == keep:
+            raw_name = _raw_id(r.get("room"))
+            disp_name = _field(raw_name)
+            if raw_name == keep:
                 keep_idx = idx
-            q_cnt = int(r.get("queens") or 0)
-            m_cnt = int(r.get("messages") or 0)
-            last_id = int(r.get("last_id") or 0)
-            unread = max(last_id - self.seen_last_ids.get(name, last_id), 0)
+            q_cnt = _safe_int(r.get("queens"))
+            m_cnt = _safe_int(r.get("messages"))
+            last_id = _safe_int(r.get("last_id"))
+            unread = max(last_id - self.seen_last_ids.get(raw_name, last_id), 0)
             status = Text()
             if q_cnt:
                 status.append("● live", style=f"bold {GREEN}")
@@ -2077,40 +2091,40 @@ class QueensPickerScreen(Screen):
             if unread:
                 status.append(f"  +{unread} new", style=f"bold {GOLD}")
             rt.add_row(
-                Text(name, style="bold #c9d1d9" if q_cnt else "#c9d1d9"),
+                Text(disp_name, style="bold #c9d1d9" if q_cnt else "#c9d1d9"),
                 Text(str(q_cnt), style=f"bold {GREEN}" if q_cnt else DIM),
                 Text(str(m_cnt), style="#c9d1d9" if m_cnt else DIM),
                 Text(f"#{last_id}" if last_id else "-", style=DIM),
                 status,
-                key=name,
+                key=f"r:{idx}",
             )
         if rows:
             rt.move_cursor(row=keep_idx)
 
     def _fill_queens(self) -> None:
         qt = self.query_one("#queens-table", DataTable)
-        keep = _field((self.selected_queen() or {}).get("queen_id"))
+        keep = _raw_id((self.selected_queen() or {}).get("queen_id"))
         qt.clear()
         rows = self.filtered_queens()
         keep_idx = 0
         now = time.time()
         for idx, qn in enumerate(rows):
-            qid = _field(qn.get("queen_id"))
-            if qid == keep:
+            raw_qid = _raw_id(qn.get("queen_id"))
+            disp_qid = _field(raw_qid)
+            if raw_qid == keep:
                 keep_idx = idx
-            col = PALETTE[member_hash(qid) % len(PALETTE)]
+            col = PALETTE[member_hash(raw_qid) % len(PALETTE)]
             qt.add_row(
-                Text(qid, style=Style(color=col, bold=True)),
+                Text(disp_qid, style=Style(color=col, bold=True)),
                 Text(_field(qn.get("owner")) or "-", style=DIM),
                 queen_status_text(qn, now),
                 Text(_field(qn.get("env")) or "-", style=BLUE if qn.get("env") else DIM),
                 Text(ellipsize(_field(qn.get("branch")) or "-", 24), style=DIM),
                 Text(ellipsize(_field(qn.get("summary")) or "-", 46), style=DOING_STYLE),
-                key=qid,
+                key=f"q:{idx}",
             )
         if rows:
             qt.move_cursor(row=keep_idx)
-
     def render_header(self) -> None:
         try:
             self.query_one("#header", Static).update(
@@ -2166,14 +2180,16 @@ class QueensPickerScreen(Screen):
         if self.active_tab != "rooms":
             self.render_preview()
             return
-        room = self.selected_room()
+        rec = self.selected_room_record()
+        room = _raw_id(rec.get("room")) if rec else ""
         if not room:
             self._preview_key = None
             self._preview_posts = []
             self._preview_loading = False
             self.render_preview()
             return
-        key = ("room", room, self.preview_height)
+        last_id = _safe_int(rec.get("last_id")) if rec else 0
+        key = ("room", room, self.preview_height, last_id)
         if not force and key == self._preview_key:
             return
         if self._preview_key is None or self._preview_key[1] != room:
@@ -2184,9 +2200,9 @@ class QueensPickerScreen(Screen):
         self.run_worker(lambda: self._load_preview(key), thread=True, exclusive=True, group="queens-preview")
 
     def _load_preview(self, key: tuple) -> None:
-        _, room, limit = key
+        _, room, limit, last_id = key
         try:
-            data = fetch_room_preview(self.client, room, limit=max(limit, 4))
+            data = fetch_room_preview(self.client, room, limit=max(limit, 4), last_id=last_id)
         except Exception:
             self.app.call_from_thread(self._apply_preview_error, key)
             return
@@ -2217,23 +2233,25 @@ class QueensPickerScreen(Screen):
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if self.active_tab == "rooms":
-            room = str(event.row_key.value)
-            row = next((r for r in self.rooms if _field(r.get("room")) == room), None)
-            if row:
-                self.seen_last_ids[room] = int(row.get("last_id") or 0)
-            if hasattr(self.app, "open_room"):
+            rec = self.selected_room_record()
+            if not rec:
+                return
+            room = _raw_id(rec.get("room"))
+            if not room:
+                return
+            self.seen_last_ids[room] = _safe_int(rec.get("last_id"))
+            if isinstance(self.app, QueensApp):
                 self.app.open_room(room)
         else:
             qn = self.selected_queen()
             if not qn:
                 return
             qrooms = queen_rooms(qn)
-            if qrooms and hasattr(self.app, "open_room"):
+            if qrooms and isinstance(self.app, QueensApp):
                 self.app.open_room(qrooms[0])
             else:
                 self.message = f"{_field(qn.get('queen_id'))} has no associated room"
                 self.render_status()
-
     def action_tab(self, name: str) -> None:
         self.query_one("#tabs", TabbedContent).active = name
 
@@ -2320,7 +2338,7 @@ class QueensApp(App):
 
     def on_mount(self) -> None:
         self.picker = QueensPickerScreen(self.client, interval=self.interval)
-        if self.initial_room:
+        if self.initial_room is not None:
             self.board_screen = QueensBoardScreen(
                 self.client,
                 self.initial_room,
@@ -2329,7 +2347,6 @@ class QueensApp(App):
                 interval=self.interval,
                 bell=self.bell_enabled,
                 copier=self.copier,
-                can_pick=True,
             )
             self.push_screen(self.picker)
             self.push_screen(self.board_screen)
@@ -2345,7 +2362,6 @@ class QueensApp(App):
             interval=self.interval,
             bell=self.bell_enabled,
             copier=self.copier,
-            can_pick=True,
         )
         if self.board_screen is not None and self.screen is self.board_screen:
             self.pop_screen()
@@ -2361,13 +2377,22 @@ class QueensApp(App):
 
 
 def run_queens_board(client: queens.Client, args: argparse.Namespace, qcfg: dict, paths: list) -> int:
+    room = getattr(args, "room", None)
+    if room is not None:
+        queens.room_path(room)
+    interval = getattr(args, "interval", DEFAULT_POLL_INTERVAL)
+    if not isinstance(interval, (int, float)) or isinstance(interval, bool) or not math.isfinite(interval) or interval <= 0:
+        raise queens.QueensError(2, "--interval must be a positive number")
+    if not sys.stdout.isatty():
+        raise queens.QueensError(2, "thebees queens board requires an interactive TTY")
+    client.timeout = min(client.timeout, BOARD_HTTP_TIMEOUT)
     app = QueensApp(
         client,
-        room=getattr(args, "room", None),
+        room=room,
         qcfg=qcfg,
         paths=paths,
-        interval=getattr(args, "interval", DEFAULT_POLL_INTERVAL),
+        interval=interval,
         bell=bool(getattr(args, "bell", False)),
     )
     app.run()
-    return 0
+    return app.return_code or 0
