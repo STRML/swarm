@@ -14,8 +14,6 @@ def shim(executable):
     return f"""#!/bin/sh
 {MARKER}
 echo "warning: 'swarm' is now 'thebees'; running: thebees $*" >&2
-THEBEES_KEY_PREFIX=${{THEBEES_KEY_PREFIX:-${{SWARM_KEY_PREFIX:-swarm}}}}
-export THEBEES_KEY_PREFIX
 exec {shlex.quote(executable)} "$@"
 """
 

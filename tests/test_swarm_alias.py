@@ -126,20 +126,15 @@ class SwarmAliasInitE2E(unittest.TestCase):
                 self.assertEqual(run.stdout, "fake-thebees:old arg\n")
                 self.assertIn("warning: 'swarm' is now 'thebees'; running: thebees old arg", run.stderr)
 
-    def test_shim_preserves_legacy_key_prefix_and_explicit_new_prefix(self):
+    def test_shim_leaves_the_key_prefix_to_thebees(self):
         self.write(".config/swarm/config.yaml")
         self.assertEqual(self.init("--force", "--json").returncode, 0)
-        self.thebees_bin.write_text(
-            "#!/bin/sh\nprintf '%s\\n' \"$THEBEES_KEY_PREFIX\"\n"
-        )
+        self.thebees_bin.write_text("#!/bin/sh\nprintf '[%s]\\n' \"$THEBEES_KEY_PREFIX\"\n")
         self.thebees_bin.chmod(0o755)
-        legacy_env = dict(self.env, SWARM_KEY_PREFIX="legacy")
-        legacy_env.pop("THEBEES_KEY_PREFIX", None)
-        legacy = subprocess.run([str(self.alias)], env=legacy_env, capture_output=True, text=True)
-        self.assertEqual(legacy.stdout, "legacy\n")
-        explicit_env = dict(legacy_env, THEBEES_KEY_PREFIX="current")
-        explicit = subprocess.run([str(self.alias)], env=explicit_env, capture_output=True, text=True)
-        self.assertEqual(explicit.stdout, "current\n")
+        env = dict(self.env, SWARM_KEY_PREFIX="legacy")
+        env.pop("THEBEES_KEY_PREFIX", None)
+        run = subprocess.run([str(self.alias)], env=env, capture_output=True, text=True)
+        self.assertEqual(run.stdout, "[]\n")
 
     def test_stale_marked_shim_is_rewritten_to_current_executable(self):
         self.write(".config/swarm/config.yaml")
