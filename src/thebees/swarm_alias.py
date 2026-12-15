@@ -60,7 +60,7 @@ def _thebees_executable():
         executable = invocation if os.path.sep in invocation else shutil.which(invocation)
     else:
         executable = shutil.which("thebees")
-    return os.path.realpath(executable) if executable else None
+    return os.path.abspath(executable) if executable else None
 
 
 def _write_shim(target, executable, replace):
@@ -85,8 +85,9 @@ def _write_shim(target, executable, replace):
 def _shim_matches(path, executable):
     target = _shim_target(path)
     return bool(
-        target and os.path.isfile(target) and os.access(target, os.X_OK)
-        and os.path.realpath(target) == executable
+        os.access(path, os.X_OK)
+        and target and os.path.isfile(target) and os.access(target, os.X_OK)
+        and os.path.realpath(target) == os.path.realpath(executable)
     )
 
 
@@ -139,6 +140,13 @@ def install_swarm_alias(was_migrated=None):
         return {"status": "installed", "path": target}
     except Exception as exc:  # noqa: BLE001
         return _note(f"cannot install swarm alias: {exc}")
+
+
+def ensure_swarm_alias():
+    """Install the alias on the first command run on a migrated machine; say so once."""
+    result = install_swarm_alias()
+    if result and result["status"] == "installed":
+        print(f"thebees: installed the swarm alias at {result['path']}", file=sys.stderr)
 
 
 def main():

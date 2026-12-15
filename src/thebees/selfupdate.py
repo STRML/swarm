@@ -424,34 +424,6 @@ def _emit_report(report, as_json):
         print("note:    running workers reload automatically on their next check")
 
 
-def _attach_swarm_alias(report):
-    try:
-        result = _run_cmd(
-            [sys.executable, "-m", "thebees.swarm_alias", "--json"],
-            timeout=INSTALL_TIMEOUT,
-            env=_git_env(),
-        )
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "alias installer failed").strip()
-            alias = {"status": "note", "note": detail}
-        else:
-            alias = json.loads(result.stdout) if result.stdout.strip() else None
-    except Exception as exc:  # noqa: BLE001
-        alias = {"status": "note", "note": f"cannot install swarm alias: {exc}"}
-    if alias is not None:
-        report["swarm_alias"] = alias
-
-
-def _emit_swarm_alias(report, as_json):
-    if as_json:
-        return
-    alias = report.get("swarm_alias")
-    if alias and alias["status"] == "installed":
-        print(f"swarm alias: installed at {alias.get('path', 'thebees executable directory')}")
-    elif alias and alias["status"] == "note":
-        print(f"note:    {alias['note']}")
-
-
 def run(args):
     as_json = bool(getattr(args, "json", False))
     check_only = bool(getattr(args, "check", False))
@@ -530,9 +502,7 @@ def run(args):
             "check": False,
             "rebuild_command": shlex.join(cmd),
         }
-        _attach_swarm_alias(report)
         _emit_report(report, as_json)
-        _emit_swarm_alias(report, as_json)
         return 0
 
     try:
@@ -614,7 +584,5 @@ def run(args):
         "editable": info.editable,
         "rebuild_command": shlex.join(cmd),
     }
-    _attach_swarm_alias(report)
     _emit_report(report, as_json)
-    _emit_swarm_alias(report, as_json)
     return 0

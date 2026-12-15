@@ -198,8 +198,7 @@ class SelfUpdateUnitTest(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             rc = cli.main(["selfupdate"])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1][:4], [sys.executable, "-m", "thebees.swarm_alias", "--json"])
+        self.assertEqual(len(calls), 1)
         self.assertIn("--force-reinstall", calls[0])
         self.assertIn("source:  git+https://github.com/STRML/thebees.git@main", out.getvalue())
 
