@@ -19,20 +19,40 @@ struct HeaderView: View {
                 Text("Headroom")
                     .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
-                Text(model.subtitleLine)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                statusLine
             }
             Spacer(minLength: 8)
             RefreshButton(model: model)
         }
     }
 
+    /// The recommendation, or the error / stale banner when the data on screen cannot be trusted as fresh.
+    @ViewBuilder
+    private var statusLine: some View {
+        if let banner = model.bannerText {
+            HStack(spacing: 4) {
+                Image(systemName: model.lastError == nil ? "clock.arrow.circlepath" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(banner)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .foregroundStyle(Color(red: 1.0, green: 0.66, blue: 0.22))
+            .help(banner)
+            .accessibilityElement(children: .combine)
+        } else {
+            Text(model.subtitleLine)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
     private var statusGlyph: some View {
-        let bestUsed = model.snapshot.bestSeat?.reading.primaryUsedPercent
-        let hasBest = model.snapshot.bestSeat != nil
+        let bestUsed = model.snapshot.bestAccount?.primaryUsedPercent
+        let hasBest = model.snapshot.bestAccount != nil
         return ZStack {
             Circle().fill(hasBest ? Color.accentColor : Color.primary.opacity(0.12))
             RingGaugeView(
@@ -52,26 +72,26 @@ private struct StatsRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if let best = model.snapshot.bestSeat {
+            if let best = model.snapshot.bestAccount {
                 Chip(
                     symbol: "sparkles",
-                    text: "Best: \(best.reading.name) (\(best.score.badgeText))",
+                    text: "Best: \(best.name) (\(best.badgeText))",
                     tint: Color(red: 0.23, green: 0.82, blue: 0.52),
                     background: Color(red: 0.23, green: 0.82, blue: 0.52).opacity(0.15)
                 )
             }
-            if !model.snapshot.seats.isEmpty {
+            if !model.snapshot.accounts.isEmpty {
                 Chip(
                     symbol: "checkmark.circle.fill",
-                    text: "\(model.snapshot.readyCount)/\(model.snapshot.seats.count) ready",
+                    text: "\(model.snapshot.readyCount)/\(model.snapshot.accounts.count) ready",
                     tint: Color(red: 0.28, green: 0.62, blue: 1.0)
                 )
                 Chip(
                     symbol: "arrow.triangle.2.circlepath",
                     text: UsageFormatting.age(model.snapshot.newestAgeSeconds)
                 )
-            } else {
-                Text("Waiting for local usage caches")
+            } else if model.lastError == nil {
+                Text(model.isRefreshing ? "Waiting for thebees headroom" : "Run thebees init to add accounts")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             }

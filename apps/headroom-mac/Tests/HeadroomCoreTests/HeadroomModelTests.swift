@@ -2,30 +2,549 @@ import Foundation
 import Testing
 @testable import HeadroomCore
 
-@Suite("HeadroomModel")
-struct HeadroomModelTests {
-    @Test("Opens, refreshes demo data, navigates rows, and copies commands")
+// MARK: - Fixtures
+
+struct NoSpeedEnvironment: SpeedEnvironment {
+    func isSpeedToolAvailable() -> Bool { false }
+    func collectSpeed(allowSync: Bool) async -> SpeedSnapshot? { nil }
+}
+
+/// One `accounts[]` object. `readingAt` is when its cached reading was taken; `nil` means no reading at all.
+private func accountJSON(
+    id: String,
+    name: String,
+    vendor: String = "anthropic",
+    readingAt: TimeInterval?,
+    now: TimeInterval,
+    busy: Bool = false,
+    note: String = ""
+) -> String {
+    let age = readingAt.map { String(now - $0) } ?? "null"
+    let windows = readingAt == nil
+        ? "[]"
+        : #"[{"length_h":168,"used":40,"left_h":100,"resets_at":\#(now + 360_000),"rolled":false}]"#
+    let state = readingAt == nil ? #""unknown","reason":"no_data","score":null"# : #""ok","reason":null,"score":1.7"#
+    return #"{"id":"\#(id)","name":"\#(name)","subtitle":"","vendor":"\#(vendor)","kind":"claude","#
+        + #""meter":"claude","seats":["\#(name)"],"seat_scores":[],"windows":\#(windows),"limits":{},"#
+        + #""state":\#(state),"reserve_pct":null,"blocked":false,"busy":\#(busy),"rolled":false,"#
+        + #""age_s":\#(age),"source":"live","note":"\#(note)","command":"\#(name)"}"#
+}
+
+private func envelopeJSON(now: TimeInterval, schema: String? = #""schema":1,"#, accounts: [String]) -> String {
+    #"{\#(schema ?? "")"now":\#(now),"daily_pct":14,"floor_pct":5,"refresh_minutes":10,"best":null,"#
+        + #""vendors":[],"seats":{"claude":{"score":"throttled"}},"accounts":[\#(accounts.joined(separator: ","))]}"#
+}
+
+/// A single-account reading, as `ScriptedClient` hands it to the model.
+private func reading(at readingAt: TimeInterval?, now: TimeInterval, busy: Bool = false, name: String = "claude") -> QuotaFetch {
+    let json = envelopeJSON(
+        now: now,
+        accounts: [accountJSON(id: "claude:claude", name: name, readingAt: readingAt, now: now, busy: busy)]
+    )
+    return QuotaFetch(result: HeadroomEnvelope.decode(from: Data(json.utf8)))
+}
+
+@MainActor
+private func waitUntil(_ what: String, _ condition: @MainActor () -> Bool) async {
+    for _ in 0..<2_000 where !condition() {
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    #expect(condition(), "timed out waiting until \(what)")
+}
+
+/// Answers each `fetch` call from a fixed script, and can hold a call open to stage an overlap.
+private final class ScriptedClient: QuotaClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private let responses: [QuotaFetch]
+    private var forcedFlags: [Bool] = []
+    private var heldCalls: Set<Int>
+    private var cancelledCalls = 0
+
+    init(_ responses: [QuotaFetch], holding heldCalls: Set<Int> = []) {
+        self.responses = responses
+        self.heldCalls = heldCalls
+    }
+
+    var calls: [Bool] { lock.withLock { forcedFlags } }
+    var cancellations: Int { lock.withLock { cancelledCalls } }
+
+    func release(_ call: Int) {
+        lock.withLock { _ = heldCalls.remove(call) }
+    }
+
+    func fetch(forceLive: Bool, thebeesPath: String) async -> QuotaFetch {
+        let call = lock.withLock {
+            forcedFlags.append(forceLive)
+            return forcedFlags.count - 1
+        }
+        while lock.withLock({ heldCalls.contains(call) }) {
+            if Task.isCancelled {
+                lock.withLock { cancelledCalls += 1 }
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return responses[min(call, responses.count - 1)]
+    }
+
+    func configFileURL() async -> URL {
+        URL(fileURLWithPath: "/nonexistent/config.yaml")
+    }
+}
+
+/// A scratch home with a fake login shell and a fake `thebees` whose behavior a `mode` file selects.
+private final class FakeCLI {
+    let root: URL
+    let home: URL
+    var thebeesPath: String { root.appendingPathComponent("thebees").path }
+    var configPath: String { root.appendingPathComponent("config.yaml").path }
+
+    init() throws {
+        let fm = FileManager.default
+        root = fm.temporaryDirectory.appendingPathComponent("headroom-tests-\(UUID().uuidString)")
+        home = root.appendingPathComponent("home")
+        try fm.createDirectory(at: home.appendingPathComponent(".local/bin"), withIntermediateDirectories: true)
+
+        try script(home.appendingPathComponent(".local/bin/headroom-test-helper"), "echo helper-ran")
+        try script(root.appendingPathComponent("login-shell"), #"""
+        dir="$(dirname "$0")"
+        echo call >> "$dir/shell-calls"
+        if [ -e "$dir/shell-hang-once" ]; then rm "$dir/shell-hang-once"; exec sleep 30; fi
+        echo "motd noise a profile printed"
+        printf '__HEADROOM_ENV_BEGIN__\0PATH=/usr/bin:/bin\0THEBEES_CONFIG=%s\0__HEADROOM_ENV_END__\0' "$dir/config.yaml"
+        """#)
+        try script(root.appendingPathComponent("thebees"), #"""
+        dir="$(dirname "$0")"
+        echo "$*" >> "$dir/args"
+        case "$(cat "$dir/mode")" in
+          good) cat "$dir/good.json" ;;
+          env) note="$(headroom-test-helper)|$THEBEES_CONFIG"; sed "s#__NOTE__#$note#" "$dir/good.json" ;;
+          hang) echo $$ > "$dir/pid"; exec sleep 30 ;;
+          config-error) echo "thebees: config.yaml: mapping values are not allowed here" >&2; exit 1 ;;
+          usage-error) printf 'usage: thebees headroom [-h]\nerror: argument --pick: expected one argument\n' >&2; exit 2 ;;
+          other-flag) printf 'usage: thebees [-h]\nthebees: error: unrecognized arguments: --bogus\n' >&2; exit 2 ;;
+          old-cloud-only) printf 'usage: thebees [-h]\nthebees: error: unrecognized arguments: --cloud-only --json\n' >&2; exit 2 ;;
+          old-refresh) printf 'usage: thebees [-h]\nthebees: error: unrecognized arguments: --refresh\n' >&2; exit 2 ;;
+          not-json) echo "hello from a broken wrapper" ;;
+          no-schema) cat "$dir/no-schema.json" ;;
+          schema-99) cat "$dir/schema-99.json" ;;
+        esac
+        """#)
+
+        let account = accountJSON(id: "claude:claude", name: "claude", readingAt: 940, now: 1000, note: "__NOTE__")
+        try write("good.json", envelopeJSON(now: 1000, accounts: [account]))
+        try write("no-schema.json", envelopeJSON(now: 1000, schema: nil, accounts: [account]))
+        try write("schema-99.json", envelopeJSON(now: 1000, schema: #""schema":99,"#, accounts: [account]))
+        setMode("good")
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func script(_ url: URL, _ body: String) throws {
+        try Data("#!/bin/bash\n\(body)\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    private func write(_ name: String, _ text: String) throws {
+        try Data("\(text)\n".utf8).write(to: root.appendingPathComponent(name))
+    }
+
+    func setMode(_ mode: String) {
+        try? Data(mode.utf8).write(to: root.appendingPathComponent("mode"))
+    }
+
+    func hangLoginShellOnce() {
+        try? Data().write(to: root.appendingPathComponent("shell-hang-once"))
+    }
+
+    func lines(_ name: String) -> [String] {
+        let text = (try? String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").map(String.init)
+    }
+
+    /// A client as a GUI app would build it: launchd's bare `PATH`, the fake login shell, a scratch home.
+    func client(commandTimeout: TimeInterval = 10, environmentTimeout: TimeInterval = 5) -> ThebeesClient {
+        ThebeesClient(
+            homeURL: home,
+            baseEnvironment: ["PATH": "/usr/bin:/bin", "HOME": home.path],
+            shellPath: root.appendingPathComponent("login-shell").path,
+            environmentTimeout: environmentTimeout,
+            commandTimeout: commandTimeout
+        )
+    }
+
     @MainActor
+    func model(commandTimeout: TimeInterval = 10, environmentTimeout: TimeInterval = 5) -> HeadroomModel {
+        HeadroomModel(
+            client: client(commandTimeout: commandTimeout, environmentTimeout: environmentTimeout),
+            speed: NoSpeedEnvironment(),
+            store: InMemoryPreferencesStore(HeadroomPreferences(refreshCadence: .manual, thebeesPath: thebeesPath))
+        )
+    }
+}
+
+// MARK: - ThebeesClient (failure matrix rows 1, 2, 3, 5, 6)
+
+@Suite("ThebeesClient")
+struct ThebeesClientTests {
+    @Test("Row 1: a missing binary is .notFound, by explicit path and by PATH lookup")
+    func missingBinary() async throws {
+        let cli = try FakeCLI()
+        let explicit = await cli.client().fetch(forceLive: false, thebeesPath: cli.root.path + "/no-such-thebees")
+        #expect(explicit.result == .failure(.notFound))
+
+        let directory = await cli.client().fetch(forceLive: false, thebeesPath: cli.root.path)
+        #expect(directory.result == .failure(.notFound))
+
+        let hermetic = ThebeesClient(
+            homeURL: cli.home,
+            baseEnvironment: ["PATH": "/usr/bin:/bin"],
+            shellPath: cli.root.appendingPathComponent("login-shell").path,
+            developerDirectories: [cli.home.appendingPathComponent(".local/bin").path, "/usr/bin", "/bin"]
+        )
+        let lookup = await hermetic.fetch(forceLive: false, thebeesPath: "")
+        #expect(lookup.result == .failure(.notFound))
+        #expect(ThebeesClientError.notFound.title == "thebees not found")
+    }
+
+    @Test("Row 2: an explicit thebeesPath still gets the login-shell env and the augmented PATH")
+    func explicitPathGetsResolvedEnvironment() async throws {
+        let cli = try FakeCLI()
+        cli.setMode("env")
+        let client = cli.client()
+
+        let plain = await client.fetch(forceLive: false, thebeesPath: cli.thebeesPath)
+        let envelope = try plain.result.get()
+        #expect(envelope.accounts.first?.note == "helper-ran|\(cli.configPath)")
+        #expect(plain.usedFallbackEnvironment == false)
+
+        _ = await client.fetch(forceLive: true, thebeesPath: cli.thebeesPath)
+        #expect(cli.lines("args") == ["headroom --cloud-only --json", "headroom --cloud-only --refresh --json"])
+        #expect(await client.configFileURL().path == cli.configPath)
+    }
+
+    @Test("Row 2: the binary is found on the augmented PATH when no path is set")
+    func pathLookupUsesDeveloperDirectories() async throws {
+        let cli = try FakeCLI()
+        let onPath = cli.home.appendingPathComponent(".local/bin/thebees")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: cli.thebeesPath), to: onPath)
+        for file in ["mode", "good.json"] {
+            try FileManager.default.copyItem(
+                at: cli.root.appendingPathComponent(file),
+                to: onPath.deletingLastPathComponent().appendingPathComponent(file)
+            )
+        }
+        let fetch = await cli.client().fetch(forceLive: false, thebeesPath: "")
+        #expect(try fetch.result.get().accounts.map(\.id) == ["claude:claude"])
+    }
+
+    @Test("Row 2: a failed login-shell capture falls back, is not cached, and recovers on the next refresh")
+    @MainActor
+    func failedEnvironmentCaptureRetries() async throws {
+        let cli = try FakeCLI()
+        cli.setMode("env")
+        cli.hangLoginShellOnce()
+        let model = cli.model(environmentTimeout: 2)
+
+        await model.refresh(forceLive: false).value
+        #expect(model.usedFallbackEnvironment == true)
+        #expect(model.lastError == nil)
+        #expect(model.snapshot.accounts.first?.note == "helper-ran|")
+
+        await model.refresh(forceLive: false).value
+        #expect(model.usedFallbackEnvironment == false)
+        #expect(model.snapshot.accounts.first?.note == "helper-ran|\(cli.configPath)")
+
+        await model.refresh(forceLive: false).value
+        #expect(cli.lines("shell-calls").count == 2, "a successful capture is cached for the process lifetime")
+    }
+
+    @Test("Row 3: a CLI slower than the timeout is killed and the last good snapshot stays, marked stale")
+    @MainActor
+    func timeoutKeepsLastGoodSnapshot() async throws {
+        let cli = try FakeCLI()
+        let model = cli.model(commandTimeout: 2)
+        await model.refresh(forceLive: false).value
+        #expect(model.snapshot.accounts.map(\.id) == ["claude:claude"])
+        #expect(model.isStale == false)
+
+        cli.setMode("hang")
+        await model.refresh(forceLive: true).value
+        #expect(model.lastError == .timedOut)
+        #expect(model.snapshot.accounts.map(\.id) == ["claude:claude"])
+        #expect(model.isStale == true)
+        #expect(model.staleReason == HeadroomModel.lastGoodReason)
+
+        let pid = try #require(cli.lines("pid").first.flatMap { Int32($0) })
+        await waitUntil("the timed-out child is gone") { kill(pid, 0) == -1 && errno == ESRCH }
+    }
+
+    @Test(
+        "Row 5: config errors and non-JSON output are their own errors and keep the last good snapshot",
+        arguments: [
+            ("config-error", ThebeesClientError.cliFailed("thebees: config.yaml: mapping values are not allowed here")),
+            ("usage-error", ThebeesClientError.cliFailed("usage: thebees headroom [-h]")),
+            ("other-flag", ThebeesClientError.cliFailed("usage: thebees [-h]")),
+            ("not-json", ThebeesClientError.invalidOutput("output is not a JSON object")),
+        ]
+    )
+    @MainActor
+    func cliFailures(mode: String, expected: ThebeesClientError) async throws {
+        let cli = try FakeCLI()
+        let model = cli.model()
+        await model.refresh(forceLive: false).value
+        #expect(model.lastError == nil)
+
+        cli.setMode(mode)
+        await model.refresh(forceLive: false).value
+        #expect(model.lastError == expected)
+        #expect(model.lastError != .needsThebeesUpdate)
+        #expect(model.snapshot.accounts.map(\.id) == ["claude:claude"])
+        #expect(model.isStale == true)
+        #expect(model.bannerText == expected.message)
+
+        cli.setMode("good")
+        await model.refresh(forceLive: false).value
+        #expect(model.lastError == nil)
+        #expect(model.isStale == false)
+    }
+
+    @Test(
+        "Row 6: CLI and app skew maps to an update prompt, never a partial decode",
+        arguments: [
+            ("old-cloud-only", ThebeesClientError.needsThebeesUpdate),
+            ("old-refresh", ThebeesClientError.needsThebeesUpdate),
+            ("no-schema", ThebeesClientError.needsThebeesUpdate),
+            ("schema-99", ThebeesClientError.needsAppUpdate),
+        ]
+    )
+    @MainActor
+    func versionSkew(mode: String, expected: ThebeesClientError) async throws {
+        let cli = try FakeCLI()
+        cli.setMode(mode)
+        let model = cli.model()
+        await model.refresh(forceLive: false).value
+        #expect(model.lastError == expected)
+        #expect(model.snapshot.accounts.isEmpty, "a refused schema must not reach the screen")
+        #expect(ThebeesClientError.needsThebeesUpdate.title == "Update thebees")
+        #expect(ThebeesClientError.needsAppUpdate.title == "Update Headroom")
+    }
+
+    @Test("Login-shell output is read between the NUL-framed sentinels only")
+    func environmentFraming() {
+        let framed = "noise\n__HEADROOM_ENV_BEGIN__\0PATH=/a:/b\0MULTI=line one\nline two\0EMPTY=\0__HEADROOM_ENV_END__\0tail"
+        #expect(ThebeesClient.parseEnvironment(framed) == ["PATH": "/a:/b", "MULTI": "line one\nline two", "EMPTY": ""])
+        #expect(ThebeesClient.parseEnvironment("PATH=/a\0") == nil)
+        #expect(ThebeesClient.parseEnvironment("__HEADROOM_ENV_BEGIN__\0PATH=/a\0") == nil)
+        #expect(ThebeesClient.parseEnvironment("__HEADROOM_ENV_BEGIN__\0HOME=/x\0__HEADROOM_ENV_END__\0") == nil)
+    }
+}
+
+// MARK: - HeadroomModel coalescing and the busy freshness proof (row 7)
+
+@Suite("HeadroomModel refresh")
+@MainActor
+struct HeadroomModelRefreshTests {
+    private static let recheckDelays: [Duration] = [.milliseconds(20), .milliseconds(60)]
+
+    private func model(_ client: ScriptedClient) -> HeadroomModel {
+        HeadroomModel(
+            client: client,
+            speed: NoSpeedEnvironment(),
+            store: InMemoryPreferencesStore(HeadroomPreferences(refreshCadence: .manual)),
+            busyRecheckDelays: Self.recheckDelays
+        )
+    }
+
+    @Test("Row 7: a plain refresh joins a running ⌘R instead of cancelling it")
+    func plainJoinsForced() async {
+        let client = ScriptedClient([reading(at: 940, now: 1000)], holding: [0])
+        let model = model(client)
+
+        let forced = model.refresh(forceLive: true)
+        await waitUntil("the forced call is in flight") { client.calls.count == 1 }
+        let plain = model.refresh(forceLive: false)
+        #expect(plain == forced)
+
+        client.release(0)
+        await forced.value
+        #expect(client.calls == [true])
+        #expect(client.cancellations == 0)
+        #expect(model.snapshot.accounts.count == 1)
+        #expect(model.isRefreshing == false)
+    }
+
+    @Test("Row 7: ⌘R cancels a running plain refresh and its late answer is dropped")
+    func forcedReplacesPlain() async {
+        let client = ScriptedClient(
+            [reading(at: 400, now: 1000, name: "from-plain"), reading(at: 940, now: 1000, name: "from-forced")],
+            holding: [0]
+        )
+        let model = model(client)
+
+        let plain = model.refresh(forceLive: false)
+        await waitUntil("the plain call is in flight") { client.calls.count == 1 }
+        let forced = model.refresh(forceLive: true)
+        #expect(forced != plain)
+
+        await forced.value
+        await plain.value
+        #expect(client.calls == [false, true])
+        #expect(client.cancellations == 1)
+        #expect(model.snapshot.accounts.first?.name == "from-forced")
+        #expect(model.isRefreshing == false)
+    }
+
+    @Test("Row 7: a second ⌘R joins the forced refresh already running")
+    func forcedJoinsForced() async {
+        let client = ScriptedClient([reading(at: 940, now: 1000)], holding: [0])
+        let model = model(client)
+
+        let first = model.refresh(forceLive: true)
+        await waitUntil("the forced call is in flight") { client.calls.count == 1 }
+        #expect(model.refresh(forceLive: true) == first)
+
+        client.release(0)
+        await first.value
+        #expect(client.calls == [true])
+    }
+
+    @Test("Row 7a: busy clears only once the reading moves past the busy response's own reading")
+    func busyClearsAfterCacheAdvances() async {
+        let client = ScriptedClient(
+            [
+                reading(at: 400, now: 1000),
+                reading(at: 940, now: 1000, busy: true),
+                reading(at: 940, now: 1003),
+                reading(at: 1005, now: 1013),
+            ],
+            holding: [3]
+        )
+        let model = model(client)
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == false)
+
+        await model.refresh(forceLive: true).value
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason)
+        let recheck = model.busyRecheckTask
+
+        await waitUntil("the second re-read has started") { client.calls.count == 4 }
+        #expect(model.snapshot.collectedAt == 1003, "the first re-read was applied")
+        #expect(model.snapshot.accounts.first?.busy == false)
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason, "940 is past the pre-⌘R 400 but not past the busy 940")
+
+        client.release(3)
+        await recheck?.value
+        #expect(client.calls == [false, true, false, false])
+        #expect(model.isStale == false)
+        #expect(model.busyRecheckTask == nil)
+    }
+
+    @Test("Row 7b: busy with no cache yet clears only when a reading appears")
+    func busyClearsWhenMissingCacheAppears() async {
+        let client = ScriptedClient(
+            [
+                reading(at: nil, now: 1000),
+                reading(at: nil, now: 1000, busy: true),
+                reading(at: nil, now: 1003),
+                reading(at: 1005, now: 1013),
+            ],
+            holding: [3]
+        )
+        let model = model(client)
+        await model.refresh(forceLive: false).value
+        await model.refresh(forceLive: true).value
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason)
+        let recheck = model.busyRecheckTask
+
+        await waitUntil("the second re-read has started") { client.calls.count == 4 }
+        #expect(model.snapshot.collectedAt == 1003)
+        #expect(model.staleReason == HeadroomModel.busyInProgressReason, "nil to nil is not an advance")
+
+        client.release(3)
+        await recheck?.value
+        #expect(model.isStale == false)
+    }
+
+    @Test("Row 7c: a cache that never advances stays marked stale after the last re-read")
+    func busyGivesUpStale() async {
+        let client = ScriptedClient([
+            reading(at: 400, now: 1000),
+            reading(at: 940, now: 1000, busy: true),
+            reading(at: 940, now: 1003),
+            reading(at: 940, now: 1013),
+        ])
+        let model = model(client)
+        await model.refresh(forceLive: false).value
+        await model.refresh(forceLive: true).value
+        await model.busyRecheckTask?.value
+
+        #expect(client.calls == [false, true, false, false])
+        #expect(model.isStale == true)
+        #expect(model.staleReason == HeadroomModel.busyGaveUpReason)
+
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == true, "a later plain read that has not advanced still does not clear it")
+    }
+
+    @Test("The freshness predicate is strict on both timelines")
+    func freshnessPredicate() {
+        #expect(HeadroomModel.hasAdvanced(from: 940, to: 940) == false)
+        #expect(HeadroomModel.hasAdvanced(from: 940, to: 940.01) == false)
+        #expect(HeadroomModel.hasAdvanced(from: 940, to: 940.02) == true)
+        #expect(HeadroomModel.hasAdvanced(from: 940, to: nil) == false)
+        #expect(HeadroomModel.hasAdvanced(from: nil, to: nil) == false)
+        #expect(HeadroomModel.hasAdvanced(from: nil, to: 1005) == true)
+    }
+
+    @Test("A ⌘R with no busy account is fresh at once")
+    func forcedWithoutBusyIsFresh() async {
+        let client = ScriptedClient([reading(at: 999, now: 1000)])
+        let model = model(client)
+        await model.refresh(forceLive: true).value
+        #expect(model.isStale == false)
+        #expect(model.busyRecheckTask == nil)
+        #expect(client.calls == [true])
+    }
+}
+
+// MARK: - Panel behavior on the demo data
+
+@Suite("HeadroomModel panel")
+@MainActor
+struct HeadroomModelPanelTests {
+    @Test("Opens, refreshes, navigates rows in thebees order, and copies commands")
     func panelLifecycleAndNavigation() async {
-        let store = InMemoryPreferencesStore()
-        let model = HeadroomModel(environment: DemoQuotaEnvironment(), store: store)
+        let model = HeadroomModel(
+            client: DemoQuotaClient(),
+            speed: NoSpeedEnvironment(),
+            store: InMemoryPreferencesStore(),
+            clock: { DemoData.referenceNow }
+        )
         var events: [PanelLifecycleEvent] = []
         var copied: [String] = []
         model.onPanelEvent = { events.append($0) }
         model.onCopyCommand = { copied.append($0) }
 
         model.open()
-        #expect(model.isOpen == true)
         #expect(events.first == .opened)
-
         await model.refresh(forceLive: false).value
-        #expect(model.snapshot.seats.count == 6)
-        #expect(model.snapshot.bestSeat?.id == "agy")
-        // Demo agy: 55% free - 14 * (83/24) = +6.58% raw (+15 pref -> +21.58 effective)
-        #expect(model.subtitleLine == "Spend agy next · ~7% unused at reset (+15 pref)")
 
+        #expect(model.snapshot.accounts.map(\.name) == ["agy", "claude", "claude-pro", "claude-team", "codex"])
+        #expect(model.snapshot.bestAccount?.id == "codex:~/.codex")
+        #expect(model.subtitleLine == "Spend codex next · ~14% would go unused at reset")
+        #expect(model.snapshot.vendorSummaries.map(\.vendor) == ["google", "anthropic", "openai"])
+        #expect(model.snapshot.vendorRunCount == 3)
+
+        #expect(model.handleKey(.confirm) == true)
+        #expect(copied == ["codex"], "Return with no focus copies the best account")
         #expect(model.handleKey(.down) == true)
-        #expect(model.focusedSeatID == model.vendorGroups.first?.seats.first?.id)
+        #expect(model.focusedSeatID == "agy:agy:Gemini Models")
+        #expect(model.handleKey(.up) == true)
+        #expect(model.focusedSeatID == "codex:~/.codex")
+        #expect(model.handleKey(.down) == true)
         #expect(model.handleKey(.confirm) == true)
         #expect(copied.last == "agy")
 
@@ -33,157 +552,351 @@ struct HeadroomModelTests {
         #expect(model.handleKey(.escape) == true)
         #expect(model.showingSettings == false)
         #expect(model.isOpen == true)
-
         #expect(model.handleKey(.escape) == true)
         #expect(model.isOpen == false)
         #expect(events.last == .closed)
     }
 
-    @Test("Persists menu bar preferences to store")
-    @MainActor
-    func persistsPreferences() {
-        let store = InMemoryPreferencesStore()
-        let model = HeadroomModel(environment: DemoQuotaEnvironment(), store: store)
-        #expect(model.preferences.iconMode == .vendorRings)
-        #expect(model.preferences.useSemanticColors == true)
+    @Test("An account without a command copies nothing")
+    func copyIsNoOpWithoutCommand() throws {
+        let json = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "command:probe", name: "probe", readingAt: 940, now: 1000)
+                .replacingOccurrences(of: #""command":"probe""#, with: #""command":null"#),
+        ])
+        let account = try #require(try HeadroomEnvelope.decode(from: Data(json.utf8)).get().accounts.first)
+        let model = HeadroomModel(client: DemoQuotaClient(), speed: NoSpeedEnvironment(), store: InMemoryPreferencesStore())
+        var copied: [String] = []
+        model.onCopyCommand = { copied.append($0) }
 
-        model.preferences.iconMode = .dualRingsPlusPercent
-        model.preferences.useSemanticColors = false
-        model.preferences.displayMode = .remaining
-        model.preferences.setDualSeatID("agy", at: 0)
-        model.preferences.setDualSeatID("codex", at: 1)
-        let loaded = store.load()
-        #expect(loaded.iconMode == .dualRingsPlusPercent)
-        #expect(loaded.useSemanticColors == false)
-        #expect(loaded.displayMode == .remaining)
-        #expect(loaded.dualSeatIDs == ["agy", "codex"])
+        model.copySeatCommand(account)
+        model.copyBestSeatCommand()
+        #expect(copied.isEmpty)
+        #expect(model.copiedBanner == nil)
+    }
+
+    @Test("Preferences persist, including the thebees path and dual-slot pins by account id")
+    func persistsPreferences() {
+        let suite = "com.strml.headroom.tests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let store = UserDefaultsPreferencesStore(suiteName: suite)
+        var prefs = store.load()
+        #expect(prefs.thebeesPath == "")
+        #expect(prefs.iconMode == .vendorRings)
+
+        prefs.iconMode = .dualRingsPlusPercent
+        prefs.displayMode = .remaining
+        prefs.thebeesPath = "~/.local/bin/thebees"
+        prefs.setDualSeatID("agy:agy:Gemini Models", at: 0)
+        prefs.setDualSeatID("codex:~/.codex", at: 1)
+        prefs.setDualSeatTitle("AGY-my-extra", at: 0)
+        prefs.setDualSeatTitle("CDX", at: 1)
+        #expect(prefs.dualSeatTitles == ["AGY-my", "CDX"])
+
+        prefs.setDualSeatID("codex:~/.codex", at: 0)
+        #expect(prefs.dualSeatIDs == ["codex:~/.codex", "agy:agy:Gemini Models"])
+        #expect(prefs.dualSeatTitles == ["CDX", "AGY-my"])
+
+        store.save(prefs)
+        #expect(store.load() == prefs)
+    }
+
+    @Test("Dual slots honor pins by account id and fall back in thebees order")
+    func resolvedDualSlots() throws {
+        let snapshot = HeadroomSnapshot(envelope: try HeadroomEnvelope.decode(from: Data(DemoData.envelopeJSON.utf8)).get())
+
+        #expect(snapshot.resolvedDualSlots(preferredIDs: []).map(\.account.name) == ["agy", "claude"])
+        #expect(
+            snapshot.resolvedDualSlots(preferredIDs: ["codex:~/.codex", "claude:claude-team"]).map(\.account.name)
+                == ["codex", "claude-team"]
+        )
+
+        let partial = snapshot.resolvedDualSlots(preferredIDs: ["", "agy:agy:Gemini Models"])
+        #expect(partial.map(\.account.name) == ["claude", "agy"])
+
+        let missing = snapshot.resolvedDualSlots(preferredIDs: ["claude:gone", "codex:~/.codex"])
+        #expect(missing.map(\.isFallbackForMissingPin) == [true, false])
+        #expect(missing.map(\.account.name) == ["agy", "codex"])
+
+        let duplicate = snapshot.resolvedDualSlots(preferredIDs: ["codex:~/.codex", "codex:~/.codex"])
+        #expect(duplicate.map(\.account.name) == ["codex", "agy"])
+        #expect(HeadroomSnapshot.empty.resolvedDualSlots(preferredIDs: ["codex:~/.codex"]).isEmpty)
     }
 
     @Test("UsageDisplayMode converts between used and remaining percentages")
     func usageDisplayModeConversion() {
         #expect(UsageDisplayMode.used.displayPercent(fromUsed: 39) == 39)
         #expect(UsageDisplayMode.remaining.displayPercent(fromUsed: 39) == 61)
-        #expect(UsageDisplayMode.remaining.displayPercent(fromUsed: 0) == 100)
-        #expect(UsageDisplayMode.remaining.displayPercent(fromUsed: 100) == 0)
         #expect(UsageDisplayMode.remaining.displayPercent(fromUsed: 120) == 0)
         #expect(UsageDisplayMode.used.displayPercent(fromUsed: -5) == 0)
-        let sonnet = ModelQuotaLabel(name: "Sonnet", used: 20.5)
-        #expect(sonnet.formatted(for: .used) == "Sonnet 21%")
-        #expect(sonnet.formatted(for: .remaining) == "Sonnet 80%")
-        let mainRemaining = Int(UsageDisplayMode.remaining.displayPercent(fromUsed: 20.5).rounded())
-        #expect(sonnet.formatted(for: .remaining) == "Sonnet \(mainRemaining)%")
-        #expect(ModelQuotaLabel(name: "Opus 4.5", used: 100).formatted(for: .remaining) == "Opus 4.5 0%")
+    }
+}
+
+// MARK: - The schema 1 contract (rows 9, 10, 12, 13, 14)
+
+@Suite("Schema 1 contract")
+struct ContractTests {
+    static let goldenFixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("../../tests/fixtures/headroom-readings.json")
+        .standardizedFileURL
+
+    /// Hand-written to the plan's contract tables: one account per case the display has to draw.
+    static let inlineContract = #"""
+    {"schema":1,"now":1000000,"daily_pct":14.3,"floor_pct":5,"refresh_minutes":10,
+     "a_future_additive_key":{"ignored":true},
+     "best":"claude:claude",
+     "vendors":[{"vendor":"anthropic","account_id":"claude:claude"},
+                {"vendor":"google","account_id":"agy:agy:Gemini Models"},
+                {"vendor":"mistral","account_id":"command:le-chat"}],
+     "seats":{"claude":{"score":12.5},"claude-team":{"score":"reserved"},"codex":{"score":"failed"},
+              "agy":{"score":"throttled"},"le-chat":{"score":null}},
+     "accounts":[
+      {"id":"claude:claude","name":"claude","subtitle":"","vendor":"anthropic","kind":"claude","meter":"claude",
+       "seats":["claude"],
+       "seat_scores":[{"seat":"claude","score":12.5,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false}],
+       "windows":[{"length_h":5,"used":12,"left_h":3.5,"resets_at":1012600,"rolled":false},
+                  {"length_h":168,"used":60,"left_h":46,"resets_at":1165600,"rolled":false}],
+       "limits":{"sonnet":{"length_h":168,"used":20.5,"left_h":46,"resets_at":1165600,"rolled":false,"score":52.1},
+                 "fable":{"length_h":168,"used":0,"left_h":168,"resets_at":1604800,"rolled":true,"score":null}},
+       "state":"ok","reason":null,"score":12.5,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
+       "age_s":42.5,"source":"live","note":"","command":"claude"},
+      {"id":"claude:claude-team","name":"claude-team","subtitle":"","vendor":"anthropic","kind":"claude","meter":"claude",
+       "seats":["claude-team"],
+       "seat_scores":[{"seat":"claude-team","score":null,"state":"throttled","reason":"reserve","weight":0.5,"reserve_pct":80,"blocked":false}],
+       "windows":[{"length_h":168,"used":81,"left_h":30,"resets_at":1108000,"rolled":false}],
+       "limits":{},
+       "state":"throttled","reason":"reserve","score":null,"reserve_pct":80,"blocked":false,"busy":true,"rolled":false,
+       "age_s":300,"source":"session","note":"19% left is inside the 80% reserve","command":"claude-team"},
+      {"id":"claude:claude-old","name":"claude-old","subtitle":"","vendor":"anthropic","kind":"claude","meter":"claude",
+       "seats":["claude-old"],
+       "seat_scores":[{"seat":"claude-old","score":30,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":true}],
+       "windows":[{"length_h":168,"used":0,"left_h":168,"resets_at":1604800,"rolled":true}],
+       "limits":{},
+       "state":"ok","reason":null,"score":30,"reserve_pct":null,"blocked":true,"busy":false,"rolled":true,
+       "age_s":90000,"source":"session","note":"blocked until 2026-12-20: rate limited","command":"claude-old"},
+      {"id":"codex:~/.codex","name":"codex","subtitle":"","vendor":"openai","kind":"codex","meter":"codex",
+       "seats":["codex"],
+       "seat_scores":[{"seat":"codex","score":null,"state":"failed","reason":"meter_failed","weight":1,"reserve_pct":null,"blocked":false}],
+       "windows":[],"limits":{},
+       "state":"failed","reason":"meter_failed","score":null,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
+       "age_s":null,"source":null,"note":"codex app-server gave no rate limits","command":"codex"},
+      {"id":"agy:agy:Gemini Models","name":"agy","subtitle":"agy, agy-worker","vendor":"google","kind":"agy","meter":"agy",
+       "seats":["agy","agy-worker"],
+       "seat_scores":[{"seat":"agy","score":8,"state":"ok","reason":null,"weight":1,"reserve_pct":null,"blocked":false},
+                      {"seat":"agy-worker","score":4,"state":"ok","reason":null,"weight":0.5,"reserve_pct":null,"blocked":false}],
+       "windows":[{"length_h":168,"used":45,"left_h":83,"resets_at":1298800,"rolled":false}],
+       "limits":{},
+       "state":"ok","reason":null,"score":8,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
+       "age_s":180,"source":"live","note":"","command":"agy"},
+      {"id":"command:le-chat","name":"le-chat","subtitle":"","vendor":"mistral","kind":"cmd","meter":"command",
+       "seats":["le-chat"],
+       "seat_scores":[{"seat":"le-chat","score":null,"state":"paused","reason":"quota_holiday","weight":1,"reserve_pct":null,"blocked":false}],
+       "windows":[{"length_h":24,"used":99,"left_h":2,"resets_at":null,"rolled":false}],
+       "limits":{},
+       "state":"paused","reason":"quota_holiday","score":null,"reserve_pct":null,"blocked":false,"busy":false,"rolled":false,
+       "age_s":5,"source":"live","note":"","command":null}
+     ]}
+    """#
+
+    private func decodeInline() throws -> HeadroomEnvelope {
+        try HeadroomEnvelope.decode(from: Data(Self.inlineContract.utf8)).get()
     }
 
-    @Test("HeadroomPreferences persists displayMode and dualSeatIDs in UserDefaults and swaps duplicate slots")
-    func userDefaultsPersistenceAndSlotSwap() {
-        let suite = "com.strml.headroom.tests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)
-        defer { defaults?.removePersistentDomain(forName: suite) }
+    @Test("Decodes every account case in thebees order and never touches seats")
+    func decodesInlineContract() throws {
+        let envelope = try decodeInline()
+        #expect(envelope.schema == 1)
+        #expect(envelope.now == 1_000_000)
+        #expect(envelope.dailyPct == 14.3)
+        #expect(envelope.floorPct == 5)
+        #expect(envelope.refreshMinutes == 10)
+        #expect(envelope.accounts.map(\.id) == [
+            "claude:claude", "claude:claude-team", "claude:claude-old", "codex:~/.codex",
+            "agy:agy:Gemini Models", "command:le-chat",
+        ])
 
-        let store = UserDefaultsPreferencesStore(suiteName: suite)
-        var prefs = store.load()
-        #expect(prefs.displayMode == .used)
-        #expect(prefs.dualSeatIDs == [])
+        let healthy = envelope.accounts[0]
+        #expect(healthy.state == .ok)
+        #expect(healthy.reason == nil)
+        #expect(healthy.score == 12.5)
+        #expect(healthy.ageSeconds == 42.5)
+        #expect(healthy.source == "live")
+        #expect(healthy.command == "claude")
+        #expect(healthy.window5h == QuotaWindow(lengthHours: 5, used: 12, leftHours: 3.5, resetsAt: 1_012_600))
+        #expect(healthy.window7d?.used == 60)
+        #expect(healthy.badgeText == "+13%")
+        #expect(healthy.limits["sonnet"]?.score == 52.1)
+        #expect(healthy.limits["sonnet"]?.window.resetsAt == 1_165_600)
+        #expect(healthy.limits["fable"]?.window.rolled == true)
+        #expect(healthy.limits["fable"]?.score == nil)
+        #expect(healthy.limitLabels(for: .used) == ["fable 0% (rolled)", "sonnet 21%"])
+        #expect(healthy.limitLabels(for: .remaining) == ["fable 100% (rolled)", "sonnet 80%"])
 
-        prefs.iconMode = .dualRingsPlusPercent
-        prefs.displayMode = .remaining
-        prefs.setDualSeatID("agy", at: 0)
-        prefs.setDualSeatID("agy-work", at: 1)
-        prefs.setDualSeatTitle("AGY-my-extra", at: 0)
-        prefs.setDualSeatTitle("AGY-wk", at: 1)
-        #expect(prefs.dualSeatIDs == ["agy", "agy-work"])
-        #expect(prefs.dualSeatTitles == ["AGY-my", "AGY-wk"])
+        let reserved = envelope.accounts[1]
+        #expect(reserved.state == .throttled)
+        #expect(reserved.reason == .reserve)
+        #expect(reserved.isReserved)
+        #expect(reserved.reservePct == 80)
+        #expect(reserved.score == nil)
+        #expect(reserved.busy == true)
+        #expect(reserved.badgeText == "reserve")
+        #expect(reserved.seatScores.first?.weight == 0.5)
 
-        // Picking the right slot's seat for the left slot swaps both seats and custom titles
-        prefs.setDualSeatID("agy-work", at: 0)
-        #expect(prefs.dualSeatIDs == ["agy-work", "agy"])
-        #expect(prefs.dualSeatTitles == ["AGY-wk", "AGY-my"])
+        let blocked = envelope.accounts[2]
+        #expect(blocked.blocked == true)
+        #expect(blocked.isReady == false)
+        #expect(blocked.rolled == true)
+        #expect(blocked.windows.first?.rolled == true)
+        #expect(blocked.windows.first?.isActiveShortWindow == false)
 
-        // Whitespace-only title clears the slot
-        prefs.setDualSeatTitle("   ", at: 1)
-        #expect(prefs.dualSeatTitles == ["AGY-wk"])
+        let failed = envelope.accounts[3]
+        #expect(failed.state == .failed)
+        #expect(failed.reason == .meterFailed)
+        #expect(failed.windows.isEmpty)
+        #expect(failed.ageSeconds == nil)
+        #expect(failed.source == nil)
+        #expect(failed.primaryUsedPercent == nil)
+        #expect(failed.note == "codex app-server gave no rate limits")
+        #expect(failed.badgeText == "failed")
 
-        store.save(prefs)
-        let reloaded = store.load()
-        #expect(reloaded == prefs)
+        let shared = envelope.accounts[4]
+        #expect(shared.seats == ["agy", "agy-worker"])
+        #expect(shared.subtitle == "agy, agy-worker")
+        #expect(shared.seatScores.map(\.score) == [8, 4])
+        #expect(shared.differingSeatScores.map(\.seat) == ["agy", "agy-worker"])
+        #expect(healthy.differingSeatScores.isEmpty)
     }
 
-    @Test("HeadroomSnapshot resolves dual-ring seats with explicit pins and fallback deduplication")
-    func resolvedDualSeatsBehavior() async {
-        let env = DemoQuotaEnvironment()
-        let readings = await env.collect(forceLive: false)
-        let snap = HeadroomScorer.score(readings: readings, config: env.loadConfig(), now: env.now())
+    @Test("Unknown vendors, states, and reasons decode instead of failing the whole envelope")
+    func decodesOpenStrings() throws {
+        let future = try #require(try decodeInline().accounts.last)
+        #expect(future.vendor == "mistral")
+        #expect(future.state == .unknown)
+        #expect(future.reason == .other)
+        #expect(future.seatScores.first?.state == .unknown)
+        #expect(future.command == nil)
+        #expect(future.badgeText == "no data")
 
-        // Default empty pins -> top 2 primary seats (skips auxiliary agy-claude)
-        let autoPair = snap.resolvedDualSeats(preferredIDs: [])
-        #expect(autoPair.count == 2)
-        #expect(autoPair[0].id == "agy")
-        #expect(autoPair[1].reading.isAuxiliaryPool == false)
-        #expect(autoPair[0].id != autoPair[1].id)
+        #expect(VendorDisplay.displayName("mistral") == "Mistral")
+        #expect(VendorDisplay.shortCode("mistral") == "M")
+        #expect(VendorDisplay.symbolName("mistral") == "circle.dotted")
+        #expect(VendorDisplay.displayName("anthropic") == "Claude")
+        #expect(VendorDisplay.shortCode("openai") == "O")
+        #expect(VendorDisplay.symbolName("google") == "sparkles")
+    }
 
-        // Explicit pins preserve exact left-to-right order (including auxiliary pools if chosen)
-        let explicit = snap.resolvedDualSeats(preferredIDs: ["codex", "agy-claude"])
-        #expect(explicit.map(\.id) == ["codex", "agy-claude"])
+    @Test("best and vendors[] are looked up by account id, exactly as thebees chose them")
+    func snapshotUsesPythonPicks() throws {
+        let snapshot = HeadroomSnapshot(envelope: try decodeInline())
+        #expect(snapshot.bestAccount?.id == "claude:claude")
+        #expect(snapshot.isBest(snapshot.accounts[0]))
+        #expect(snapshot.vendorSummaries.map(\.vendor) == ["anthropic", "google", "mistral"])
+        #expect(snapshot.vendorSummaries.map(\.account.id) == ["claude:claude", "agy:agy:Gemini Models", "command:le-chat"])
+        #expect(snapshot.readyCount == 2)
+        #expect(snapshot.vendorRunCount == 4)
+        #expect(snapshot.collectedAt == 1_000_000)
+        #expect(snapshot.newestAgeSeconds == 5)
+        #expect(snapshot.needsSetup == false)
 
-        // Partial pin: slot 1 pinned, slot 0 auto-filled without duplicating slot 1
-        let partial = snap.resolvedDualSeats(preferredIDs: ["", "agy"])
-        #expect(partial.count == 2)
-        #expect(partial[1].id == "agy")
-        #expect(partial[0].id != "agy")
+        var rerouted = try decodeInline()
+        rerouted.best = "claude:claude-old"
+        rerouted.vendors = [VendorSummary(vendor: "anthropic", accountId: "claude:claude-team")]
+        let obedient = HeadroomSnapshot(envelope: rerouted)
+        #expect(obedient.bestAccount?.id == "claude:claude-old", "Swift does not second-guess the pick")
+        #expect(obedient.vendorSummaries.map(\.account.id) == ["claude:claude-team"])
 
-        // Missing ID falls back gracefully and flags isFallbackForMissingPin so stale titles aren't misapplied
-        let missingSlots = snap.resolvedDualSlots(preferredIDs: ["nonexistent", "codex"])
-        #expect(missingSlots.count == 2)
-        #expect(missingSlots[0].isFallbackForMissingPin == true)
-        #expect(missingSlots[0].seat.id != "codex")
-        #expect(missingSlots[1].isFallbackForMissingPin == false)
-        #expect(missingSlots[1].seat.id == "codex")
+        rerouted.best = "claude:not-in-accounts"
+        #expect(HeadroomSnapshot(envelope: rerouted).bestAccount == nil)
+    }
 
-        // Auto fallback always prefers the lone primary seat even when auxiliary seats precede it
-        let aux1 = ScoredSeat(
-            reading: SeatReading(id: "aux-1", vendor: .antigravity, name: "Aux 1", subtitle: "", windows: [], command: "agy", isAuxiliaryPool: true),
-            score: .unknown(reason: "no data"),
-            rankTier: 0,
-            isBest: false
+    @Test("A polymorphic score inside accounts[] is refused, not coerced")
+    func stringScoreInAccountsIsInvalid() {
+        let bad = Self.inlineContract.replacingOccurrences(
+            of: #""state":"ok","reason":null,"score":12.5,"reserve_pct":null,"blocked":false,"busy":false"#,
+            with: #""state":"ok","reason":null,"score":"throttled","reserve_pct":null,"blocked":false,"busy":false"#
         )
-        let aux2 = ScoredSeat(
-            reading: SeatReading(id: "aux-2", vendor: .antigravity, name: "Aux 2", subtitle: "", windows: [], command: "agy", isAuxiliaryPool: true),
-            score: .unknown(reason: "no data"),
-            rankTier: 0,
-            isBest: false
-        )
-        let primaryOnly = ScoredSeat(
-            reading: SeatReading(id: "claude", vendor: .claude, name: "Claude", subtitle: "", windows: [], command: "claude", isAuxiliaryPool: false),
-            score: .unknown(reason: "no data"),
-            rankTier: 2,
-            isBest: false
-        )
-        let mixedSnap = HeadroomSnapshot(seats: [aux1, aux2, primaryOnly], collectedAt: env.now())
-        #expect(mixedSnap.resolvedDualSeats(preferredIDs: []).map(\.id) == ["claude", "aux-1"])
+        #expect(bad != Self.inlineContract)
+        #expect(HeadroomEnvelope.decode(from: Data(bad.utf8)) == .failure(.invalidOutput("wrong type at accounts.Index 0.score")))
+    }
 
-        // Single-seat snapshot returns 1 seat without duplicating and preserves pinned slot index
-        let singleSeat = snap.seats[0]
-        let singleSnap = HeadroomSnapshot(seats: [singleSeat], collectedAt: env.now())
-        #expect(singleSnap.resolvedDualSeats(preferredIDs: []).count == 1)
-        let pinnedRight = singleSnap.resolvedDualSlots(preferredIDs: ["", singleSeat.id])
-        #expect(pinnedRight.count == 1)
-        #expect(pinnedRight[0].slot == 1)
-        #expect(pinnedRight[0].seat.id == singleSeat.id)
+    @Test("Schema is checked before anything else decodes")
+    func schemaGate() {
+        let missing = Self.inlineContract.replacingOccurrences(of: #""schema":1,"#, with: "")
+        let newer = Self.inlineContract.replacingOccurrences(of: #""schema":1,"#, with: #""schema":2,"#)
+        let older = Self.inlineContract.replacingOccurrences(of: #""schema":1,"#, with: #""schema":0,"#)
+        #expect(HeadroomEnvelope.decode(from: Data(missing.utf8)) == .failure(.needsThebeesUpdate))
+        #expect(HeadroomEnvelope.decode(from: Data(newer.utf8)) == .failure(.needsAppUpdate))
+        #expect(HeadroomEnvelope.decode(from: Data(older.utf8)) == .failure(.needsThebeesUpdate))
+        #expect(HeadroomEnvelope.decode(from: Data(#"{"schema":2}"#.utf8)) == .failure(.needsAppUpdate))
+        #expect(HeadroomEnvelope.decode(from: Data(#"{"schema":1}"#.utf8)) == .failure(.invalidOutput("missing key now")))
+        #expect(HeadroomEnvelope.decode(from: Data("[1]".utf8)) == .failure(.invalidOutput("output is not a JSON object")))
+    }
 
-        // Duplicate seat IDs in snapshot do not crash
-        let dupSnap = HeadroomSnapshot(seats: [singleSeat, singleSeat], collectedAt: env.now())
-        #expect(dupSnap.resolvedDualSeats(preferredIDs: [singleSeat.id]).map(\.id) == [singleSeat.id])
-
-        // Seat with no quota windows reports nil primaryUsedPercent instead of 0% used (100% left)
-        let emptyReading = SeatReading(
-            id: "empty",
-            vendor: .claude,
-            name: "Claude",
-            subtitle: "",
-            windows: [],
-            command: "claude"
+    @Test("Row 9: defaults-only output decodes and points at thebees init")
+    @MainActor
+    func defaultsOnly() async throws {
+        func bare(_ id: String, _ name: String, _ vendor: String) -> String {
+            accountJSON(id: id, name: name, vendor: vendor, readingAt: nil, now: 1000)
+        }
+        let json = envelopeJSON(now: 1000, accounts: [
+            bare("claude:claude", "claude", "anthropic"),
+            bare("codex:~/.codex", "codex", "openai"),
+            bare("agy:agy:Gemini Models", "agy", "google"),
+        ]).replacingOccurrences(
+            of: #""vendors":[]"#,
+            with: #""vendors":[{"vendor":"anthropic","account_id":"claude:claude"},"#
+                + #"{"vendor":"openai","account_id":"codex:~/.codex"},"#
+                + #"{"vendor":"google","account_id":"agy:agy:Gemini Models"}]"#
         )
-        #expect(emptyReading.primaryUsedPercent == nil)
+        let envelope = try HeadroomEnvelope.decode(from: Data(json.utf8)).get()
+        #expect(envelope.accounts.map(\.name) == ["claude", "codex", "agy"])
+        #expect(envelope.accounts.allSatisfy { $0.state == .unknown && $0.reason == .noData && $0.windows.isEmpty })
+
+        let model = HeadroomModel(
+            client: ScriptedClient([QuotaFetch(result: .success(envelope))]),
+            speed: NoSpeedEnvironment(),
+            store: InMemoryPreferencesStore(HeadroomPreferences(refreshCadence: .manual))
+        )
+        await model.refresh(forceLive: false).value
+        #expect(model.snapshot.needsSetup == true)
+        #expect(model.snapshot.bestAccount == nil)
+        #expect(model.snapshot.vendorSummaries.map(\.vendor) == ["anthropic", "openai", "google"])
+        #expect(model.snapshot.vendorSummaries.allSatisfy { $0.account.primaryUsedPercent == nil })
+        #expect(model.subtitleLine == "No readings yet · run thebees init")
+        #expect(model.lastError == nil)
+    }
+
+    @Test(
+        "Rows 10, 12, 13, 14: the golden fixture thebees generates decodes and keeps its invariants",
+        .enabled(
+            if: FileManager.default.fileExists(atPath: ContractTests.goldenFixtureURL.path),
+            "Golden fixture pending Track A merge"
+        )
+    )
+    func decodesGoldenFixture() throws {
+        let text = try String(contentsOf: Self.goldenFixtureURL, encoding: .utf8)
+        let envelope = try HeadroomEnvelope.decode(from: Data(text.utf8)).get()
+        let snapshot = HeadroomSnapshot(envelope: envelope)
+        let accounts = envelope.accounts
+
+        #expect(envelope.schema == 1)
+        #expect(Set(accounts.map(\.id)).count == accounts.count)
+        #expect(snapshot.vendorSummaries.count == envelope.vendors.count, "every vendors[].account_id is an account")
+        #expect(snapshot.vendorRunCount == Set(accounts.map(\.vendor)).count, "accounts are contiguous by vendor")
+        #expect((snapshot.bestAccount != nil) == (envelope.best != nil))
+        #expect(snapshot.bestAccount.map(\.isReady) ?? true, "best is ok and not blocked")
+        #expect(accounts.allSatisfy { $0.seatScores.map(\.seat) == $0.seats })
+        #expect(accounts.allSatisfy { ($0.state == .ok) == ($0.score != nil) })
+        #expect(accounts.allSatisfy { $0.rolled == $0.windows.contains(where: \.rolled) })
+
+        let failed = try #require(accounts.first { $0.state == .failed }, "row 10: a failed account is listed")
+        #expect(failed.windows.isEmpty)
+        #expect(failed.reason == .meterFailed)
+        #expect(!failed.note.isEmpty)
+        let shared = try #require(accounts.first { $0.seats.count > 1 }, "row 12: seats sharing one account")
+        #expect(shared.subtitle == shared.seats.joined(separator: ", "))
+        #expect(accounts.contains { $0.rolled }, "row 13: a rolled window")
     }
 }

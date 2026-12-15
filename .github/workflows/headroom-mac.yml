@@ -1,0 +1,36 @@
+name: Headroom macOS app
+
+# Runs when the app or the Python side of its JSON contract changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/headroom-mac/**"
+      - "tests/fixtures/headroom-readings.json"
+      - "src/thebees/headroom.py"
+      - "src/thebees/config.py"
+      - ".github/workflows/headroom-mac.yml"
+  pull_request:
+    paths:
+      - "apps/headroom-mac/**"
+      - "tests/fixtures/headroom-readings.json"
+      - "src/thebees/headroom.py"
+      - "src/thebees/config.py"
+      - ".github/workflows/headroom-mac.yml"
+
+concurrency:
+  group: headroom-mac-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the Swift tests
+        run: cd apps/headroom-mac && swift test
+
+      - name: Build the app
+        run: cd apps/headroom-mac && swift build

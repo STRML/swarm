@@ -3,21 +3,11 @@ import HeadroomCore
 import ServiceManagement
 import SwiftUI
 
-private enum SettingsTab: String, CaseIterable, Identifiable {
-    case display = "Display"
-    case subscriptions = "Subscriptions"
-    var id: String { rawValue }
-}
-
 struct SettingsSheetView: View {
     let model: HeadroomModel
-    @State private var tab: SettingsTab = .display
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
-
-    // Add Subscription form state
-    @State private var newVendor: VendorKind = .claude
-    @State private var newID = ""
-    @State private var newPath = ""
+    @State private var thebeesPathDraft = ""
+    @State private var missingConfigPath: String?
 
     var body: some View {
         ZStack {
@@ -25,15 +15,8 @@ struct SettingsSheetView: View {
                 .fill(.regularMaterial)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Picker("", selection: $tab) {
-                        ForEach(SettingsTab.allCases) { t in
-                            Text(t.rawValue).tag(t)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .frame(width: 210)
+                    Text("Settings")
+                        .font(.system(size: 13, weight: .semibold))
 
                     Spacer()
 
@@ -45,19 +28,14 @@ struct SettingsSheetView: View {
                     .focusEffectDisabled()
                 }
 
-                if tab == .display {
-                    displayTab
-                } else {
-                    subscriptionsTab
-                }
+                displaySettings
             }
             .padding(14)
         }
+        .onAppear { thebeesPathDraft = model.preferences.thebeesPath }
     }
 
-    // MARK: - Display Tab
-
-    private var displayTab: some View {
+    private var displaySettings: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -116,12 +94,41 @@ struct SettingsSheetView: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .font(.system(size: 12))
-                    Spacer()
-                    Button("Edit JSON…") {
-                        openConfigFile()
-                    }
+                }
+
+                Divider()
+
+                thebeesSection
+            }
+        }
+    }
+
+    /// Accounts, reserves, and scoring all live in thebees' own config; this app only finds the binary.
+    private var thebeesSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("THEBEES")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.tertiary)
+            HStack(spacing: 6) {
+                TextField("thebees binary (empty: find on PATH)", text: $thebeesPathDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit(commitThebeesPath)
+                    .help("Path to the thebees binary, e.g. ~/.local/bin/thebees. Leave empty to use your login shell's PATH.")
+                Button("Apply", action: commitThebeesPath)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(thebeesPathDraft == model.preferences.thebeesPath)
+            }
+            HStack(spacing: 8) {
+                Button("Open thebees config…", action: openThebeesConfig)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                if let missingConfigPath {
+                    Text("No config at \(missingConfigPath). Run thebees init in a terminal.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
             }
         }
@@ -139,8 +146,8 @@ struct SettingsSheetView: View {
 
     private func dualSeatSlotRow(title: String, slot: Int) -> some View {
         let selectedID = model.preferences.dualSeatID(at: slot) ?? ""
-        let availableSeats = model.snapshot.seats
-        let hasSelected = selectedID.isEmpty || availableSeats.contains(where: { $0.id == selectedID })
+        let availableAccounts = model.snapshot.accounts
+        let hasSelected = selectedID.isEmpty || availableAccounts.contains(where: { $0.id == selectedID })
 
         return HStack(spacing: 6) {
             Text(title)
@@ -152,8 +159,8 @@ struct SettingsSheetView: View {
                 if !hasSelected {
                     Text(selectedID).tag(selectedID)
                 }
-                ForEach(availableSeats) { seat in
-                    Text(seat.reading.name).tag(seat.id)
+                ForEach(availableAccounts) { account in
+                    Text(account.name).tag(account.id)
                 }
             }
             .labelsHidden()
@@ -169,187 +176,28 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Subscriptions Tab
-
-    private var subscriptionsTab: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Toggle("Auto-discover local CLIs", isOn: autoDiscoverBinding)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .font(.system(size: 11.5))
-                Spacer()
-                Button("Edit JSON…") {
-                    openConfigFile()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            ScrollView {
-                VStack(spacing: 4) {
-                    if model.managedSubscriptions.isEmpty {
-                        Text("No subscriptions configured yet.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 8)
-                    } else {
-                        ForEach(model.managedSubscriptions) { sub in
-                            subscriptionRow(sub)
-                        }
-                    }
-                }
-            }
-            .frame(maxHeight: .infinity)
-
-            Divider()
-
-            addSubscriptionForm
-        }
-    }
-
-    private func subscriptionRow(_ sub: ManagedSubscription) -> some View {
-        HStack(spacing: 8) {
-            Toggle("", isOn: Binding(
-                get: { sub.isEnabled },
-                set: { model.setSubscriptionEnabled(sub.id, enabled: $0) }
-            ))
-            .labelsHidden()
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
-
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(sub.name)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(sub.isEnabled ? .primary : .secondary)
-                        .lineLimit(1)
-                    if sub.isCustom {
-                        Text("custom")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
-                    }
-                }
-                Text("\(sub.vendor.displayName) · \(sub.subtitle)")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            if sub.isCustom {
-                Button {
-                    model.removeSubscription(id: sub.id)
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.plain)
-                .help("Remove \(sub.name)")
-                .accessibilityLabel("Remove \(sub.name)")
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
-    }
-
-    private var addSubscriptionForm: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("ADD SUBSCRIPTION")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(.tertiary)
-
-            HStack(spacing: 6) {
-                Picker("", selection: $newVendor) {
-                    ForEach(VendorKind.allCases, id: \.self) { vendor in
-                        Text(vendor.displayName).tag(vendor)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .frame(width: 108)
-
-                TextField(idPlaceholder, text: $newID)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .onSubmit(submitNewSubscription)
-            }
-
-            HStack(spacing: 6) {
-                TextField(pathPlaceholder, text: $newPath)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .onSubmit(submitNewSubscription)
-
-                Button("Add", action: submitNewSubscription)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(newID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-    }
-
-    private var idPlaceholder: String {
-        switch newVendor {
-        case .claude: "ID (e.g. claude-work)"
-        case .codex: "ID (e.g. codex-work)"
-        case .antigravity: "ID (e.g. agy-work)"
-        }
-    }
-
-    private var pathPlaceholder: String {
-        switch newVendor {
-        case .claude: "Config dir (optional, e.g. ~/.claude-work)"
-        case .codex: "CODEX_HOME dir (optional, e.g. ~/.codex-work)"
-        case .antigravity: "Binary path (optional, e.g. ~/.local/bin/agy-work)"
-        }
-    }
-
-    private func submitNewSubscription() {
-        let trimmedID = newID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty else { return }
-        let trimmedPath = newPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let entry: SubscriptionEntry
-        switch newVendor {
-        case .claude, .codex:
-            entry = SubscriptionEntry(
-                id: trimmedID,
-                vendor: newVendor,
-                configDir: trimmedPath.isEmpty ? nil : trimmedPath
-            )
-        case .antigravity:
-            entry = SubscriptionEntry(
-                id: trimmedID,
-                vendor: .antigravity,
-                binary: trimmedPath.isEmpty ? nil : trimmedPath
-            )
-        }
-        model.addSubscription(entry)
-        newID = ""
-        newPath = ""
-    }
-
     // MARK: - Helpers & Bindings
+
+    private func commitThebeesPath() {
+        model.preferences.thebeesPath = thebeesPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func openThebeesConfig() {
+        Task {
+            let url = await model.thebeesConfigURL()
+            if FileManager.default.fileExists(atPath: url.path) {
+                missingConfigPath = nil
+                NSWorkspace.shared.open(url)
+            } else {
+                missingConfigPath = (url.path as NSString).abbreviatingWithTildeInPath
+            }
+        }
+    }
 
     private func iconModeRow(_ mode: MenuBarIconMode) -> some View {
         let selected = model.preferences.iconMode == mode
-        let previewPrefs = HeadroomPreferences(
-            iconMode: mode,
-            useSemanticColors: model.preferences.useSemanticColors,
-            refreshCadence: model.preferences.refreshCadence,
-            displayMode: model.preferences.displayMode,
-            dualSeatIDs: model.preferences.dualSeatIDs,
-            dualSeatTitles: model.preferences.dualSeatTitles
-        )
+        var previewPrefs = model.preferences
+        previewPrefs.iconMode = mode
         let preview = MenuBarIconRenderer.render(snapshot: model.snapshot, preferences: previewPrefs)
 
         return Button {
@@ -422,13 +270,6 @@ struct SettingsSheetView: View {
         )
     }
 
-    private var autoDiscoverBinding: Binding<Bool> {
-        Binding(
-            get: { model.config.autoDiscover },
-            set: { model.setAutoDiscover($0) }
-        )
-    }
-
     private var launchBinding: Binding<Bool> {
         Binding(
             get: { launchAtLogin },
@@ -445,13 +286,5 @@ struct SettingsSheetView: View {
                 }
             }
         )
-    }
-
-    private func openConfigFile() {
-        let url = model.configFileURL
-        if !FileManager.default.fileExists(atPath: url.path) {
-            try? model.config.save(to: url)
-        }
-        NSWorkspace.shared.open(url)
     }
 }

@@ -14,29 +14,27 @@ public enum PanelLifecycleEvent: Equatable, Sendable {
     case closed
 }
 
-public struct ManagedSubscription: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let name: String
-    public let vendor: VendorKind
-    public let subtitle: String
-    public let isCustom: Bool
-    public let isEnabled: Bool
-}
-
 @MainActor
 @Observable
 public final class HeadroomModel {
     public static let collapsedSpeedLimit = 6
+    /// Plain re-reads after a busy `--refresh`: past thebees' 12 s meter deadline, then give up.
+    public static let defaultBusyRecheckDelays: [Duration] = [.seconds(3), .seconds(13)]
+
+    static let busyInProgressReason = "Refresh in progress elsewhere"
+    static let busyGaveUpReason = "Refresh in progress elsewhere — showing cached data"
+    static let lastGoodReason = "Showing the last good reading"
 
     public private(set) var snapshot: HeadroomSnapshot = .empty
     public private(set) var speedSnapshot: SpeedSnapshot?
-    public private(set) var config: HeadroomConfig = .default
-    public private(set) var allReadings: [SeatReading] = []
     public private(set) var isOpen = false
     public private(set) var isRefreshing = false
     public private(set) var isRefreshingSpeed = false
     public private(set) var focusedSeatID: String?
     public private(set) var copiedBanner: String?
+    public private(set) var lastError: ThebeesClientError?
+    public private(set) var staleReason: String?
+    public private(set) var usedFallbackEnvironment = false
     public var showingSettings = false
     public var speedExpanded = false {
         didSet {
@@ -64,15 +62,30 @@ public final class HeadroomModel {
             if preferences.refreshCadence != oldValue.refreshCadence {
                 rescheduleBackgroundTimer()
             }
+            if preferences.thebeesPath != oldValue.thebeesPath {
+                refreshTask?.cancel()
+                refreshTask = nil
+                refresh(forceLive: false)
+            }
         }
     }
 
     @ObservationIgnored public var onPanelEvent: (@MainActor (PanelLifecycleEvent) -> Void)?
     @ObservationIgnored public var onCopyCommand: (@MainActor (String) -> Void)?
 
-    @ObservationIgnored private let environment: any QuotaEnvironment
+    @ObservationIgnored private let client: any QuotaClient
+    @ObservationIgnored private let speed: any SpeedEnvironment
     @ObservationIgnored private let store: any PreferencesStore
+    @ObservationIgnored private let clock: @Sendable () -> TimeInterval
+    @ObservationIgnored private let busyRecheckDelays: [Duration]
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTaskIsForced = false
+    @ObservationIgnored private var refreshGeneration = 0
+    /// When each busy account's cached reading was taken, per the busy `--refresh` response itself.
+    /// A `nil` value means that account had no reading at all yet.
+    @ObservationIgnored private var busyReadingAt: [String: TimeInterval?] = [:]
+    @ObservationIgnored private var busyRechecksExhausted = false
+    @ObservationIgnored private(set) var busyRecheckTask: Task<Void, Never>?
     @ObservationIgnored private var speedTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundTask: Task<Void, Never>?
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
@@ -80,21 +93,31 @@ public final class HeadroomModel {
     @ObservationIgnored private let speedSyncTTL: TimeInterval = 300
 
     public init(
-        environment: any QuotaEnvironment,
-        store: any PreferencesStore = UserDefaultsPreferencesStore()
+        client: any QuotaClient,
+        speed: any SpeedEnvironment,
+        store: any PreferencesStore = UserDefaultsPreferencesStore(),
+        busyRecheckDelays: [Duration] = HeadroomModel.defaultBusyRecheckDelays,
+        clock: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }
     ) {
-        self.environment = environment
+        self.client = client
+        self.speed = speed
         self.store = store
+        self.busyRecheckDelays = busyRecheckDelays
+        self.clock = clock
         self.preferences = store.load()
-        self.config = environment.loadConfig()
-    }
-
-    public var configFileURL: URL {
-        environment.configFileURL()
     }
 
     public var now: TimeInterval {
-        environment.now()
+        clock()
+    }
+
+    public var isStale: Bool {
+        staleReason != nil
+    }
+
+    /// The one line to show when something is wrong: the error if any, else why the data is stale.
+    public var bannerText: String? {
+        lastError?.message ?? staleReason
     }
 
     public var hasSpeedData: Bool {
@@ -124,81 +147,26 @@ public final class HeadroomModel {
         expandedSpeedModelID = (expandedSpeedModelID == id) ? nil : id
     }
 
-    /// Seat groups ordered by vendor for the Compact Matrix view.
-    public var vendorGroups: [(vendor: VendorKind, seats: [ScoredSeat])] {
-        VendorKind.allCases.compactMap { vendor in
-            let list = snapshot.seats.filter { $0.reading.vendor == vendor }
-            return list.isEmpty ? nil : (vendor, list)
-        }
-    }
-
-    /// Unified list of discovered + custom + disabled subscriptions for the Settings manager.
-    public var managedSubscriptions: [ManagedSubscription] {
-        let customIDs = Set(config.subscriptions.map(\.id))
-        var byID: [String: ManagedSubscription] = [:]
-
-        for reading in allReadings {
-            byID[reading.id] = ManagedSubscription(
-                id: reading.id,
-                name: config.seats[reading.id]?.label ?? reading.name,
-                vendor: reading.vendor,
-                subtitle: config.seats[reading.id]?.subtitle ?? reading.subtitle,
-                isCustom: customIDs.contains(reading.id),
-                isEnabled: !config.isDisabled(reading.id)
-            )
-        }
-
-        for sub in config.subscriptions where byID[sub.id] == nil {
-            byID[sub.id] = ManagedSubscription(
-                id: sub.id,
-                name: sub.label ?? sub.id,
-                vendor: sub.vendor,
-                subtitle: sub.subtitle ?? sub.vendor.displayName,
-                isCustom: true,
-                isEnabled: !config.isDisabled(sub.id)
-            )
-        }
-
-        return byID.values.sorted { a, b in
-            if a.vendor.sortOrder != b.vendor.sortOrder {
-                return a.vendor.sortOrder < b.vendor.sortOrder
-            }
-            return a.id.localizedStandardCompare(b.id) == .orderedAscending
-        }
-    }
-
     public var subtitleLine: String {
-        if let best = snapshot.bestSeat {
-            switch best.score {
-            case let .available(effective, raw):
-                let rawRounded = Int(raw.rounded())
-                let hasPolicyShift = abs(effective - raw) >= 0.5 && !best.inlineNote.isEmpty
-                if hasPolicyShift {
-                    let paceText: String
-                    if rawRounded > 0 {
-                        paceText = "~\(rawRounded)% unused at reset"
-                    } else if rawRounded < 0 {
-                        paceText = "\(abs(rawRounded))% ahead of pace"
-                    } else {
-                        paceText = "right on pace"
-                    }
-                    return "Spend \(best.reading.name) next · \(paceText) (\(best.inlineNote))"
-                }
-                if rawRounded > 0 {
-                    return "Spend \(best.reading.name) next · ~\(rawRounded)% would go unused at reset"
-                }
-                if rawRounded < 0 {
-                    return "Spend \(best.reading.name) next · \(abs(rawRounded))% ahead of pace"
-                }
-                return "Spend \(best.reading.name) next · right on pace"
-            default:
-                return "Spend \(best.reading.name) next"
+        if let best = snapshot.bestAccount {
+            guard let score = best.score.map({ Int($0.rounded()) }) else {
+                return "Spend \(best.name) next"
             }
+            if score > 0 { return "Spend \(best.name) next · ~\(score)% would go unused at reset" }
+            if score < 0 { return "Spend \(best.name) next · \(abs(score))% ahead of pace" }
+            return "Spend \(best.name) next · right on pace"
         }
-        if snapshot.seats.isEmpty {
-            return isRefreshing ? "Reading local subscription caches…" : "No active subscriptions"
+        if snapshot.accounts.isEmpty {
+            return isRefreshing ? "Asking thebees for usage…" : "No metered accounts · run thebees init"
         }
-        return "All seats throttled or reserved"
+        if snapshot.needsSetup {
+            return "No readings yet · run thebees init"
+        }
+        return "Every account is throttled, reserved, or blocked"
+    }
+
+    public func thebeesConfigURL() async -> URL {
+        await client.configFileURL()
     }
 
     public func start() {
@@ -227,40 +195,120 @@ public final class HeadroomModel {
         onPanelEvent?(.closed)
     }
 
+    // MARK: - Quota refresh
+
+    /// A plain refresh joins whatever is running. A forced one replaces a plain refresh and joins a forced one.
     @discardableResult
     public func refresh(forceLive: Bool) -> Task<Void, Never> {
-        if forceLive {
-            refreshSpeed(forceSync: true)
+        if let running = refreshTask, refreshTaskIsForced || !forceLive {
+            return running
         }
         refreshTask?.cancel()
+        if forceLive {
+            refreshSpeed(forceSync: true)
+            busyRecheckTask?.cancel()
+            busyRecheckTask = nil
+        }
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        refreshTaskIsForced = forceLive
         isRefreshing = true
-        let env = environment
+        let client = client
+        let thebeesPath = preferences.thebeesPath
         let task = Task { [weak self] in
-            let readings = await env.collect(forceLive: forceLive)
-            guard !Task.isCancelled else { return }
-            let cfg = env.loadConfig()
-            let next = HeadroomScorer.score(readings: readings, config: cfg, now: env.now())
-            await MainActor.run {
-                guard let self else { return }
-                let oldCount = self.snapshot.seats.count
-                let oldGroups = self.vendorGroups.count
-                self.config = cfg
-                self.allReadings = readings
-                self.snapshot = next
-                self.isRefreshing = false
-                if self.isOpen && (next.seats.count != oldCount || self.vendorGroups.count != oldGroups) {
-                    self.onPanelEvent?(.sizeChanged)
-                }
-            }
+            let fetch = await client.fetch(forceLive: forceLive, thebeesPath: thebeesPath)
+            guard let self, self.refreshGeneration == generation else { return }
+            self.refreshTask = nil
+            self.isRefreshing = false
+            self.apply(fetch, forced: forceLive)
         }
         refreshTask = task
         return task
     }
 
+    private func apply(_ fetch: QuotaFetch, forced: Bool) {
+        usedFallbackEnvironment = fetch.usedFallbackEnvironment
+        switch fetch.result {
+        case let .failure(error):
+            lastError = error
+        case let .success(envelope):
+            lastError = nil
+            let oldRows = snapshot.accounts.count
+            let oldRuns = snapshot.vendorRunCount
+            snapshot = HeadroomSnapshot(envelope: envelope)
+            if forced {
+                trackBusyAccounts(in: envelope)
+            } else {
+                clearBusyAccountsThatAdvanced(in: envelope)
+            }
+            if isOpen && (snapshot.accounts.count != oldRows || snapshot.vendorRunCount != oldRuns) {
+                onPanelEvent?(.sizeChanged)
+            }
+        }
+        updateStaleReason()
+    }
+
+    private func updateStaleReason() {
+        if !busyReadingAt.isEmpty {
+            staleReason = busyRechecksExhausted ? Self.busyGaveUpReason : Self.busyInProgressReason
+        } else if lastError != nil, !snapshot.accounts.isEmpty {
+            staleReason = Self.lastGoodReason
+        } else {
+            staleReason = nil
+        }
+    }
+
+    private static func readingAt(_ account: AccountReading, now: TimeInterval) -> TimeInterval? {
+        account.ageSeconds.map { now - $0 }
+    }
+
+    /// Fresh only when the reading moved strictly past the one the busy response carried.
+    static func hasAdvanced(from busyReadingAt: TimeInterval?, to newReadingAt: TimeInterval?) -> Bool {
+        guard let newReadingAt else { return false }
+        guard let busyReadingAt else { return true }
+        return newReadingAt > busyReadingAt + 0.01
+    }
+
+    private func trackBusyAccounts(in envelope: HeadroomEnvelope) {
+        busyRechecksExhausted = false
+        busyReadingAt = Dictionary(
+            envelope.accounts.filter(\.busy).map { ($0.id, Self.readingAt($0, now: envelope.now)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        guard !busyReadingAt.isEmpty else { return }
+        let checkpoints = busyRecheckDelays
+        busyRecheckTask = Task { [weak self] in
+            let start = ContinuousClock.now
+            for checkpoint in checkpoints {
+                try? await Task.sleep(until: start + checkpoint)
+                guard !Task.isCancelled, let self, !self.busyReadingAt.isEmpty else { return }
+                await self.refresh(forceLive: false).value
+            }
+            guard !Task.isCancelled, let self, !self.busyReadingAt.isEmpty else { return }
+            self.busyRechecksExhausted = true
+            self.updateStaleReason()
+        }
+    }
+
+    private func clearBusyAccountsThatAdvanced(in envelope: HeadroomEnvelope) {
+        guard !busyReadingAt.isEmpty else { return }
+        let byID = Dictionary(envelope.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let everyAccountAdvanced = busyReadingAt.allSatisfy { id, baseline in
+            guard let account = byID[id] else { return true }
+            return Self.hasAdvanced(from: baseline, to: Self.readingAt(account, now: envelope.now))
+        }
+        guard everyAccountAdvanced else { return }
+        busyReadingAt = [:]
+        busyRecheckTask?.cancel()
+        busyRecheckTask = nil
+    }
+
+    // MARK: - Speed refresh
+
     @discardableResult
     public func refreshSpeed(forceSync: Bool) -> Task<Void, Never> {
         speedTask?.cancel()
-        guard environment.isSpeedToolAvailable() else {
+        guard speed.isSpeedToolAvailable() else {
             let hadSpeed = hasSpeedData
             speedSnapshot = nil
             isRefreshingSpeed = false
@@ -271,14 +319,15 @@ public final class HeadroomModel {
         }
 
         isRefreshingSpeed = true
-        let env = environment
+        let speed = speed
+        let clock = clock
         let hadSnapshot = speedSnapshot != nil
         let lastSync = lastSpeedSyncAt
         let ttl = speedSyncTTL
 
         let task = Task { [weak self] in
             if !forceSync && !hadSnapshot {
-                if let fast = await env.collectSpeed(allowSync: false), !Task.isCancelled {
+                if let fast = await speed.collectSpeed(allowSync: false), !Task.isCancelled {
                     await MainActor.run {
                         guard let self else { return }
                         let oldVisible = self.visibleSpeedModels.count
@@ -291,16 +340,16 @@ public final class HeadroomModel {
             }
 
             guard !Task.isCancelled else { return }
-            let needsSync = forceSync || (env.now() - lastSync >= ttl) || !hadSnapshot
+            let needsSync = forceSync || (clock() - lastSync >= ttl) || !hadSnapshot
             if needsSync {
-                let synced = await env.collectSpeed(allowSync: true)
+                let synced = await speed.collectSpeed(allowSync: true)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard let self else { return }
                     let oldVisible = self.visibleSpeedModels.count
                     if let synced {
                         self.speedSnapshot = synced
-                        self.lastSpeedSyncAt = env.now()
+                        self.lastSpeedSyncAt = clock()
                     }
                     self.isRefreshingSpeed = false
                     if self.isOpen && self.visibleSpeedModels.count != oldVisible {
@@ -317,51 +366,18 @@ public final class HeadroomModel {
         return task
     }
 
-    // MARK: - Subscription Config Mutations
-
-    public func setAutoDiscover(_ enabled: Bool) {
-        config.autoDiscover = enabled
-        persistConfigAndRescore(shouldRefresh: true)
-    }
-
-    public func setSubscriptionEnabled(_ id: String, enabled: Bool) {
-        config.setSeatEnabled(id, enabled: enabled)
-        persistConfigAndRescore(shouldRefresh: enabled)
-    }
-
-    public func addSubscription(_ entry: SubscriptionEntry) {
-        config.addSubscription(entry)
-        persistConfigAndRescore(shouldRefresh: true)
-    }
-
-    public func removeSubscription(id: String) {
-        config.removeSubscription(id: id)
-        persistConfigAndRescore(shouldRefresh: true)
-    }
-
-    private func persistConfigAndRescore(shouldRefresh: Bool) {
-        try? environment.saveConfig(config)
-        let oldCount = snapshot.seats.count
-        let oldGroups = vendorGroups.count
-        snapshot = HeadroomScorer.score(readings: allReadings, config: config, now: environment.now())
-        if isOpen && (snapshot.seats.count != oldCount || vendorGroups.count != oldGroups) {
-            onPanelEvent?(.sizeChanged)
-        }
-        if shouldRefresh {
-            refresh(forceLive: false)
-        }
-    }
-
     // MARK: - Copy & Keyboard
 
-    public func copySeatCommand(_ seat: ScoredSeat) {
-        onCopyCommand?(seat.reading.command)
-        showCopiedBanner("Copied: \(seat.reading.command)")
+    /// Copies the account's launch command. Accounts metered by a custom command have none.
+    public func copySeatCommand(_ account: AccountReading) {
+        guard let command = account.command else { return }
+        onCopyCommand?(command)
+        showCopiedBanner("Copied: \(command)")
     }
 
     public func copyBestSeatCommand() {
-        guard let seat = snapshot.bestSeat ?? snapshot.seats.first else { return }
-        copySeatCommand(seat)
+        guard let best = snapshot.bestAccount else { return }
+        copySeatCommand(best)
     }
 
     public func handleKey(_ key: PanelKey) -> Bool {
@@ -383,8 +399,8 @@ public final class HeadroomModel {
             return true
         case .confirm:
             guard !showingSettings else { return false }
-            if let focusedSeatID, let seat = snapshot.seats.first(where: { $0.id == focusedSeatID }) {
-                copySeatCommand(seat)
+            if let focusedSeatID, let account = snapshot.accounts.first(where: { $0.id == focusedSeatID }) {
+                copySeatCommand(account)
                 return true
             }
             copyBestSeatCommand()
@@ -393,7 +409,7 @@ public final class HeadroomModel {
     }
 
     private func moveFocus(delta: Int) {
-        let ordered = vendorGroups.flatMap(\.seats)
+        let ordered = snapshot.accounts
         guard !ordered.isEmpty else { return }
         guard let current = focusedSeatID,
               let idx = ordered.firstIndex(where: { $0.id == current }) else {
