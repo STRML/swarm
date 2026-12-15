@@ -118,7 +118,7 @@ processes, one refresher at a time). Ask how the user wants each seat read:
   line in each account's settings if desired.
 - A `codex` seat reads the newest rollout under `$CODEX_HOME/sessions`, and refreshes live via `codex app-server` when stale
   (so recovered credits are noticed with no new session). It needs nothing.
-- An `agy` seat asks `agy -p /quota` and caches it for five minutes. It needs nothing.
+- An `agy` seat asks `agy -p /quota` and caches it for five minutes. It needs nothing. A `command:` on it must be a non-empty list of strings.
 - An `omp` seat that draws a Claude plan gets `meter: claude` and `account: <config dir name>`.
 - Anything else can use `meter: {command: [...]}`, a command that prints one JSON number, `null`, `"throttled"` or `"reserved"`.
 - If the user runs a model with its own sub-limit (such as Fable on Claude), add `limit: fable` on that model entry so a
@@ -132,7 +132,8 @@ A `weight` below 1 on a seat, such as a shared team plan, makes it the last choi
 
 Ask whether any plan must keep some of its week free, such as the one the user works in by hand. `reserve_pct: 80` on that
 seat stops spawns once its long window has 80 percent or less free. It then scores `"reserved"`, and no pick takes it, even
-when it is the only seat left. Every seat on the same account keeps the largest reserve any of them sets. A reserve at or
+when it is the only seat left. Every seat on the same account keeps the largest reserve any of them sets, and all of them stop
+once one reads it as reached. A reserve at or
 under `floor_pct` does nothing, a named limit such as Fable's has no reserve, and `thebees spawn --harness SEAT` still works.
 
 Ask whether they want to adjust the default cloud-worker compaction thresholds: top-level `compact_tokens` (default `400000`), `idle_compact_tokens` (default `120000`), and `idle_compact_seconds` (default `3600`: compact an omp worker's session when it wakes after that long idle, never mid-turn; `0` disables any setting). These apply to cloud `claude`, `codex`, and `omp` seats and are skipped on `local: true` seats so smaller local context windows keep their own limits.
@@ -158,7 +159,9 @@ thebees local
 
 `thebees headroom --cloud-only` leaves out local seats and needs no Redis, and `--refresh` reads every cloud seat live
 first. Add `--json` to either for the `schema: 1` envelope the Headroom menu bar app draws
-([docs/seats.md](../../docs/seats.md#json-for-the-headroom-app)).
+([docs/seats.md](../../docs/seats.md#json-for-the-headroom-app)). Its `config_path` is the config file in effect, and an account's
+`refresh_failed` says its last live read failed while it may still show cached windows. Both flags exit `2` with `--pick`, `detect`,
+`refresh` or `tee`.
 
 `doctor` must show the config loaded and each local seat's probe. `headroom` lists every seat with a score, or a dash
 and a note saying why there is none. `local` lists free slots. Fix what a note names, then show the user the final

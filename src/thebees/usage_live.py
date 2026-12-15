@@ -36,7 +36,7 @@ LIMIT_NAME_RE = re.compile(r"[^a-z0-9._-]+")
 CLOCK_NO_MIN_RE = re.compile(r"(\d+)(AM|PM)$")
 
 LIVE_PROCS = set()
-REGISTRY_LOCK = threading.Lock()
+REGISTRY_LOCK = threading.RLock()  # a signal handler may call kill_live while this thread holds it
 ACTIVE_LOCKS = set()
 
 
@@ -65,15 +65,14 @@ def kill_live():
         kill_group(proc)
 
 
-def run_bounded(argv, timeout, **options):
-    """Run a command with no stdin and kill its whole process group on timeout or exit, so a child that keeps the
+def run_bounded(argv, timeout, cancel=None, **options):
+    """Run a command with no stdin and kill its whole process group on timeout, cancel or exit, so a child that keeps the
     output pipes open or forks a sleeper cannot outlive it. Raises subprocess.TimeoutExpired or OSError."""
     proc = subprocess.Popen(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         encoding="utf-8", errors="replace", start_new_session=True, **options,
     )
-    with REGISTRY_LOCK:
-        LIVE_PROCS.add(proc)
+    register_live(proc, cancel)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -385,7 +384,12 @@ def read_claude_live_cache(path, now):
 
 def claude_live_cmd(seat_cfg, cfg, account, account_of):
     """(argv, env) to run `claude -p /usage` for this seat and account. Never called for local seats."""
-    extra = ["-p", "/usage", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
+    base, env = claude_login(seat_cfg, cfg, account, account_of)
+    return [*base, "-p", "/usage", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"], env
+
+
+def claude_login(seat_cfg, cfg, account, account_of):
+    """(launcher, env) that runs Claude on this account: the seat's own, else those of a Claude seat on the account."""
     if seat_cfg["kind"] == "claude":
         base = list(seat_cfg.get("launcher") or ["claude"])
         env = None
@@ -400,23 +404,23 @@ def claude_live_cmd(seat_cfg, cfg, account, account_of):
                 env.pop("CLAUDE_CONFIG_DIR", None)
             else:
                 env["CLAUDE_CONFIG_DIR"] = os.path.join(user_home(), f".{account}")
-        return [*base, *extra], env
+        return base, env
     for other in ((cfg or {}).get("seats") or {}).values():
         if other.get("kind") == "claude" and not thebees_config.is_local(other) and account_of(other) == account:
-            return claude_live_cmd(other, cfg, account, account_of)
+            return claude_login(other, cfg, account, account_of)
     env = dict(os.environ)
     home = user_home()
     if account == "claude":
         env.pop("CLAUDE_CONFIG_DIR", None)
-        return ["claude", *extra], env
+        return ["claude"], env
     cfg_dir = os.path.join(home, f".{account}")
     if os.path.isdir(cfg_dir):
         env["CLAUDE_CONFIG_DIR"] = cfg_dir
-        return ["claude", *extra], env
+        return ["claude"], env
     if shutil.which(account):
-        return [account, *extra], None
+        return [account], None
     env["CLAUDE_CONFIG_DIR"] = cfg_dir
-    return ["claude", *extra], env
+    return ["claude"], env
 
 
 def ask_claude(argv, timeout, env=None, now=None, cancel=None):
@@ -504,9 +508,7 @@ def refresh_claude(
 
 def codex_home_for(seat_cfg):
     configured = launcher_env_var(seat_cfg.get("launcher") or [], "CODEX_HOME")
-    if configured:
-        return os.path.expanduser(configured)
-    return thebees_config.codex_home()
+    return os.path.normpath(os.path.expanduser(configured) if configured else thebees_config.codex_home())
 
 
 def codex_live_cmd(seat_cfg, cfg):

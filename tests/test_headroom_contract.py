@@ -2,11 +2,15 @@
 
 The golden envelope in fixtures/headroom-readings.json is decoded by the Swift tests too. Rewrite it after a deliberate
 change with `PYTHONPATH=src:tests:. python tests/test_headroom_contract.py --regenerate`."""
+import hashlib
 import json
 import os
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -15,9 +19,11 @@ from thebees import blocks, headroom, usage_live
 from thebees import config as thebees_config
 
 try:
-    from tests.test_usage_live import DAY, LiveCase
+    from tests.test_usage_live import DAY, LiveCase, read_text
+    from tests.test_worker_e2e import wait_gone
 except ModuleNotFoundError:
-    from test_usage_live import DAY, LiveCase
+    from test_usage_live import DAY, LiveCase, read_text
+    from test_worker_e2e import wait_gone
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "headroom-readings.json")
 NOW = 1765800000.0
@@ -26,7 +32,7 @@ SECTION = "headroom: {daily_pct: 14, floor_pct: 5}\n"
 ROUTES = "models:\n  - {model: m, index: 55, seats: [%s]%s}\nroles:\n  worker: {min: 50, max: 60}\n"
 ACCOUNT_KEYS = {
     "id", "name", "subtitle", "vendor", "kind", "meter", "seats", "seat_scores", "windows", "limits", "state", "reason", "score",
-    "reserve_pct", "blocked", "busy", "rolled", "age_s", "source", "note", "command",
+    "reserve_pct", "blocked", "busy", "refresh_failed", "rolled", "age_s", "source", "note", "command",
 }
 SEAT_SCORE_KEYS = {"seat", "score", "state", "reason", "weight", "reserve_pct", "blocked"}
 WINDOW_KEYS = {"length_h", "used", "left_h", "resets_at", "rolled"}
@@ -75,6 +81,10 @@ def put_quota(command, now, *, week_free, five_free=80, five_left=2 * HOUR, days
     write(headroom.agy_cache_paths(command)[0], table, now - age_s)
 
 
+def digest(command):
+    return hashlib.sha1("\0".join(command).encode()).hexdigest()[:12]
+
+
 def block(seat, *, overdue=False):
     now = time.time()
     mark = blocks.Mark("billing", "out of credits", now - 1200, now - 500, 300) if overdue else blocks.Mark.new(
@@ -101,6 +111,7 @@ def golden_text():
             block("claude-blocked")
             cfg = thebees_config.load()
             found = headroom.envelope(cfg, headroom.readings(cfg, now=NOW, cloud_only=True), NOW)
+            found["config_path"] = "/Users/me/.config/thebees/config.yaml"
     return json.dumps(found, indent=2) + "\n"
 
 
@@ -119,7 +130,7 @@ class GoldenTest(unittest.TestCase):
 
     def test_every_object_has_exactly_the_contract_keys(self):
         self.assertEqual(set(self.envelope), {
-            "schema", "now", "daily_pct", "floor_pct", "refresh_minutes", "best", "vendors", "accounts", "seats",
+            "schema", "now", "config_path", "daily_pct", "floor_pct", "refresh_minutes", "best", "vendors", "accounts", "seats",
         })
         self.assertEqual((self.envelope["schema"], self.envelope["now"]), (1, NOW))
         for name, account in self.accounts.items():
@@ -147,7 +158,7 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(self.envelope["best"], "claude:claude")
         self.assertEqual(self.envelope["vendors"], [
             {"vendor": "anthropic", "account_id": "claude:claude"},
-            {"vendor": "google", "account_id": "agy:agy:Gemini Models"},
+            {"vendor": "google", "account_id": "agy:default:Gemini Models"},
             {"vendor": "openai", "account_id": "codex:~/.codex"},
         ])
         blocked = self.accounts["claude-blocked"]
@@ -208,6 +219,116 @@ class ContractCase(LiveCase):
         put_limits(self.state, account, time.time(), **used)
 
 
+class CommandLineTest(ContractCase):
+    def test_the_report_names_the_config_file_it_read(self):
+        self.use(SECTION)
+        path = self.env["THEBEES_CONFIG"]
+        legacy = os.path.join(self.home, ".config", "swarm", "config.yaml")
+        for value, expected in ((path, path), (os.path.relpath(path), path), ("", legacy)):
+            with self.subTest(value=value):
+                write(legacy, SECTION, time.time())
+                self.assertEqual(self.envelope("--cloud-only", env={"THEBEES_CONFIG": value})["config_path"], expected)
+
+    def test_report_flags_are_refused_where_they_would_do_nothing(self):
+        ran = os.path.join(self.tmp, "ran")
+        for mode in (("detect",), ("refresh",), ("--pick", "worker"), ("tee", "--", "/usr/bin/touch", ran)):
+            for flag in ("--cloud-only", "--refresh"):
+                with self.subTest(mode=mode, flag=flag):
+                    res = self.thebees("headroom", flag, *mode)
+                    self.assertEqual((res.returncode, res.stdout), (2, ""))
+                    self.assertEqual(len(res.stderr.splitlines()), 1, res.stderr)
+                    self.assertIn(f"with {mode[0]}", res.stderr)
+        self.assertFalse(os.path.exists(ran))
+
+    def test_an_agy_command_must_be_a_list_of_words_and_is_not_repeated(self):
+        for bad in ("sk-hunter2", "[]", "[agy, 5]", "{sk-hunter2: 1}", "''"):
+            with self.subTest(command=bad):
+                self.use(SECTION + f"seats:\n  claude: {{kind: claude}}\n  agy: {{kind: agy, command: {bad}}}\n")
+                res = self.thebees("headroom", "--cloud-only", "--json")
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("seats.agy.command must be a non-empty list of strings", res.stderr)
+                self.assertNotIn("sk-hunter2", res.stderr)
+        self.use(SECTION + "seats:\n  agy: {kind: agy, command: null}\n")
+        self.assertEqual(self.accounts("--cloud-only")["agy"]["id"], "agy:default:Gemini Models")
+
+    def test_a_command_that_is_no_list_on_a_borrowed_agy_meter_does_not_abort_the_report(self):
+        self.use(SECTION + "seats:\n  claude: {kind: claude}\n  tool: {kind: cmd, command: 123, meter: agy}\n")
+        self.limits(week=40)
+        for flags in (("--cloud-only",), ("--cloud-only", "--refresh")):
+            with self.subTest(flags=flags):
+                states = {name: account["state"] for name, account in self.accounts(*flags).items()}
+                self.assertEqual(states, {"claude": "ok", "tool": "failed"})
+
+
+class StopTest(ContractCase):
+    METERS = ("claude", "codex", "agy", "tool")
+
+    def hang(self):
+        """A meter of each kind that starts a child and hangs. Returns the files that will hold their pids."""
+        for name in self.METERS:
+            self.script(f"bin/{name}", f"#!/bin/sh\nsleep 60 &\necho $$ $! > '{self.tmp}/{name}.tmp'\nmv '{self.tmp}/{name}.tmp' '{self.tmp}/{name}.pids'\nwait\n")
+        self.use(
+            SECTION + "seats:\n  claude: {kind: claude}\n  codex: {kind: codex}\n  agy: {kind: agy, writes: true}\n"
+            "  tool: {kind: cmd, meter: {command: [tool]}}\n" + ROUTES % ("claude, codex, agy, tool", "")
+        )
+        return [os.path.join(self.tmp, f"{name}.pids") for name in self.METERS]
+
+    def wait_for(self, paths):
+        deadline = time.monotonic() + 8
+        while not all(os.path.exists(path) for path in paths):
+            self.assertLess(time.monotonic(), deadline, "the meters did not all start")
+            time.sleep(0.02)
+        return [int(pid) for path in paths for pid in read_text(path).split()]
+
+    def assert_no_failure_is_remembered(self):
+        names = [name for _, _, files in os.walk(os.path.join(self.state, ".headroom")) for name in files]
+        self.assertEqual([name for name in names if "failed" in name], [])
+
+    def test_a_terminated_command_takes_its_meters_with_it(self):
+        paths = self.hang()
+        for flags in (("--cloud-only", "--refresh", "--json"), ("--cloud-only", "--json"), ("refresh",), ("--pick", "worker")):
+            with self.subTest(flags=flags):
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "thebees", "headroom", *flags], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                self.addCleanup(process.kill)
+                started = paths[:-1] if flags == ("refresh",) else paths  # it never runs a command meter
+                pids = self.wait_for(started)
+                process.send_signal(signal.SIGTERM)
+                out, err = process.communicate(timeout=10)
+                self.assertEqual((process.returncode, out, err), (128 + signal.SIGTERM, b"", b""))
+                for pid in pids:
+                    self.assertTrue(wait_gone(pid), f"pid {pid} outlived the command")
+                self.assert_no_failure_is_remembered()
+                for path in started:
+                    os.unlink(path)
+
+    def test_a_handler_already_in_place_still_decides_and_keeps_what_it_set(self):
+        paths = self.hang()
+
+        def leave(signum, _frame):
+            signal.signal(signum, signal.SIG_IGN)
+            raise SystemExit(7)
+
+        def terminate():
+            pids.extend(self.wait_for(paths))
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        pids = []
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, leave))
+        interrupt = signal.getsignal(signal.SIGINT)
+        sender = threading.Thread(target=terminate)
+        sender.start()
+        with self.assertRaises(SystemExit) as raised:
+            headroom.read_clouds(self.cfg(), time.time())
+        sender.join()
+        self.assertEqual(raised.exception.code, 7)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
+        for pid in pids:
+            self.assertTrue(wait_gone(pid), f"pid {pid} outlived the read")
+
+
 class CloudOnlyTest(ContractCase):
     CONFIG = SECTION + "seats:\n  claude: {kind: claude}\n"
 
@@ -246,7 +367,9 @@ class CloudOnlyTest(ContractCase):
     def test_without_a_config_file_the_default_metered_seats_are_listed(self):
         self.assertFalse(os.path.exists(self.env["THEBEES_CONFIG"]))
         found = self.envelope("--cloud-only")
-        self.assertEqual([account["name"] for account in found["accounts"]], ["claude", "codex", "agy"])
+        self.assertEqual([(a["name"], a["state"], a["reason"], a["windows"]) for a in found["accounts"]], [
+            ("claude", "unknown", "no_data", []), ("codex", "unknown", "no_data", []), ("agy", "failed", "meter_failed", []),
+        ])
         self.assertIsNone(found["best"])
         self.assertEqual(set(found["seats"]), {"claude", "codex", "agy", "omp", "cmd"})
 
@@ -325,6 +448,32 @@ class RefreshTest(ContractCase):
         accounts = self.accounts("--cloud-only", "--refresh")
         self.assertEqual([accounts[name]["state"] for name in ("agy", "other")], ["failed", "failed"])
 
+    def test_a_failed_refresh_is_flagged_on_an_account_that_keeps_its_cached_windows(self):
+        self.fake_claude("claude", body="exit 3\n")
+        self.fake_codex(body="exit 3\n")
+        self.fake_agy("exit 3\n")
+        self.use(SECTION + "seats:\n  claude: {kind: claude}\n  codex: {kind: codex}\n  agy: {kind: agy, command: [fake-agy]}\n")
+        self.limits(week=40)
+        put_quota(["fake-agy"], time.time(), week_free=70)
+        self.put_codex_rollout([(self.stamp(1), {"secondary": {"used_percent": 30, "window_minutes": 10080, "resets_at": time.time() + DAY}})])
+        cached = self.accounts("--cloud-only")
+        forced = self.accounts("--cloud-only", "--refresh")
+        for name in ("claude", "codex", "agy"):
+            with self.subTest(account=name):
+                self.assertEqual((cached[name]["refresh_failed"], cached[name]["note"]), (False, ""))
+                self.assertEqual((forced[name]["refresh_failed"], forced[name]["busy"], forced[name]["state"]), (True, False, "ok"))
+                self.assertEqual([w["used"] for w in forced[name]["windows"]], [w["used"] for w in cached[name]["windows"]])
+                self.assertIn("live refresh failed", forced[name]["note"])
+
+    def test_a_failed_refresh_of_a_sibling_wrapper_is_named_in_the_accounts_note(self):
+        table = self.script("quota.tsv", f"{headroom.AGY_POOL}\tWeekly Limit Remaining\t70%\t{iso(time.time() + DAY)}\n", executable=False)
+        self.script("bin/agy-a", f"#!/bin/sh\ncat '{table}'\n")
+        self.script("bin/agy-b", "#!/bin/sh\nexit 3\n")
+        self.use(SECTION + "seats:\n  a: {kind: agy, pool: p, command: [agy-a]}\n  b: {kind: agy, pool: p, command: [agy-b]}\n")
+        account = self.accounts("--cloud-only", "--refresh")["a"]
+        self.assertEqual((account["state"], account["refresh_failed"]), ("ok", True))
+        self.assertTrue(account["note"].startswith("b: "), account["note"])
+
     def test_the_refresh_action_keeps_its_own_json_shape(self):
         self.fake_claude("claude", self.claude_report())
         self.use(SECTION + "seats:\n  claude: {kind: claude}\n")
@@ -394,6 +543,31 @@ class ReserveTest(ContractCase):
         self.assertIsNone(apart["reserve_pct"])
         self.assertEqual(json.loads(self.pick().stdout)["harness"], "apart")
 
+    def test_a_pick_waits_for_the_new_reading_of_an_alias_that_lost_the_refresh_race(self):
+        report = self.script("report.txt", self.claude_report(week=25, session=20), executable=False)
+        self.fake_claude("claude", body=f'sleep 1; cat "{report}"\n')
+        self.use(SECTION + "seats:\n  claude: {kind: claude, reserve_pct: 80}\n  omp: {kind: omp, meter: claude, account: claude}\n"
+                 + ROUTES % ("claude, omp", ""))
+        self.limits(week=10, age_s=7200)
+        self.assert_nothing_to_pick()
+
+    def test_one_wrapper_at_the_reserve_holds_every_wrapper_on_the_account(self):
+        self.use(
+            SECTION + "seats:\n  stale: {kind: agy, pool: p, writes: true, command: [agy-a]}\n"
+            "  full: {kind: agy, pool: p, command: [agy-b], reserve_pct: 80}\n" + ROUTES.replace("{min", "{writes: true, min") % ("stale, full", "")
+        )
+        put_quota(["agy-a"], time.time(), week_free=90)
+        put_quota(["agy-b"], time.time(), week_free=75)
+        found = self.envelope("--cloud-only")
+        account, = found["accounts"]
+        self.assertEqual((account["state"], account["reason"], account["score"]), ("throttled", "reserve", None))
+        self.assertEqual(account["windows"][0]["used"], 25.0)
+        self.assertEqual({scored["reason"] for scored in account["seat_scores"]}, {"reserve"})
+        self.assertIsNone(found["best"])
+        self.assertIn("another seat", found["seats"]["stale"]["note"])
+        self.assertEqual(headroom.scores(self.cfg(), {"stale"}), {"stale": "reserved"})
+        self.assert_nothing_to_pick()
+
     def test_a_model_with_its_own_limit_cannot_use_a_reserved_seat(self):
         self.use(self.SEATS + ROUTES % ("claude", ", limit: fable"))
         self.limits(week=25, fable=(0, DAY))
@@ -450,12 +624,12 @@ class AccountTest(ContractCase):
         put_quota(home_b, time.time(), week_free=60)
         found = self.envelope("--cloud-only")
         self.assertEqual([(account["id"], account["seats"]) for account in found["accounts"]], [
-            ("agy:env HOME=/tmp/a agy:Gemini Models", ["a", "a-again"]),
-            ("agy:env HOME=/tmp/b agy:Gemini Models", ["b"]),
-            ("agy:env HOME=/tmp/a agy:Other", ["a-pool"]),
+            ("agy:cmd-" + digest(home_a) + ":Gemini Models", ["a", "a-again"]),
+            ("agy:cmd-" + digest(home_b) + ":Gemini Models", ["b"]),
+            ("agy:cmd-" + digest(home_a) + ":Other", ["a-pool"]),
         ])
         merged = found["accounts"][0]
-        self.assertEqual(merged["command"], "env HOME=/tmp/a agy")
+        self.assertIsNone(merged["command"])
         self.assertEqual(merged["score"], merged["seat_scores"][1]["score"])
         self.assertEqual(found["best"], merged["id"])
 
@@ -470,7 +644,7 @@ class AccountTest(ContractCase):
         self.assertTrue(blocked["blocked"])
         self.assertEqual((blocked["state"], blocked["score"]), ("ok", blocked["seat_scores"][1]["score"]))
         self.assertIn("blocked: out of credits", blocked["note"])
-        self.assertEqual(found["best"], "agy:env HOME=/tmp/b agy:Gemini Models")
+        self.assertEqual(found["best"], found["accounts"][1]["id"])
         self.assertEqual(found["vendors"], [{"vendor": "google", "account_id": found["best"]}])
 
     def test_agy_seats_with_explicit_pool_group_across_distinct_wrappers(self):
@@ -487,8 +661,8 @@ class AccountTest(ContractCase):
         put_quota(worker_cmd, time.time(), week_free=75)
         found = self.envelope("--cloud-only")
         self.assertEqual([(account["id"], account["seats"]) for account in found["accounts"]], [
-            ("agy:pool:agy:Gemini Models", ["agy", "agy-worker"]),
-            ("agy:pool:agy-claude:Claude and GPT models", ["agy-claude", "agy-claude-worker"]),
+            ("agy:pool-agy:Gemini Models", ["agy", "agy-worker"]),
+            ("agy:pool-agy-claude:Claude and GPT models", ["agy-claude", "agy-claude-worker"]),
         ])
         self.assertEqual({found["seats"][name]["score"] for name in ("agy", "agy-worker")}, {"reserved"})
 
@@ -503,7 +677,7 @@ class AccountTest(ContractCase):
         )
         put_quota(["agy"], time.time(), week_free=75)
         found = self.envelope("--cloud-only")
-        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:agy:Gemini Models", ["agy", "agy-worker"])])
+        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:default:Gemini Models", ["agy", "agy-worker"])])
         self.assertEqual({found["seats"][n]["score"] for n in ("agy", "agy-worker")}, {"reserved"})
         self.assertNotEqual(self.thebees("headroom", "--pick", "worker").returncode, 0)
 
@@ -518,7 +692,7 @@ class AccountTest(ContractCase):
         put_quota(["agy-a"], time.time(), week_free=75)
         put_quota(["agy-b"], time.time(), week_free=75)
         found = self.envelope("--cloud-only")
-        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:pool:agy:Gemini Models", ["agy", "agy-worker"])])
+        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:pool-agy:Gemini Models", ["agy", "agy-worker"])])
         self.assertEqual({found["seats"][n]["score"] for n in ("agy", "agy-worker")}, {"reserved"})
         self.assertNotEqual(self.thebees("headroom", "--pick", "worker").returncode, 0)
 
@@ -531,7 +705,7 @@ class AccountTest(ContractCase):
             + ROUTES % ("a, b", "")
         )
         found = self.envelope("--cloud-only")
-        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:agy:Gemini Models", ["a", "b"])])
+        self.assertEqual([(a["id"], a["seats"]) for a in found["accounts"]], [("agy:default:Gemini Models", ["a", "b"])])
         self.assertEqual({found["seats"][n]["score"] for n in ("a", "b")}, {"reserved"})
         self.assertNotEqual(self.thebees("headroom", "--pick", "worker").returncode, 0)
 
@@ -660,24 +834,100 @@ class AccountTest(ContractCase):
         default_codex = {"CODEX_HOME": os.path.join(self.home, ".codex")}
         work_codex = {"CODEX_HOME": os.path.join(self.home, ".codex work")}
         launcher = ["env", "CLAUDE_CONFIG_DIR=/x/.claude-work", "claude"]
+        default_claude = "env -u CLAUDE_CONFIG_DIR claude"
+        owned = {"CLAUDE_CONFIG_DIR": os.path.join(self.home, ".claude-mine")}
+        agy_id = f"agy:cmd-{digest(['my agy', '5'])}:Gemini Models"
         for seat, env, expected in (
-            ({"kind": "claude"}, {}, ("claude:claude", "claude")),
+            ({"kind": "claude"}, {}, ("claude:claude", default_claude)),
+            ({"kind": "claude"}, owned, ("claude:claude-mine", "CLAUDE_CONFIG_DIR=~/.claude-mine claude")),
+            ({"kind": "claude", "account": "claude"}, owned, ("claude:claude", default_claude)),
+            ({"kind": "claude", "launcher": ["env", "-u", "CLAUDE_CONFIG_DIR", "claude"]}, owned, ("claude:claude", default_claude)),
             ({"kind": "claude", "account": ".claude-rush"}, {}, ("claude:claude-rush", "CLAUDE_CONFIG_DIR=~/.claude-rush claude")),
             ({"kind": "claude", "account": "rush", "launcher": ["claude"]}, {}, ("claude:rush", "CLAUDE_CONFIG_DIR=~/.rush claude")),
-            ({"kind": "claude", "launcher": launcher}, {}, ("claude:claude-work", "env CLAUDE_CONFIG_DIR=/x/.claude-work claude")),
+            ({"kind": "claude", "launcher": launcher}, {}, ("claude:claude-work", "CLAUDE_CONFIG_DIR=/x/.claude-work claude")),
             ({"kind": "claude", "launcher": ["claude-sigint"]}, {}, ("claude:claude-sigint", "claude-sigint")),
+            ({"kind": "claude", "launcher": ["claude-work", "--key", "k"]}, {}, ("claude:claude-work", "CLAUDE_CONFIG_DIR=~/.claude-work claude")),
+            ({"kind": "claude", "account": "rush", "launcher": ["env", "API_KEY=k", "claude"]}, {}, ("claude:rush", "CLAUDE_CONFIG_DIR=~/.rush claude")),
             ({"kind": "omp", "meter": "claude", "account": "rush", "launcher": ["my-omp"]}, {}, ("claude:rush", "CLAUDE_CONFIG_DIR=~/.rush claude")),
-            ({"kind": "codex"}, default_codex, ("codex:~/.codex", "codex")),
+            ({"kind": "codex"}, default_codex, ("codex:~/.codex", "env -u CODEX_HOME codex")),
+            ({"kind": "codex", "launcher": ["env", "CODEX_HOME=~/.codex/", "codex"]}, work_codex, ("codex:~/.codex", "env -u CODEX_HOME codex")),
             ({"kind": "codex"}, work_codex, ("codex:~/.codex work", "CODEX_HOME=~/'.codex work' codex")),
             ({"kind": "codex", "launcher": ["env", "CODEX_HOME=/x/codex", "codex"]}, {}, ("codex:/x/codex", "CODEX_HOME=/x/codex codex")),
-            ({"kind": "agy"}, {}, ("agy:agy:Gemini Models", "agy")),
-            ({"kind": "agy", "command": ["my agy", 5]}, {}, ("agy:'my agy' 5:Gemini Models", "'my agy' 5")),
+            ({"kind": "agy"}, {}, ("agy:default:Gemini Models", "agy")),
+            ({"kind": "agy", "command": ["my agy", "5"]}, {}, (agy_id, None)),
+            ({"kind": "agy", "command": ["my agy"]}, {}, (f"agy:cmd-{digest(['my agy'])}:Gemini Models", "'my agy'")),
             ({"kind": "cmd", "meter": {"command": ["m"]}}, {}, ("command:s", None)),
             ({"kind": "omp"}, {}, (None, None)),
             ({"kind": "claude", "local": True}, {}, (None, None)),
         ):
             with self.subTest(seat=seat, env=env):
                 self.assertEqual(described(seat, **env), expected)
+
+    def test_a_borrowed_claude_account_opens_the_way_its_own_seat_does(self):
+        cfg = {"seats": {
+            "omp": {"kind": "omp", "meter": "claude", "account": "claude-sigint"},
+            "claude": {"kind": "claude", "launcher": ["/opt/bin/claude-sigint"]},
+        }}
+        self.assertEqual(headroom.interactive_command(cfg, "omp"), "/opt/bin/claude-sigint")
+
+    def test_credentials_in_a_launcher_never_reach_the_report(self):
+        secret = "sk-hunter2"
+        self.use(
+            SECTION + "seats:\n"
+            f"  claude: {{kind: claude, launcher: [env, ANTHROPIC_API_KEY={secret}, claude, --token, {secret}]}}\n"
+            f"  codex: {{kind: codex, launcher: [env, OPENAI_API_KEY={secret}, codex, -c, 'key={secret}']}}\n"
+            f"  agy: {{kind: agy, command: [env, GEMINI_API_KEY={secret}, agy]}}\n"
+            f"  pooled: {{kind: agy, pool: p, command: [agy-a, {secret}]}}\n"
+            f"  pooled-too: {{kind: agy, pool: p, command: [agy-b, {secret}]}}\n"
+            f"  inline: {{kind: agy, command: ['KEY={secret}']}}\n"
+            f"  tool: {{kind: cmd, meter: {{command: [no-such-meter, {secret}]}}}}\n"
+        )
+        for flags in (("--cloud-only", "--json"), ("--cloud-only", "--refresh", "--json"), ("--cloud-only",), ("refresh",)):
+            with self.subTest(flags=flags):
+                res = self.thebees("headroom", *flags)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotIn(secret, res.stdout + res.stderr)
+        commands = {name: account["command"] for name, account in self.accounts("--cloud-only").items()}
+        self.assertEqual(commands, {
+            "claude": "env -u CLAUDE_CONFIG_DIR claude", "codex": f"CODEX_HOME={self.codex} codex",
+            "agy": None, "pooled": None, "inline": None, "tool": None,
+        })
+
+    def test_agy_accounts_whose_names_hold_colons_never_share_an_id_or_a_reserve(self):
+        pooled = "kind: agy, pool: '%s', meter: {agy: '%s'}, command: [%s]"
+        self.use(
+            SECTION + "seats:\n"
+            "  one: {kind: agy, command: ['quota:a'], meter: {agy: b}, reserve_pct: 80}\n"
+            "  two: {kind: agy, command: [quota], meter: {agy: 'a:b'}}\n"
+            "  named: {kind: agy, command: ['pool:work'], meter: {agy: b}}\n"
+            f"  p1: {{{pooled % ('x:y', 'z', 'w1')}, reserve_pct: 80}}\n  p2: {{{pooled % ('x:y', 'z', 'w2')}}}\n"
+            f"  q1: {{{pooled % ('x', 'y:z', 'w3')}}}\n  q2: {{{pooled % ('x', 'y:z', 'w4')}}}\n"
+        )
+        cfg = self.cfg()
+        groups = {}
+        for name in ("one", "two", "named", "p1", "p2", "q1", "q2"):
+            groups.setdefault(headroom.meter_key(cfg, name), []).append(name)
+        self.assertEqual(list(groups.values()), [["one"], ["two"], ["named"], ["p1", "p2"], ["q1", "q2"]])
+        self.assertEqual([headroom.reserve_of(cfg, name) for name in ("one", "two", "p2", "q1")], [80.0, 0.0, 80.0, 0.0])
+
+    def test_a_ready_account_shows_the_note_of_the_seat_that_can_be_picked(self):
+        self.use(SECTION + "seats:\n  a: {kind: agy, command: [agy]}\n  b: {kind: agy, command: [agy]}\n")
+        put_quota(["agy"], time.time(), week_free=90)
+        block("a")
+        found = self.envelope("--cloud-only")
+        account, = found["accounts"]
+        self.assertEqual((found["best"], account["blocked"], account["note"]), (account["id"], False, ""))
+        self.assertIn("blocked", found["seats"]["a"]["note"])
+
+    def test_two_spellings_of_one_codex_home_share_the_live_reading(self):
+        _, calls = self.fake_codex(live=self.codex_live())
+        self.use(
+            SECTION + "seats:\n  codex: {kind: codex}\n"
+            f"  omp: {{kind: omp, meter: codex, launcher: [env, 'CODEX_HOME={self.codex}/', omp]}}\n"
+        )
+        found = self.envelope("--cloud-only", "--refresh")
+        self.assertEqual(len(self.calls(calls)), 1)
+        self.assertEqual([found["seats"][name]["windows"][1]["used"] for name in ("codex", "omp")], [35.0, 35.0])
 
     def test_resets_that_have_passed_roll_in_windows_and_limits(self):
         self.use(SECTION + "seats:\n  claude: {kind: claude}\n")

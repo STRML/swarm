@@ -37,6 +37,8 @@ Plain copy (no `git subtree`): `STRML/headroom` has 7 commits and `thebees` squa
 ### CLI flags
 
 - `--cloud-only`: skips Redis connection (`connect_if_local`) and `local.status()` / `probe_all` (up to 30 s per local endpoint). Guarantees an unresponsive local server cannot time out the app.
+- Both flags exit `2` with `tee`, `detect`, `refresh` or `--pick`, where they would do nothing.
+- SIGTERM kills every running meter's process group and exits `143`, so a timed-out or cancelled app call leaves no meter behind.
 - `--refresh`: forces a live refresh of cloud seats (same flock and deduplication as `headroom refresh`), then prints the exact same `schema: 1` JSON envelope (with `busy: true` on any account whose flock was held by another process). One subprocess, one decoder. (`thebees headroom refresh --json` stays backwards-compatible for existing callers.)
 
 ### Top-level JSON envelope
@@ -47,6 +49,7 @@ Existing keys (`daily_pct`, `floor_pct`, `refresh_minutes`, `seats`) stay intact
 |---|---|---|
 | `schema` | `int` | Starts at `1`. Additive keys never bump `schema`; removing/renaming keys or changing types bumps it. Missing `schema` (or old CLI exit 2 rejecting `--cloud-only`/`--refresh`) -> app shows "Update thebees". `schema > 1` -> app shows "Update Headroom". Neither partially decodes. |
 | `now` | `float` | Unix epoch seconds from a single injected `now` in `readings(cfg, r, now=now, cloud_only=...)`. Used for deterministic golden fixtures, client-side countdown/age math, and `busy` cache-advancement checks. |
+| `config_path` | `string` | Absolute path of the config file Python resolved (it may not exist). Settings opens this path and never works it out again. |
 | `best` | `string \| null` | `accounts[].id` of the single recommended account, or `null` if none is ready. Picked in Python: highest `score` among accounts with `state == "ok"` and `blocked == false`; ties break by `accounts` order. |
 | `vendors` | `[VendorSummary]` | Ordered array `[{vendor, account_id}]` in vendor first-appearance order, pre-selecting each vendor's representative for the default `vendorRings` menu bar icon: `best` if in that vendor, else highest-scoring ready unblocked account in that vendor, else lowest-used account (by 7d else 5h), else first account in that vendor. |
 | `accounts` | `[Account]` | Ordered array of metered cloud accounts, grouped contiguously by vendor first-appearance order in `cfg["seats"]`, then config order within each vendor. Excludes local seats and seats with `meter == null` (never string-sniffing `"no meter configured"`). **Includes failed metered accounts** (`state: "failed"`, `windows: []`). |
@@ -57,7 +60,7 @@ One helper `headroom.meter_key(cfg, name)` defines `accounts[].id`, `seats[name]
 
 - `claude`: `"claude:<claude_account>"` (e.g. `claude:claude`, `claude:claude-rush`)
 - `codex`: `"codex:<codex_home>"` with `$HOME` collapsed to `~` (e.g. `codex:~/.codex`, `codex:~/.codex-work`); `refresh_target_key` extends with `tuple(codex_live_cmd)`
-- `agy`: `"agy:<shlex.join(command)>:<meter_pool>"` when seats sharing the account run the same command, or `"agy:pool:<pool>:<meter_pool>"` when seats sharing a resolved `pool:` run distinct wrapper commands (e.g. `agy` + `agy-worker`). Connected components within each `meter_pool` link seats sharing either `config.pool()` or `agy_command`, so mixed implicit/explicit pools and identical-command aliases always share one account and reserve, while distinct unpooled wrapper commands stay separate. `refresh_target_key` stays `("agy", tuple(command))` so one `agy -p /quota` refreshes all pools for that command.
+- `agy`: `"agy:default:<meter_pool>"` when every seat on the account runs a bare `agy`, `"agy:cmd-<12 hex of SHA-1>:<meter_pool>"` when they all run one other command (hashed, since its words may hold a credential), or `"agy:pool-<pool>:<meter_pool>"` (`:` in the pool as `%3A`) when seats sharing a resolved `pool:` run distinct wrapper commands (e.g. `agy` + `agy-worker`). Connected components within each `meter_pool` link seats sharing either `config.pool()` or `agy_command`, so mixed implicit/explicit pools and identical-command aliases always share one account and reserve, while distinct unpooled wrapper commands stay separate. `refresh_target_key` stays `("agy", tuple(command))` so one `agy -p /quota` refreshes all pools for that command.
 - `command`: `"command:<seat_name>"`
 - `local` or `meter is None`: `None` (excluded from `accounts`)
 
@@ -83,11 +86,12 @@ Using `account_id` on `seats[name]` avoids colliding with the Claude seat config
 | `reserve_pct` | `float \| null` | Effective account reserve % when active (`> floor_pct`), else `null`. |
 | `blocked` | `bool` | Orthogonal to `state`/`reason`. `true` when every seat in this account has an active block mark (`blocks_for(cfg)`). Blocked accounts are excluded from `best`. |
 | `busy` | `bool` | `true` when a live refresh hit the refresh flock (`refresh_status == "busy"`) and returned cached data. |
+| `refresh_failed` | `bool` | `true` when the last live read of any seat on the account failed. The row may still be `ok` on cached windows, and `note` carries the failure. |
 | `rolled` | `bool` | `any(w["rolled"] for w in windows)`. |
 | `age_s` | `float \| null` | Seconds since cache/live reading at `now`. |
 | `source` | `string \| null` | `"live" \| "session" \| null`. |
 | `note` | `string` | Human-readable diagnostic/failure/block text for tooltips and error lines; never parsed for logic. |
-| `command` | `string \| null` | Shell-joined interactive CLI command for click-to-copy, derived from the lead seat (`launcher` for `claude`, `CODEX_HOME=... codex` or `codex` for `codex`, `command` for `agy`, `null` for `command` meter). |
+| `command` | `string \| null` | Shell command that opens the lead seat's login, for click-to-copy: `CLAUDE_CONFIG_DIR=... claude`, `CODEX_HOME=... codex`, `env -u ...` for a default login, a bare `claude-*` wrapper, or a one-word agy command. `null` for any other agy command and for the `command` meter. Never repeats a launcher's other variables or flags, which may hold a credential. |
 
 ### Minimal additive keys on `seats[name]`
 
@@ -97,7 +101,7 @@ Keep `seats[name]` minimal: existing keys plus `account_id` and `resets_at` insi
 
 - **Config (`config.py::check_meter`):** optional `seats.<name>.reserve_pct`, finite float in `[0, 100)` (rejects bool, NaN/inf, `< 0`, `>= 100`).
 - **Floor precedence (matches Headroom):** when `reserve_pct is None` or `reserve_pct <= floor_pct`, reserve is inactive and ordinary `floor_pct` applies.
-- **Account-wide consistency:** `effective_reserve_pct` for any seat is `max(seat.reserve_pct)` across all seats sharing its `meter_key`. A sibling seat on the same subscription cannot spend past the reserve.
+- **Account-wide consistency:** `effective_reserve_pct` for any seat is `max(seat.reserve_pct)` across all seats sharing its `meter_key`. A sibling seat on the same subscription cannot spend past the reserve. Once one seat reads `"reserved"`, `propagate_reserved()` marks every seat on that `meter_key` in both `readings()` and `scores()`, so a sibling with an older cache is never picked.
 - **Named limits exemption:** `reserve_pct` applies only to the seat's primary long window in `score()`, **not** to per-model named `limits` (`scored_limits()` passes `reserve_pct=0.0`).
 - **Exact `(state, reason, seat_score)` precedence** (hard reserve evaluated **before** floor and limit checks so overlapping thresholds cannot downgrade a reserved seat to `"throttled"`):
   1. `failed == True` -> `state="failed"`, `reason="meter_failed"`, seat score `"failed"`.
@@ -129,7 +133,7 @@ Keep `seats[name]` minimal: existing keys plus `account_id` and `resets_at` insi
 - **Rendering & preferences:**
   - Renders `accounts` in exact Python order (drawing a subtle divider whenever `vendor` changes; since Python groups contiguously by vendor, each vendor appears once). Default `vendorRings` icon reads `envelope.vendors` directly — zero grouping, sorting, or argmax in Swift.
   - Uses `envelope.best` for header recommendation, star pill, and `⌘C` / Enter default; row click copies `account.command` (no-op when `null`).
-  - Settings keeps Display prefs (icon mode, dual-slot pins keyed by stable `account.id`, titles, used/remaining, semantic colors, refresh cadence, launch at login), adds a `thebees` binary path override field, and replaces "Edit JSON…" + the Subscriptions tab with "Open thebees config…" (opens `$THEBEES_CONFIG` or `~/.config/thebees/config.yaml`, hinting `thebees init` when absent).
+  - Settings keeps Display prefs (icon mode, dual-slot pins keyed by stable `account.id`, titles, used/remaining, semantic colors, refresh cadence, launch at login), adds a `thebees` binary path override field, and replaces "Edit JSON…" + the Subscriptions tab with "Open thebees config…" (opens the envelope's `config_path`, hinting `thebees init` when absent).
   - Speed section (`search-sessions`) is unchanged.
 
 ### Explicit file split & removals
@@ -155,10 +159,10 @@ Keep `seats[name]` minimal: existing keys plus `account_id` and `resets_at` insi
 | 6 | CLI/app skew (old CLI rejecting `--cloud-only`/`--refresh` with exit 2, JSON missing `schema`, or `schema > 1`) | Exit-2 unrecognized flag or missing `schema` -> "Update thebees"; `schema: 99` -> "Update Headroom"; no partial decode | Swift: fake CLI exit 2 with `unrecognized arguments: --cloud-only`, fixture without `schema`, fixture with `schema: 99` |
 | 7 | `⌘R` collides with worker refresh flock (`busy`) on a still-valid cache (including a cache updated between the prior poll and `⌘R`, or missing cache), or concurrent open/timer | Coalesced tasks don't cancel `⌘R`; `busy: true` records `busyReadingAt` from the busy response itself and clears only when `newReadingAt > busyReadingAt + 0.01` (or `nil -> non-nil` for missing data) within the 13 s bound; otherwise stays marked stale | Python E2E (new concurrent flock `busy` test) + Swift fake CLI tests covering both timelines (intervening cache write `400 -> 940 -> 940 -> 1005`, missing-cache `nil -> nil -> 1005`, and timeout-to-stale) |
 | 8 | Redis down | `thebees headroom --json` and `--cloud-only --json` both succeed for cloud seats | Python E2E (new test with unreachable `THEBEES_REDIS_URL`) |
-| 9 | No `config.yaml` (defaults-only first run / upgrade) | Succeeds with `DEFAULT_SEATS` (`claude`, `codex`, `agy`; `omp`/`cmd` omitted via `meter == null`); empty/unknown state points to `thebees init` | Python E2E (missing config file) + Swift defaults-only fixture test |
+| 9 | No `config.yaml` (defaults-only first run / upgrade) | Succeeds with `DEFAULT_SEATS` (`claude`, `codex`, `agy`; `omp`/`cmd` omitted via `meter == null`): `claude` and `codex` are `unknown`, and `agy` is `failed` when it is not installed; that state points to `thebees init` | Python E2E (missing config file) + Swift defaults-only fixture test |
 | 10 | Meter failed for one seat (`failed: true, windows: []`) | Failed metered account still appears in `accounts[]` with `state: "failed"` and `note`; healthy rows draw normally; unmetered seats absent | Golden fixture + Python & Swift assertions |
 | 11 | Seat at/under `reserve_pct` (overlapping short-window `< floor_pct`, sole overdue block mark, sibling seat on same account, limit-qualified model, custom picker `"reserved"`) | Hard reserve evaluated before floor/limit -> `"reserved"` score; `seat_rank`/`model_rank` return `RESERVED` sentinel (no `float()` crash); `candidates()` skips before `if marks:`; sibling inherits max `reserve_pct`; `limits` unaffected; `reserve_pct <= floor_pct` ignored | Python E2E covering all five cases + golden fixture |
-| 12 | Multiple seats share one account with different weights (`agy` 1.0, `agy-worker` 0.5), distinct `agy` wrapper commands (`env HOME=/tmp/a agy` vs `env HOME=/tmp/b agy`), or blocked seats | Identical-command aliases share one `accounts[]` row with `seats` + `seat_scores`; distinct `agy` argv wrappers stay separate accounts; lead seat `command` copied; blocked account excluded from `best`; `vendors[]` picks representative per vendor | Python E2E + golden fixture + Swift assertions |
+| 12 | Multiple seats share one account with different weights (`agy` 1.0, `agy-worker` 0.5), distinct `agy` wrapper commands (`env HOME=/tmp/a agy` vs `env HOME=/tmp/b agy`), or blocked seats | Identical-command aliases share one `accounts[]` row with `seats` + `seat_scores`; distinct `agy` argv wrappers stay separate accounts; lead seat's login `command` copied; blocked account excluded from `best`; `vendors[]` picks representative per vendor | Python E2E + golden fixture + Swift assertions |
 | 13 | Window with a past reset | Rolled window (`used: 0`, next `resets_at`, `rolled: true`) in both `windows` and `limits` | Python E2E + golden fixture |
 | 14 | Golden JSON drifts from `thebees` output | Python test regenerates with fixed `now` and diffs `tests/fixtures/headroom-readings.json`; Swift test decodes that exact file; macOS CI triggers on fixture + `headroom.py` + `config.py` + app + workflow | Contract tests on both sides + `.github/workflows/headroom-mac.yml` path filter |
 

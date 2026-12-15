@@ -1513,8 +1513,8 @@ def build_parser():
         help="refresh: refresh cloud seats live; tee: cache a status line's rate limits; detect: read-only inventory",
     )
     options.add_argument("--scores", action="store_true", help="print one JSON object of seat scores, as a picker does")
-    options.add_argument("--cloud-only", action="store_true", help="leave out local seats, with no Redis connection or server probe")
-    options.add_argument("--refresh", action="store_true", help="read every cloud seat live first, then print as usual")
+    options.add_argument("--cloud-only", action="store_true", help="report: leave out local seats, with no Redis connection or server probe")
+    options.add_argument("--refresh", action="store_true", help="report: read every cloud seat live first, then print as usual")
     options.add_argument("--pick", metavar="ROLE", help="print the seat a spawn would choose for this role")
     options.add_argument("--track", help="pick: track title, for cross-vendor verifier picking")
     options.add_argument("--lens", help="pick: verifier lens name or path to .md file")
@@ -1717,7 +1717,7 @@ def main(argv=None):
     args.tail = tail
     if args.cmd == "headroom" and args.action == "tee":
         from thebees import headroom
-        return headroom.run_tee(args)  # before anything that can exit: it runs someone's status line
+        return headroom.run(args)  # before anything that can exit: it runs someone's status line
     args.room_given = args.room is not None
 
     if args.cmd is None:

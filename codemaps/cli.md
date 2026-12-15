@@ -34,7 +34,7 @@ Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lens
 
 ## Key CLI Contracts & Exit Codes
 
-- `headroom --json`: the `schema: 1` envelope (`headroom.py::envelope`). `--cloud-only` skips Redis and local probes; `--refresh` reads live through `refresh_clouds` and prints the same envelope, while `headroom refresh --json` keeps its own per-seat shape. An unreadable config is one `thebees config:` line on stderr and exit `1`.
+- `headroom --json`: the `schema: 1` envelope (`headroom.py::envelope`). `--cloud-only` skips Redis and local probes; `--refresh` reads live through `refresh_clouds` and prints the same envelope, while `headroom refresh --json` keeps its own per-seat shape. Both flags exit `2` with `tee`/`detect`/`refresh`/`--pick`. `config_path` is the resolved config file, and `accounts[].refresh_failed` marks a failed live read behind cached windows. SIGTERM kills the running meters and exits `143`. An unreadable config is one `thebees config:` line on stderr and exit `1`.
 - `poll` / `wait`: `0` delivered, `10` none/timeout (`store.py::RC_NONE`), `11` shutdown (`store.py::RC_SHUTDOWN`).
 - `verdicts`: `0` all expected non-retired verifiers `PASS`, `1` any `CHANGES_NEEDED`, `10` pending/`GONE`/empty.
 - `spawn`: `3` already running, `4` inside macOS Seatbelt sandbox, `5` local-only refusal (`local.py::EXIT_REFUSED`), `2` validation error.

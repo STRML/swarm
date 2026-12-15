@@ -118,7 +118,8 @@ picks last, and it never sets the cost line for the others. A `weight` scales a 
 - At or under the reserve the seat scores `"reserved"`. This is checked before the reached limit and the floor. A `"throttled"`
   seat with an overdue block mark can still be tried when it is the last one left. A `"reserved"` seat never is.
 - Above it the seat scores only the spendable part: `(free% - reserve_pct) - daily_pct * (100 - reserve_pct) / 100 * days left`.
-- Every seat that reads the same account keeps the largest `reserve_pct` any of them sets.
+- Every seat that reads the same account keeps the largest `reserve_pct` any of them sets. Once one of them reads the reserve as
+  reached, all of them score `"reserved"`, even one whose own cache is older and shows more left.
 - A `reserve_pct` at or under `floor_pct` does nothing, and named limits (`limit: fable`) are scored without it.
 - It needs a built-in meter with a window of a day or longer. A `picker` or a command meter opts in by printing `"reserved"` for
   a seat, and a `picker` also for a `seat:limit`. An explicit `--harness` is not a pick, so it still starts the seat.
@@ -151,7 +152,8 @@ past or far ahead, a window that is not a table, and for agy a percent that is n
 window of no sensible length, or one with no used percent, is no data. A reset that is missing or null, or that agy prints as
 1970, is a window that has not started. A score that is not finite after the weight is applied, such as `1e308` with `weight: 2`, is a failed meter. Meters
 are read together under one 12 second deadline, and a meter that is late is a failed one: its process group is killed and its
-scratch folder removed before the read returns, so it leaves nothing behind. A hung agy holds up only seats that run the
+scratch folder removed before the read returns, so it leaves nothing behind. The same happens when `thebees headroom` is stopped by
+SIGTERM (exit `143`), SIGINT or SIGHUP, and no failure is remembered. A hung agy holds up only seats that run the
 same agy command. A meter command gets no stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
 
 Spawn reads the scores before it takes any lock, and runs only the meters of seats that serve a model in the role's band and may take its work, so a read-only seat is not read
@@ -169,10 +171,13 @@ reads them first. Load and free slots are still read under the locks. `weight` m
 | `--cloud-only` | Leaves out local seats. Nothing connects to Redis or probes a local server |
 | `--refresh` | Reads every cloud seat live first, with the locks of `thebees headroom refresh`, then prints the same object |
 
+Both flags shape the report only. With `tee`, `detect`, `refresh` or `--pick` they exit `2`.
+
 | Key | Holds |
 |---|---|
 | `schema` | `1`. It changes only when a key is removed, renamed or changes type |
 | `now` | The epoch second every age and countdown is measured from |
+| `config_path` | The absolute path of the config file in effect, whether or not it exists |
 | `daily_pct`, `floor_pct`, `refresh_minutes` | The `headroom:` settings in effect |
 | `best` | The `id` of the account with the highest score that is ready and not blocked, or `null` |
 | `vendors` | `[{vendor, account_id}]`: the account that stands for each vendor. That is its best ready account, else its least used, else its first |
@@ -190,10 +195,24 @@ Seats that read the same account share a row: `seats` names them, and `seat_scor
 | `unknown` | `no_data` |
 
 `blocked` is separate from `state`: every seat on the account has a block mark that is not overdue. `busy` means another process
-holds the refresh lock, so the row shows the cached reading. `note` is for people to read. `command` opens the account by hand.
+holds the refresh lock, so the row shows the cached reading. `refresh_failed` means the last live read of one of the seats failed. The
+row can still be `ok` on its cached windows, and `note` says what failed. `note` is for people to read.
+
+`command` opens the account by hand, or is `null` when there is no command to show. It names only the login:
+`CLAUDE_CONFIG_DIR=~/.claude-work claude`, `CODEX_HOME=~/.codex-work codex`, a bare `claude-*` wrapper, or a one-word agy command. The
+default login prints as `env -u CLAUDE_CONFIG_DIR claude` or `env -u CODEX_HOME codex`, so it opens even where the terminal exports
+another one. Other variables and flags of a launcher are left out, since they may hold a credential.
 
 The `id` is the meter and the login behind it: `claude:<account>`, `codex:<CODEX_HOME>` with the home directory as `~`,
-`agy:<command>:<pool>` (or `agy:pool:<pool>:<meter pool>` when seats sharing a `pool:` run distinct wrapper commands), or `command:<seat>`.
+or `command:<seat>`. An agy id ends in the meter's pool, such as `Gemini Models`, and starts with one of these:
+
+| `id` | When |
+|---|---|
+| `agy:default:<meter pool>` | The command is a bare `agy` |
+| `agy:cmd-<hash>:<meter pool>` | Any other command, as the first 12 hex digits of its SHA-1, so the words never appear |
+| `agy:pool-<pool>:<meter pool>` | Seats that share a `pool:` run different commands. A `:` in the pool's name prints as `%3A` |
+
+A `command` on an agy seat must be a non-empty list of strings.
 
 ### Commands
 

@@ -88,7 +88,9 @@ def check_seat(name, entry):
     if launcher is not None:
         isolate.refuse_terminator(launcher, f"thebees config: seats.{name}.launcher")
     command = entry.get("command")
-    if entry["kind"] == "agy" and isinstance(command, list):
+    if entry["kind"] == "agy" and command is not None:
+        if not (isinstance(command, list) and command and all(isinstance(word, str) for word in command)):
+            raise SystemExit(f"thebees config: seats.{name}.command must be a non-empty list of strings")
         isolate.refuse_terminator(command, f"thebees config: seats.{name}.command")
     if not is_local(entry):
         if "probe_timeout" in entry:

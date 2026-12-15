@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "now": 1765800000.0,
+  "config_path": "/Users/me/.config/thebees/config.yaml",
   "daily_pct": 14.0,
   "floor_pct": 5.0,
   "refresh_minutes": 10.0,
@@ -12,7 +13,7 @@
     },
     {
       "vendor": "google",
-      "account_id": "agy:agy:Gemini Models"
+      "account_id": "agy:default:Gemini Models"
     },
     {
       "vendor": "openai",
@@ -81,11 +82,12 @@
       "reserve_pct": null,
       "blocked": false,
       "busy": false,
+      "refresh_failed": false,
       "rolled": false,
       "age_s": 120.0,
       "source": "session",
       "note": "",
-      "command": "claude"
+      "command": "env -u CLAUDE_CONFIG_DIR claude"
     },
     {
       "id": "claude:claude-rush",
@@ -131,6 +133,7 @@
       "reserve_pct": 80.0,
       "blocked": false,
       "busy": false,
+      "refresh_failed": false,
       "rolled": false,
       "age_s": 120.0,
       "source": "session",
@@ -181,6 +184,7 @@
       "reserve_pct": 80.0,
       "blocked": false,
       "busy": false,
+      "refresh_failed": false,
       "rolled": false,
       "age_s": 120.0,
       "source": "session",
@@ -231,6 +235,7 @@
       "reserve_pct": null,
       "blocked": true,
       "busy": false,
+      "refresh_failed": false,
       "rolled": false,
       "age_s": 120.0,
       "source": "session",
@@ -238,7 +243,7 @@
       "command": "CLAUDE_CONFIG_DIR=~/.claude-blocked claude"
     },
     {
-      "id": "agy:agy:Gemini Models",
+      "id": "agy:default:Gemini Models",
       "name": "agy",
       "subtitle": "agy, agy-worker",
       "vendor": "google",
@@ -291,6 +296,7 @@
       "reserve_pct": null,
       "blocked": false,
       "busy": false,
+      "refresh_failed": false,
       "rolled": true,
       "age_s": 60.0,
       "source": "live",
@@ -326,11 +332,12 @@
       "reserve_pct": null,
       "blocked": false,
       "busy": false,
+      "refresh_failed": true,
       "rolled": false,
       "age_s": null,
       "source": null,
       "note": "unreadable value in the reading: secondary: resets_at is 'soon', not a number",
-      "command": "codex"
+      "command": "env -u CODEX_HOME codex"
     }
   ],
   "seats": {
@@ -461,7 +468,7 @@
         }
       ],
       "limits": {},
-      "account_id": "agy:agy:Gemini Models"
+      "account_id": "agy:default:Gemini Models"
     },
     "agy-worker": {
       "kind": "agy",
@@ -489,7 +496,7 @@
         }
       ],
       "limits": {},
-      "account_id": "agy:agy:Gemini Models"
+      "account_id": "agy:default:Gemini Models"
     },
     "codex": {
       "kind": "codex",
