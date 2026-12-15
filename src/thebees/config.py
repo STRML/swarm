@@ -13,7 +13,7 @@ import urllib.parse
 
 import yaml
 
-from thebees import blocks, isolate, lenses, rates, ratings, store
+from thebees import blocks, build_cache, isolate, lenses, rates, ratings, store
 
 MAX_PROBE_TIMEOUT = 30.0
 
@@ -517,6 +517,7 @@ def load(path=None):
         "roles": roles,
         "lenses": lenses_cfg,
         "local": parse_local(raw.get("local")),
+        "build_cache": build_cache.parse_config(raw.get("build_cache")),
         "headroom": parse_headroom({} if "headroom" in raw and raw["headroom"] is None else raw.get("headroom")),
         "queens": parse_queens(raw.get("queens")),
         "rates": rates.parse(raw.get("rates") or {}),

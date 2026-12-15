@@ -32,7 +32,7 @@ import redis
 
 from thebees import config as thebees_config
 from thebees import spawn as thebees_spawn
-from thebees import blocks, headroom, isolate, local, panel, rates, store, usage_live
+from thebees import blocks, build_cache, headroom, isolate, local, panel, rates, store, usage_live
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -1399,7 +1399,22 @@ class Worker:
 
     def run(self):
         self.lock()
+        self._cache_locks = {}
+        wt_lock = None
         try:
+            ws = getattr(self, "workspace", "")
+            sroot = store.state_root()
+            wt_lock = build_cache.lock_panel_worktree(ws, sroot)
+            if wt_lock is None and build_cache._panel_wt_root_for(ws, sroot) is not None:
+                sys.stderr.write(
+                    f"thebees worker: warning: could not acquire local worktree pin for {ws}\n"
+                )
+            cfg = getattr(self, "cfg", None)
+            _, writable = build_cache.env_for_workspace(
+                cfg, ws, base_env={},
+                seat_kind=(getattr(self, "seat", None) or {}).get("kind"), touch=False,
+            )
+            self._ensure_cache_locks(writable, cfg)
             self.record_spawn_flags()
             if exit_code := self.refuse_if_not_local():
                 return exit_code
@@ -1410,7 +1425,35 @@ class Worker:
             self.alert_cancelled.set()
             if self.alert_thread:
                 self.alert_thread.join(timeout=CHILD_CLEANUP_TIMEOUT + 1)
+            build_cache.release_cache_locks([fd for fds in self._cache_locks.values() for fd in fds])
+            self._cache_locks.clear()
+            if wt_lock is not None:
+                build_cache.release_cache_locks([wt_lock])
             self.unlock()
+
+    def _ensure_cache_locks(self, writable_dirs, cfg):
+        """Acquire `LOCK_SH` BEFORE stamping `.last_used`; returns the subset of dirs successfully locked and stamped."""
+        if not writable_dirs:
+            return []
+        locks = getattr(self, "_cache_locks", None)
+        if locks is None:
+            return []
+        root = build_cache.cache_root(cfg)
+        locked = []
+        for d in writable_dirs:
+            if d in locks:
+                if build_cache._touch_stamp(d, root=root):
+                    locked.append(d)
+                continue
+            fds = build_cache.acquire_cache_locks([d], root=root)
+            if not fds:
+                continue
+            if build_cache._touch_stamp(d, root=root):
+                locks[d] = fds
+                locked.append(d)
+            else:
+                build_cache.release_cache_locks(fds)
+        return locked
 
     def refuse_if_not_local(self):
         """In a local-only room a worker whose seat or model is not local retires at once, with a post saying why."""
@@ -2118,7 +2161,7 @@ def is_silent_reply(text):
 
 # ---- seats: (worker, prompt, session_id) -> (argv, stdin, env) ---------------
 
-def base_env(w, sid):
+def _base_env_with_cache(w, sid):
     extra_dirs = [os.path.dirname(sys.executable)]
     if os.environ.get("THEBEES_BIN"):
         extra_dirs.insert(0, os.path.dirname(os.path.abspath(os.environ["THEBEES_BIN"])))
@@ -2142,7 +2185,28 @@ def base_env(w, sid):
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",
     )
-    return env
+    ensure_locks = getattr(w, "_ensure_cache_locks", None)
+    cfg = getattr(w, "cfg", None)
+    cache_env, writable_dirs = build_cache.env_for_workspace(
+        cfg,
+        getattr(w, "workspace", ""),
+        env,
+        seat_kind=(getattr(w, "seat", None) or {}).get("kind"),
+        touch=not callable(ensure_locks),
+    )
+    if callable(ensure_locks) and writable_dirs:
+        locked_dirs = set(ensure_locks(writable_dirs, cfg))
+        unlocked_dirs = set(writable_dirs) - locked_dirs
+        if unlocked_dirs:
+            cache_env = {k: v for k, v in cache_env.items() if v not in unlocked_dirs}
+            writable_dirs = [d for d in writable_dirs if d in locked_dirs]
+    if cache_env:
+        env.update(cache_env)
+    return env, writable_dirs
+
+
+def base_env(w, sid):
+    return _base_env_with_cache(w, sid)[0]
 
 
 def isolated(seat):
@@ -2276,18 +2340,23 @@ def claude_seat(w, prompt, sid):
     return argv, prompt, env
 
 
-def codex_launch(w, sid):
-    env = base_env(w, sid)
+def _codex_launch_with_cache(w, sid):
+    env, writable_dirs = _base_env_with_cache(w, sid)
     head = launcher(w, "codex")
     if isolated(w.seat):
         env["CODEX_HOME"] = isolate.prepare_codex_home(w)
         head += isolate.codex_flags(w.seat["endpoint"])
         isolate.exempt_from_proxy(env, isolate.endpoint_host(w.seat["endpoint"]))
+    return head, env, writable_dirs
+
+
+def codex_launch(w, sid):
+    head, env, _ = _codex_launch_with_cache(w, sid)
     return head, env
 
 
 def codex_seat(w, prompt, sid):
-    head, env = codex_launch(w, sid)
+    head, env, writable_dirs = _codex_launch_with_cache(w, sid)
     model = ["-m", w.model] if w.model else []
     effort = ["-c", f"model_reasoning_effort={w.effort}"] if w.effort else []
     compact_tokens = 0 if thebees_config.is_local(w.seat) else int(getattr(w, "compact_tokens", 0) or 0)
@@ -2297,8 +2366,11 @@ def codex_seat(w, prompt, sid):
         # `codex exec resume` takes no -s and does not inherit the first turn's sandbox; without this a resumed
         # turn runs read-only and the worker cannot edit its worktree.
         sandbox = ["-c", 'sandbox_mode="workspace-write"']
+        if writable_dirs:
+            sandbox += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps(writable_dirs, ensure_ascii=False)}"]
         return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *sandbox, *model, *effort, *compact, sid, "-"], prompt, env
-    argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, *compact, "-"]
+    add_dirs = [arg for d in writable_dirs for arg in ("--add-dir", d)]
+    argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *add_dirs, *model, *effort, *compact, "-"]
     return argv, w.system_prompt() + "\n\n" + prompt, env
 
 
