@@ -116,10 +116,10 @@ git worktree add ../repo-worktrees/auth-db -b thebees/auth-db main
 3. **Write standalone brief files** for each worker containing: goal, owned files (and "do NOT touch" bounds),
    `plan-invariants.md` (if any), acceptance criteria, exact test/lint commands, commit expectations, a pre-`done`
    self-deslop step (`thebees panel-check --base <base> --workspace .` to clear `slop_signals` before committing),
-   instruction to write scratch/probe files with the `Write` tool (never Bash heredocs), and instruction to finish
-   with `thebees send --room "$R" --from <id> --to coordinator --kind done` naming its branch, full HEAD SHA, and the
-   output of the last full-suite run on that exact HEAD (explicitly naming any failing, uncompiled, or sandbox-blocked
-   suite — never summarizing red or skipped suites as passing).
+   instruction to write scratch/probe files with your file-write tool rather than a shell heredoc, and instruction to
+   finish with `thebees send --room "$R" --from <id> --to coordinator --kind done` naming its branch, full HEAD SHA, and
+   the output of the test command required by the brief on that exact HEAD (explicitly naming any failing, uncompiled,
+   or sandbox-blocked suite - never summarizing red or skipped suites as passing).
 
 4. **Spawn implementation workers ONLY** (do **not** spawn diff verifiers yet — Phase 2 verifiers must start cold once
    diffs exist). On macOS, run `thebees spawn` outside any Seatbelt sandbox (inside a sandbox it exits `4` before joining
