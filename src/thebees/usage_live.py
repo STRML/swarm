@@ -334,8 +334,10 @@ def _split_env_s(operand, environ=None):
             elif ch == "$" and k + 1 < n and operand[k + 1] == "{":
                 end = operand.find("}", k + 2)
                 if end != -1:
-                    in_token = True
-                    buf.append(env.get(operand[k + 2:end], ""))
+                    val = env.get(operand[k + 2:end], "")
+                    if val:
+                        in_token = True
+                        buf.append(val)
                     k = end + 1
                 else:
                     in_token = True

@@ -966,12 +966,16 @@ class AccountTest(ContractCase):
             (["env", f"-SCODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
             (["env", "-S", "-u CODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex", "<unset>"),
             (["env", "-S", "CODEX_HOME=${HOME}/alt-codex", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
+            (["env", "-S", "${OPTIONAL_ENV_FLAG} CODEX_HOME=${HOME}/alt-codex", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
+            (["env", "-S", "${EMPTY_ENV_FLAG} CODEX_HOME=${HOME}/alt-codex", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex", alt),
             (["env", "-S", 'CODEX_HOME="${HOME}/work\\_team"', "codex"], "codex:~/work team", "CODEX_HOME=~/'work team' codex", os.path.join(self.home, "work team")),
         ):
             with self.subTest(launcher=launcher):
                 cfg = {"seats": {"c": {"kind": "codex", "launcher": launcher}}, "headroom": None}
-                child_env = {**os.environ, "HOME": self.home, "CODEX_HOME": "/tmp/inherited-codex"}
-                with mock.patch.dict(os.environ, {"HOME": self.home, "CODEX_HOME": "/tmp/inherited-codex"}):
+                child_env = {**os.environ, "HOME": self.home, "CODEX_HOME": "/tmp/inherited-codex", "EMPTY_ENV_FLAG": ""}
+                child_env.pop("OPTIONAL_ENV_FLAG", None)
+                with mock.patch.dict(os.environ, {"HOME": self.home, "CODEX_HOME": "/tmp/inherited-codex", "EMPTY_ENV_FLAG": ""}):
+                    os.environ.pop("OPTIONAL_ENV_FLAG", None)
                     self.assertEqual(headroom.meter_key(cfg, "c"), expected_key)
                     self.assertEqual(headroom.interactive_command(cfg, "c"), expected_cmd)
                 # Verify against the real OS `env` binary so our parser matches actual runtime behavior.
@@ -981,7 +985,7 @@ class AccountTest(ContractCase):
                 ).stdout.strip()
                 self.assertEqual(actual, expected_env)
 
-        # env -S with ${HOME} shares account identity and reserve with an explicit absolute path.
+        # env -S with ${HOME} and empty/unset optional expansions shares account identity and reserve with an explicit path.
         now = time.time()
         os.makedirs(os.path.join(alt, "sessions", "2026", "12", "15"), exist_ok=True)
         event = {"timestamp": iso(now - 30), "payload": {"rate_limits": {
@@ -989,16 +993,18 @@ class AccountTest(ContractCase):
             "secondary": {"used_percent": 35, "window_minutes": 10080, "resets_at": now + 3 * DAY},
         }}}
         write(os.path.join(alt, "sessions", "2026", "12", "15", "rollout.jsonl"), json.dumps(event) + "\n", now - 30)
-        self.use(
-            SECTION + "seats:\n"
-            "  a: {kind: codex, launcher: [env, -S, 'CODEX_HOME=${HOME}/alt-codex', codex]}\n"
-            f"  b: {{kind: codex, launcher: [env, 'CODEX_HOME={alt}', codex], reserve_pct: 80}}\n"
-            + ROUTES % ("a, b", "")
-        )
-        found = self.envelope("--cloud-only")
-        self.assertEqual([(a["seats"], a["reason"]) for a in found["accounts"]], [(["a", "b"], "reserve")])
-        self.assertIsNone(found["best"])
-        self.assertEqual(self.thebees("headroom", "--pick", "worker").returncode, 1)
+        for opt_env in ({}, {"OPTIONAL_ENV_FLAG": ""}):
+            with self.subTest(opt_env=opt_env):
+                self.use(
+                    SECTION + "seats:\n"
+                    "  a: {kind: codex, launcher: [env, -S, '${OPTIONAL_ENV_FLAG} CODEX_HOME=${HOME}/alt-codex', codex]}\n"
+                    f"  b: {{kind: codex, launcher: [env, 'CODEX_HOME={alt}', codex], reserve_pct: 80}}\n"
+                    + ROUTES % ("a, b", "")
+                )
+                found = self.envelope("--cloud-only", env=opt_env)
+                self.assertEqual([(a["seats"], a["reason"]) for a in found["accounts"]], [(["a", "b"], "reserve")])
+                self.assertIsNone(found["best"])
+                self.assertEqual(self.thebees("headroom", "--pick", "worker", env=opt_env).returncode, 1)
 
     def test_pooled_account_draws_winning_seat_and_handles_mixed_blocked_and_overdue(self):
         now = time.time()
