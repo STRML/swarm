@@ -223,7 +223,7 @@ class ClaudeLiveTest(LiveCase):
         first = self.seats()["claude-sigint"]
         second = self.seats()["claude-sigint"]
         self.assertEqual(len(self.calls(calls)), 1)
-        self.assertIn("-p /usage --setting-sources  --strict-mcp-config", self.calls(calls)[0])
+        self.assertIn("-p /usage --setting-sources  --strict-mcp-config --no-session-persistence", self.calls(calls)[0])
         self.assertEqual(first["source"], "live")
         self.assertEqual(second["source"], "live")
         self.assertAlmostEqual(first["score"], 65 - 14 * 3, delta=1.5)
