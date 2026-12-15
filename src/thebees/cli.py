@@ -179,7 +179,8 @@ def cmd_done(r, args):
     if not body and args.body is not None:
         print("thebees done: empty body", file=sys.stderr)
         return 2
-    if r.hget(store.k_member(args.room, args.frm), "role") != "coordinator":
+    is_coordinator = r.hget(store.k_member(args.room, args.frm), "role") == "coordinator"
+    if not is_coordinator:
         print(
             f"thebees done: warning: '{args.frm}' does not have the coordinator role in room={args.room}, "
             "so workers will not retire; pass --from <coordinator id>",
@@ -188,9 +189,14 @@ def cmd_done(r, args):
     receipt = store.finish_room(r, args.room, store.finish_fields(args.frm, body or DONE_SUMMARY))
     store.touch_presence(r, args.room, args.frm)
     session_model.sync_caller_session(r, args.room, args.frm)
-    if not store.worker_agent_env():
+    if is_coordinator and not store.worker_agent_env():
         from thebees import panel_cmd
-        panel_cmd.cleanup_room_panel_worktrees(r, args.room, allow_present=True)
+        if panel_cmd.cleanup_room_panel_worktrees(r, args.room, allow_present=True, all_repos=True) != 0:
+            print(
+                f"thebees done: note: some panel worktrees were left in place; run "
+                f"`thebees panel clean --room {args.room} --all-repos` once workers exit",
+                file=sys.stderr,
+            )
     print(
         json.dumps({"id": receipt, "room": args.room, "kind": "done"})
         if args.json else f"sent {receipt} to room={args.room} to=all (done)"
