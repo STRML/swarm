@@ -1049,7 +1049,7 @@ def run_restart(args, *, before_launch=None):
 
     model = member.get("model") or cmd_info.get("model") or None
     effort = member.get("effort") or cmd_info.get("effort") or None
-    workspace = member.get("workspace") or cmd_info.get("workspace") or None
+    workspace = getattr(args, "workspace", None) or member.get("workspace") or cmd_info.get("workspace") or None
     role = member.get("role") or "worker"
     track = member.get("track") or None
     base = member.get("spawn_base") or None
