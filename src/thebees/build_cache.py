@@ -353,17 +353,33 @@ def _cache_rel_ancestors(entry_path, root):
     return real_root, prefixes
 
 
-def _cache_lock_path(real_root, kind, rel_path):
-    digest = hashlib.sha256(f"{kind}\x00{rel_path}".encode("utf-8", "surrogateescape")).hexdigest()[:24]
-    return os.path.join(real_root, LOCK_DIR, f"{kind}-{digest}.lock")
+def _tree_lock_file(real_root, rel_path, *, leaf=False):
+    """Lock filename under `<real_root>/.locks/`.
+
+    Subtree locks use `<sha256(rel_path)[:24]>.lock` (preserving compatibility with single-path locks);
+    leaf-only locks use `leaf-<sha256(rel_path)[:24]>.lock`.
+    """
+    digest = hashlib.sha256(rel_path.encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    name = f"leaf-{digest}.lock" if leaf else f"{digest}.lock"
+    return os.path.join(real_root, LOCK_DIR, name)
+
+
+def _required_worker_lock_files(directory, root):
+    rr, prefixes = _cache_rel_ancestors(directory, root)
+    if not prefixes:
+        return None, []
+    files = [_tree_lock_file(rr, pref, leaf=False) for pref in prefixes]
+    files.append(_tree_lock_file(rr, prefixes[-1], leaf=True))
+    return rr, sorted(set(files))
 
 
 def acquire_cache_locks(dirs, *, root):
     """Acquire hierarchical shared flocks (`LOCK_SH`) outside cleanable targets for active worker cache dirs.
 
-    Takes `sub` locks on every ancestor prefix down to each cache dir (so GC cannot delete a stamped parent
-    containing a live nested cache) and a `leaf` lock on the cache dir itself (so GC cannot delete a nested
-    child under a live parent cache) without blocking sibling workers.
+    Takes subtree locks on every ancestor prefix down to each cache dir (so GC cannot delete a stamped parent
+    containing a live nested cache) and a leaf lock on the cache dir itself (so GC cannot delete a nested
+    child under a live parent cache) without blocking sibling workers. Acquisition is all-or-nothing per
+    directory: if any required lock fails, every FD obtained for that directory is released and omitted.
     """
     fds = []
     if not root or "\x00" in root:
@@ -374,40 +390,42 @@ def acquire_cache_locks(dirs, *, root):
     real_root = os.path.realpath(norm_root)
     lock_dir = os.path.join(real_root, LOCK_DIR)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    needed = []
-    seen = set()
-    for directory in dirs:
-        rr, prefixes = _cache_rel_ancestors(directory, root)
-        if not prefixes:
-            continue
-        for pref in prefixes:
-            lp = _cache_lock_path(rr, "sub", pref)
-            if lp not in seen:
-                seen.add(lp)
-                needed.append(lp)
-        leaf_lp = _cache_lock_path(rr, "leaf", prefixes[-1])
-        if leaf_lp not in seen:
-            seen.add(leaf_lp)
-            needed.append(leaf_lp)
-    if not needed:
-        return fds
     try:
         os.makedirs(lock_dir, mode=0o700, exist_ok=True)
         if os.path.islink(lock_dir):
             return fds
     except OSError:
         return fds
-    for lock_path in sorted(needed):
-        try:
-            fd = os.open(lock_path, flags, 0o600)
-        except OSError:
+
+    locked_paths = set()
+    for directory in dirs:
+        _, required = _required_worker_lock_files(directory, root)
+        if not required:
             continue
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH)
-            fds.append(fd)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        batch = []
+        ok = True
+        for lp in required:
+            if lp in locked_paths:
+                continue
+            try:
+                fd = os.open(lp, flags, 0o600)
+            except OSError:
+                ok = False
+                break
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                batch.append((lp, fd))
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                ok = False
+                break
+        if ok:
+            for lp, fd in batch:
+                locked_paths.add(lp)
+                fds.append(fd)
+        else:
+            release_cache_locks([fd for _, fd in batch])
     return fds
 
 
@@ -430,23 +448,34 @@ def lock_workspace_caches(cfg, workspace, *, seat_kind=None):
     return acquire_cache_locks(writable, root=cache_root(cfg))
 
 
+def _descendant_lock_files(entry_path, real_root):
+    """Return existing subtree lock files for any `.last_used`-stamped descendants under `entry_path`."""
+    extra = []
+    for dirpath, dirnames, filenames in os.walk(entry_path, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+        if dirpath == entry_path:
+            continue
+        if STAMP_FILE in filenames:
+            rel = os.path.relpath(os.path.realpath(dirpath), real_root)
+            lp = _tree_lock_file(real_root, rel, leaf=False)
+            if os.path.exists(lp):
+                extra.append(lp)
+    return extra
+
+
 @contextlib.contextmanager
 def try_lock_cache_tree_exclusive(entry_path, *, root, create=True):
     """Try to acquire exclusive non-blocking flocks proving neither `entry_path`, any descendant, nor any
-    containing ancestor is in use by a live worker.
-
-    Acquires `LOCK_EX|LOCK_NB` on `sub(entry_path)` (blocks if `entry_path` or any descendant is locked by a
-    worker) and on `leaf(anc)` for every proper ancestor of `entry_path` under `root` (blocks if a worker
-    directly uses an ancestor containing `entry_path`, without colliding with sibling caches).
+    containing ancestor is in use by a live worker (including workers holding single-path `<hash>.lock`).
     """
     real_root, prefixes = _cache_rel_ancestors(entry_path, root)
     if not prefixes:
         yield False
         return
-    lock_paths = [_cache_lock_path(real_root, "sub", prefixes[-1])]
-    for anc in prefixes[:-1]:
-        lock_paths.append(_cache_lock_path(real_root, "leaf", anc))
-    lock_paths.sort()
+    required_files = [_tree_lock_file(real_root, prefixes[-1], leaf=False)]
+    required_files.extend(_tree_lock_file(real_root, anc, leaf=True) for anc in prefixes[:-1])
+    required_files.extend(_descendant_lock_files(entry_path, real_root))
+    ordered_files = sorted(set(required_files))
 
     base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     flags = base_flags | (os.O_CREAT if create else 0)
@@ -463,9 +492,9 @@ def try_lock_cache_tree_exclusive(entry_path, *, root, create=True):
 
     held = []
     try:
-        for lock_path in lock_paths:
+        for lp in ordered_files:
             try:
-                fd = os.open(lock_path, flags, 0o600)
+                fd = os.open(lp, flags, 0o600)
             except FileNotFoundError:
                 if not create:
                     continue
@@ -476,12 +505,7 @@ def try_lock_cache_tree_exclusive(entry_path, *, root, create=True):
                 return
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                yield False
-                return
-            except OSError:
+            except (BlockingIOError, OSError):
                 with contextlib.suppress(OSError):
                     os.close(fd)
                 yield False
