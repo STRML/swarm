@@ -273,7 +273,12 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
     private static func isSafeCommand(_ command: String) -> Bool {
         guard let words = parseShellWords(command), !words.isEmpty else { return false }
         if words.count == 1 {
-            return !words[0].contains("=") && !words[0].hasPrefix("-")
+            let word = words[0]
+            if word.hasPrefix("-") { return false }
+            if let eq = word.firstIndex(of: "="), !word[..<eq].contains("/") {
+                return false
+            }
+            return true
         }
         if words == ["env", "-u", "CLAUDE_CONFIG_DIR", "claude"]
             || words == ["env", "-u", "CODEX_HOME", "codex"] {

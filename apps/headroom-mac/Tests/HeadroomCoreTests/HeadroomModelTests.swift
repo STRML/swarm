@@ -1602,12 +1602,14 @@ struct ContractTests {
         let allowedProfileCmds = envelopeJSON(now: 1000, accounts: [
             accountJSON(id: "claude:work", name: "claude-work", readingAt: 990, now: 1000)
                 .replacingOccurrences(of: #""command":"claude-work""#, with: #""command":"CLAUDE_CONFIG_DIR=~/.claude-work claude""#),
+            accountJSON(id: "claude:dir-eq", name: "claude-dir-eq", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"claude-dir-eq""#, with: #""command":"/opt/k=v/claude-work""#),
             accountJSON(id: "codex:~/work team=dev", name: "codex-work", vendor: "openai", readingAt: 990, now: 1000)
                 .replacingOccurrences(of: #""command":"codex-work""#, with: #""command":"CODEX_HOME=~/'work team=dev' codex""#),
             accountJSON(id: "codex:~/.codex", name: "codex", vendor: "openai", readingAt: 990, now: 1000)
                 .replacingOccurrences(of: #""command":"codex""#, with: #""command":"env -u CODEX_HOME codex""#),
         ])
-        #expect(try HeadroomEnvelope.decode(from: Data(allowedProfileCmds.utf8)).get().accounts.count == 3)
+        #expect(try HeadroomEnvelope.decode(from: Data(allowedProfileCmds.utf8)).get().accounts.count == 4)
 
         let suite = "com.strml.headroom.tests.sanitize.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
