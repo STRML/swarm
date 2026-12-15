@@ -98,14 +98,15 @@ class ThebeesGcTests(unittest.TestCase):
         recent_wt = os.path.join(self.state, "room-done", f"{panel_cmd.WORKTREE_PREFIX}recent-{self.head[:12]}")
         locked_wt = os.path.join(self.state, "room-done", f"{panel_cmd.WORKTREE_PREFIX}locked-{self.head[:12]}")
         orphan_wt = os.path.join(self.state, "room-dead", f"{panel_cmd.WORKTREE_PREFIX}orphan-deadbeef")
-        for d in (os.path.dirname(active_wt), os.path.dirname(stale_wt), orphan_wt):
+        empty_orphan_wt = os.path.join(self.state, "room-dead", f"{panel_cmd.WORKTREE_PREFIX}empty-deadbeef")
+        for d in (os.path.dirname(active_wt), os.path.dirname(stale_wt), orphan_wt, empty_orphan_wt):
             os.makedirs(d, exist_ok=True)
         for wt in (active_wt, stale_wt, recent_wt, locked_wt):
             _git(self.repo, "worktree", "add", "-q", "--detach", wt, self.head)
         _git(self.repo, "worktree", "lock", locked_wt)
         with open(os.path.join(orphan_wt, "junk.bin"), "wb") as handle:
             handle.write(b"0" * 4096)
-        for old_wt in (stale_wt, locked_wt, orphan_wt):
+        for old_wt in (stale_wt, locked_wt, orphan_wt, empty_orphan_wt):
             _age_path(old_wt, 600)
 
         store.join_member(
@@ -122,19 +123,20 @@ class ThebeesGcTests(unittest.TestCase):
             store.panel_state_field("t2"),
             json.dumps({
                 "expected_lenses": ["executor"], "base_sha": self.head, "head_sha": other_sha,
-                "repo_root": self.repo, "sha_wts": {self.head: stale_wt, other_sha: "/tmp/keep"},
+                "repo_root": self.repo, "sha_wts": {self.head.upper(): stale_wt, other_sha: "/tmp/keep"},
             }),
         )
 
         code, data, _, err = self.run_gc("--dry-run", "--panels")
         self.assertEqual(code, 0, err)
-        self.assertEqual({x["path"] for x in data["removed"]}, {stale_wt, orphan_wt})
+        self.assertEqual({x["path"] for x in data["removed"]}, {stale_wt, empty_orphan_wt})
         self.assertTrue(os.path.isdir(stale_wt) and os.path.isdir(orphan_wt) and os.path.isdir(active_wt))
 
         code, data, _, err = self.run_gc("--panels")
         self.assertEqual(code, 0, err)
         self.assertFalse(os.path.lexists(stale_wt))
-        self.assertFalse(os.path.lexists(orphan_wt))
+        self.assertFalse(os.path.lexists(empty_orphan_wt))
+        self.assertTrue(os.path.isdir(orphan_wt), "non-empty unverifiable orphan dir must survive non-force gc")
         self.assertTrue(os.path.isdir(active_wt))
         self.assertTrue(os.path.isdir(recent_wt), "brand-new worktree must be kept during grace window")
         self.assertTrue(os.path.isdir(locked_wt), "locked worktree must survive")
@@ -143,6 +145,11 @@ class ThebeesGcTests(unittest.TestCase):
         listed = _git(self.repo, "worktree", "list", "--porcelain")
         self.assertNotIn(os.path.realpath(stale_wt), listed)
         self.assertIn(os.path.realpath(active_wt), listed)
+
+        # --force removes non-empty orphan directory.
+        code, data, _, err = self.run_gc("--panels", "--force")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.lexists(orphan_wt))
         _git(self.repo, "worktree", "unlock", locked_wt)
 
     def test_gc_fails_closed_on_redis_scan_errors_and_protects_online_pids_not_present_and_panel_heads(self):
@@ -543,6 +550,9 @@ class ThebeesGcTests(unittest.TestCase):
         _git(self.repo, "worktree", "add", "-q", "--detach", unrec_wt, self.head)
         _age_path(unrec_wt, 600)
         with panel_cmd._track_lock(self.r, "room-unrec", "", self.repo):
+            code, dry_lk, _, err = self.run_gc("--dry-run", "--panels")
+            self.assertEqual(code, 0, err)
+            self.assertNotIn(unrec_wt, {x["path"] for x in dry_lk["removed"]}, "dry-run must also respect held track lock")
             code, data, _, err = self.run_gc("--panels")
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isdir(unrec_wt), "unrecorded worktree under held panel track lock must survive")
@@ -654,11 +664,12 @@ class ThebeesGcTests(unittest.TestCase):
         finally:
             build_cache.release_cache_locks(fds)
 
-        # 3b. Nested child cache lock protects stamped parent without blocking sibling cleanup.
+        # 3b. Nested child cache lock protects stamped parent AND still prunes unused nested sibling inside parent.
         parent_cache = os.path.join(self.cache, "nested-parent")
         child_cache = os.path.join(parent_cache, "mod", "live-repo-5555555555")
+        nested_sibling = os.path.join(parent_cache, "unused-nested")
         sibling_cache = os.path.join(self.cache, "unused-sibling", "old-repo-6666666666")
-        for d in (parent_cache, child_cache, sibling_cache):
+        for d in (parent_cache, child_cache, nested_sibling, sibling_cache):
             os.makedirs(d, exist_ok=True)
             st = os.path.join(d, build_cache.STAMP_FILE)
             with open(st, "wb"):
@@ -669,6 +680,7 @@ class ThebeesGcTests(unittest.TestCase):
             code, _, _, err = self.run_gc("--caches", "--all-caches", "--force", redis_obj="FAIL")
             self.assertEqual(code, 0, err)
             self.assertTrue(os.path.isdir(child_cache), "nested live cache must protect its stamped parent")
+            self.assertFalse(os.path.lexists(nested_sibling), "unused nested sibling inside locked parent must be pruned")
             self.assertFalse(os.path.lexists(sibling_cache), "unrelated sibling cache must still be pruned")
         finally:
             build_cache.release_cache_locks(nested_fds)
@@ -713,6 +725,20 @@ class ThebeesGcTests(unittest.TestCase):
         code, _, _, err = self.run_gc("--panels")
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isdir(upper_wt), "list-valued sha_wts must fail closed")
+
+
+        # Missing/null sha_wts also fails closed.
+        self.r.hset(
+            store.k_meta("room-upper"),
+            store.panel_state_field("t1"),
+            json.dumps({
+                "expected_lenses": ["executor"], "base_sha": self.head, "head_sha": self.head,
+                "repo_root": self.repo, "sha_wts": None,
+            }),
+        )
+        code, _, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(upper_wt), "null sha_wts must fail closed")
 
 
 if __name__ == "__main__":

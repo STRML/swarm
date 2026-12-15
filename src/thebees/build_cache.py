@@ -3,8 +3,8 @@
 Worktrees and per-commit verifier checkouts (`panel-wt-*`) otherwise each build their own 4-17 GB
 `target/` directory. When `build_cache.enabled` is true in `~/.config/thebees/config.yaml`, thebees maps
 checkouts of the same repository onto a shared per-repo cache directory under `build_cache.dir` (default
-`~/.cache/thebees/build`), isolating `panel-wt-*` verifier checkouts into a separate `<repo_id>-panel`
-key so untrusted PR builds do not share artifacts with the primary checkout or builder worktrees.
+`~/.cache/thebees/build`), isolating `panel-wt-*` verifier checkouts under a reserved `_panel/`
+namespace so untrusted PR builds never share artifacts with the primary checkout or builder worktrees.
 
 Safety invariants:
 - Opt-in (`enabled: false` by default) and always disableable with `THEBEES_NO_BUILD_CACHE=1`.
@@ -50,6 +50,7 @@ SLUG_BAD_RE = re.compile(r"[^a-z0-9._-]+")
 STAMP_FILE = ".last_used"
 LOCK_DIR = ".locks"
 WORKTREE_LOCK_DIR = ".wt-locks"
+PANEL_CACHE_SUBDIR = "_panel"
 CACHE_ROOT_MARKER = ".thebees-build-cache"
 PANEL_WORKTREE_PREFIX = "panel-wt-"
 ALLOWED_TEMPLATE_FIELDS = frozenset({"cache_dir", "repo_id", "repo_slug"})
@@ -196,7 +197,7 @@ def repo_identity(workspace, *, strict=False):
                 anchor = os.path.realpath(common)
                 parent = os.path.dirname(anchor) if os.path.basename(anchor) == ".git" else anchor
                 name_hint = os.path.basename(parent) or name_hint
-        elif strict and _has_ancestor_dot_git(real_ws):
+        elif _has_ancestor_dot_git(real_ws):
             raise RuntimeError(
                 f"git rev-parse --git-common-dir exited {res.returncode} for git workspace {real_ws}"
             )
@@ -213,8 +214,44 @@ def is_panel_worktree(workspace):
     return any(part.startswith(PANEL_WORKTREE_PREFIX) for part in real.split(os.sep))
 
 
-def _has_cargo_project(workspace):
-    return os.path.isfile(os.path.join(workspace, "Cargo.toml"))
+_CARGO_SKIP_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", ".tox", "__pycache__"})
+
+
+def _has_cargo_project(workspace, *, max_depth=3):
+    """True when `workspace`, an ancestor up to its git root, or a nested crate subdir has `Cargo.toml`."""
+    real_ws = os.path.realpath(workspace)
+    cur = real_ws
+    while True:
+        if os.path.isfile(os.path.join(cur, "Cargo.toml")):
+            return True
+        if os.path.lexists(os.path.join(cur, ".git")):
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    stack = [(real_ws, 0)]
+    while stack:
+        folder, depth = stack.pop()
+        if depth >= max_depth:
+            continue
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in _CARGO_SKIP_DIRS or name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    if os.path.isfile(os.path.join(entry.path, "Cargo.toml")):
+                        return True
+                    stack.append((entry.path, depth + 1))
+        except OSError:
+            continue
+    return False
 
 
 def _toml_pins_target_dir(text):
@@ -640,8 +677,7 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
             raise
         return {}, []
     is_panel = is_panel_worktree(workspace)
-    cache_repo_id = f"{repo_id}-panel" if is_panel else repo_id
-    cache_repo_slug = f"{repo_slug}-panel" if is_panel else repo_slug
+    scope_root = os.path.join(root, PANEL_CACHE_SUBDIR) if is_panel else root
     extra = {}
     writable = []
 
@@ -651,7 +687,7 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
             and not existing.get("CARGO_BUILD_TARGET_DIR")
             and not _cargo_config_pins_target_dir(workspace)
         ):
-            raw_target = os.path.join(root, "cargo", cache_repo_id)
+            raw_target = os.path.join(scope_root, "cargo", repo_id)
             safe_target = _resolve_strict_subpath(raw_target, root)
             if safe_target is not None:
                 if not touch or _touch_stamp(safe_target, root=root):
@@ -670,17 +706,23 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
 
     custom = bc.get("env") or {}
     if custom:
-        subs = {"cache_dir": root, "repo_id": cache_repo_id, "repo_slug": cache_repo_slug}
+        template_vars = {"cache_dir": scope_root, "repo_id": repo_id, "repo_slug": repo_slug}
+        panel_prefix = os.path.realpath(os.path.abspath(root)) + os.sep + PANEL_CACHE_SUBDIR
         for key, template in custom.items():
             if existing.get(key) or key in extra:
                 continue
             try:
-                value = template.format(**subs)
+                value = template.format(**template_vars)
             except (KeyError, ValueError, IndexError, AttributeError, TypeError) as exc:
                 sys.stderr.write(f"thebees build_cache: skipping build_cache.env.{key}: {exc}\n")
                 continue
             safe_val = _resolve_strict_subpath(value, root)
             if safe_val is not None:
+                if not is_panel and (safe_val == panel_prefix or safe_val.startswith(panel_prefix + os.sep)):
+                    sys.stderr.write(
+                        f"thebees build_cache: skipping build_cache.env.{key}: reserved {PANEL_CACHE_SUBDIR} namespace\n"
+                    )
+                    continue
                 if not touch or _touch_stamp(safe_val, root=root):
                     extra[key] = safe_val
                     if safe_val not in writable:

@@ -124,7 +124,7 @@ class BuildCacheEnvTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(env_main["CARGO_TARGET_DIR"], build_cache.STAMP_FILE)))
         self.assertTrue(os.path.isfile(os.path.join(self.cache, build_cache.CACHE_ROOT_MARKER)))
         self.assertNotEqual(env_panel["CARGO_TARGET_DIR"], env_main["CARGO_TARGET_DIR"])
-        self.assertTrue(env_panel["CARGO_TARGET_DIR"].endswith("-panel"))
+        self.assertIn(os.sep + build_cache.PANEL_CACHE_SUBDIR + os.sep, env_panel["CARGO_TARGET_DIR"])
         self.assertEqual(w_panel, [env_panel["CARGO_TARGET_DIR"]])
 
     def test_respects_existing_env_cargo_configs_non_cargo_and_disable_switch(self):
@@ -280,19 +280,24 @@ class BuildCacheEnvTests(unittest.TestCase):
                 "enabled": True,
                 "dir": self.cache,
                 "cargo": True,
-                "env": {"UV_CACHE_DIR": "{cache_dir}/uv/{repo_slug}"},
+                "env": {
+                    "UV_CACHE_DIR": "{cache_dir}/uv/{repo_slug}",
+                    "SHARED_CACHE_DIR": "{cache_dir}/uv/shared",
+                },
             })
         }
         panel_wt = os.path.join(self.tmp, f"{build_cache.PANEL_WORKTREE_PREFIX}main-123456")
         _git(self.repo, "worktree", "add", "-q", "--detach", panel_wt, "HEAD")
         _, slug = build_cache.repo_identity(self.repo)
+        real_cache = os.path.realpath(self.cache)
         env_builder, _ = build_cache.env_for_workspace(cfg, self.wt, base_env={})
         env_panel, _ = build_cache.env_for_workspace(cfg, panel_wt, base_env={})
-        self.assertEqual(env_builder["UV_CACHE_DIR"], os.path.join(os.path.realpath(self.cache), "uv", slug))
-        self.assertEqual(env_panel["UV_CACHE_DIR"], os.path.join(os.path.realpath(self.cache), "uv", f"{slug}-panel"))
+        self.assertEqual(env_builder["UV_CACHE_DIR"], os.path.join(real_cache, "uv", slug))
+        self.assertEqual(env_panel["UV_CACHE_DIR"], os.path.join(real_cache, build_cache.PANEL_CACHE_SUBDIR, "uv", slug))
         self.assertNotEqual(env_builder["UV_CACHE_DIR"], env_panel["UV_CACHE_DIR"])
+        self.assertNotEqual(env_builder["SHARED_CACHE_DIR"], env_panel["SHARED_CACHE_DIR"])
 
-        # Nested subdirectory inside a panel-wt-* checkout must also receive the isolated -panel cache.
+        # Nested subdirectory inside a panel-wt-* checkout must also receive the isolated _panel cache.
         nested = os.path.join(panel_wt, "subproject")
         os.makedirs(nested, exist_ok=True)
         with open(os.path.join(nested, "Cargo.toml"), "w", encoding="utf-8") as handle:
@@ -300,6 +305,19 @@ class BuildCacheEnvTests(unittest.TestCase):
         env_nested, _ = build_cache.env_for_workspace(cfg, nested, base_env={})
         self.assertEqual(env_nested["UV_CACHE_DIR"], env_panel["UV_CACHE_DIR"])
         self.assertEqual(env_nested["CARGO_TARGET_DIR"], env_panel["CARGO_TARGET_DIR"])
+
+        # Monorepo child Cargo.toml is detected without a root Cargo.toml.
+        mono = os.path.join(self.tmp, "monorepo")
+        os.makedirs(os.path.join(mono, "rust"), exist_ok=True)
+        with open(os.path.join(mono, "rust", "Cargo.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[package]\nname = "mono"\nversion = "0.1.0"\n')
+        env_mono, _ = build_cache.env_for_workspace(cfg, mono, base_env={})
+        self.assertIn("CARGO_TARGET_DIR", env_mono)
+
+        # Non-zero git rev-parse exit in a git workspace skips cache injection instead of inventing a hash.
+        bad_git = types.SimpleNamespace(returncode=128, stdout=b"", stderr=b"fatal")
+        with mock.patch.object(panel, "hardened_git", return_value=bad_git):
+            self.assertEqual(build_cache.env_for_workspace(cfg, self.repo, base_env={}), ({}, []))
 
         # Symlinked .cargo/config.toml pinning target-dir must suppress CARGO_TARGET_DIR injection.
         real_cfg = os.path.join(self.tmp, "shared-cargo-config.toml")
