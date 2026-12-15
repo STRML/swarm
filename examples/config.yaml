@@ -105,13 +105,16 @@ roles:
 # claude (`claude -p /usage`), codex (`codex app-server`) or agy (`agy -p /quota`), shared via cache.
 # Add `meter:`, `weight:` or `account:` to a seat to customize, or call `thebees headroom refresh [--if-older M]`.
 # headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 10}
-# A meter can also be a command printing one JSON number, null or "throttled":
+# Add `reserve_pct: 80` to a seat to keep 80% of its long window for yourself. At or under that it scores "reserved", and no
+# spawn picks it, even as the last seat left. Every seat on the same account keeps the largest reserve set there:
+#   claude: {kind: claude, reserve_pct: 80}
+# A meter can also be a command printing one JSON number, null, "throttled" or "reserved":
 #   meter: {command: [my-quota-script, --seat, omp]}
 
 # Optional: command that prints each seat's spare quota as one JSON object, e.g.:
 #   {"claude": 16.2, "codex": 4.0, "agy": null}
 # A seat with null competes at unknown_score. "failed", a meter that broke, is eligible but behind every other seat.
-# The higher score wins, and "throttled" skips the seat.
+# The higher score wins, "throttled" skips the seat, and "reserved" skips it even when no other is left.
 # Without a picker, every seat is unknown and the higher model index wins.
 # picker: [my-quota-script, --json]
 unknown_score: 0

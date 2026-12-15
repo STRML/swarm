@@ -2,14 +2,15 @@
 
 A seat's score is the share of its long window left unused at reset at a usual pace:
 free% - daily_pct * days left. Short windows only gate: any window with under floor_pct free makes the seat
-"throttled". A seat with no data scores null. Each seat reads a meter, chosen by `meter:` or by its kind:
+"throttled", and a long window at or under the account's `reserve_pct` makes it "reserved", which no pick can
+override. A seat with no data scores null. Each seat reads a meter, chosen by `meter:` or by its kind:
 
   claude   the status line JSON that `thebees headroom tee` cached for the seat's config directory,
            refreshed live with `claude -p /usage` when older than refresh_minutes
   codex    the newest rate_limits in $CODEX_HOME/sessions, refreshed live with `codex app-server`
            when older than refresh_minutes
   agy      `agy -p /quota`, cached for five minutes
-  command  {command: [...]} prints one JSON number, null or "throttled"
+  command  {command: [...]} prints one JSON number, null, "throttled" or "reserved"
 
 Local seats (`local: true`) score by free slots instead; see thebees.local.
 """
@@ -24,6 +25,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -48,6 +50,15 @@ AGY_FAIL_SECS = 120
 COMMAND_TIMEOUT = 10
 COMMAND_FAIL_SECS = 120
 FAILED = "failed"  # what a meter that failed scores: behind every other seat, never a number
+RESERVED = "reserved"
+SCHEMA = 1  # bump only when a key of the `--json` envelope is removed, renamed or changes type
+WINDOW_KEYS = ("length_h", "used", "left_h", "resets_at", "rolled")
+PRIVATE_KEYS = ("reason", "status")  # kept on a reading for the accounts, never printed under `seats`
+REASON_STATES = {  # a seat's reason, None when it is ready, to its state
+    None: "ok", "limit": "throttled", "floor": "throttled", "reserve": "throttled", "no_data": "unknown", "meter_failed": "failed",
+}
+STATES = ("ok", "throttled", "unknown", "failed")  # most to least telling, for seats that disagree about one account
+COMMAND_REASONS = {None: "no_data", "throttled": "limit", RESERVED: "reserve"}
 MIN_WINDOW_HOURS = 1 / 60
 MAX_WINDOW_HOURS = 24 * 365 * 10
 MAX_RESET_SKEW_SECS = 10 * 365 * 86400
@@ -134,21 +145,30 @@ def window(period, length_h, now=None):
     return {"used": used, "length_h": length_h, "left_h": left_h, "resets_at": reset, "rolled": rolled}
 
 
-def score(entry, daily, floor):
-    """Unused-at-reset of the long window (0.0 without one), "throttled", or None without data."""
-    if entry.get("throttled") or entry.get("limit_reached"):
-        return "throttled"
+def judge(entry, daily, floor, reserve_pct=0.0):
+    """(reason, score) of a reading. The reserve is checked before the limit and the floor, so neither can hide it."""
     windows = entry["windows"]
-    if not windows:
-        return None
+    limited = entry.get("throttled") or entry.get("limit_reached")
+    if not windows and not limited:
+        return "no_data", None
+    longest = max((w for w in windows if w["length_h"] >= LONG_HOURS), key=lambda w: w["length_h"], default=None)
+    reserve = reserve_pct if reserve_pct > floor else 0.0
+    if longest and reserve and 100.0 - longest["used"] <= reserve:
+        return "reserve", RESERVED
+    if limited:
+        return "limit", "throttled"
     if min(100.0 - w["used"] for w in windows) < floor:
-        return "throttled"
-    longs = [w for w in windows if w["length_h"] >= LONG_HOURS]
-    if not longs:
-        return 0.0
-    longest = max(longs, key=lambda w: w["length_h"])
+        return "floor", "throttled"
+    if not longest:
+        return None, 0.0
     left = longest["length_h"] if longest["rolled"] else longest["left_h"]
-    return (100.0 - longest["used"]) - daily / 24.0 * left
+    pace = daily * ((100.0 - reserve) / 100.0)
+    return None, (100.0 - longest["used"] - reserve) - pace / 24.0 * left
+
+
+def score(entry, daily, floor, reserve_pct=0.0):
+    """Unused-at-reset of the long window above its reserve (0.0 without one), "reserved", "throttled", or None without data."""
+    return judge(entry, daily, floor, reserve_pct)[1]
 
 
 def weighted(value, weight):
@@ -658,8 +678,12 @@ def remember_failure(path):
     return ""
 
 
+def agy_command(seat_cfg):
+    return [str(word) for word in seat_cfg.get("command") or ["agy"]]
+
+
 def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, force=False, started_at=None, cancel=None):
-    command = list(seat_cfg.get("command") or ["agy"])
+    command = agy_command(seat_cfg)
     cfg_refresh = refresh_seconds(cfg) if refresh_s is None else refresh_s
     can_live = (cfg_refresh > 0) if allow_live is None else allow_live
     max_age = cfg_refresh if (refresh_s is not None and can_live) else (min(AGY_CACHE_SECS, cfg_refresh) if cfg_refresh > 0 else 0)
@@ -696,8 +720,8 @@ def meter_marker(command):
 
 
 def run_command(command):
-    """(score, note) from a meter command's last output line: a JSON number, null or "throttled". A note means it failed."""
-    junk = "not a number, null or \"throttled\""
+    """(score, note) from a meter command's last output line: a JSON number, null, "throttled" or "reserved". A note means it failed."""
+    junk = "not a number, null, \"throttled\" or \"reserved\""
     try:
         out = run_bounded(list(command), COMMAND_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -709,8 +733,10 @@ def run_command(command):
         value = json.loads(lines[-1])
     except ValueError:
         return None, f"meter {command[0]} printed {lines[-1][:40]!r}, {junk}"
-    if value is None or value == "throttled" or finite(value):
-        return value if value is None or isinstance(value, str) else float(value), ""
+    if value is None or value in ("throttled", RESERVED):
+        return value, ""
+    if finite(value):
+        return float(value), ""
     return None, f"meter {command[0]} printed {lines[-1][:40]!r}, {junk}"
 
 
@@ -750,9 +776,43 @@ def refresh_seconds(cfg):
     return refresh_minutes(cfg) * 60.0
 
 
-def summarize(entry, meter, value, note="", failed=False, limits=None, status=None):
+def meter_key(cfg, name):
+    """The account a seat's meter reads, as `<meter>:<id>`: the same for every seat that shares it, None without a meter."""
+    seat_cfg = cfg["seats"][name]
+    if thebees_config.is_local(seat_cfg):
+        return None
+    meter, argument = meter_of(seat_cfg)
+    if meter is None:
+        return None
+    account = {
+        "claude": lambda: claude_account(seat_cfg),
+        "codex": lambda: tilde(usage_live.codex_home_for(seat_cfg)),
+        "agy": lambda: f"{shlex.join(agy_command(seat_cfg))}:{argument or AGY_POOL}",
+    }.get(meter, lambda: name)()
+    return f"{meter}:{account}"
+
+
+def tilde(path):
+    """`path` with the home directory written as `~`."""
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def reserve_of(cfg, name):
+    """The percent of the long window a seat must leave: the largest `reserve_pct` of any seat on its account."""
+    key = meter_key(cfg, name)
+    if key is None:
+        return 0.0
+    return max(float(other.get("reserve_pct") or 0.0) for seat, other in cfg["seats"].items() if meter_key(cfg, seat) == key)
+
+
+def window_row(w):
+    return {key: w[key] for key in WINDOW_KEYS}
+
+
+def summarize(entry, meter, value, note="", failed=False, limits=None, status="skipped", reason=None):
     windows = entry.get("windows", [])
-    out = {
+    return {
         "meter": meter,
         "score": FAILED if failed else value,
         "failed": failed,
@@ -760,38 +820,37 @@ def summarize(entry, meter, value, note="", failed=False, limits=None, status=No
         "age_s": entry.get("age_s"),
         "source": None if failed else entry.get("source"),
         "note": note or entry.get("note", ""),
-        "windows": [{k: w[k] for k in ("length_h", "used", "left_h", "rolled")} for w in windows],
+        "windows": [window_row(w) for w in windows],
         "limits": limits or {},
+        "status": status,
+        "reason": reason,
     }
-    if status is not None:
-        out["status"] = status
-    return out
 
 
-def failed_reading(meter, note, status=None):
-    return summarize({}, meter, None, note, failed=True, status=status)
+def failed_reading(meter, note):
+    return summarize({}, meter, None, note, failed=True, status="failed", reason="meter_failed")
 
 
-def finish(meter, entry, value, limits=None, status=None):
+def finish(meter, entry, reason, value, limits=None):
     """The reading for a computed score. A score that is not a finite number is a failed meter."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and not finite(value):
-        return failed_reading(meter, "meter score is not a finite number", status=status)
-    return summarize(entry, meter, value, limits=limits, status=status)
+    if isinstance(value, (int, float)) and not finite(value):
+        return failed_reading(meter, "meter score is not a finite number")
+    return summarize(entry, meter, value, limits=limits, status=entry.get("refresh_status", "skipped"), reason=reason)
 
 
 def scored_limits(entry, daily, floor, weight):
     out = {}
     for name, w in (entry.get("limits") or {}).items():
-        val = weighted(score({"windows": [w]}, daily, floor), weight)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and not finite(val):
+        val = weighted(score({"windows": [w]}, daily, floor, reserve_pct=0.0), weight)
+        if isinstance(val, (int, float)) and not finite(val):
             val = FAILED
-        out[name] = {**{k: w[k] for k in ("length_h", "used", "left_h", "rolled")}, "score": val}
+        out[name] = {**window_row(w), "score": val}
     return out
 
 
 def read_cloud(
     cfg, name, now,
-    *, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None, include_status=False, cancel=None,
+    *, refresh_s=None, allow_live=None, deadline=None, force=False, started_at=None, commands=True, cancel=None,
 ):
     seat_cfg = cfg["seats"][name]
     meter, argument = meter_of(seat_cfg)
@@ -800,10 +859,12 @@ def read_cloud(
     if not refresh_seconds(cfg):
         allow_live, force = False, False
     if meter == "command":
-        if include_status:
-            return summarize({}, meter, None, "command meter is not cached", status="skipped")
+        if not commands:
+            return summarize({}, meter, None, "command meter is not cached", reason="no_data")
         value, note, failed = read_command(argument, now)
-        return failed_reading(meter, note) if failed else finish(meter, {"source": "live"}, weighted(value, weight))
+        if failed:
+            return failed_reading(meter, note)
+        return finish(meter, {"source": "live", "refresh_status": "refreshed"}, COMMAND_REASONS.get(value), weighted(value, weight))
     entry = {
         "claude": lambda: read_claude(
             seat_cfg, now, seat_name=name, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
@@ -819,12 +880,12 @@ def read_cloud(
             seat_cfg, argument or AGY_POOL, now, cfg=cfg, refresh_s=refresh_s, allow_live=allow_live,
             force=force, started_at=started_at, cancel=cancel,
         ),
-    }.get(meter, lambda: {**missing("no meter configured"), "refresh_status": "skipped"})()
-    status = entry.get("refresh_status", "skipped") if include_status else None
+    }.get(meter, lambda: missing("no meter configured"))()
     if entry.get("failed"):
-        return failed_reading(meter, entry["note"], status="failed" if include_status else None)
+        return failed_reading(meter, entry["note"])
     limits = scored_limits(entry, daily, floor, weight)
-    return finish(meter, entry, weighted(score(entry, daily, floor), weight), limits=limits, status=status)
+    reason, value = judge(entry, daily, floor, reserve_of(cfg, name))
+    return finish(meter, entry, reason, weighted(value, weight), limits=limits)
 
 
 def read_local(row):
@@ -834,13 +895,12 @@ def read_local(row):
 
 def read_safely(cfg, name, now, **opts):
     """One seat's reading. Whatever its meter does, the other seats are unaffected."""
-    status = "failed" if opts.get("include_status") else None
     try:
         return read_cloud(cfg, name, now, **opts)
     except Unreadable as exc:
-        return failed_reading(meter_of(cfg["seats"][name])[0], f"unreadable value in the reading: {exc}"[:160], status=status)
+        return failed_reading(meter_of(cfg["seats"][name])[0], f"unreadable value in the reading: {exc}"[:160])
     except Exception as exc:  # noqa: BLE001
-        return failed_reading(meter_of(cfg["seats"][name])[0], f"meter failed: {type(exc).__name__}: {exc}"[:120], status=status)
+        return failed_reading(meter_of(cfg["seats"][name])[0], f"meter failed: {type(exc).__name__}: {exc}"[:120])
 
 
 def read_clouds(cfg, now, seats=None, **opts):
@@ -870,9 +930,8 @@ def read_clouds(cfg, now, seats=None, **opts):
         for thread in threads:
             thread.join(LATE_JOIN_SECS)
     late = f"meter did not answer within {METER_DEADLINE}s"
-    status = "failed" if opts.get("include_status") else None
     return {
-        name: failed_reading(meter_of(cfg["seats"][name])[0], late, status=status) if name in behind else results[name]
+        name: failed_reading(meter_of(cfg["seats"][name])[0], late) if name in behind else results[name]
         for name in names
     }
 
@@ -881,62 +940,209 @@ def refresh_target_key(cfg, name):
     """Deduplication key for seats sharing one live cache, so `refresh` fetches each account once."""
     seat_cfg = cfg["seats"][name]
     meter, _ = meter_of(seat_cfg)
-    if meter == "claude":
-        return ("claude", claude_account(seat_cfg))
     if meter == "codex":
-        return ("codex", usage_live.codex_home_for(seat_cfg), tuple(usage_live.codex_live_cmd(seat_cfg, cfg)))
+        return (meter_key(cfg, name), tuple(usage_live.codex_live_cmd(seat_cfg, cfg)))
     if meter == "agy":
-        return ("agy", tuple(seat_cfg.get("command") or ["agy"]))
-    return ("other", name)
+        return ("agy", tuple(agy_command(seat_cfg)))
+    return (meter_key(cfg, name) or name,)
 
 
-def refresh_clouds(cfg, if_older=None, *, cancel=None):
-    """Refresh every cloud seat's live cache (skipping those fresher than `if_older` minutes when given)."""
+def refresh_clouds(cfg, if_older=None, *, now=None, commands=False, cancel=None):
+    """Refresh every cloud seat's live cache (skipping those fresher than `if_older` minutes when given).
+
+    Command meters have no cache to refresh, so they run only with `commands`."""
     if cancel is not None and cancel.is_set():
         return {}
-    now = time.time()
-    force = if_older is None
-    refresh_s = 0.0 if if_older is None else float(if_older) * 60.0
+    now = time.time() if now is None else now
     names = [name for name, seat_cfg in cfg["seats"].items() if not thebees_config.is_local(seat_cfg)]
-    primary_for_key, primary, shared = {}, [], []
+    primary_for_key, shared = {}, {}
     for name in names:
         key = refresh_target_key(cfg, name)
-        if key in primary_for_key:
-            shared.append((name, key))
-        else:
-            primary_for_key[key] = name
-            primary.append(name)
-    opts = {"refresh_s": refresh_s, "allow_live": True, "force": force, "started_at": now, "include_status": True, "cancel": cancel}
-    rows = read_clouds(cfg, now, seats=set(primary), **opts)
+        if primary_for_key.setdefault(key, name) != name:
+            shared[name] = primary_for_key[key]
+    opts = {"refresh_s": 0.0 if if_older is None else float(if_older) * 60.0, "started_at": now, "commands": commands, "cancel": cancel}
+    rows = read_clouds(cfg, now, seats=set(primary_for_key.values()), allow_live=True, force=if_older is None, **opts)
     if cancel is not None and cancel.is_set():
         return rows
     if shared:
-        shared_opts = {"refresh_s": refresh_s, "allow_live": False, "force": False, "started_at": now, "include_status": True, "cancel": cancel}
-        shared_rows = read_clouds(cfg, time.time(), seats={name for name, _ in shared}, **shared_opts)
-        for name, key in shared:
-            lead = rows[primary_for_key[key]]
-            row = shared_rows[name]
-            row["status"] = lead.get("status", row.get("status"))
-            if lead.get("status") == "failed" and lead.get("note") and lead["note"] not in row["note"]:
-                row["note"] = join_notes(row["note"], lead["note"])
-            rows[name] = row
+        shared_rows = read_clouds(cfg, now, seats=set(shared), allow_live=False, **opts)
+        for name, primary in shared.items():
+            rows[name] = follow(rows[primary], shared_rows[name])
     return {name: rows[name] for name in names}
 
 
-def readings(cfg, r=None):
-    """{seat: reading} for every seat. Local seats need `r` to count their pool's workers."""
-    now = time.time()
-    rows = {row["seat"]: row for row in local.status(r, cfg)} if r is not None else {}
-    clouds = read_clouds(cfg, now)
+def follow(lead, row):
+    """The cached reading of a seat whose live read `lead` did for it, with that read's status and failure."""
+    note = row["note"]
+    if lead["status"] == "failed" and lead["note"] not in note:
+        note = join_notes(note, lead["note"])
+    if lead["failed"] and not row["windows"]:
+        row = failed_reading(row["meter"], note)
+    return {**row, "note": note, "status": lead["status"]}
+
+
+def read_shared(cfg, now):
+    """{seat: reading} for the cloud seats, each refreshed when stale. A seat that lost the refresh lock to another seat
+    of this run is read again from the cache that seat wrote, so seats on one account agree."""
+    rows = read_clouds(cfg, now)
+    settled = {refresh_target_key(cfg, name) for name, row in rows.items() if row["status"] != "busy"}
+    beaten = {name for name, row in rows.items() if row["status"] == "busy" and refresh_target_key(cfg, name) in settled}
+    return {**rows, **read_clouds(cfg, now, seats=beaten, allow_live=False)} if beaten else rows
+
+
+def readings(cfg, r=None, *, now=None, cloud_only=False, refresh=False):
+    """{seat: reading} for every seat, all at one `now`. Local seats need `r` to count their pool's workers, and are left
+    out with `cloud_only`. `refresh` reads every cloud seat live first, however fresh its cache is."""
+    now = time.time() if now is None else now
+    rows = {row["seat"]: row for row in local.status(r, cfg)} if r is not None and not cloud_only else {}
+    clouds = refresh_clouds(cfg, now=now, commands=True) if refresh else read_shared(cfg, now)
     out = {}
     for name, seat_cfg in cfg["seats"].items():
         if name in clouds:
             out[name] = {"kind": seat_cfg["kind"], **clouds[name]}
         elif name in rows:
             out[name] = {"kind": seat_cfg["kind"], **read_local(rows[name])}
-        else:
+        elif not cloud_only:
             out[name] = {"kind": seat_cfg["kind"], **summarize({}, "local", None, "Redis is not reachable, so free slots are unknown")}
     return out
+
+
+# ---- the envelope ------------------------------------------------------------------------------------------
+
+def number(value):
+    return float(value) if finite(value) else None
+
+
+def claude_command(seat_cfg):
+    """The words that open this seat's Claude login. A seat of another kind only borrows the account."""
+    launcher = (seat_cfg.get("launcher") if seat_cfg["kind"] == "claude" else None) or ["claude"]
+    account = claude_account(seat_cfg)
+    chosen = (
+        seat_cfg.get("account") and account != "claude"
+        and os.path.basename(usage_live.launcher_binary(launcher) or "") == "claude"
+        and usage_live.launcher_env_var(launcher, "CLAUDE_CONFIG_DIR") is None
+        and not usage_live.launcher_unsets(launcher, "CLAUDE_CONFIG_DIR")
+    )
+    return (f"CLAUDE_CONFIG_DIR=~/.{account} " if chosen else "") + shlex.join(launcher)
+
+
+def codex_command(seat_cfg):
+    home = tilde(usage_live.codex_home_for(seat_cfg))
+    if home == "~/.codex":
+        return "codex"
+    quoted = "~/" + shlex.quote(home[2:]) if home.startswith("~/") else shlex.quote(home)
+    return f"CODEX_HOME={quoted} codex"
+
+
+def interactive_command(cfg, name):
+    """The shell command that opens a seat's account by hand, or None when its meter names no CLI."""
+    seat_cfg = cfg["seats"][name]
+    if thebees_config.is_local(seat_cfg):
+        return None
+    commands = {"claude": claude_command, "codex": codex_command, "agy": lambda seat: shlex.join(agy_command(seat))}
+    describe = commands.get(meter_of(seat_cfg)[0])
+    return describe(seat_cfg) if describe else None
+
+
+def seat_score(cfg, name, row, blocked):
+    _, floor = settings(cfg)
+    reserve = reserve_of(cfg, name)
+    return {
+        "seat": name,
+        "score": number(row["score"]),
+        "state": REASON_STATES[row["reason"]],
+        "reason": row["reason"],
+        "weight": cfg["seats"][name].get("weight", 1),
+        "reserve_pct": reserve if reserve > floor else None,
+        "blocked": blocked,
+    }
+
+
+def account_row(cfg, key, names, rows, blocked):
+    """One account for display. Its seats read the same meter, so the most telling of their readings stands for all."""
+    scored = [seat_score(cfg, name, rows[name], name in blocked) for name in names]
+    shown = min(scored, key=lambda s: STATES.index(s["state"]))
+    row, lead = rows[shown["seat"]], names[0]
+    ready = [s for s in scored if s["state"] == "ok"]
+    ranked = [s["score"] for s in ready if not s["blocked"]] or [s["score"] for s in ready]
+    return {
+        "id": key,
+        "name": lead,
+        "subtitle": ", ".join(names) if len(names) > 1 else "",
+        "vendor": thebees_config.vendor(cfg, lead),
+        "kind": cfg["seats"][lead]["kind"],
+        "meter": row["meter"],
+        "seats": names,
+        "seat_scores": scored,
+        "windows": row["windows"],
+        "limits": {name: {**limit, "score": number(limit["score"])} for name, limit in row["limits"].items()},
+        "state": shown["state"],
+        "reason": shown["reason"],
+        "score": max(ranked, default=None),
+        "reserve_pct": shown["reserve_pct"],
+        "blocked": all(s["blocked"] for s in scored),
+        "busy": any(rows[name]["status"] == "busy" for name in names),
+        "rolled": row["rolled"],
+        "age_s": row["age_s"],
+        "source": row["source"],
+        "note": row["note"],
+        "command": interactive_command(cfg, lead),
+    }
+
+
+def account_rows(cfg, rows, blocked):
+    """Every metered cloud account, vendors together in the order they first appear, then in config order."""
+    seats = {}
+    for name in rows:
+        key = meter_key(cfg, name)
+        if key is not None:
+            seats.setdefault(key, []).append(name)
+    accounts = [account_row(cfg, key, names, rows, blocked) for key, names in seats.items()]
+    vendors = list(dict.fromkeys(account["vendor"] for account in accounts))
+    return sorted(accounts, key=lambda account: vendors.index(account["vendor"]))
+
+
+def top_account(accounts):
+    ready = [account for account in accounts if account["state"] == "ok" and not account["blocked"]]
+    return max(ready, key=lambda account: account["score"], default=None)
+
+
+def least_used(accounts):
+    """The account with the most of its longest window free, else the first one."""
+    metered = [account for account in accounts if account["windows"]]
+    used = {account["id"]: max(account["windows"], key=lambda w: w["length_h"])["used"] for account in metered}
+    return min(metered, key=lambda account: used[account["id"]], default=accounts[0])
+
+
+def vendor_rows(accounts):
+    groups = {}
+    for account in accounts:
+        groups.setdefault(account["vendor"], []).append(account)
+    return [{"vendor": vendor, "account_id": (top_account(group) or least_used(group))["id"]} for vendor, group in groups.items()]
+
+
+def envelope(cfg, rows, now):
+    """What `thebees headroom --json` prints: `accounts` for the Headroom app to draw, `seats` for scripts."""
+    marks = thebees_config.blocks_for(cfg)
+    show_blocks(marks, rows)
+    blocked = {name for name, found in marks.items() if any(not mark.overdue() for _, mark in found)}
+    accounts = account_rows(cfg, rows, blocked)
+    daily, floor = settings(cfg)
+    return {
+        "schema": SCHEMA,
+        "now": now,
+        "daily_pct": daily,
+        "floor_pct": floor,
+        "refresh_minutes": refresh_minutes(cfg),
+        "best": (top_account(accounts) or {}).get("id"),
+        "vendors": vendor_rows(accounts),
+        "accounts": accounts,
+        "seats": {name: {**without(row, *PRIVATE_KEYS), "account_id": meter_key(cfg, name)} for name, row in rows.items()},
+    }
+
+
+def without(row, *keys):
+    return {key: value for key, value in row.items() if key not in keys}
 
 
 def seats_in_band(cfg, role, *, model_override=None, needs_tools=False, prefer=None):
@@ -1145,10 +1351,10 @@ def print_table(seats):
     print_rows(rows)
 
 
-def show_blocks(cfg, rows):
-    for name, marks in thebees_config.blocks_for(cfg).items():
+def show_blocks(marks, rows):
+    for name, found in marks.items():
         if name in rows:
-            reasons = "; ".join(dict.fromkeys(mark.reason for _, mark in marks))
+            reasons = "; ".join(dict.fromkeys(mark.reason for _, mark in found))
             rows[name]["note"] = join_notes(f"blocked: {reasons}", rows[name]["note"])
 
 
@@ -1159,12 +1365,12 @@ def run_refresh(args):
         return 2
     cfg = thebees_config.load()
     rows = refresh_clouds(cfg, if_older=if_older)
-    show_blocks(cfg, rows)
+    show_blocks(thebees_config.blocks_for(cfg), rows)
     if args.json:
-        print(json.dumps(rows))
+        print(json.dumps({name: without(row, "reason") for name, row in rows.items()}))
         return 0
     print_rows([
-        (name, row.get("status") or "-", score_text(row["score"]), ago(row["age_s"]), row.get("source") or "-", row["note"] or "-")
+        (name, row["status"], score_text(row["score"]), ago(row["age_s"]), row.get("source") or "-", row["note"] or "-")
         for name, row in rows.items()
     ])
     return 0
@@ -1281,16 +1487,16 @@ def run(args):
             return local.EXIT_REFUSED
         print(json.dumps(chosen))
         return 0
-    r = connect_if_local(args, cfg)
-    seats = readings(cfg, r)
+    r = None if args.cloud_only else connect_if_local(args, cfg)
+    now = time.time()
+    rows = readings(cfg, r, now=now, cloud_only=args.cloud_only, refresh=args.refresh)
     if args.scores:
-        print(json.dumps(flatten_scores(seats)))
+        print(json.dumps(flatten_scores(rows)))
         return 0
-    show_blocks(cfg, seats)
-    daily, floor = settings(cfg)
+    report = envelope(cfg, rows, now)
     if args.json:
-        print(json.dumps({"daily_pct": daily, "floor_pct": floor, "refresh_minutes": refresh_minutes(cfg), "seats": seats}))
+        print(json.dumps(report))
         return 0
-    print_table(seats)
-    print(f"(pace {daily:g}%/day, floor {floor:g}%; the score is the share of the long window unused at reset)")
+    print_table(report["seats"])
+    print(f"(pace {report['daily_pct']:g}%/day, floor {report['floor_pct']:g}%; the score is the share of the long window unused at reset)")
     return 0

@@ -6,6 +6,7 @@ line of stdout as a JSON object mapping seat names to headroom scores:
 
   - float / int: higher score wins inside the role's intelligence band
   - "throttled": seat is skipped
+  - "reserved":  seat is skipped even when it is the only one left (also for a "seat:limit" key)
   - null:        seat falls back to `unknown_score` in config.yaml
 
 Replace `read_utilization()` below with calls to your own plan/usage tracker.
