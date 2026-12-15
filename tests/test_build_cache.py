@@ -105,9 +105,14 @@ class BuildCacheEnvTests(unittest.TestCase):
         self.assertEqual(slug_wt, "my-rust-app")
 
         with mock.patch.object(panel, "hardened_git", side_effect=subprocess.TimeoutExpired(["git"], 10)):
-            fallback_id, fallback_slug = build_cache.repo_identity(self.repo)
-        self.assertEqual(fallback_slug, "my-rust-app")
-        self.assertTrue(fallback_id.startswith("my-rust-app-"))
+            with self.assertRaises(RuntimeError):
+                build_cache.repo_identity(self.repo)
+            self.assertEqual(build_cache.env_for_workspace(self.cfg, self.repo, base_env={}), ({}, []))
+        non_git = os.path.join(self.tmp, "plain-project")
+        os.makedirs(non_git, exist_ok=True)
+        plain_id, plain_slug = build_cache.repo_identity(non_git)
+        self.assertEqual(plain_slug, "plain-project")
+        self.assertTrue(plain_id.startswith("plain-project-"))
 
     def test_cargo_target_dir_shared_for_builders_and_isolated_for_panel_worktrees(self):
         env_main, w_main = build_cache.env_for_workspace(self.cfg, self.repo, base_env={}, seat_kind="claude")
@@ -286,6 +291,15 @@ class BuildCacheEnvTests(unittest.TestCase):
         self.assertEqual(env_builder["UV_CACHE_DIR"], os.path.join(os.path.realpath(self.cache), "uv", slug))
         self.assertEqual(env_panel["UV_CACHE_DIR"], os.path.join(os.path.realpath(self.cache), "uv", f"{slug}-panel"))
         self.assertNotEqual(env_builder["UV_CACHE_DIR"], env_panel["UV_CACHE_DIR"])
+
+        # Nested subdirectory inside a panel-wt-* checkout must also receive the isolated -panel cache.
+        nested = os.path.join(panel_wt, "subproject")
+        os.makedirs(nested, exist_ok=True)
+        with open(os.path.join(nested, "Cargo.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[package]\nname = "sub"\nversion = "0.1.0"\n')
+        env_nested, _ = build_cache.env_for_workspace(cfg, nested, base_env={})
+        self.assertEqual(env_nested["UV_CACHE_DIR"], env_panel["UV_CACHE_DIR"])
+        self.assertEqual(env_nested["CARGO_TARGET_DIR"], env_panel["CARGO_TARGET_DIR"])
 
         # Symlinked .cargo/config.toml pinning target-dir must suppress CARGO_TARGET_DIR injection.
         real_cfg = os.path.join(self.tmp, "shared-cargo-config.toml")

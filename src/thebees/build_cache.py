@@ -20,6 +20,8 @@ Safety invariants:
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import math
 import os
@@ -45,6 +47,7 @@ CARGO_TARGET_DIR_RE = re.compile(
 )
 SLUG_BAD_RE = re.compile(r"[^a-z0-9._-]+")
 STAMP_FILE = ".last_used"
+LOCK_FILE = ".in_use.lock"
 CACHE_ROOT_MARKER = ".thebees-build-cache"
 PANEL_WORKTREE_PREFIX = "panel-wt-"
 ALLOWED_TEMPLATE_FIELDS = frozenset({"cache_dir", "repo_id", "repo_slug"})
@@ -157,13 +160,33 @@ def _safe_slug(name):
     return slug or "repo"
 
 
-def repo_identity(workspace):
-    """(repo_id, repo_slug) shared across every worktree of the same git repository."""
+def _has_ancestor_dot_git(path):
+    cur = path
+    while True:
+        if os.path.lexists(os.path.join(cur, ".git")):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def repo_identity(workspace, *, strict=False):
+    """(repo_id, repo_slug) shared across every worktree of the same git repository.
+
+    When `strict=True` (used by GC liveness scans), any Git execution failure or timeout raises
+    `RuntimeError` instead of substituting a path-based fallback hash.
+    """
     real_ws = os.path.realpath(workspace)
     anchor = real_ws
     name_hint = os.path.basename(real_ws)
     try:
         res = panel.hardened_git(real_ws, ["rev-parse", "--git-common-dir"], timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if strict or _has_ancestor_dot_git(real_ws):
+            raise RuntimeError(f"git rev-parse --git-common-dir failed for {real_ws}: {exc}") from exc
+        res = None
+    if res is not None:
         if res.returncode == 0:
             raw = res.stdout.decode("utf-8", "replace").strip()
             if raw:
@@ -171,18 +194,21 @@ def repo_identity(workspace):
                 anchor = os.path.realpath(common)
                 parent = os.path.dirname(anchor) if os.path.basename(anchor) == ".git" else anchor
                 name_hint = os.path.basename(parent) or name_hint
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+        elif strict and _has_ancestor_dot_git(real_ws):
+            raise RuntimeError(
+                f"git rev-parse --git-common-dir exited {res.returncode} for git workspace {real_ws}"
+            )
     slug = _safe_slug(name_hint)
     digest = hashlib.sha1(anchor.encode("utf-8", "replace")).hexdigest()[:10]
     return f"{slug}-{digest}", slug
 
 
 def is_panel_worktree(workspace):
-    """True when `workspace` is an immutable detached `panel-wt-*` verifier checkout."""
+    """True when `workspace` is a `panel-wt-*` verifier checkout or nested anywhere inside one."""
     if not workspace or "\x00" in workspace:
         return False
-    return os.path.basename(os.path.realpath(workspace)).startswith(PANEL_WORKTREE_PREFIX)
+    real = os.path.realpath(workspace)
+    return any(part.startswith(PANEL_WORKTREE_PREFIX) for part in real.split(os.sep))
 
 
 def _has_cargo_project(workspace):
@@ -229,7 +255,7 @@ def _cargo_config_pins_target_dir(workspace):
             continue
         try:
             with open(path, encoding="utf-8", errors="replace") as handle:
-                text = handle.read(65_536)
+                text = handle.read()
         except OSError:
             continue
         if _toml_pins_target_dir(text):
@@ -305,7 +331,100 @@ def _touch_stamp(directory, root=None):
         return False
 
 
-def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=True, respect_disable_env=True):
+def acquire_cache_locks(dirs, *, root=None):
+    """Acquire shared kernel flocks (`LOCK_SH`) on `<dir>/.in_use.lock` for active worker cache dirs."""
+    fds = []
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for directory in dirs:
+        if root is not None:
+            safe_dir = _resolve_strict_subpath(directory, root)
+            if safe_dir is None:
+                continue
+            target = safe_dir
+        else:
+            if not directory or "\x00" in directory or os.path.islink(directory):
+                continue
+            target = directory
+        if not os.path.isdir(target):
+            continue
+        lock_path = os.path.join(target, LOCK_FILE)
+        for _ in range(4):
+            try:
+                fd = os.open(lock_path, flags, 0o600)
+            except OSError:
+                break
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                st_fd = os.fstat(fd)
+                st_path = os.lstat(lock_path)
+                if st_fd.st_ino == st_path.st_ino and st_fd.st_dev == st_path.st_dev:
+                    fds.append(fd)
+                    break
+            except OSError:
+                pass
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return fds
+
+
+def release_cache_locks(fds):
+    for fd in fds or ():
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def lock_workspace_caches(cfg, workspace, *, seat_kind=None):
+    """Touch and acquire shared `LOCK_SH` flocks on every build-cache dir used by `workspace`."""
+    try:
+        _, writable = env_for_workspace(cfg, workspace, base_env={}, seat_kind=seat_kind, touch=True)
+    except RuntimeError:
+        return []
+    if not writable:
+        return []
+    return acquire_cache_locks(writable, root=cache_root(cfg))
+
+
+@contextlib.contextmanager
+def try_lock_cache_exclusive(entry_path, *, create=True):
+    """Try to acquire an exclusive non-blocking flock on `<entry_path>/.in_use.lock`.
+
+    Yields True when no worker holds a shared lock on this cache entry (holding `LOCK_EX` for the block
+    when a lock file exists or `create=True`), or False when a live worker holds `LOCK_SH`.
+    """
+    lock_path = os.path.join(entry_path, LOCK_FILE)
+    base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = base_flags | (os.O_CREAT if create else 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except FileNotFoundError:
+        if not create:
+            yield True
+            return
+        yield False
+        return
+    except OSError:
+        yield False
+        return
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=True, respect_disable_env=True, strict_git=False):
     """Return `(extra_env, writable_dirs)` to inject for a worker/verifier in `workspace`.
 
     Never overwrites variables already present in `base_env`.
@@ -321,7 +440,12 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
 
     existing = base_env if base_env is not None else os.environ
     root = cache_root(cfg)
-    repo_id, repo_slug = repo_identity(workspace)
+    try:
+        repo_id, repo_slug = repo_identity(workspace, strict=strict_git)
+    except RuntimeError:
+        if strict_git:
+            raise
+        return {}, []
     is_panel = is_panel_worktree(workspace)
     cache_repo_id = f"{repo_id}-panel" if is_panel else repo_id
     cache_repo_slug = f"{repo_slug}-panel" if is_panel else repo_slug

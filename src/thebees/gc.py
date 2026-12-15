@@ -20,6 +20,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -34,7 +35,7 @@ from thebees import build_cache, config as thebees_config, panel, panel_cmd, spa
 
 DEFAULT_MAX_AGE_DAYS = build_cache.DEFAULT_MAX_AGE_DAYS
 PANEL_GRACE_SECONDS = 300.0
-MAX_CACHE_WALK_DEPTH = 4
+_PANEL_WT_NAME_RE = re.compile(r"^panel-wt-(.+)-([0-9a-f]{12})$")
 # Non-room subdirectories that share `store.state_root()` under the default prefix (blocks, headroom cache).
 _RESERVED_STATE_DIRS = frozenset({"blocked", ".headroom"})
 
@@ -128,23 +129,66 @@ def _member_has_live_pid_in_rooms(state_root, room_names, agent):
 
 
 def _record_active_workspace(cfg, ws, active_workspaces, active_repo_ids, active_cache_paths):
+    """Record an active workspace and its cache identities; returns False if Git identity discovery failed."""
     if not isinstance(ws, str) or not ws or "\x00" in ws:
-        return
+        return True
     try:
         real = os.path.realpath(ws)
     except (OSError, ValueError):
-        return
+        return True
     active_workspaces.add(real)
     if os.path.isdir(real):
-        repo_id, _ = build_cache.repo_identity(real)
+        try:
+            repo_id, _ = build_cache.repo_identity(real, strict=True)
+            _, writable = build_cache.env_for_workspace(
+                cfg, real, base_env={}, touch=False, respect_disable_env=False, strict_git=True,
+            )
+        except RuntimeError as exc:
+            sys.stderr.write(
+                f"thebees gc: warning: cannot identify repo for active workspace {store.terminal_line(real)} "
+                f"({store.terminal_line(str(exc))}); treating scan as incomplete\n"
+            )
+            return False
         active_repo_ids.add(repo_id)
         active_repo_ids.add(f"{repo_id}-panel")
-        _, writable = build_cache.env_for_workspace(cfg, real, base_env={}, touch=False, respect_disable_env=False)
         for path in writable:
             try:
                 active_cache_paths.add(os.path.realpath(path))
             except (OSError, ValueError):
                 pass
+    return True
+
+
+def _discover_all_rooms(r):
+    """Discover every room with a stream, live presence, member record, room meta, or ancestor set."""
+    rooms = set()
+    for row in store.list_rooms(r):
+        rooms.add(row["room"] if isinstance(row, dict) else str(row))
+    p = store.key_prefix()
+    member_prefix = f"{p}:member:"
+    for key in r.scan_iter(match=f"{member_prefix}*:*", count=store.SCAN_COUNT):
+        parts = key.split(":", 3)
+        if len(parts) >= 4 and parts[2]:
+            rooms.add(parts[2])
+    for kind in ("meta", "ancestors"):
+        pref = f"{p}:{kind}:"
+        for key in r.scan_iter(match=f"{pref}*", count=store.SCAN_COUNT):
+            room = key[len(pref):]
+            if room:
+                rooms.add(room)
+    return sorted(rooms)
+
+
+def _record_raw_corrupt_panel_paths(r, room, track, cfg, active_workspaces, active_repo_ids, active_cache_paths):
+    """Best-effort protection of any `sha_wts` paths inside a corrupt `panel_state:<track>` payload."""
+    try:
+        raw = r.hget(store.k_meta(room), store.panel_state_field(track))
+        obj = json.loads(raw) if raw else None
+    except Exception:  # noqa: BLE001
+        return
+    if isinstance(obj, dict) and isinstance(obj.get("sha_wts"), dict):
+        for path in obj["sha_wts"].values():
+            _record_active_workspace(cfg, path, active_workspaces, active_repo_ids, active_cache_paths)
 
 
 def _active_state(url, cfg=None, *, r=None, state_root=None):
@@ -165,13 +209,12 @@ def _active_state(url, cfg=None, *, r=None, state_root=None):
     room_family = {}
     incomplete = False
     try:
-        rows = store.list_rooms(r)
+        discovered_rooms = _discover_all_rooms(r)
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write(f"thebees gc: warning: Redis room scan failed ({store.terminal_line(str(exc))}); treating as offline\n")
         return _ActiveState(None, active_workspaces, active_rooms, active_repo_ids, active_cache_paths, protected_rooms, True, room_to_canonical, room_family)
 
-    for row in rows:
-        room = row["room"] if isinstance(row, dict) else str(row)
+    for room in discovered_rooms:
         active_rooms.add(room)
         ancestors = set()
         try:
@@ -205,7 +248,8 @@ def _active_state(url, cfg=None, *, r=None, state_root=None):
                 if member.get("state") == "retired":
                     if not _member_has_live_pid_in_rooms(sroot, family, member.get("agent")):
                         continue
-                _record_active_workspace(cfg, member.get("workspace"), active_workspaces, active_repo_ids, active_cache_paths)
+                if not _record_active_workspace(cfg, member.get("workspace"), active_workspaces, active_repo_ids, active_cache_paths):
+                    incomplete = True
 
         try:
             states = store.parse_panel_states(r, room)
@@ -217,15 +261,23 @@ def _active_state(url, cfg=None, *, r=None, state_root=None):
                 f"({store.terminal_line(str(exc))}); protecting rooms and caches\n"
             )
             continue
-        for state in states.values():
-            if not isinstance(state, dict):
+        for track, state in states.items():
+            if state is None:
+                protected_rooms.update(family)
+                incomplete = True
+                sys.stderr.write(
+                    f"thebees gc: warning: corrupt panel state for room {store.terminal_line(room)} "
+                    f"track {store.terminal_line(track or '-')}; treating scan as incomplete\n"
+                )
+                _record_raw_corrupt_panel_paths(r, room, track, cfg, active_workspaces, active_repo_ids, active_cache_paths)
                 continue
             head_sha = state.get("head_sha")
             sha_wts = state.get("sha_wts")
             if isinstance(head_sha, str) and isinstance(sha_wts, dict):
-                _record_active_workspace(
+                if not _record_active_workspace(
                     cfg, sha_wts.get(head_sha), active_workspaces, active_repo_ids, active_cache_paths,
-                )
+                ):
+                    incomplete = True
     return _ActiveState(
         r, active_workspaces, active_rooms, active_repo_ids, active_cache_paths,
         protected_rooms, incomplete, room_to_canonical, room_family,
@@ -349,7 +401,7 @@ def _prune_redis_sha_wt(r, room, wt_path):
         if existing_owner != local_owner:
             return
     for track, state in states.items():
-        if not isinstance(state, dict):
+        if state is None:
             continue
         field = store.panel_state_field(track)
         cur_room = target
@@ -365,7 +417,7 @@ def _prune_redis_sha_wt(r, room, wt_path):
                     continue
                 raw = pipe.hget(cur_meta, field)
                 current = store.parse_panel_state(raw)
-                if not isinstance(current, dict):
+                if current is None:
                     pipe.unwatch()
                     break
                 recorded = current.get("sha_wts")
@@ -405,24 +457,59 @@ def _workspace_uses_path(real_wt, active_workspaces):
 
 
 def _recorded_track_and_sha(r, room, wt_path, real_wt):
-    """Return `(canonical_room, track, expected_sha)` if `room` (or its successor) records `wt_path`."""
+    """Return `(canonical_room, track, expected_sha, has_corrupt)` for `wt_path` in `room` (following rolls)."""
     if r is None:
-        return room, None, None
+        return room, None, None, False
     try:
         canonical = store.moved_to(r, room)
         states = store.parse_panel_states(r, canonical)
     except Exception:  # noqa: BLE001
-        return room, None, None
+        return room, None, None, True
+    has_corrupt = False
     for track, state in states.items():
-        if not isinstance(state, dict):
+        if state is None:
+            has_corrupt = True
             continue
         sha_wts = state.get("sha_wts")
         if not isinstance(sha_wts, dict):
             continue
         for sha, path in sha_wts.items():
             if isinstance(path, str) and "\x00" not in path and (path == wt_path or os.path.realpath(path) == real_wt):
-                return canonical, track, sha
-    return canonical, None, None
+                return canonical, track, sha, has_corrupt
+    return canonical, None, None, has_corrupt
+
+
+def _parse_panel_wt_name(entry_name):
+    """Parse `panel-wt-<track_key>-<12hex>` into `(lock_track, sha12)`, or `(None, None)`."""
+    match = _PANEL_WT_NAME_RE.fullmatch(entry_name)
+    if not match:
+        return None, None
+    tkey, sha12 = match.group(1), match.group(2)
+    lock_track = "" if tkey == panel_cmd.NO_TRACK_KEY else tkey
+    return lock_track, sha12
+
+
+def _commit_is_referenced(git_cwd, sha):
+    """True when `sha` is reachable from at least one ref (branch, tag, or remote) in `git_cwd`."""
+    try:
+        res = panel.hardened_git(git_cwd, ["for-each-ref", "--count=1", f"--contains={sha}"], timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+def _verified_clean_head(git_cwd, wt_path, expected_sha, sha12):
+    """Return `(verified_sha, None)` or `(None, skip_reason)` for non-force removal of a panel worktree."""
+    if expected_sha:
+        if not panel_cmd._head_matches(wt_path, expected_sha):
+            return None, "worktree has a modified HEAD (pass --force to remove)"
+        return expected_sha, None
+    cur_head = _current_head_sha(wt_path)
+    if not cur_head or not sha12 or not cur_head.startswith(sha12):
+        return None, "worktree HEAD does not match its checkout name (pass --force to remove)"
+    if not _commit_is_referenced(git_cwd, cur_head):
+        return None, "worktree HEAD is an unreferenced detached commit (pass --force to remove)"
+    return cur_head, None
 
 
 def _current_head_sha(wt_path):
@@ -532,13 +619,28 @@ def _gc_panels(snap, state_root, cfg, url, *, dry_run, force):
                 skipped.append({"kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0, "reason": reason})
                 continue
 
-            rec_room, rec_track, rec_sha = _recorded_track_and_sha(snap.r, canonical_room, wt_path, real_wt)
-            expected_sha = rec_sha
+            rec_room, rec_track, rec_sha, rec_corrupt = _recorded_track_and_sha(snap.r, canonical_room, wt_path, real_wt)
+            if rec_corrupt and not force:
+                skipped.append({
+                    "kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0,
+                    "reason": "room has corrupt panel state (pass --force to remove)",
+                })
+                continue
+            inferred_track, sha12 = _parse_panel_wt_name(entry)
+            lock_track = inferred_track if rec_track is None else rec_track
+            verified_sha = None
             if is_registered_wt and not force:
-                if expected_sha and not panel_cmd._head_matches(wt_path, expected_sha):
+                if lock_track is None:
                     skipped.append({
                         "kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0,
-                        "reason": "worktree has a modified HEAD (pass --force to remove)",
+                        "reason": "cannot infer panel track lock from worktree name (pass --force to remove)",
+                    })
+                    continue
+                verified_sha, head_reason = _verified_clean_head(owner_info[0], wt_path, rec_sha, sha12)
+                if head_reason is not None:
+                    skipped.append({
+                        "kind": "panel_worktree", "room": room_name, "path": wt_path, "bytes": 0,
+                        "reason": head_reason,
                     })
                     continue
                 if not panel_cmd._is_clean(wt_path, include_ignored=True):
@@ -559,8 +661,8 @@ def _gc_panels(snap, state_root, cfg, url, *, dry_run, force):
             if is_registered_wt:
                 git_cwd, wts = owner_info
                 lock_cm = (
-                    panel_cmd._track_lock(snap.r, rec_room, rec_track, git_cwd)
-                    if rec_track is not None
+                    panel_cmd._track_lock(snap.r, rec_room, lock_track, git_cwd)
+                    if lock_track is not None
                     else contextlib.nullcontext()
                 )
                 try:
@@ -576,11 +678,7 @@ def _gc_panels(snap, state_root, cfg, url, *, dry_run, force):
                         if force:
                             removed_ok, err_msg = panel_cmd._remove_worktree(git_cwd, wt_path)
                         else:
-                            target_sha = expected_sha or _current_head_sha(wt_path)
-                            if not target_sha:
-                                skipped.append({**item, "reason": "cannot resolve worktree HEAD"})
-                                continue
-                            removed_ok, err_msg = panel_cmd._remove_clean_worktree(git_cwd, wt_path, target_sha)
+                            removed_ok, err_msg = panel_cmd._remove_clean_worktree(git_cwd, wt_path, verified_sha)
                         if removed_ok:
                             repo_cache[os.path.realpath(owner)] = (git_cwd, wts - {real_wt})
                             _prune_redis_sha_wt(snap.r, rec_room, wt_path)
@@ -622,17 +720,16 @@ def _gc_panels(snap, state_root, cfg, url, *, dry_run, force):
 
 def _discover_stamped_caches(cache_dir):
     """Yield `(rel_tool, entry_name, entry_path, stamp_mtime)` for `.last_used`-stamped subdirs under `cache_dir`."""
-    stack = [(cache_dir, 0)]
+    stack = [cache_dir]
+    skip_names = (build_cache.STAMP_FILE, build_cache.LOCK_FILE, build_cache.CACHE_ROOT_MARKER)
     while stack:
-        current, depth = stack.pop()
-        if depth >= MAX_CACHE_WALK_DEPTH:
-            continue
+        current = stack.pop()
         try:
             names = sorted(os.listdir(current))
         except OSError:
             continue
         for name in names:
-            if name in (build_cache.STAMP_FILE, build_cache.CACHE_ROOT_MARKER):
+            if name in skip_names:
                 continue
             child = os.path.join(current, name)
             if os.path.islink(child) or not os.path.isdir(child):
@@ -647,14 +744,14 @@ def _discover_stamped_caches(cache_dir):
                 tool = rel.split(os.sep, 1)[0]
                 yield tool, name, child, mtime
             else:
-                stack.append((child, depth + 1))
+                stack.append(child)
 
 
-def _cache_is_active(real_entry, entry_name, active_repo_ids, active_cache_paths):
-    if entry_name in active_repo_ids:
+def _cache_referenced_in_snapshot(real_entry, entry_name, snap):
+    if entry_name in snap.repo_ids:
         return True
     prefix = real_entry + os.sep
-    return any(p == real_entry or p.startswith(prefix) for p in active_cache_paths)
+    return any(p == real_entry or p.startswith(prefix) for p in snap.cache_paths)
 
 
 def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_caches, dry_run, force):
@@ -681,7 +778,7 @@ def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_cache
 
     for tool_name, entry_name, entry_path, mtime in _discover_stamped_caches(cache_dir):
         real_entry = os.path.realpath(entry_path)
-        if _cache_is_active(real_entry, entry_name, snap.repo_ids, snap.cache_paths):
+        if _cache_referenced_in_snapshot(real_entry, entry_name, snap):
             skipped.append({
                 "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
                 "bytes": 0, "reason": "in use by active worker",
@@ -694,33 +791,40 @@ def _gc_caches(snap, cache_dir, cfg, url, state_root, *, max_age_days, all_cache
                 "bytes": 0, "reason": f"recent ({age_days:.1f}d < {max_age_days:g}d)",
             })
             continue
-        size = _dir_bytes(entry_path)
-        item = {
-            "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
-            "bytes": size, "age_days": round(age_days, 1),
-        }
-        if dry_run:
-            removed.append(item)
-            continue
-        # Re-verify stamp mtime and live Redis state immediately before deleting.
-        stamp = os.path.join(entry_path, build_cache.STAMP_FILE)
-        try:
-            if os.path.islink(stamp) or os.lstat(stamp).st_mtime != mtime:
-                skipped.append({**item, "reason": "cache stamped concurrently during gc"})
+        with build_cache.try_lock_cache_exclusive(entry_path, create=not dry_run) as exclusive:
+            if not exclusive:
+                skipped.append({
+                    "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
+                    "bytes": 0, "reason": "in use by live worker (cache lock held)",
+                })
                 continue
-        except OSError:
-            skipped.append({**item, "reason": "cache stamp vanished during gc"})
-            continue
-        if snap.r is not None and not force:
-            fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
-            if fresh.incomplete or _cache_is_active(real_entry, entry_name, fresh.repo_ids, fresh.cache_paths):
-                skipped.append({**item, "reason": "in use by active worker"})
+            size = _dir_bytes(entry_path)
+            item = {
+                "kind": "build_cache", "tool": tool_name, "repo_id": entry_name, "path": entry_path,
+                "bytes": size, "age_days": round(age_days, 1),
+            }
+            if dry_run:
+                removed.append(item)
                 continue
-        try:
-            _safe_rmtree_inside(entry_path, real_cache_dir)
-            removed.append(item)
-        except (OSError, ValueError) as exc:
-            skipped.append({**item, "reason": f"cannot remove: {exc}"})
+            # Re-verify stamp mtime and live Redis state while holding the exclusive cache lock.
+            stamp = os.path.join(entry_path, build_cache.STAMP_FILE)
+            try:
+                if os.path.islink(stamp) or os.lstat(stamp).st_mtime != mtime:
+                    skipped.append({**item, "reason": "cache stamped concurrently during gc"})
+                    continue
+            except OSError:
+                skipped.append({**item, "reason": "cache stamp vanished during gc"})
+                continue
+            if snap.r is not None and not force:
+                fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
+                if fresh.incomplete or _cache_referenced_in_snapshot(real_entry, entry_name, fresh):
+                    skipped.append({**item, "reason": "in use by active worker"})
+                    continue
+            try:
+                _safe_rmtree_inside(entry_path, real_cache_dir)
+                removed.append(item)
+            except (OSError, ValueError) as exc:
+                skipped.append({**item, "reason": f"cannot remove: {exc}"})
     return removed, skipped
 
 

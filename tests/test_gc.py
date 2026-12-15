@@ -523,6 +523,84 @@ class ThebeesGcTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isdir(raced_cache), "concurrently stamped cache must survive gc")
 
+    def test_gc_round1_guards_detached_commit_streamless_member_cache_lock_unrecorded_lock_git_err_corrupt_state(self):
+        # 1. Unrecorded panel worktree with a local detached commit must survive non-force gc.
+        det_wt = os.path.join(self.state, "room-det", f"{panel_cmd.WORKTREE_PREFIX}main-{self.head[:12]}")
+        os.makedirs(os.path.dirname(det_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", det_wt, self.head)
+        with open(os.path.join(det_wt, "local.txt"), "w", encoding="utf-8") as handle:
+            handle.write("detached work\n")
+        _git(det_wt, "add", "local.txt")
+        _git(det_wt, "commit", "-q", "-m", "local detached work")
+        _age_path(det_wt, 600)
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(det_wt), "detached local commit on unrecorded worktree must not be pruned")
+
+        # 2. Unrecorded panel worktree still respects the panel track lock inferred from its basename.
+        unrec_wt = os.path.join(self.state, "room-unrec", f"{panel_cmd.WORKTREE_PREFIX}main-{self.head[:12]}")
+        os.makedirs(os.path.dirname(unrec_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", unrec_wt, self.head)
+        _age_path(unrec_wt, 600)
+        with panel_cmd._track_lock(self.r, "room-unrec", "", self.repo):
+            code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(unrec_wt), "unrecorded worktree under held panel track lock must survive")
+
+        # 3. Non-retired member in a room with NO stream and NO presence still protects its workspace.
+        store.join_member(
+            self.r, "room-streamless", "v-np", role="verifier", workspace=unrec_wt, harness="claude", model="m",
+        )
+        self.r.delete(store.k_presence("room-streamless", "v-np"))
+        self.r.delete(store.k_stream("room-streamless"))
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(unrec_wt), "streamless room member must still protect its workspace")
+        self.r.hset(store.k_member("room-streamless", "v-np"), "state", "retired")
+
+        # 4. Corrupt panel_state fails closed and protects its worktree.
+        self.r.hset(
+            store.k_meta("room-corrupt"),
+            store.panel_state_field("t1"),
+            json.dumps({"expected_lenses": "not-a-list", "head_sha": self.head, "sha_wts": {self.head: unrec_wt}}),
+        )
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(unrec_wt), "corrupt panel_state must mark scan incomplete and protect worktree")
+        self.r.delete(store.k_meta("room-corrupt"))
+
+        # 5. Live cache lock (LOCK_SH) protects a cache even under --force offline, and deep templates are discovered.
+        deep_cache = os.path.join(self.cache, "a", "b", "c", "d", "deep-repo-1111111111")
+        locked_cache = os.path.join(self.cache, "cargo", "locked-repo-2222222222")
+        old_ts = time.time() - 20 * 86400
+        for d in (deep_cache, locked_cache):
+            os.makedirs(d, exist_ok=True)
+            st = os.path.join(d, build_cache.STAMP_FILE)
+            with open(st, "wb"):
+                pass
+            os.utime(st, (old_ts, old_ts))
+        fds = build_cache.acquire_cache_locks([locked_cache], root=self.cache)
+        try:
+            code, data, _, err = self.run_gc("--caches", "--all-caches", "--force", redis_obj="FAIL")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(os.path.isdir(locked_cache), "cache held by LOCK_SH must survive even --force offline")
+            self.assertFalse(os.path.lexists(deep_cache), "deep nested cache template must be discovered and pruned")
+        finally:
+            build_cache.release_cache_locks(fds)
+
+        # 6. Transient git failure during repo_identity marks scan incomplete and skips cache deletion.
+        stale_cache = os.path.join(self.cache, "cargo", "git-err-3333333333")
+        os.makedirs(stale_cache, exist_ok=True)
+        st = os.path.join(stale_cache, build_cache.STAMP_FILE)
+        with open(st, "wb"):
+            pass
+        os.utime(st, (old_ts, old_ts))
+        store.join_member(self.r, "room-giterr", "w1", role="worker", workspace=self.repo, harness="claude", model="m")
+        with mock.patch.object(gc.panel, "hardened_git", side_effect=OSError("git spawn failed")):
+            code, data, _, err = self.run_gc("--caches", "--all-caches")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(stale_cache), "transient git error must fail closed instead of substituting hash")
+
 
 if __name__ == "__main__":
     unittest.main()

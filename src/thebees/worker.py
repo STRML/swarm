@@ -1399,6 +1399,11 @@ class Worker:
 
     def run(self):
         self.lock()
+        cache_locks = build_cache.lock_workspace_caches(
+            getattr(self, "cfg", None),
+            getattr(self, "workspace", ""),
+            seat_kind=(getattr(self, "seat", None) or {}).get("kind"),
+        )
         try:
             self.record_spawn_flags()
             if exit_code := self.refuse_if_not_local():
@@ -1410,6 +1415,7 @@ class Worker:
             self.alert_cancelled.set()
             if self.alert_thread:
                 self.alert_thread.join(timeout=CHILD_CLEANUP_TIMEOUT + 1)
+            build_cache.release_cache_locks(cache_locks)
             self.unlock()
 
     def refuse_if_not_local(self):
