@@ -232,6 +232,18 @@ class ClaudeLiveTest(LiveCase):
         live_cache = os.path.join(self.state, ".headroom", "claude", "claude-sigint.live.json")
         self.assertEqual(stat.S_IMODE(os.stat(live_cache).st_mode), 0o600)
 
+    def test_live_read_without_a_reset_keeps_the_status_line_reset(self):
+        report = "Current week (all models): 35% used · resets someday (Nowhere/Land)\n"
+        self.fake_claude("claude-sigint", report)
+        self.use(
+            "headroom: {daily_pct: 14, floor_pct: 5}\n"
+            "seats:\n  claude-sigint: {kind: claude, launcher: [claude-sigint]}\n"
+        )
+        self.put_claude_status("claude-sigint", week_used=10, age_s=3600)
+        for seat in (self.seats()["claude-sigint"], self.seats()["claude-sigint"]):
+            self.assertEqual(seat["source"], "live")
+            self.assertAlmostEqual(seat["score"], 65 - 14 * 3, delta=1.5)
+
     def test_fresh_status_line_is_used_as_session_without_live_read(self):
         _, calls = self.fake_claude("claude-sigint", self.claude_report(week=90))
         self.use(
@@ -600,6 +612,17 @@ class EdgeCaseTest(LiveCase):
         self.assertEqual(parsed["seven_day"], {"used_percentage": 12.5, "resets_at": None})
         self.assertEqual(parsed["fable"], {"used_percentage": 7.0, "resets_at": None})
         self.assertEqual(usage_live.parse_claude_usage("You are currently using an API key.\n", now=now), {})
+
+    def test_parse_claude_usage_keeps_reset_after_pace_segment(self):
+        now = datetime.datetime(2026, 12, 15, 11, 51, tzinfo=ZONE).timestamp()
+        text = (
+            "Current week (all models): 1% used · day 3 of 7 · resets Dec 19 at 11pm (America/New_York)\n"
+            "Current week (Fable): 2% used · resets Dec 19 at 11pm (America/New_York)\n"
+        )
+        parsed = usage_live.parse_claude_usage(text, now=now)
+        reset = datetime.datetime(2026, 12, 19, 23, 0, tzinfo=ZONE).timestamp()
+        self.assertEqual(parsed["seven_day"], {"used_percentage": 1.0, "resets_at": reset})
+        self.assertEqual(parsed["fable"], {"used_percentage": 2.0, "resets_at": reset})
 
     def test_codex_hung_app_server_kills_process_group_and_cleans_temp_dir(self):
         pid_file = os.path.join(self.tmp, "codex-child-pid")
