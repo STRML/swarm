@@ -21,8 +21,8 @@ enum ProcessRunner {
     static let defaultMaxOutputBytes = 4 * 1024 * 1024
 
     /// Runs a child off the caller's thread, in its own process group, and stops the whole group on
-    /// timeout or task cancellation. Output goes to unlinked owner-only fds, so a grandchild holding
-    /// descriptors cannot stall the read and no directory entries remain on disk.
+    /// timeout or task cancellation. Output is drained live over pipes into bounded memory (zero
+    /// temp files on disk) and stops promptly after the leader exits even if a grandchild leaks an fd.
     static func run(
         executable: String,
         arguments: [String],
@@ -30,28 +30,54 @@ enum ProcessRunner {
         timeout: TimeInterval,
         workingDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         maxOutputBytes: Int = defaultMaxOutputBytes,
-        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+        temporaryDirectory _: URL = FileManager.default.temporaryDirectory
     ) async -> ProcessResult {
-        let outHandle: FileHandle
-        let errHandle: FileHandle
+        let outPipe: (read: Int32, write: Int32)
+        let errPipe: (read: Int32, write: Int32)
         do {
-            (outHandle, errHandle) = try makeUnlinkedPair(in: temporaryDirectory)
+            outPipe = try makePipe()
+            do {
+                errPipe = try makePipe()
+            } catch {
+                _ = close(outPipe.read)
+                _ = close(outPipe.write)
+                throw error
+            }
         } catch {
             return ProcessResult(ending: .launchFailed(error.localizedDescription), stdout: "", stderr: "")
         }
+
+        let outDrain = PipeDrain(readFD: outPipe.read, maxBytes: maxOutputBytes)
+        let errDrain = PipeDrain(readFD: errPipe.read, maxBytes: maxOutputBytes)
+        let drains = DispatchGroup()
+        outDrain.start(in: drains)
+        errDrain.start(in: drains)
 
         let child = Child(
             executable: executable,
             arguments: arguments,
             environment: environment,
             workingDirectory: workingDirectory.path,
-            stdout: outHandle.fileDescriptor,
-            stderr: errHandle.fileDescriptor
+            stdout: outPipe.write,
+            stderr: errPipe.write
         )
 
-        let ending = await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<ProcessResult.Ending, Never>) in
-                child.launch { continuation.resume(returning: $0) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<ProcessResult, Never>) in
+                child.launch { ending in
+                    outDrain.markChildExited()
+                    errDrain.markChildExited()
+                    drains.notify(queue: .global()) {
+                        let stdout = outDrain.output
+                        let stderr = errDrain.output
+                        continuation.resume(returning: ProcessResult(
+                            ending: ending,
+                            stdout: stdout.text,
+                            stderr: stderr.text,
+                            stdoutTruncated: stdout.truncated
+                        ))
+                    }
+                }
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                     child.stop(because: .timedOut)
                 }
@@ -59,80 +85,93 @@ enum ProcessRunner {
         } onCancel: {
             child.stop(because: .cancelled)
         }
-
-        let stdout = readBounded(fd: outHandle.fileDescriptor, maxBytes: maxOutputBytes)
-        let stderr = readBounded(fd: errHandle.fileDescriptor, maxBytes: maxOutputBytes)
-        return ProcessResult(
-            ending: ending,
-            stdout: stdout.text,
-            stderr: stderr.text,
-            stdoutTruncated: stdout.truncated
-        )
     }
 
-    /// Creates two 0o600 files inside a 0o700 `mkdtemp` directory and immediately unlinks both files
-    /// plus the directory before returning the open descriptors.
-    private static func makeUnlinkedPair(in directory: URL) throws -> (FileHandle, FileHandle) {
-        let base = directory.path
-        let template = base.hasSuffix("/") ? "\(base)headroom-run-XXXXXX" : "\(base)/headroom-run-XXXXXX"
-        var buffer = Array(template.utf8CString)
-        let created = buffer.withUnsafeMutableBufferPointer { ptr -> Bool in
-            guard let baseAddress = ptr.baseAddress else { return false }
-            return mkdtemp(baseAddress) != nil
-        }
-        guard created else {
+    private static func makePipe() throws -> (read: Int32, write: Int32) {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        let dirPath = String(
-            decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)),
-            as: UTF8.self
-        )
-        defer { _ = rmdir(dirPath) }
-
-        let outPath = "\(dirPath)/stdout"
-        let errPath = "\(dirPath)/stderr"
-        let outFD = open(outPath, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard outFD >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        for fd in fds {
+            let flags = fcntl(fd, F_GETFD)
+            if flags >= 0 { _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC) }
         }
-        _ = unlink(outPath)
-
-        let errFD = open(errPath, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard errFD >= 0 else {
-            let saved = errno
-            _ = close(outFD)
-            throw POSIXError(POSIXErrorCode(rawValue: saved) ?? .EIO)
-        }
-        _ = unlink(errPath)
-
-        return (
-            FileHandle(fileDescriptor: outFD, closeOnDealloc: true),
-            FileHandle(fileDescriptor: errFD, closeOnDealloc: true)
-        )
+        return (fds[0], fds[1])
     }
 
-    /// Reads one byte past the cap so an overflow is reported instead of passing as the whole output.
-    private static func readBounded(fd: Int32, maxBytes: Int) -> (text: String, truncated: Bool) {
-        guard maxBytes > 0 else { return ("", false) }
-        let limit = maxBytes + 1
-        var data = Data()
-        var offset: off_t = 0
-        var chunk = [UInt8](repeating: 0, count: min(65_536, limit))
-        while data.count < limit {
-            let want = min(chunk.count, limit - data.count)
-            let count = chunk.withUnsafeMutableBytes { buf in
-                Darwin.pread(fd, buf.baseAddress, want, offset)
-            }
-            if count > 0 {
-                data.append(chunk, count: count)
-                offset += off_t(count)
-            } else if count < 0 && errno == EINTR {
-                continue
-            } else {
-                break
+    /// Drains one pipe read end in a fixed 64 KB buffer, retaining at most `maxBytes + 1` bytes in RAM
+    /// and discarding any overflow without writing to disk. Once the leader exits, stops within 50 ms
+    /// if no more bytes arrive so a grandchild holding the descriptor open cannot stall completion.
+    private final class PipeDrain: @unchecked Sendable {
+        private static let postExitIdleTimeout: TimeInterval = 0.05
+
+        private let readFD: Int32
+        private let maxBytes: Int
+        private let lock = NSLock()
+        private var childExitedAt: TimeInterval?
+        private var captured: (text: String, truncated: Bool) = ("", false)
+
+        init(readFD: Int32, maxBytes: Int) {
+            self.readFD = readFD
+            self.maxBytes = maxBytes
+        }
+
+        var output: (text: String, truncated: Bool) {
+            lock.withLock { captured }
+        }
+
+        func markChildExited() {
+            lock.withLock {
+                if childExitedAt == nil { childExitedAt = ProcessInfo.processInfo.systemUptime }
             }
         }
-        return (String(decoding: data.prefix(maxBytes), as: UTF8.self), data.count > maxBytes)
+
+        func start(in group: DispatchGroup) {
+            group.enter()
+            DispatchQueue.global().async { [self] in
+                defer {
+                    _ = close(readFD)
+                    group.leave()
+                }
+                let limit = maxBytes > 0 ? maxBytes + 1 : 0
+                var data = Data()
+                var chunk = [UInt8](repeating: 0, count: 65_536)
+                var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+                while true {
+                    let ready = Darwin.poll(&pfd, 1, 20)
+                    if ready > 0 {
+                        if (pfd.revents & Int16(POLLIN)) != 0 {
+                            let count = chunk.withUnsafeMutableBytes { buf in
+                                Darwin.read(readFD, buf.baseAddress, buf.count)
+                            }
+                            if count > 0 {
+                                if limit > 0 && data.count < limit {
+                                    let keep = min(count, limit - data.count)
+                                    data.append(chunk, count: keep)
+                                }
+                                continue
+                            }
+                            if count < 0 && errno == EINTR { continue }
+                            break
+                        }
+                        if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                            break
+                        }
+                    } else if ready == 0 {
+                        if let exitedAt = lock.withLock({ childExitedAt }),
+                           ProcessInfo.processInfo.systemUptime - exitedAt >= Self.postExitIdleTimeout {
+                            break
+                        }
+                    } else if errno != EINTR {
+                        break
+                    }
+                }
+                let result: (String, Bool) = maxBytes > 0
+                    ? (String(decoding: data.prefix(maxBytes), as: UTF8.self), data.count > maxBytes)
+                    : ("", false)
+                lock.withLock { captured = result }
+            }
+        }
     }
 
     /// One spawned child, the leader of its own process group. All state is touched under the lock.
@@ -174,6 +213,8 @@ enum ProcessRunner {
                 if case let .success(child) = result { pid = child }
                 return result
             }
+            _ = close(stdout)
+            _ = close(stderr)
             switch spawned {
             case let .failure(.stopped(reason)):
                 onEnd(reason)

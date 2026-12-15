@@ -165,7 +165,7 @@ public struct HeadroomPreferences: Equatable, Sendable {
             let rest = id.dropFirst(4)
             return rest.hasPrefix("default:") || rest.hasPrefix("cmd-") || rest.hasPrefix("pool-") || rest.hasPrefix("invalid-")
         }
-        return !id.contains("=")
+        return true
     }
 
     private static func normalizedDualSeatIDs(_ raw: [String]) -> [String] {

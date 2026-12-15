@@ -578,10 +578,14 @@ class ReserveTest(ContractCase):
         self.assert_nothing_to_pick()
 
     def test_symlinked_codex_home_shares_account_and_reserve(self):
-        real_home = os.path.join(self.tmp, "real-codex")
-        link_home = os.path.join(self.tmp, "link-codex")
+        nested = os.path.join(self.tmp, "nested")
+        real_home = os.path.join(nested, "profile")
+        target = os.path.join(nested, "test")
+        link = os.path.join(self.tmp, "link")
         os.makedirs(os.path.join(real_home, "sessions", "2026", "12", "15"), exist_ok=True)
-        os.symlink(real_home, link_home)
+        os.makedirs(target, exist_ok=True)
+        os.symlink(target, link)
+        via_link = os.path.join(link, "..", "profile")
         now = time.time()
         event = {"timestamp": iso(now - 30), "payload": {"rate_limits": {
             "primary": {"used_percent": 10, "window_minutes": 300, "resets_at": now + 2 * HOUR},
@@ -591,7 +595,7 @@ class ReserveTest(ContractCase):
         self.use(
             SECTION + "seats:\n"
             f"  real: {{kind: codex, launcher: [env, 'CODEX_HOME={real_home}', codex], reserve_pct: 80}}\n"
-            f"  link: {{kind: codex, launcher: [env, 'CODEX_HOME={link_home}', codex]}}\n"
+            f"  link: {{kind: codex, launcher: [env, 'CODEX_HOME={via_link}', codex]}}\n"
             + ROUTES % ("real, link", "")
         )
         found = self.envelope("--cloud-only")
@@ -947,10 +951,20 @@ class AccountTest(ContractCase):
         })
 
     def test_codex_launcher_unset_ignores_inherited_codex_home(self):
-        cfg = {"seats": {"c": {"kind": "codex", "launcher": ["env", "-u", "CODEX_HOME", "codex"]}}, "headroom": None}
-        with mock.patch.dict(os.environ, {"CODEX_HOME": "/tmp/alternate-codex"}):
-            self.assertEqual(headroom.meter_key(cfg, "c"), "codex:~/.codex")
-            self.assertEqual(headroom.interactive_command(cfg, "c"), "env -u CODEX_HOME codex")
+        alt = os.path.join(self.home, "alt-codex")
+        os.makedirs(alt, exist_ok=True)
+        for launcher, expected_key, expected_cmd in (
+            (["env", "-u", "CODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex"),
+            (["env", "-i", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex"),
+            (["env", f"CODEX_HOME={alt}", "-u", "CODEX_HOME", "codex"], "codex:~/.codex", "env -u CODEX_HOME codex"),
+            (["env", "-u", "CODEX_HOME", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex"),
+            (["env", "-i", f"CODEX_HOME={alt}", "codex"], "codex:~/alt-codex", "CODEX_HOME=~/alt-codex codex"),
+        ):
+            with self.subTest(launcher=launcher):
+                cfg = {"seats": {"c": {"kind": "codex", "launcher": launcher}}, "headroom": None}
+                with mock.patch.dict(os.environ, {"CODEX_HOME": "/tmp/inherited-codex"}):
+                    self.assertEqual(headroom.meter_key(cfg, "c"), expected_key)
+                    self.assertEqual(headroom.interactive_command(cfg, "c"), expected_cmd)
 
     def test_pooled_account_draws_winning_seat_and_handles_mixed_blocked_and_overdue(self):
         now = time.time()
@@ -981,22 +995,43 @@ class AccountTest(ContractCase):
         self.assertNotIn("blocked:", found["accounts"][0]["note"])
 
     def test_pooled_busy_sibling_keeps_oldest_affected_age(self):
-        cfg = {
-            "seats": {
-                "a": {"kind": "agy", "pool": "p", "command": ["agy-a"]},
-                "b": {"kind": "agy", "pool": "p", "command": ["agy-b"]},
-            },
-            "models": [],
-            "headroom": {"daily_pct": 14.0, "floor_pct": 5.0},
-        }
-        w = [{"length_h": 168.0, "used": 20.0, "left_h": 72.0, "resets_at": 2000.0, "rolled": False}]
-        rows = {
-            "a": {"kind": "agy", "meter": "agy", "score": 20.0, "failed": False, "rolled": False, "age_s": 1.0, "source": "live", "note": "", "windows": w, "limits": {}, "reason": None, "status": "fresh"},
-            "b": {"kind": "agy", "meter": "agy", "score": 20.0, "failed": False, "rolled": False, "age_s": 60.0, "source": "live", "note": "", "windows": w, "limits": {}, "reason": None, "status": "busy"},
-        }
-        acct = headroom.account_row(cfg, "agy:pool-p:Gemini Models", ["a", "b"], rows, set())
-        self.assertTrue(acct["busy"])
-        self.assertEqual(acct["age_s"], 60.0)
+        now = time.time()
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 4 * DAY))
+        table = self.script("quota-pooled.tsv", f"{headroom.AGY_POOL}\tWeekly Limit Remaining\t90%\t{iso(now + 4 * DAY)}\n", executable=False)
+        agy_a = self.fake_agy(f"cat '{table}'\n")
+        agy_b = self.script("bin/fake-agy-b", f"#!/bin/sh\ncat '{table}'\n")
+        self.use(
+            SECTION + "seats:\n"
+            f"  a: {{kind: agy, pool: p, command: ['{agy_a}']}}\n"
+            f"  b: {{kind: agy, pool: p, command: ['{agy_b}']}}\n"
+        )
+        put_quota([agy_a], now, week_free=90, age_s=60)
+        put_quota([agy_b], now, week_free=85, age_s=60)
+        b_cache, _ = headroom.agy_cache_paths([agy_b])
+        b_lock = f"{b_cache}.lock"
+        os.makedirs(os.path.dirname(b_lock), exist_ok=True)
+        with open(b_lock, "w") as lock_file:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                forced = self.accounts("--cloud-only", "--refresh")["a"]
+                self.assertTrue(forced["busy"])
+                self.assertFalse(forced["refresh_failed"])
+                self.assertGreaterEqual(forced["age_s"], 50.0)
+                # Subsequent plain read while B's lock is still held must stay busy on B's old age,
+                # never switching to A's fresh timestamp.
+                plain = self.accounts("--cloud-only")["a"]
+                self.assertTrue(plain["busy"])
+                self.assertFalse(plain["refresh_failed"])
+                self.assertGreaterEqual(plain["age_s"], 50.0)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        # Once B finishes refreshing, a plain read clears busy and reports fresh age.
+        put_quota([agy_b], time.time(), week_free=85, age_s=0)
+        cleared = self.accounts("--cloud-only")["a"]
+        self.assertFalse(cleared["busy"])
+        self.assertFalse(cleared["refresh_failed"])
+        self.assertLess(cleared["age_s"], 10.0)
 
     def test_agy_accounts_whose_names_hold_colons_never_share_an_id_or_a_reserve(self):
         pooled = "kind: agy, pool: '%s', meter: {agy: '%s'}, command: [%s]"

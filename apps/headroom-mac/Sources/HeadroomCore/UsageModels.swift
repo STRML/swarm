@@ -263,14 +263,71 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
                 || rest.hasPrefix("pool-") || rest.hasPrefix("invalid-")
             if !safePrefix { return false }
         }
-        if let command = account.command {
-            for token in command.split(whereSeparator: \.isWhitespace) where token.contains("=") {
-                if !token.hasPrefix("CLAUDE_CONFIG_DIR=") && !token.hasPrefix("CODEX_HOME=") {
-                    return false
-                }
-            }
+        if let command = account.command, !isSafeCommand(command) {
+            return false
         }
         return true
+    }
+
+    /// Accepts only the exact interactive command shapes `thebees` emits (no arbitrary launcher flags or secrets).
+    private static func isSafeCommand(_ command: String) -> Bool {
+        guard let words = parseShellWords(command), !words.isEmpty else { return false }
+        if words.count == 1 {
+            return !words[0].contains("=") && !words[0].hasPrefix("-")
+        }
+        if words == ["env", "-u", "CLAUDE_CONFIG_DIR", "claude"]
+            || words == ["env", "-u", "CODEX_HOME", "codex"] {
+            return true
+        }
+        if words.count == 2 {
+            return (words[0].hasPrefix("CLAUDE_CONFIG_DIR=") && words[1] == "claude")
+                || (words[0].hasPrefix("CODEX_HOME=") && words[1] == "codex")
+        }
+        return false
+    }
+
+    /// Minimal POSIX shell word splitter supporting `shlex.quote`'s `'...'` and `"` quoting. Returns `nil` on unbalanced quotes.
+    private static func parseShellWords(_ text: String) -> [String]? {
+        var words: [String] = []
+        var current = ""
+        var inToken = false
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        for ch in text {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                inToken = true
+            } else if inSingle {
+                if ch == "'" { inSingle = false } else { current.append(ch) }
+            } else if inDouble {
+                if ch == "\"" { inDouble = false }
+                else if ch == "\\" { escaped = true }
+                else { current.append(ch) }
+            } else if ch == "'" {
+                inSingle = true
+                inToken = true
+            } else if ch == "\"" {
+                inDouble = true
+                inToken = true
+            } else if ch == "\\" {
+                escaped = true
+                inToken = true
+            } else if ch.isWhitespace {
+                if inToken {
+                    words.append(current)
+                    current = ""
+                    inToken = false
+                }
+            } else {
+                current.append(ch)
+                inToken = true
+            }
+        }
+        guard !inSingle, !inDouble, !escaped else { return nil }
+        if inToken { words.append(current) }
+        return words
     }
 
     private static func describe(_ error: any Error) -> String {

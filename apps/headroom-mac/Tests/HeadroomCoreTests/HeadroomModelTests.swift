@@ -581,6 +581,36 @@ struct ThebeesClientTests {
         let exactFit = await printing(64)
         #expect(exactFit.stdout.count == 64)
         #expect(exactFit.stdoutTruncated == false)
+
+        // A noisy 16 MiB producer never touches disk and returns bounded output + truncated=true.
+        let noisy = await ProcessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\\0' 'A'"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            timeout: 10,
+            maxOutputBytes: 64,
+            temporaryDirectory: privateTmp
+        )
+        #expect(noisy.ending == .exited(0))
+        #expect(noisy.stdout.count == 64)
+        #expect(noisy.stdoutTruncated == true)
+        #expect((try FileManager.default.contentsOfDirectory(atPath: privateTmp.path)).isEmpty)
+
+        // A grandchild inheriting stdout after the leader exits 0 does not stall completion.
+        let grandchildPidFile = privateTmp.appendingPathComponent("gc.pid")
+        let started = ContinuousClock.now
+        let leaked = await ProcessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", #"echo ok; sleep 30 & echo $! > "$1"; exit 0"#, "sh", grandchildPidFile.path],
+            environment: ["PATH": "/usr/bin:/bin"],
+            timeout: 10
+        )
+        if let pid = Int32(((try? String(contentsOf: grandchildPidFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) {
+            kill(pid, SIGKILL)
+        }
+        #expect(leaked.ending == .exited(0))
+        #expect(leaked.stdout == "ok\n")
+        #expect(ContinuousClock.now - started < .seconds(2))
     }
 
     @Test(
@@ -1563,26 +1593,34 @@ struct ContractTests {
         ])
         #expect(HeadroomEnvelope.decode(from: Data(secretCmd.utf8)) == .failure(.needsThebeesUpdate))
 
+        let legacyFlagCmd = envelopeJSON(now: 1000, accounts: [
+            accountJSON(id: "claude:claude", name: "claude", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"claude""#, with: #""command":"claude --token DEMO""#),
+        ])
+        #expect(HeadroomEnvelope.decode(from: Data(legacyFlagCmd.utf8)) == .failure(.needsThebeesUpdate))
+
         let allowedProfileCmds = envelopeJSON(now: 1000, accounts: [
             accountJSON(id: "claude:work", name: "claude-work", readingAt: 990, now: 1000)
                 .replacingOccurrences(of: #""command":"claude-work""#, with: #""command":"CLAUDE_CONFIG_DIR=~/.claude-work claude""#),
-            accountJSON(id: "codex:~/.codex-work", name: "codex-work", vendor: "openai", readingAt: 990, now: 1000)
-                .replacingOccurrences(of: #""command":"codex-work""#, with: #""command":"CODEX_HOME=~/.codex-work codex""#),
+            accountJSON(id: "codex:~/work team=dev", name: "codex-work", vendor: "openai", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"codex-work""#, with: #""command":"CODEX_HOME=~/'work team=dev' codex""#),
+            accountJSON(id: "codex:~/.codex", name: "codex", vendor: "openai", readingAt: 990, now: 1000)
+                .replacingOccurrences(of: #""command":"codex""#, with: #""command":"env -u CODEX_HOME codex""#),
         ])
-        #expect(try HeadroomEnvelope.decode(from: Data(allowedProfileCmds.utf8)).get().accounts.count == 2)
+        #expect(try HeadroomEnvelope.decode(from: Data(allowedProfileCmds.utf8)).get().accounts.count == 3)
 
         let suite = "com.strml.headroom.tests.sanitize.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.set(
-            ["agy:env API_KEY=sk-x agy:Gemini Models", "codex:~/.codex"],
+            ["agy:env API_KEY=sk-x agy:Gemini Models", "codex:~/work=dev"],
             forKey: "headroom.dualSeatIDs"
         )
         let loaded = UserDefaultsPreferencesStore(suiteName: suite).load()
-        #expect(loaded.dualSeatIDs == ["", "codex:~/.codex"])
+        #expect(loaded.dualSeatIDs == ["", "codex:~/work=dev"])
 
         defaults.set(
-            ["agy:default:Gemini Models", "claude:TOKEN=secret"],
+            ["agy:default:Gemini Models", "agy:raw-unhashed:Gemini Models"],
             forKey: "headroom.dualSeatIDs"
         )
         let loadedSecond = UserDefaultsPreferencesStore(suiteName: suite).load()

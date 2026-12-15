@@ -214,6 +214,27 @@ def try_refresh_lock(lock_path):
             ACTIVE_LOCKS.discard(key)
 
 
+def is_refresh_locked(lock_path):
+    """True when another thread or process currently holds `lock_path`, without creating it."""
+    key = os.path.abspath(lock_path)
+    with REGISTRY_LOCK:
+        if key in ACTIVE_LOCKS:
+            return True
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError as exc:
+        return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def read_failure(path, now, fail_secs=LIVE_FAIL_SECS):
     """The recorded failure reason when the cooldown still holds, else None."""
     age = now - mtime(path)
@@ -251,28 +272,60 @@ def launcher_binary(launcher):
     return launcher[i] if i < len(launcher) else None
 
 
+def launcher_env_effect(launcher, var):
+    """Effective ('set', value), ('unset', None), or ('inherit', None) for `var` after `env` options left-to-right."""
+    if not launcher:
+        return "inherit", None
+    state, value = "inherit", None
+    if os.path.basename(launcher[0]) == "env":
+        i = 1
+        while i < len(launcher):
+            word = launcher[i]
+            if word == "--":
+                break
+            if word in ("-i", "--ignore-environment", "-"):
+                state, value = "unset", None
+                i += 1
+                continue
+            if word in ("-u", "--unset") and i + 1 < len(launcher):
+                if launcher[i + 1] == var:
+                    state, value = "unset", None
+                i += 2
+                continue
+            if word == f"--unset={var}":
+                state, value = "unset", None
+                i += 1
+                continue
+            if word in ENV_OPTIONS_WITH_VALUE:
+                i += 2
+                continue
+            if word.startswith("-"):
+                i += 1
+                continue
+            if "=" in word:
+                k, _, v = word.partition("=")
+                if k == var:
+                    state, value = "set", v
+                i += 1
+                continue
+            break
+    else:
+        prefix = f"{var}="
+        for part in launcher:
+            if part.startswith(prefix):
+                state, value = "set", part.partition("=")[2]
+    return state, value
+
+
 def launcher_env_var(launcher, var):
-    """The value of `VAR=...` passed through a launcher (e.g. `env VAR=val cmd`), or None."""
-    prefix = f"{var}="
-    for part in launcher or ():
-        if part.startswith(prefix):
-            return part.partition("=")[2]
-    return None
+    """The final effective value of `VAR=...` passed through a launcher (e.g. `env VAR=val cmd`), or None."""
+    state, value = launcher_env_effect(launcher, var)
+    return value if state == "set" else None
 
 
 def launcher_unsets(launcher, var):
-    """True when a launcher runs `env` with `-u VAR` or `--unset VAR`."""
-    if not launcher or os.path.basename(launcher[0]) != "env":
-        return False
-    i = 1
-    while i < len(launcher) and (launcher[i].startswith("-") or "=" in launcher[i]):
-        word = launcher[i]
-        if word in ("-u", "--unset") and i + 1 < len(launcher) and launcher[i + 1] == var:
-            return True
-        if word == f"--unset={var}":
-            return True
-        i += 2 if word in ENV_OPTIONS_WITH_VALUE else 1
-    return False
+    """True when a launcher's final effective action on `var` is to unset it (e.g. `env -u VAR` or `env -i`)."""
+    return launcher_env_effect(launcher, var)[0] == "unset"
 
 
 def user_home():
@@ -514,12 +567,14 @@ def refresh_claude(
 
 def codex_home_for(seat_cfg):
     launcher = seat_cfg.get("launcher") or []
-    if launcher_unsets(launcher, "CODEX_HOME"):
+    state, configured = launcher_env_effect(launcher, "CODEX_HOME")
+    if state == "unset":
         raw = os.path.expanduser("~/.codex")
+    elif state == "set":
+        raw = os.path.expanduser(configured) if configured else os.path.expanduser("~/.codex")
     else:
-        configured = launcher_env_var(launcher, "CODEX_HOME")
-        raw = os.path.expanduser(configured) if configured else thebees_config.codex_home()
-    return os.path.realpath(os.path.normpath(raw))
+        raw = thebees_config.codex_home()
+    return os.path.realpath(raw)
 
 
 def codex_live_cmd(seat_cfg, cfg):

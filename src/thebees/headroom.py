@@ -351,6 +351,8 @@ def read_claude(
         if new_limits:
             live_limits = new_limits
             best_limits, best_age, best_source = new_limits, 0.0, "live"
+    elif not thebees_config.is_local(seat_cfg) and usage_live.is_refresh_locked(usage_live.claude_live_paths(cache_dir(), account)[2]):
+        refresh_status = "busy"
 
     if best_limits is None:
         if session_corrupt:
@@ -500,6 +502,8 @@ def read_codex(
             live_ts, live_limits = fresh
             readings.append((live_ts, "", live_ts, order, live_limits, "live"))
             readings.sort(key=lambda reading: (reading[0], reading[1], reading[2], reading[3]))
+    elif not thebees_config.is_local(seat_cfg) and usage_live.is_refresh_locked(usage_live.codex_live_paths(cache_dir(), home, argv)[2]):
+        refresh_status = "busy"
 
     if not readings:
         note = f"no rate_limits in recent Codex sessions under {home}"
@@ -604,8 +608,15 @@ def agy_quota_text(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, for
             if old_text:
                 return old_text, old_age, "live refresh failed; keeping cached reading", "failed"
             return "", 0, "", "failed"
+        if not force and usage_live.is_refresh_locked(lock_path):
+            return old_text, old_age, "", "busy"
         if not force and not allow_live:
             return (old_text, old_age, "", "fresh") if old_text else ("", 0, "live refresh disabled", "skipped")
+        cache_mtime = max(mtime(cache), (now - old_age) if old_text else 0.0)
+        if not force and mtime(failed) > cache_mtime and now - mtime(failed) < AGY_FAIL_SECS:
+            if old_text:
+                return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed"
+            return "", 0, "", "failed"
         if not force and old_text and old_age < max_age:
             return old_text, old_age, "", "fresh"
         if not force and now - mtime(failed) < AGY_FAIL_SECS:
