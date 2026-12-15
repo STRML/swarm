@@ -2000,6 +2000,10 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
             clear_room(r, new, force=True, prefix=p)
             return "failed", str(exc)
     r.xadd(k_stream(new, p), make_fields("thebees", "all", _pinned_summary(old, aid, roster), kind="fyi", topic="pinned"))
+    if aid and aid != "?":
+        for field, value in r.hgetall(archive_meta(aid, p)).items():
+            if value and (field == "panel_owner" or field.startswith("panel_handoff:")):
+                r.hsetnx(k_meta(new, p), field, value)
     _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p)
     _delete_room_cursors(r, old, p)
     return "ok", aid
@@ -2010,7 +2014,8 @@ def _open_successor(r, old, new, roster, p, snapshot_head=None):
     pipe = r.pipeline(transaction=True)
     carried_meta = {
         field: value for field, value in r.hgetall(k_meta(old, p)).items()
-        if field.startswith(PANEL_STATE_PREFIX) or (value and field in ("title", "local_mode"))
+        if field.startswith((PANEL_STATE_PREFIX, "panel_handoff:"))
+        or (value and field in ("title", "local_mode", "panel_owner"))
     }
     if carried_meta:
         pipe.hset(k_meta(new, p), mapping=carried_meta)

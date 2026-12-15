@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -311,24 +312,29 @@ def _verdict_statuses(ctx, sha):
     return {row["verifier"]: row["status"] for row in result["rows"]}
 
 
-def _has_unread_wake(ctx, agent):
+def _has_unread_wake(ctx, agent, *, ignore_topic=None):
     """Whether a post that would wake `agent` sits unread in its inbox."""
     groups = ctx.r.smembers(store.k_groups(ctx.room, agent))
     cursor = ctx.r.get(store.k_cursor(ctx.room, agent)) or "0-0"
     while True:
         msgs, last_seen, _ = store.read_cursor_batch(ctx.r, ctx.room, agent, cursor=cursor, count=500)
-        if any(store.wakes(m, agent, groups) for m in msgs if m["kind"] != store.ECHO or store.is_stop(m)):
+        if any(
+            store.wakes(m, agent, groups)
+            and not (ignore_topic and m.get("topic") == ignore_topic)
+            for m in msgs
+            if m["kind"] != store.ECHO or store.is_stop(m)
+        ):
             return True
         if not last_seen:
             return False
         cursor = last_seen
 
 
-def _busy_reason(ctx, member):
+def _busy_reason(ctx, member, *, ignore_topic=None):
     agent = member["agent"]
     if member.get("state") != "waiting":
         return f"{agent} is {member.get('state') or 'in an unknown state'}, not waiting"
-    if _has_unread_wake(ctx, agent):
+    if _has_unread_wake(ctx, agent, ignore_topic=ignore_topic):
         return f"{agent} has unread posts waiting"
     return None
 
@@ -492,7 +498,11 @@ def _retarget_one(ctx, member, new_wt, new_sha, brief, report, *, room_roots=())
 
     if not member["present"]:
         if _member_has_live_pid(room_roots, agent):
-            err = "process is still running despite expired presence; workspace kept at previous checkout"
+            pid_hint = store.terminal_line(store.room_file(ctx.room, f"{agent}.pid"))
+            err = (
+                f"process is still running despite expired presence; workspace kept at previous checkout "
+                f"(stop the worker in {pid_hint} and re-run reverify)"
+            )
             sys.stderr.write(f"thebees panel: warning: {store.terminal_line(agent)}: {err}\n")
             report["failed"].append({"agent": agent, "exit": 1, "error": err})
             return
@@ -506,6 +516,7 @@ def _retarget_one(ctx, member, new_wt, new_sha, brief, report, *, room_roots=())
         )
         report["not_present"].append(agent)
         return
+    was_pending = ctx.r.hget(meta_key, handoff_field) == new_sha
     ctx.r.hset(meta_key, handoff_field, new_sha)
     restart = SimpleNamespace(
         url=ctx.url, room=ctx.room, agent=agent, force=False, json=True, workspace=new_wt,
@@ -515,6 +526,13 @@ def _retarget_one(ctx, member, new_wt, new_sha, brief, report, *, room_roots=())
     if code == 0:
         ctx.r.hdel(meta_key, handoff_field)
         report["retargeted"].append(agent)
+        return
+    if was_pending and not _member_has_live_pid(room_roots, agent) and ctx.r.hget(key, "workspace") == new_wt:
+        # Prior failed launch left fresh presence with no running PID: recover as not_present so operator can respawn.
+        ctx.r.delete(store.k_presence(ctx.room, agent))
+        enqueue()
+        ctx.r.hdel(meta_key, handoff_field)
+        report["not_present"].append(agent)
         return
     # Keep handoff marker if workspace already moved to new_wt (so retry does not mask an unconfirmed worker as current).
     if ctx.r.hget(key, "workspace") != new_wt:
@@ -572,8 +590,8 @@ def _member_has_live_pid(room_roots, agent):
     return any(store.may_be_running(os.path.join(root, f"{agent}.pid")) for root in room_roots)
 
 
-def _drop_pruned_sha_wts(r, room, track, removed):
-    """Drop pruned `(sha, path)` entries from `panel_state:<track>` without clobbering concurrent updates."""
+def _drop_sha_wts(r, room, track, removed, *, allow_head=False):
+    """Subtract removed `(sha, path)` pairs from `panel_state:<track>` via CAS without clobbering concurrent updates."""
     if not removed:
         return
     meta_key = store.k_meta(room)
@@ -591,7 +609,7 @@ def _drop_pruned_sha_wts(r, room, track, removed):
             head_sha = current.get("head_sha")
             kept = {
                 sha: path for sha, path in cur_wts.items()
-                if not (sha in removed and removed[sha] == path and sha != head_sha)
+                if not (sha in removed and removed[sha] == path and (allow_head or sha != head_sha))
             }
             if kept == cur_wts:
                 pipe.unwatch()
@@ -605,6 +623,7 @@ def _drop_pruned_sha_wts(r, room, track, removed):
             continue
         finally:
             pipe.reset()
+    raise PanelError(1, f"concurrent updates to panel state for track {store.terminal_line(track or '-')} exhausted retries")
 
 
 def _head_matches(worktree, expected_sha):
@@ -612,18 +631,117 @@ def _head_matches(worktree, expected_sha):
     return status == 0 and out.decode("ascii", "replace").strip() == expected_sha
 
 
-def _track_lock_path(room, track):
-    return store.room_file(room, f".panel-lock-{track_key(track)}.lock")
+def _read_owner_id(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PanelError(
+            2, f"cannot read panel owner id {store.terminal_line(path)}: {store.terminal_line(str(exc))}"
+        ) from None
+    try:
+        with os.fdopen(fd, encoding="ascii", errors="strict") as handle:
+            raw = handle.read(64).strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PanelError(
+            2, f"cannot read panel owner id {store.terminal_line(path)}: {store.terminal_line(str(exc))}"
+        ) from None
+    if len(raw) == 32 and all(ch in "0123456789abcdef" for ch in raw):
+        return raw
+    raise PanelError(2, f"panel owner id file {store.terminal_line(path)} is corrupted")
+
+
+def _local_owner_id():
+    """Stable random UUID persisted atomically inside `<state_root>/.panel-owner-id`, immune to hostname/path flips."""
+    state_root = os.path.realpath(store.state_root())
+    os.makedirs(state_root, exist_ok=True)
+    path = os.path.join(state_root, ".panel-owner-id")
+    owner = _read_owner_id(path)
+    if owner is not None:
+        return owner
+    candidate = uuid.uuid4().hex
+    tmp_path = os.path.join(state_root, f".panel-owner-id.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            os.write(fd, (candidate + "\n").encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_path, path)
+            return candidate
+        except FileExistsError:
+            pass
+    except OSError as exc:
+        raise PanelError(2, f"cannot persist panel owner id: {store.terminal_line(str(exc))}") from None
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    owner = _read_owner_id(path)
+    if owner is None:
+        raise PanelError(2, f"panel owner id file {store.terminal_line(path)} is missing after concurrent create")
+    return owner
+
+
+def _claim_or_verify_panel_owner(r, room):
+    """Bind `room`'s panel mutations to one `THEBEES_STATE_DIR` owner UUID; refuse foreign state dirs fail-closed."""
+    local_owner = _local_owner_id()
+    meta_key = store.k_meta(room)
+    existing = r.hget(meta_key, "panel_owner")
+    if existing is not None:
+        if existing != local_owner:
+            raise PanelError(
+                2,
+                f"room {store.terminal_line(room)} panel state is owned by state dir {store.terminal_line(existing)}, "
+                f"not this THEBEES_STATE_DIR ({local_owner}); run from the owning host and THEBEES_STATE_DIR",
+            )
+        return local_owner
+    # Legacy room without panel_owner: refuse if any live on-disk sha_wts path lies outside this state root.
+    state_root = os.path.realpath(store.state_root())
+    prefix = state_root + os.sep
+    for state in store.parse_panel_states(r, room).values():
+        if not isinstance(state, dict):
+            continue
+        for path in _sha_wts(state).values():
+            if _safe_lexists(path):
+                real = _safe_realpath(path)
+                if real is None or not real.startswith(prefix):
+                    raise PanelError(
+                        2,
+                        f"room {store.terminal_line(room)} has panel worktrees outside this THEBEES_STATE_DIR; "
+                        "run from the owning host and THEBEES_STATE_DIR",
+                    )
+    r.hsetnx(meta_key, "panel_owner", local_owner)
+    owner = r.hget(meta_key, "panel_owner")
+    if owner != local_owner:
+        raise PanelError(
+            2,
+            f"room {store.terminal_line(room)} panel state is owned by state dir {store.terminal_line(owner or '?')}, "
+            f"not this THEBEES_STATE_DIR ({local_owner}); run from the owning host and THEBEES_STATE_DIR",
+        )
+    return local_owner
+
+
+def _track_lock_path(repo_root, track):
+    state_root = os.path.realpath(store.state_root())
+    digest = hashlib.sha256(f"{os.path.realpath(repo_root)}\x00{track_key(track)}".encode("utf-8")).hexdigest()[:16]
+    return os.path.join(state_root, f".panel-lock-{digest}.lock")
 
 
 @contextlib.contextmanager
-def _track_lock(r, room, track):
-    """Serialize local panel spawn/reverify/prune/clean for one `(room, track)` with a kernel flock.
+def _track_lock(r, room, track, repo_root):
+    """Serialize panel spawn/reverify/prune/clean for `(repo_root, track)` with a roll-invariant kernel flock.
 
     Held for the lifetime of the open O_CLOEXEC descriptor: never expires during long git/restart calls,
-    is not inherited by spawned worker children, and releases automatically if the process crashes.
+    is roll-invariant across `roll_room`, is not inherited by spawned worker children, and releases on crash.
     """
-    path = _track_lock_path(room, track)
+    path = _track_lock_path(repo_root, track)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -702,7 +820,7 @@ def _prune_superseded_worktrees(ctx, state, *, new_sha, new_wt):
                 f"{store.terminal_line(err)}\n"
             )
     if removed_entries:
-        _drop_pruned_sha_wts(ctx.r, ctx.room, ctx.track, removed_entries)
+        _drop_sha_wts(ctx.r, ctx.room, ctx.track, removed_entries, allow_head=False)
         state["sha_wts"] = {
             sha: path for sha, path in recorded.items()
             if not (sha in removed_entries and removed_entries[sha] == path)
@@ -754,7 +872,22 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
             report["current"].append(agent)
         else:
             targets.append(member)
-    busy = [reason for m in targets if m["present"] and (reason := _busy_reason(ctx, m))]
+    busy = [
+        reason
+        for m in targets
+        if m["present"]
+        and (
+            reason := _busy_reason(
+                ctx,
+                m,
+                ignore_topic=(
+                    store.panel_review_topic(new_sha)
+                    if ctx.r.hget(meta_key, _handoff_field(m["agent"])) == new_sha
+                    else None
+                ),
+            )
+        )
+    ]
     if busy:
         raise PanelError(1, f"{'; '.join(busy)}; nothing was changed, run it again once they are idle")
     if dry_run:
@@ -891,7 +1024,9 @@ def _cmd_spawn(args, r):
     expected, staged = _lens_plan(args, check)
     invariants = _checked_invariants(getattr(args, "invariants", None), workspace, check)
     mutants = _mutant_rows(getattr(args, "mutate_file", None), workspace, head, merge_base)
-    lock_cm = contextlib.nullcontext() if dry_run else _track_lock(r, room, track)
+    if not dry_run:
+        _claim_or_verify_panel_owner(r, room)
+    lock_cm = contextlib.nullcontext() if dry_run else _track_lock(r, room, track, repo.root)
     with lock_cm:
         held = {m.get("lens") or "" for m in _track_verifiers(ctx)}
         to_spawn = [(spec, label) for spec, label in staged if label not in held]
@@ -955,7 +1090,9 @@ def _cmd_reverify(args, r):
             raise PanelError(2, f"--workspace is at {head[:12]}, not at --sha {new_sha[:12]}")
 
     ctx = _context(args, r, room, track, repo)
-    lock_cm = contextlib.nullcontext() if dry_run else _track_lock(r, room, track)
+    if not dry_run:
+        _claim_or_verify_panel_owner(r, room)
+    lock_cm = contextlib.nullcontext() if dry_run else _track_lock(r, room, track, repo.root)
     with lock_cm:
         fresh_state, _ = _read_state(r, room, track, dry_run=dry_run)
         if fresh_state is None or not FULL_SHA_RE.fullmatch(str(fresh_state.get("base_sha") or "")):
@@ -1023,10 +1160,27 @@ def _clean_track(
     r, room, track, repo, state_root, *, room_roots=None, keep_dirty=False,
     force=False, allow_present=False, all_repos=False, cfg=None,
 ):
-    """Remove one track's recorded worktrees under `_track_lock` and empty its `sha_wts`."""
+    """Remove one track's recorded worktrees under `_track_lock` and subtract removed `sha_wts`."""
     safe_track = store.terminal_line(track or "-")
     try:
-        with _track_lock(r, room, track):
+        pre_state = store.parse_panel_state(r.hget(store.k_meta(room), store.panel_state_field(track)))
+        if pre_state is None:
+            return False
+        pre_declared = pre_state.get("repo_root")
+        pre_real = _safe_realpath(pre_declared) if isinstance(pre_declared, str) and pre_declared.strip() else None
+        if all_repos:
+            if pre_real is None:
+                sys.stderr.write(f"thebees panel clean: track {safe_track} has no valid repo_root; skipped\n")
+                return False
+            lock_repo = pre_real
+        else:
+            if pre_real is None or pre_real != repo.root:
+                sys.stderr.write(
+                    f"thebees panel clean: track {safe_track} belongs to another repository than {repo.root}; skipped\n"
+                )
+                return False
+            lock_repo = repo.root
+        with _track_lock(r, room, track, lock_repo):
             fresh_state = store.parse_panel_state(r.hget(store.k_meta(room), store.panel_state_field(track)))
             if fresh_state is None:
                 return False
@@ -1075,16 +1229,17 @@ def _clean_track(
                 )
                 return False
             busy_workspaces = _live_pid_workspaces(roster, room_roots or ()) if not force else set()
-            ok, kept = True, {}
+            ok, to_drop = True, {}
             for sha, path in recorded.items():
                 if isinstance(path, str) and "\x00" not in path and not _safe_lexists(path):
+                    to_drop[sha] = path
                     continue
                 if problem := _recorded_path_problem(path, state_root, track_repo, room_roots=room_roots):
                     sys.stderr.write(
                         f"thebees panel clean: recorded worktree {store.terminal_line(repr(path))} {problem}; left in place\n"
                     )
-                    if problem in ("belongs to another room", "is a symlink"):
-                        kept[sha] = path
+                    if problem not in ("belongs to another room", "is a symlink"):
+                        to_drop[sha] = path
                     ok = False
                     continue
                 real = _safe_realpath(path)
@@ -1092,7 +1247,6 @@ def _clean_track(
                     sys.stderr.write(
                         f"thebees panel clean: warning: {store.terminal_line(path)} still has a live worker process; left in place\n"
                     )
-                    kept[sha] = path
                     ok = False
                     continue
                 if keep_dirty:
@@ -1101,7 +1255,6 @@ def _clean_track(
                             f"thebees panel clean: warning: {store.terminal_line(path)} has a modified HEAD; "
                             "kept in place (remove with `thebees panel clean --force`)\n"
                         )
-                        kept[sha] = path
                         ok = False
                         continue
                     if not _is_clean(path, include_ignored=True):
@@ -1109,7 +1262,6 @@ def _clean_track(
                             f"thebees panel clean: warning: {store.terminal_line(path)} has local changes; "
                             "kept in place (remove with `thebees panel clean --force`)\n"
                         )
-                        kept[sha] = path
                         ok = False
                         continue
                     removed, err = _remove_worktree(track_repo.root, path, force=False)
@@ -1119,14 +1271,14 @@ def _clean_track(
                             f"thebees panel clean: warning: {store.terminal_line(path)} has local changes that are removed with it\n"
                         )
                     removed, err = _remove_worktree(track_repo.root, path, force=True)
-                if not removed:
+                if removed:
+                    to_drop[sha] = path
+                else:
                     sys.stderr.write(
                         f"thebees panel clean: cannot remove {store.terminal_line(path)}: {store.terminal_line(err)}\n"
                     )
-                    kept[sha] = path
                     ok = False
-            state["sha_wts"] = kept
-            _write_state(r, room, track, state)
+            _drop_sha_wts(r, room, track, to_drop, allow_head=True)
             return ok
     except PanelError as exc:
         sys.stderr.write(f"thebees panel clean: track {safe_track}: {store.terminal_line(str(exc))}; skipped\n")
@@ -1155,6 +1307,11 @@ def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_p
     pending = {t: state for t, state in states.items() if state and _sha_wts(state)}
     if not pending:
         return 1 if corrupt else 0
+    try:
+        _claim_or_verify_panel_owner(r, room)
+    except PanelError as exc:
+        sys.stderr.write(f"thebees panel clean: {store.terminal_line(str(exc))}; nothing was removed\n")
+        return 1
     roster = store.list_roster(r, room)
     if not (force or allow_present):
         cfg = thebees_config.load()

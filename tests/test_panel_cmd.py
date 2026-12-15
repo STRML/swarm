@@ -990,12 +990,10 @@ class PanelRetargetTests(PanelCase):
         wt_a = self.wt(head_a)
         head_b = chaos_change(self.repo, "b")
 
-        # Dry-run includes empty pruned list for JSON schema parity.
         code, dry, _, err = self.reverify(head_b, "--dry-run")
         self.assertEqual(code, 0, err)
         self.assertEqual(dry["pruned"], [])
 
-        # Expired presence key with live .pid keeps workspace at wt_a across repeated reverifies.
         self.r.delete(store.k_presence(self.room, "v-executor"))
         pid_file = store.room_file(self.room, "v-executor.pid")
         os.makedirs(os.path.dirname(pid_file), exist_ok=True)
@@ -1009,7 +1007,6 @@ class PanelRetargetTests(PanelCase):
         self.assertTrue(os.path.isdir(wt_a), "live-PID verifier must keep its old checkout")
         self.assertIn(head_a, self.state_of()["sha_wts"])
 
-        # A second reverify (B -> C) still sees workspace=wt_a and still protects wt_a.
         head_c_live = chaos_change(self.repo, "c-live")
         code, out, _, err = self.reverify(head_c_live)
         self.assertEqual(code, 1, err)
@@ -1017,7 +1014,6 @@ class PanelRetargetTests(PanelCase):
         self.assertNotIn(wt_a, out["pruned"])
         self.assertTrue(os.path.isdir(wt_a), "wt_a stays protected across multiple reverifies")
 
-        # Subdirectory workspace on another non-retired member also protects wt_a.
         os.unlink(pid_file)
         store.touch_presence(self.r, self.room, "v-executor")
         self.idle("v-executor")
@@ -1029,7 +1025,6 @@ class PanelRetargetTests(PanelCase):
         self.assertTrue(os.path.isdir(wt_a), "subdirectory workspace protects parent worktree")
         self.assertNotIn(wt_a, out["pruned"])
 
-        # Once that member is retired, its stale workspace no longer blocks pruning.
         self.r.hset(store.k_member(self.room, "helper"), "state", "retired")
         self.idle("v-executor")
         head_d = chaos_change(self.repo, "d")
@@ -1106,7 +1101,7 @@ class PanelRetargetTests(PanelCase):
     def test_reverify_refuses_concurrent_retarget_while_track_lock_held(self):
         head_a = self.start_panel("executor")
         head_b = chaos_change(self.repo, "b")
-        lock_path = panel_cmd._track_lock_path(self.room, "")
+        lock_path = panel_cmd._track_lock_path(self.repo, "")
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -1119,10 +1114,24 @@ class PanelRetargetTests(PanelCase):
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
+        foreign_state = os.path.join(self.tmp, "foreign-state")
+        os.makedirs(foreign_state, exist_ok=True)
+        with mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": foreign_state}):
+            code, _, _, err = self.reverify(head_b)
+            self.assertEqual(code, 2)
+            self.assertIn("owned by state dir", err)
+            self.assertEqual(self.state_of()["head_sha"], head_a)
+            dry_code, _, _, dry_err = self.reverify(head_b, "--dry-run")
+            self.assertEqual(dry_code, 0, dry_err)
+            clean_code, _, _, clean_err = run_panel("clean", "--room", self.room, "--all-repos", "--force")
+            self.assertEqual(clean_code, 1)
+            self.assertIn("owned by state dir", clean_err)
+            self.assertTrue(os.path.isdir(self.wt(head_a)))
+
     def test_reverify_prune_preserves_ignored_files_and_spawn_holds_flock_across_spawn(self):
         write(self.repo, ".gitignore", "*.local\n")
         head_a = commit(self.repo, "add gitignore", **{"src/app.py": "x = 2\n"})
-        lock_path = panel_cmd._track_lock_path(self.room, "")
+        lock_path = panel_cmd._track_lock_path(self.repo, "")
         seen_locked_during_spawn = []
         orig_spawn = panel_cmd._spawn_verifier
 
@@ -1238,8 +1247,8 @@ class PanelRetargetTests(PanelCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.workspace_of("v-deslop"), wt_c, "replacement workspace must NOT roll back on confirm timeout")
         self.assertEqual(self.r.hget(store.k_meta(self.room), panel_cmd._handoff_field("v-deslop")), head_c)
+        # Retry of head_c even with unread head_c review post still in inbox (NOT calling idle on v-deslop!) succeeds.
         self.idle("v-executor")
-        self.idle("v-deslop")
         code, out, _, err = self.reverify(head_c)
         self.assertEqual(code, 0, err)
         self.assertIn("v-deslop", out["retargeted"])
