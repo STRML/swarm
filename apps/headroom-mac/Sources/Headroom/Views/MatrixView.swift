@@ -20,24 +20,8 @@ struct MatrixView: View {
                 VStack(spacing: 0) {
                     if !accounts.isEmpty {
                         columnHeader
-                        VStack(spacing: Metrics.rowSpacing) {
-                            ForEach(Array(accounts.enumerated()), id: \.element.id) { index, account in
-                                if index > 0 && accounts[index - 1].vendor != account.vendor {
-                                    vendorDivider
-                                }
-                                AccountRowView(
-                                    account: account,
-                                    isBest: model.snapshot.isBest(account),
-                                    now: model.now,
-                                    displayMode: model.preferences.displayMode,
-                                    isFocused: model.focusedSeatID == account.id,
-                                    col5hWidth: Self.col5hWidth,
-                                    col7dWidth: Self.col7dWidth,
-                                    colScoreWidth: Self.colScoreWidth
-                                ) {
-                                    model.copySeatCommand(account)
-                                }
-                            }
+                        TimelineView(.periodic(from: .now, by: Metrics.clockTickSeconds)) { _ in
+                            rows(accounts, now: model.now)
                         }
                         .padding(.vertical, Metrics.bodyVerticalPadding)
                     }
@@ -56,9 +40,31 @@ struct MatrixView: View {
             .padding(.vertical, 3)
     }
 
+    private func rows(_ accounts: [AccountReading], now: TimeInterval) -> some View {
+        VStack(spacing: Metrics.rowSpacing) {
+            ForEach(Array(accounts.enumerated()), id: \.element.id) { index, account in
+                if index > 0 && accounts[index - 1].vendor != account.vendor {
+                    vendorDivider
+                }
+                AccountRowView(
+                    account: account,
+                    isBest: model.snapshot.isBest(account),
+                    now: now,
+                    displayMode: model.preferences.displayMode,
+                    isFocused: model.focusedSeatID == account.id,
+                    col5hWidth: Self.col5hWidth,
+                    col7dWidth: Self.col7dWidth,
+                    colScoreWidth: Self.colScoreWidth
+                ) {
+                    model.copySeatCommand(account)
+                }
+            }
+        }
+    }
+
     private var columnHeader: some View {
         let modeSuffix = model.preferences.displayMode.shortLabel
-        let dailyPct = Int(model.snapshot.dailyPct.rounded())
+        let dailyPct = UsageFormatting.roundedInt(model.snapshot.dailyPct)
         return HStack(spacing: 0) {
             Text("SUBSCRIPTION")
                 .frame(maxWidth: .infinity, alignment: .leading)

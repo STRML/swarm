@@ -23,6 +23,8 @@ enum Metrics {
     static let speedDetailHeaderHeight: CGFloat = 20
     static let speedDetailRowHeight: CGFloat = 17
     static let speedDetailContextHeight: CGFloat = 18
+    /// How often open views re-read the clock for ages and reset countdowns.
+    static let clockTickSeconds: TimeInterval = 30
 
     static var chromeHeight: CGFloat {
         headerHeight + footerHeight + 2 * separatorHeight

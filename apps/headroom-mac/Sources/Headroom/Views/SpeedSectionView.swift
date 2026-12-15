@@ -395,7 +395,10 @@ private struct SparklineView: View {
     var body: some View {
         Canvas { context, size in
             guard !slots.isEmpty, size.width > 0, size.height > 0 else { return }
-            let byDay = Dictionary(uniqueKeysWithValues: daily.map { ($0.day, $0.metrics.decodeTokS) })
+            let byDay = Dictionary(
+                daily.map { ($0.day, $0.metrics.decodeTokS) },
+                uniquingKeysWith: { _, latest in latest }
+            )
             let active = slots.compactMap { byDay[$0] }
             let minV = active.min() ?? 0
             let maxV = active.max() ?? 0

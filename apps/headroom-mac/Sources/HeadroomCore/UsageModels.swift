@@ -121,6 +121,7 @@ public struct AccountReading: Identifiable, Equatable, Hashable, Sendable, Decod
     public var source: String?
     public var note: String
     public var command: String?
+    private var refreshFailedFlag: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, name, subtitle, vendor, kind, meter, seats, windows, limits
@@ -128,6 +129,12 @@ public struct AccountReading: Identifiable, Equatable, Hashable, Sendable, Decod
         case seatScores = "seat_scores"
         case reservePct = "reserve_pct"
         case ageSeconds = "age_s"
+        case refreshFailedFlag = "refresh_failed"
+    }
+
+    /// True when a forced `--refresh` of this account's meter failed and the windows are the cached ones.
+    public var refreshFailed: Bool {
+        refreshFailedFlag ?? false
     }
 
     public var window5h: QuotaWindow? {
@@ -208,12 +215,15 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
     public var best: String?
     public var vendors: [VendorSummary]
     public var accounts: [AccountReading]
+    /// The absolute config file `thebees` read for this report.
+    public var configPath: String?
 
     enum CodingKeys: String, CodingKey {
         case schema, now, best, vendors, accounts
         case dailyPct = "daily_pct"
         case floorPct = "floor_pct"
         case refreshMinutes = "refresh_minutes"
+        case configPath = "config_path"
     }
 
     private struct SchemaProbe: Decodable {
@@ -268,6 +278,7 @@ public struct HeadroomSnapshot: Equatable, Sendable {
     public let dailyPct: Double
     public let floorPct: Double
     public let refreshMinutes: Double
+    public let configPath: String?
 
     public init(envelope: HeadroomEnvelope) {
         let byID = Dictionary(envelope.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -280,6 +291,7 @@ public struct HeadroomSnapshot: Equatable, Sendable {
         dailyPct = envelope.dailyPct
         floorPct = envelope.floorPct
         refreshMinutes = envelope.refreshMinutes
+        configPath = envelope.configPath
     }
 
     public static let empty = HeadroomSnapshot(envelope: HeadroomEnvelope(
@@ -305,9 +317,17 @@ public struct HeadroomSnapshot: Equatable, Sendable {
         accounts.compactMap(\.ageSeconds).min()
     }
 
+    /// The newest reading's age as of `now`, so a retained snapshot keeps ageing after it was collected.
+    public func newestAgeSeconds(at now: TimeInterval) -> TimeInterval? {
+        newestAgeSeconds.map { $0 + max(0, now - collectedAt) }
+    }
+
     /// True when no account has a reading yet: a first run on built-in defaults, before `thebees init`.
+    /// The default `agy` meter reports `failed` there, so a failed account without windows counts too.
     public var needsSetup: Bool {
-        accounts.allSatisfy { $0.state == .unknown }
+        !accounts.isEmpty && accounts.allSatisfy {
+            $0.windows.isEmpty && ($0.state == .unknown || $0.state == .failed)
+        }
     }
 
     /// Count of contiguous vendor runs, i.e. one more than the dividers the matrix draws.

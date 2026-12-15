@@ -60,9 +60,10 @@ To change accounts, weights, or reserves, edit the `thebees` config: **Settings 
 | `Update thebees` | The installed `thebees` predates `--cloud-only`, `--refresh`, or the `schema` key | `thebees selfupdate` |
 | `Update Headroom` | `thebees` reports a schema newer than 1 | Rebuild the app from this directory |
 | `thebees failed` plus a message | `thebees` exited non-zero, for example on a malformed `config.yaml` | Run `thebees headroom --cloud-only` in a terminal and fix what it reports |
-| `thebees timed out` | No answer within 20 seconds | The last good reading stays on screen, marked stale; press `⌘R` to retry |
+| `thebees timed out` | No answer within 20 seconds | The last good reading stays on screen with an amber `Stale` chip and a growing age; press `⌘R` to retry |
 | `Refresh in progress elsewhere` | `⌘R` found another process already refreshing that account | Headroom re-reads at 3 and 13 seconds and clears the banner once the reading advances |
-| `Using fallback environment` (footer) | The login shell did not answer within 3 seconds | Nothing; the app used a standard `PATH` and retries the capture on the next refresh |
+| `Live refresh failed for <account>` | `⌘R` ran the account's live meter and it failed, so the numbers shown are the cached ones | Hover the row for the meter's error; the banner clears when a newer reading arrives |
+| `Using fallback environment` (footer) | The login shell did not answer within 3 seconds, or exited non-zero | Nothing; the app used a standard `PATH` and retries the capture on the next refresh |
 
 ## Migrate from the standalone Headroom
 
@@ -111,7 +112,8 @@ Requires macOS 14+ and Xcode 16+ (Swift 6). Run these from `apps/headroom-mac/`.
 ```bash
 swift test                                        # client failure matrix, refresh coalescing, schema 1 contract
 scripts/install.sh                                # build, sign, and install to ~/Applications/Headroom.app
-Headroom.app/Contents/MacOS/Headroom --demo --open-panel   # fixed sample data, no thebees needed
+~/Applications/Headroom.app/Contents/MacOS/Headroom --demo --open-panel   # fixed sample data, no thebees needed
+build/Headroom.app/Contents/MacOS/Headroom --demo --open-panel            # the same, from the bundle install.sh built
 scripts/release.sh 0.1.0                          # universal build, Developer ID signing, notarized zip
 ```
 

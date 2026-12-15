@@ -101,17 +101,33 @@ public final class ThebeesClient: QuotaClient, @unchecked Sendable {
             executable: binary,
             arguments: ["headroom", "--cloud-only"] + (forceLive ? ["--refresh"] : []) + ["--json"],
             environment: resolved.values,
-            timeout: commandTimeout
+            timeout: commandTimeout,
+            workingDirectory: homeURL
         )
         return QuotaFetch(result: Self.interpret(run), usedFallbackEnvironment: resolved.isFallback)
     }
 
+    /// Mirrors `thebees.config.config_path()`: `$THEBEES_CONFIG` verbatim (no `~` expansion, relative
+    /// to the child's working directory), else the first config that exists, else the primary path.
     public func configFileURL() async -> URL {
         let environment = await resolveEnvironment().values
         if let path = environment["THEBEES_CONFIG"], !path.isEmpty {
-            return URL(fileURLWithPath: expandingTilde(path))
+            return path.hasPrefix("/") ? URL(fileURLWithPath: path) : homeURL.appendingPathComponent(path)
         }
-        return homeURL.appendingPathComponent(".config/thebees/config.yaml")
+        let candidates = Self.configLocations.map(homeURL.appendingPathComponent)
+        return candidates.first { Self.isPresent($0.path) } ?? candidates[0]
+    }
+
+    private static let configLocations = [
+        ".config/thebees/config.yaml",
+        ".config/swarm/config.yaml",
+        ".config/messagebus/swarm.yaml",
+    ]
+
+    /// Present, or not provably absent: a path `stat` cannot read still wins, as it does in thebees.
+    private static func isPresent(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) == 0 || (errno != ENOENT && errno != ENOTDIR)
     }
 
     // MARK: - Reading the CLI's answer
@@ -131,6 +147,9 @@ public final class ThebeesClient: QuotaClient, @unchecked Sendable {
             }
             return .failure(.cliFailed(lines.first ?? "thebees exited with status \(status)"))
         case .exited:
+            guard !run.stdoutTruncated else {
+                return .failure(.invalidOutput("thebees output exceeded limit"))
+            }
             guard let last = nonEmptyLines(run.stdout).last else {
                 return .failure(.invalidOutput("thebees printed nothing"))
             }
@@ -140,8 +159,9 @@ public final class ThebeesClient: QuotaClient, @unchecked Sendable {
 
     private static func rejectsAppFlags(_ stderrLine: String) -> Bool {
         guard let range = stderrLine.range(of: "unrecognized arguments:") else { return false }
-        let rejected = stderrLine[range.upperBound...]
-        return rejected.contains("--cloud-only") || rejected.contains("--refresh")
+        return stderrLine[range.upperBound...]
+            .split(whereSeparator: \.isWhitespace)
+            .contains { $0 == "--cloud-only" || $0 == "--refresh" }
     }
 
     private static func nonEmptyLines(_ text: String) -> [String] {
@@ -153,55 +173,63 @@ public final class ThebeesClient: QuotaClient, @unchecked Sendable {
     // MARK: - Environment
 
     /// The login shell's environment once a capture has succeeded; until then a fallback, retried each call.
+    /// A captured environment is used as is, so a variable the login profile unset stays unset.
     private func resolveEnvironment() async -> (values: [String: String], isFallback: Bool) {
         if let cached = lock.withLock({ capturedEnvironment }) {
             return (cached, false)
         }
-        guard let login = await captureLoginEnvironment() else {
+        guard var login = await captureLoginEnvironment() else {
             var fallback = baseEnvironment
             fallback["PATH"] = Self.joinedPath(developerDirectories, Self.pathEntries(baseEnvironment["PATH"]))
             return (fallback, true)
         }
-        var merged = baseEnvironment.merging(login) { _, fromLogin in fromLogin }
-        merged["PATH"] = Self.joinedPath(Self.pathEntries(login["PATH"]), developerDirectories)
-        lock.withLock { capturedEnvironment = merged }
-        return (merged, false)
+        login["PATH"] = Self.joinedPath(Self.pathEntries(login["PATH"]), developerDirectories)
+        lock.withLock { capturedEnvironment = login }
+        return (login, false)
     }
 
+    /// `&&` so a failed `env` cannot be masked, and a leading NUL so profile noise never shares the begin record.
+    static let environmentScript = "/usr/bin/printf '\\0\(environmentBegin)\\0' && /usr/bin/env -0 && "
+        + "/usr/bin/printf '\(environmentEnd)\\0'"
+
     private func captureLoginEnvironment() async -> [String: String]? {
-        let script = "/usr/bin/printf '\(Self.environmentBegin)\\0'; /usr/bin/env -0; "
-            + "/usr/bin/printf '\(Self.environmentEnd)\\0'"
         let run = await ProcessRunner.run(
             executable: shellPath,
-            arguments: ["-l", "-c", script],
+            arguments: ["-l", "-c", Self.environmentScript],
             environment: baseEnvironment,
-            timeout: environmentTimeout
+            timeout: environmentTimeout,
+            workingDirectory: homeURL
         )
-        guard case .exited = run.ending else { return nil }
+        guard case .exited(0) = run.ending else { return nil }
         return Self.parseEnvironment(run.stdout)
     }
 
-    /// Reads `BEGIN\0KEY=VALUE\0...END\0`, ignoring anything a shell profile printed around it.
+    /// Reads `\0BEGIN\0KEY=VALUE\0...END\0`, ignoring anything a shell profile printed around it.
+    /// The markers must be whole NUL-delimited records, so a value that contains one cannot end the frame.
     static func parseEnvironment(_ output: String) -> [String: String]? {
-        guard let begin = output.range(of: environmentBegin + "\0"),
-              let end = output.range(of: environmentEnd + "\0", range: begin.upperBound..<output.endIndex) else {
+        let records = output.split(separator: "\0", omittingEmptySubsequences: false)
+        guard let begin = records.firstIndex(where: { $0 == environmentBegin }),
+              let end = records[records.index(after: begin)...].firstIndex(where: { $0 == environmentEnd }) else {
             return nil
         }
         var values: [String: String] = [:]
-        for entry in output[begin.upperBound..<end.lowerBound].split(separator: "\0") {
+        for entry in records[records.index(after: begin)..<end] {
             guard let equals = entry.firstIndex(of: "=") else { continue }
             values[String(entry[..<equals])] = String(entry[entry.index(after: equals)...])
         }
         return values["PATH"] == nil ? nil : values
     }
 
-    private static func pathEntries(_ path: String?) -> [String] {
+    static func pathEntries(_ path: String?) -> [String] {
         (path ?? "").split(separator: ":").map(String.init)
     }
 
-    private static func joinedPath(_ first: [String], _ second: [String]) -> String {
+    /// One `PATH` of absolute directories only: a relative entry would resolve against the child's cwd.
+    static func joinedPath(_ first: [String], _ second: [String]) -> String {
         var seen = Set<String>()
-        return (first + second).filter { seen.insert($0).inserted }.joined(separator: ":")
+        return (first + second)
+            .filter { $0.hasPrefix("/") && seen.insert($0).inserted }
+            .joined(separator: ":")
     }
 
     // MARK: - Binary
@@ -214,7 +242,6 @@ public final class ThebeesClient: QuotaClient, @unchecked Sendable {
             return Self.isExecutableFile(path) ? path : nil
         }
         return Self.pathEntries(environment["PATH"])
-            .filter { $0.hasPrefix("/") }
             .map { "\($0)/thebees" }
             .first(where: Self.isExecutableFile)
     }

@@ -7,7 +7,8 @@ struct SettingsSheetView: View {
     let model: HeadroomModel
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var thebeesPathDraft = ""
-    @State private var missingConfigPath: String?
+    @State private var configNotice: String?
+    @State private var launchAtLoginError: String?
 
     var body: some View {
         ZStack {
@@ -89,11 +90,14 @@ struct SettingsSheetView: View {
                     .frame(width: 116)
                 }
 
-                HStack {
+                VStack(alignment: .leading, spacing: 3) {
                     Toggle("Launch at login", isOn: launchBinding)
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .font(.system(size: 12))
+                    if let launchAtLoginError {
+                        notice(launchAtLoginError)
+                    }
                 }
 
                 Divider()
@@ -124,14 +128,19 @@ struct SettingsSheetView: View {
                 Button("Open thebees config…", action: openThebeesConfig)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                if let missingConfigPath {
-                    Text("No config at \(missingConfigPath). Run thebees init in a terminal.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                if let configNotice {
+                    notice(configNotice)
                 }
             }
         }
+    }
+
+    private func notice(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            .help(text)
     }
 
     private var dualSeatPickers: some View {
@@ -185,11 +194,13 @@ struct SettingsSheetView: View {
     private func openThebeesConfig() {
         Task {
             let url = await model.thebeesConfigURL()
-            if FileManager.default.fileExists(atPath: url.path) {
-                missingConfigPath = nil
-                NSWorkspace.shared.open(url)
+            let shownPath = (url.path as NSString).abbreviatingWithTildeInPath
+            if !FileManager.default.fileExists(atPath: url.path) {
+                configNotice = "No config at \(shownPath). Run thebees init in a terminal."
+            } else if NSWorkspace.shared.open(url) {
+                configNotice = nil
             } else {
-                missingConfigPath = (url.path as NSString).abbreviatingWithTildeInPath
+                configNotice = "macOS could not open \(shownPath)."
             }
         }
     }
@@ -280,10 +291,11 @@ struct SettingsSheetView: View {
                     } else {
                         try SMAppService.mainApp.unregister()
                     }
-                    launchAtLogin = SMAppService.mainApp.status == .enabled
+                    launchAtLoginError = nil
                 } catch {
-                    launchAtLogin = SMAppService.mainApp.status == .enabled
+                    launchAtLoginError = "Launch at login was not changed: \(error.localizedDescription)"
                 }
+                launchAtLogin = SMAppService.mainApp.status == .enabled
             }
         )
     }

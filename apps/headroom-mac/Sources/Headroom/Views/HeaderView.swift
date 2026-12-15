@@ -38,7 +38,7 @@ struct HeaderView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .foregroundStyle(Color(red: 1.0, green: 0.66, blue: 0.22))
+            .foregroundStyle(Chip.staleTint)
             .help(banner)
             .accessibilityElement(children: .combine)
         } else {
@@ -70,14 +70,23 @@ struct HeaderView: View {
 private struct StatsRow: View {
     let model: HeadroomModel
 
+    private static let bestTint = Color(red: 0.23, green: 0.82, blue: 0.52)
+
+    /// Re-read on a timer so the age keeps counting while a snapshot sits on screen.
     var body: some View {
+        TimelineView(.periodic(from: .now, by: Metrics.clockTickSeconds)) { _ in
+            chips(age: model.snapshot.newestAgeSeconds(at: model.now))
+        }
+    }
+
+    private func chips(age: TimeInterval?) -> some View {
         HStack(spacing: 6) {
             if let best = model.snapshot.bestAccount {
                 Chip(
                     symbol: "sparkles",
                     text: "Best: \(best.name) (\(best.badgeText))",
-                    tint: Color(red: 0.23, green: 0.82, blue: 0.52),
-                    background: Color(red: 0.23, green: 0.82, blue: 0.52).opacity(0.15)
+                    tint: model.isStale ? .secondary : Self.bestTint,
+                    background: model.isStale ? Chip.neutralBackground : Self.bestTint.opacity(0.15)
                 )
             }
             if !model.snapshot.accounts.isEmpty {
@@ -86,9 +95,18 @@ private struct StatsRow: View {
                     text: "\(model.snapshot.readyCount)/\(model.snapshot.accounts.count) ready",
                     tint: Color(red: 0.28, green: 0.62, blue: 1.0)
                 )
+                if model.isStale {
+                    Chip(
+                        symbol: "exclamationmark.triangle.fill",
+                        text: "Stale",
+                        tint: Chip.staleTint,
+                        textStyle: Chip.staleTint,
+                        background: Chip.staleTint.opacity(0.15)
+                    )
+                }
                 Chip(
                     symbol: "arrow.triangle.2.circlepath",
-                    text: UsageFormatting.age(model.snapshot.newestAgeSeconds)
+                    text: UsageFormatting.age(age)
                 )
             } else if model.lastError == nil {
                 Text(model.isRefreshing ? "Waiting for thebees headroom" : "Run thebees init to add accounts")
@@ -103,10 +121,14 @@ private struct StatsRow: View {
 }
 
 private struct Chip: View {
+    static let staleTint = Color(red: 1.0, green: 0.66, blue: 0.22)
+    static let neutralBackground = Color.primary.opacity(0.08)
+
     let symbol: String
     let text: String
     var tint: Color = .secondary
-    var background: Color = Color.primary.opacity(0.08)
+    var textStyle: Color = .secondary
+    var background: Color = Chip.neutralBackground
 
     var body: some View {
         HStack(spacing: 4) {
@@ -115,7 +137,7 @@ private struct Chip: View {
                 .foregroundStyle(tint)
             Text(text)
                 .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(textStyle)
         }
         .padding(.horizontal, 7)
         .frame(height: 20)
@@ -144,7 +166,7 @@ private struct RefreshButton: View {
         }
         .buttonStyle(.borderless)
         .focusEffectDisabled()
-        .disabled(model.isRefreshing)
+        .disabled(model.isForcedRefreshing)
         .keyboardShortcut("r")
         .help("Refresh usage (⌘R)")
         .accessibilityLabel("Refresh usage")

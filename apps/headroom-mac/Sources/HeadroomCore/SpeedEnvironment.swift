@@ -25,17 +25,19 @@ public struct NativeSpeedEnvironment: SpeedEnvironment {
     public func collectSpeed(allowSync: Bool) async -> SpeedSnapshot? {
         guard let bin = searchSessionsPath() else { return nil }
         var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = (searchDirectories + [environment["PATH"] ?? ""])
-            .filter { !$0.isEmpty }
-            .joined(separator: ":")
+        environment["PATH"] = ThebeesClient.joinedPath(
+            searchDirectories,
+            ThebeesClient.pathEntries(environment["PATH"])
+        )
         environment["HOME"] = homeURL.path
         let run = await ProcessRunner.run(
             executable: bin,
             arguments: allowSync ? ["speed", "--json"] : ["speed", "--no-sync", "--json"],
             environment: environment,
-            timeout: allowSync ? syncTimeoutSeconds : 6.0
+            timeout: allowSync ? syncTimeoutSeconds : 6.0,
+            workingDirectory: homeURL
         )
-        guard run.ending == .exited(0) else { return nil }
+        guard run.ending == .exited(0), !run.stdoutTruncated else { return nil }
         return SpeedSnapshot.decode(from: Data(run.stdout.utf8), collectedAt: Date().timeIntervalSince1970)
     }
 

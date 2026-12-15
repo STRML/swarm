@@ -3,9 +3,6 @@ import AppKit
 
 let sizes = [16, 32, 64, 128, 256, 512, 1024]
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-let iconset = FileManager.default.temporaryDirectory.appendingPathComponent("HeadroomAppIcon.iconset")
-try? FileManager.default.removeItem(at: iconset)
-try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
 
 func ring(center: NSPoint, radius: CGFloat, lineWidth: CGFloat, fraction: CGFloat, color: NSColor) {
     let track = NSBezierPath()
@@ -64,15 +61,30 @@ func render(_ px: Int) -> Data {
     return rep.representation(using: .png, properties: [:])!
 }
 
-for size in sizes where size <= 512 {
-    try render(size).write(to: iconset.appendingPathComponent("icon_\(size)x\(size).png"))
-    try render(size * 2).write(to: iconset.appendingPathComponent("icon_\(size)x\(size)@2x.png"))
-}
-try render(1024).write(to: root.appendingPathComponent("docs/icon.png"))
+/// Builds the `.icns` from a per-run iconset, so concurrent runs never share inputs, and returns iconutil's status.
+func writeIcons() throws -> Int32 {
+    let iconset = FileManager.default.temporaryDirectory
+        .appendingPathComponent("HeadroomAppIcon-\(UUID().uuidString).iconset")
+    try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: iconset) }
 
-let task = Process()
-task.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-task.arguments = ["-c", "icns", iconset.path, "-o", root.appendingPathComponent("Resources/AppIcon.icns").path]
-try task.run()
-task.waitUntilExit()
-print(task.terminationStatus == 0 ? "wrote Resources/AppIcon.icns and docs/icon.png" : "iconutil failed")
+    for size in sizes where size <= 512 {
+        try render(size).write(to: iconset.appendingPathComponent("icon_\(size)x\(size).png"))
+        try render(size * 2).write(to: iconset.appendingPathComponent("icon_\(size)x\(size)@2x.png"))
+    }
+    try render(1024).write(to: root.appendingPathComponent("docs/icon.png"))
+
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+    task.arguments = ["-c", "icns", iconset.path, "-o", root.appendingPathComponent("Resources/AppIcon.icns").path]
+    try task.run()
+    task.waitUntilExit()
+    return task.terminationStatus
+}
+
+let status = try writeIcons()
+guard status == 0 else {
+    FileHandle.standardError.write(Data("make-icon: iconutil exited with status \(status)\n".utf8))
+    exit(status)
+}
+print("wrote Resources/AppIcon.icns and docs/icon.png")
