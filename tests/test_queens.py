@@ -1672,5 +1672,166 @@ class TestQueensCLI(unittest.TestCase):
         self.assertEqual(put_bodies[0]["summary"], "after")
 
 
+    def test_client_refreshes_token_once_on_401_and_fails_closed_on_second_401(self) -> None:
+        self.hub.require_bearer = "sk-fresh"
+        tokens = iter(["sk-fresh", "sk-unused"])
+        client = queens.Client(self.base_url, token="sk-stale", token_refresher=lambda: next(tokens))
+        data = client.call("GET", "/v1/queens")
+        self.assertIsInstance(data, dict)
+        self.assertEqual(client.token, "sk-fresh")
+
+        # Rotating refresher against a persistent 401 must try once and fail closed
+        calls = [0]
+
+        def mint() -> str:
+            calls[0] += 1
+            return f"sk-minted-{calls[0]}"
+
+        bad = queens.Client(self.base_url, token="sk-stale", token_refresher=mint)
+        with self.assertRaises(queens.QueensError) as ctx:
+            bad.call("GET", "/v1/queens")
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(calls[0], 1)
+
+        # Unchanged token from refresher does not retry
+        same = queens.Client(self.base_url, token="sk-stale", token_refresher=lambda: "sk-stale")
+        with self.assertRaises(queens.QueensError) as ctx2:
+            same.call("GET", "/v1/queens")
+        self.assertEqual(ctx2.exception.status, 401)
+
+    def test_client_refresh_token_concurrent_threads_deduplicate(self) -> None:
+        import concurrent.futures
+
+        self.hub.require_bearer = "sk-fresh"
+        barrier = threading.Barrier(2)
+        refresh_calls = [0]
+
+        def refresh() -> str:
+            refresh_calls[0] += 1
+            time.sleep(0.05)
+            return "sk-fresh"
+
+        client = queens.Client(self.base_url, token="sk-stale", token_refresher=refresh)
+
+        def call_once() -> dict | None:
+            barrier.wait(timeout=5)
+            return client.call("GET", "/v1/queens")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(lambda _: call_once(), range(2)))
+        self.assertEqual(len(res), 2)
+        self.assertTrue(all(isinstance(item, dict) for item in res))
+        self.assertEqual(refresh_calls[0], 1)
+
+    def test_watch_401_refresh_once_and_persistent_rotating_401_fails_closed(self) -> None:
+        self.hub.require_bearer = "sk-fresh"
+        self.hub.sse_raw_chunks = [
+            b'id: 1\ndata: {"id":1,"room":"repo:org/app","from":"bob:x","owner":"bob@e","kind":"fyi","body":"hi"}\n\n'
+        ]
+        # Stale token refreshes once and succeeds on watch --once
+        client = queens.Client(self.base_url, token="sk-stale", token_refresher=lambda: "sk-fresh")
+        events = list(client.events("repo:org/app"))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(client.token, "sk-fresh")
+        self.hub.sse_raw_chunks = None
+
+        # Rotating minting refresher against persistent 401 exits cleanly on both --once and continuous watch
+        calls = [0]
+
+        def mint() -> str:
+            calls[0] += 1
+            return f"sk-wrong-{calls[0]}"
+
+        for once in (True, False):
+            calls[0] = 0
+            bad = queens.Client(self.base_url, token="sk-stale", token_refresher=mint)
+            args = queens.argparse.Namespace(room="repo:org/app", after=0, to="", once=once, json=True)
+            with self.assertRaises(queens.QueensError) as ctx:
+                queens._cmd_watch(bad, args, {}, [self.state_file])
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertEqual(calls[0], 1)
+
+    def test_build_client_wires_token_command_and_respects_queens_token_env(self) -> None:
+        self.hub.require_bearer = "sk-fresh"
+        tokens = iter(["sk-stale", "sk-fresh"])
+        args = queens.argparse.Namespace(hub=self.base_url, cert="", key="", ca="")
+        qcfg = {"token_command": ["fake-tok-cmd"]}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QUEENS_TOKEN", None)
+            with mock.patch.object(queens, "_run_token_command", side_effect=lambda _cmd: next(tokens)) as run_cmd:
+                client = queens._build_client(args, qcfg)
+                self.assertEqual(client.token, "sk-stale")
+                data = client.call("GET", "/v1/queens")
+                self.assertIsInstance(data, dict)
+                self.assertEqual(client.token, "sk-fresh")
+                self.assertEqual(run_cmd.call_count, 2)
+
+        with mock.patch.dict(os.environ, {"QUEENS_TOKEN": "sk-env"}, clear=False):
+            with mock.patch.object(queens, "_run_token_command", side_effect=AssertionError("must not run")):
+                client_env = queens._build_client(args, qcfg)
+                self.assertIsNone(client_env._token_refresher)
+
+    def test_keepalive_sync_room_mirrors_sanitizes_persists_and_survives_redis_error(self) -> None:
+        import fakeredis
+
+        fake_r = fakeredis.FakeRedis(decode_responses=True)
+        long_dirty = "\x1b[31mWaiting\non\x07 " + ("x" * 600)
+        fake_r.hset(queens.store.k_member("local-room", "lead"), mapping={"state": "idle", "doing": long_dirty})
+
+        self.hub.requests.clear()
+        connect_calls = [0]
+
+        def fake_connect(_url=None):
+            connect_calls[0] += 1
+            if connect_calls[0] == 1:
+                raise ConnectionError("redis down")
+            return fake_r
+
+        with mock.patch.object(queens.store, "connect", side_effect=fake_connect), mock.patch.object(
+            queens.time, "sleep"
+        ) as fake_sleep:
+            ticks = [0]
+
+            def _tick(_sec: float) -> None:
+                ticks[0] += 1
+                if ticks[0] >= 3:
+                    raise KeyboardInterrupt
+
+            fake_sleep.side_effect = _tick
+            rc, _, err = self.run_cli(
+                [
+                    "queens",
+                    "join",
+                    "--id",
+                    "alice:sync",
+                    "--summary",
+                    "initial",
+                    "--keepalive",
+                    "--interval",
+                    "1",
+                    "--sync-room",
+                    "local-room",
+                    "--sync-as",
+                    "lead",
+                ]
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("sync-room read failed", err)
+        put_bodies = [body for m, _, _, body in self.hub.requests if m == "PUT"]
+        self.assertEqual(len(put_bodies), 3)
+        self.assertEqual(put_bodies[0]["summary"], "initial")
+        self.assertEqual(put_bodies[1]["summary"], "initial")
+        self.assertEqual(put_bodies[2]["status"], "waiting")
+        self.assertLessEqual(len(put_bodies[2]["summary"]), 500)
+        self.assertNotIn("\x1b", put_bodies[2]["summary"])
+        self.assertNotIn("\n", put_bodies[2]["summary"])
+        self.assertNotIn("\x07", put_bodies[2]["summary"])
+        self.assertIn("Waiting on", put_bodies[2]["summary"])
+        # Saved to disk and strictly presence updates (zero room messages)
+        saved = queens.load_store(Path(self.state_file))["queens"]["alice:sync"]
+        self.assertEqual(saved["summary"], put_bodies[2]["summary"])
+        self.assertEqual(saved["status"], "waiting")
+        self.assertEqual([m for m, _, _, _ in self.hub.requests if m == "POST"], [])
+
 if __name__ == "__main__":
     unittest.main()

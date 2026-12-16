@@ -42,8 +42,8 @@ queens:
 
 | Command | Purpose |
 |---|---|
-| `thebees queens join [--repo OWNER/REPO]... [--env E] [--branch B] [--summary S] [--touching PATH]... [--status S] [--harness H] [--model M] [--id ID] [--replace] [--keepalive] [--interval 30]` | Register coordinator presence (refuses already-joined ids unless `--replace` is passed); optional `--keepalive` heartbeats in the foreground, tracks `status` updates, and exits cleanly when `leave` runs |
-| `thebees queens status TEXT [--state S] [--id ID]` | Update summary (and optionally status) using saved join state |
+| `thebees queens join [--repo OWNER/REPO]... [--env E] [--branch B] [--summary S] [--touching PATH]... [--status S] [--harness H] [--model M] [--id ID] [--replace] [--keepalive] [--interval 30] [--sync-room ROOM] [--sync-as AGENT]` | Register coordinator presence (refuses already-joined ids unless `--replace` is passed); optional `--keepalive` heartbeats in the foreground, tracks `status` updates, refreshes `token_command` on 401, exits cleanly on `leave`, and with `--sync-room` mirrors a local `thebees` member's `state`/`doing` on each heartbeat (taking precedence over manual `status` updates while active) without posting room messages |
+| `thebees queens status TEXT [--state S] [--id ID]` | Update the live card summary (and optionally status) under your icon — presence-only, never posts a room message |
 | `thebees queens who [--repo R] [--env E] [--owner O] [--status S]` | List live peer coordinators |
 | `thebees queens rooms` | List active hub rooms (`repo:<owner/repo>` auto-rooms and rooms with messages) |
 | `thebees queens send --room R [--to ID]... [--cc ID]... [--kind fyi\|question\|handoff\|lock\|verdict] [--topic T] [--ref K=V]... [--id ID] [BODY\|-]` | Post a structured message (accepts positional body, `-`, or piped stdin) |

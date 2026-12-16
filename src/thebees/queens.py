@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -55,6 +56,14 @@ TOKEN_RE = re.compile(r"[!-~]+")
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_SSE_TIMEOUT = 60.0
 DEFAULT_KEEPALIVE_INTERVAL = 30.0
+_SYNC_STATE_MAP = {
+    "working": "working",
+    "waiting": "waiting",
+    "idle": "waiting",
+    "blocked": "blocked",
+    "done": "done",
+    "retired": "done",
+}
 MAX_ERROR_BYTES = 4096
 MAX_RESPONSE_BYTES = 1_048_576  # 1 MiB
 MAX_SEND_BODY_BYTES = 131_072   # 128 KiB
@@ -191,6 +200,7 @@ class Client:
         url: str,
         *,
         token: str = "",
+        token_refresher: Callable[[], str] | None = None,
         cert: str = "",
         key: str = "",
         ca: str = "",
@@ -199,6 +209,8 @@ class Client:
     ) -> None:
         self.url = _validate_hub_url(url)
         self.token = _validate_token(token, "bearer token") if token else ""
+        self._token_refresher = token_refresher
+        self._token_lock = threading.Lock()
         self.timeout = timeout
         self.sse_timeout = sse_timeout
         try:
@@ -212,18 +224,47 @@ class Client:
                 raise QueensError(2, f"cannot load client certificate: {exc}") from exc
         self._opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=self.ctx))
 
-    def open(self, method: str, path: str, data: dict | None = None, timeout: float | None = None):
+    def refresh_token(self, failed_token: str | None = None) -> bool:
+        with self._token_lock:
+            if failed_token is not None and self.token != failed_token:
+                return True
+            if self._token_refresher is None:
+                return False
+            try:
+                fresh = self._token_refresher()
+            except QueensError:
+                return False
+            if not fresh or fresh == self.token:
+                return False
+            self.token = _validate_token(fresh, "bearer token")
+            return True
+
+    def open(self, method: str, path: str, data: dict | None = None, timeout: float | None = None, *, token: str | None = None):
         req = urllib.request.Request(self.url + path, method=method)
         if data is not None:
             req.data = json.dumps(data).encode("utf-8")
             req.add_header("Content-Type", "application/json")
-        if self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
+        auth_token = self.token if token is None else token
+        if auth_token:
+            req.add_header("Authorization", f"Bearer {auth_token}")
         return self._opener.open(req, timeout=self.timeout if timeout is None else timeout)
+
+    def _open_with_refresh(self, method: str, path: str, data: dict | None = None, timeout: float | None = None):
+        for attempt in range(2):
+            used_token = self.token
+            try:
+                return self.open(method, path, data, timeout=timeout, token=used_token)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and attempt == 0 and self.refresh_token(failed_token=used_token):
+                    with contextlib.suppress(Exception):
+                        exc.close()
+                    continue
+                raise
+        raise AssertionError("unreachable")
 
     def call(self, method: str, path: str, data: dict | None = None) -> dict | None:
         try:
-            with self.open(method, path, data) as resp:
+            with self._open_with_refresh(method, path, data) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             raise QueensError(1, _format_http_error(exc), transient=exc.code >= 500, status=exc.code) from exc
@@ -259,7 +300,7 @@ class Client:
         if to:
             params["to"] = to
         query = urllib.parse.urlencode(params)
-        with self.open("GET", f"{room_path(room)}/stream?{query}", timeout=self.sse_timeout) as resp:
+        with self._open_with_refresh("GET", f"{room_path(room)}/stream?{query}", timeout=self.sse_timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "text/event-stream":
                 raise QueensError(1, f"unexpected content-type from hub stream: {field(ctype or 'missing')}")
@@ -368,13 +409,7 @@ def _load_queens_config() -> dict:
     return cfg.get("queens") or {}
 
 
-def _resolve_token(qcfg: dict) -> str:
-    env_tok = os.environ.get("QUEENS_TOKEN", "")
-    if env_tok:
-        return _validate_token(env_tok, "QUEENS_TOKEN")
-    cmd = qcfg.get("token_command")
-    if not cmd:
-        return ""
+def _run_token_command(cmd: list[str]) -> str:
     try:
         res = subprocess.run(
             cmd,
@@ -392,6 +427,15 @@ def _resolve_token(qcfg: dict) -> str:
         raise QueensError(2, "queens.token_command produced empty output")
     return _validate_token(tok, "queens.token_command output")
 
+
+def _resolve_token(qcfg: dict) -> str:
+    env_tok = os.environ.get("QUEENS_TOKEN", "")
+    if env_tok:
+        return _validate_token(env_tok, "QUEENS_TOKEN")
+    cmd = qcfg.get("token_command")
+    if not cmd:
+        return ""
+    return _run_token_command(cmd)
 
 def _dir_alias_key(path: Path) -> tuple[str, str]:
     try:
@@ -811,12 +855,15 @@ def _build_client(args: argparse.Namespace, qcfg: dict) -> Client:
     if not url:
         raise QueensError(2, "set QUEENS_URL, --hub, or queens.url in thebees config")
     token = _resolve_token(qcfg)
+    cmd = qcfg.get("token_command")
+    token_refresher = (lambda c=list(cmd): _run_token_command(c)) if (cmd and not os.environ.get("QUEENS_TOKEN")) else None
     cert = getattr(args, "cert", None) or os.environ.get("QUEENS_CERT") or qcfg.get("cert") or ""
     key = getattr(args, "key", None) or os.environ.get("QUEENS_KEY") or qcfg.get("key") or ""
     ca = getattr(args, "ca", None) or os.environ.get("QUEENS_CA") or qcfg.get("ca") or ""
     return Client(
         url,
         token=token,
+        token_refresher=token_refresher,
         cert=os.path.expanduser(cert) if cert else "",
         key=os.path.expanduser(key) if key else "",
         ca=os.path.expanduser(ca) if ca else "",
@@ -905,9 +952,27 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
     if args.keepalive:
         interval = args.interval
         joined_id = str(state["queen_id"])
+        sync_room = getattr(args, "sync_room", None)
+        sync_as = getattr(args, "sync_as", None) or "coordinator"
+        redis_url = getattr(args, "url", None)
+        redis_client = None
         try:
             while True:
                 time.sleep(interval)
+                synced_summary: str | None = None
+                synced_status: str | None = None
+                if sync_room:
+                    try:
+                        if redis_client is None:
+                            redis_client = store.connect(redis_url)
+                        raw_state, raw_doing = redis_client.hmget(store.k_member(sync_room, sync_as), "state", "doing")
+                        if isinstance(raw_doing, str) and raw_doing.strip():
+                            synced_summary = field(raw_doing)[:500]
+                        if isinstance(raw_state, str):
+                            synced_status = _SYNC_STATE_MAP.get(raw_state.strip().lower())
+                    except Exception as exc:
+                        redis_client = None
+                        sys.stderr.write(f"thebees queens join: sync-room read failed ({field(str(exc))}); continuing\n")
                 with _state_lock(write_path):
                     st = load_store(write_path)
                     current = st["queens"].get(joined_id)
@@ -917,6 +982,15 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
                         or current.get("keepalive_pid") != os.getpid()
                     ):
                         return 0
+                    changed = False
+                    if synced_summary is not None and current.get("summary") != synced_summary:
+                        current["summary"] = synced_summary
+                        changed = True
+                    if synced_status is not None and current.get("status") != synced_status:
+                        current["status"] = synced_status
+                        changed = True
+                    if changed:
+                        save_store(write_path, st)
                     try:
                         _put_queen(client, current)
                     except QueensError as exc:
@@ -1301,6 +1375,8 @@ def add_arguments(options: argparse.ArgumentParser) -> None:
     sub.add_argument("--model", default="", help="coordinator model id")
     sub.add_argument("--id", help="queen id (<owner>:<name>; default: $QUEENS_ID or <user>:<cwd>)")
     sub.add_argument("--keepalive", action="store_true", default=False, help="heartbeat continuously in the foreground")
+    sub.add_argument("--sync-room", type=store.room_arg, help="with --keepalive, mirror a local thebees room member's state/doing into card status")
+    sub.add_argument("--sync-as", type=store.ident, default="coordinator", help="local member id to mirror with --sync-room (default: coordinator)")
     sub.add_argument("--replace", action="store_true", default=False, help="refresh an already-joined queen id in this directory")
     sub.add_argument("--interval", type=_positive_float, default=DEFAULT_KEEPALIVE_INTERVAL, help="keepalive seconds (default: 30)")
 
