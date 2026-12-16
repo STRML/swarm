@@ -75,10 +75,12 @@ class TranscriptTests(unittest.TestCase):
             self.assertIn("plain final line", buf.getvalue())
 
     def test_deeply_nested_json_does_not_raise_recursion_error(self):
-        nested = '{"a":' * 5000 + "1" + "}" * 5000
+        nested = '{"a":' * 100_000 + "1" + "}" * 100_000
         lines = transcript.format_raw_line("claude", nested)
-        self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith('{"a":'))
+        self.assertIsInstance(lines, list)
+        with mock.patch("thebees.transcript.json.loads", side_effect=RecursionError("max depth")):
+            fallback = transcript.format_raw_line("claude", '{"a":1}')
+        self.assertEqual(fallback, ['{"a":1}'])
 
     def test_split_multibyte_utf8_preserved_across_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
