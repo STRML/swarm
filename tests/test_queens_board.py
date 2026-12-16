@@ -270,6 +270,33 @@ class QueensBoardPureUnitTests(unittest.TestCase):
         self.assertTrue(any("src/a.py" in a for a in alerts))
         self.assertTrue(any("env:staging" in a for a in alerts))
 
+    def test_dynamic_roster_columns_hit_bounds_and_updated_at_freshness(self):
+        self.assertEqual(queens_board.roster_columns(1), 1)
+        self.assertEqual(queens_board.roster_columns(2), 2)
+        self.assertEqual(queens_board.roster_columns(3), 3)
+        self.assertEqual(queens_board.roster_columns(5), 3)
+        self.assertEqual(queens_board.roster_card_width(120, 2), 59)
+        st = queens_board.QueensBoardState(room="repo:org/app", hub_url="https://queens.example")
+        qs = [
+            {"queen_id": "alice:one", "owner": "alice@example.com", "status": "working", "summary": "running integration suite on staging right now", "updated_at": "2026-12-16T12:00:00Z"},
+            {"queen_id": "bob:two", "owner": "bob@example.com", "status": "waiting", "summary": "waiting on PR checks", "updated_at": "2026-12-16T12:00:10Z"},
+        ]
+        st.apply(queens_board.RoomSnapshot(room="repo:org/app", queens=qs, all_queens=qs), now=1_797_422_420.0)
+        self.assertEqual(st.info("alice:one")["last_seen"], "2026-12-16T12:00:00Z")
+        rendered = queens_board.roster_view(st, 120, now=1_797_422_420.0).plain
+        self.assertIn("running integration suite on staging right now", rendered)
+        self.assertIn("20s", rendered)
+        self.assertEqual(queens_board.roster_card_at(st, 120, 5, 1), "alice:one")
+        self.assertEqual(queens_board.roster_card_at(st, 120, 70, 1), "bob:two")
+        # Gutter, row gap, negative coords, and below-visible-rows clicks return None
+        self.assertIsNone(queens_board.roster_card_at(st, 120, 59, 1))
+        self.assertIsNone(queens_board.roster_card_at(st, 120, 5, queens_board.CARD_LINES))
+        self.assertIsNone(queens_board.roster_card_at(st, 120, -1, 1))
+        st.roster_rows = 1
+        qs7 = [{"queen_id": f"u:q{i}", "owner": f"u{i}@e", "status": "working"} for i in range(7)]
+        st.apply(queens_board.RoomSnapshot(room="repo:org/app", queens=qs7, all_queens=qs7), now=1_797_422_420.0)
+        self.assertIsNone(queens_board.roster_card_at(st, 120, 5, queens_board.CARD_LINES + 1))
+
 
 class QueensBoardPilotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -530,23 +557,5 @@ class QueensBoardPilotTests(unittest.IsolatedAsyncioTestCase):
                 self.client.call = orig_call
 
 
-    def test_dynamic_roster_columns_and_updated_at_freshness(self):
-        self.assertEqual(queens_board.roster_columns(1), 1)
-        self.assertEqual(queens_board.roster_columns(2), 2)
-        self.assertEqual(queens_board.roster_columns(3), 3)
-        self.assertEqual(queens_board.roster_columns(5), 3)
-        # 2 queens split a 120-col screen 59+2+59 instead of squeezing into 38-col thirds
-        self.assertEqual(queens_board.roster_card_width(120, 2), 59)
-        st = queens_board.QueensBoardState(room="repo:org/app", hub_url="https://queens.example")
-        qs = [
-            {"queen_id": "alice:one", "owner": "alice@example.com", "status": "working", "summary": "running integration suite on staging right now", "updated_at": "2026-12-16T12:00:00Z"},
-            {"queen_id": "bob:two", "owner": "bob@example.com", "status": "waiting", "summary": "waiting on PR checks", "updated_at": "2026-12-16T12:00:10Z"},
-        ]
-        st.apply(queens_board.RoomSnapshot(room="repo:org/app", queens=qs, all_queens=qs), now=1_797_422_420.0)
-        rendered = queens_board.roster_view(st, 120, now=1_797_422_420.0).plain
-        self.assertIn("running integration suite on staging right now", rendered)
-        self.assertIn("20s", rendered)
-        self.assertEqual(queens_board.roster_card_at(st, 120, 5, 1), "alice:one")
-        self.assertEqual(queens_board.roster_card_at(st, 120, 70, 1), "bob:two")
 if __name__ == "__main__":
     unittest.main()

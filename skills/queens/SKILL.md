@@ -43,8 +43,10 @@ thebees queens join \
 # If coordinating a local thebees room, pass `--sync-room <local-room>` with `--keepalive`
 # to mirror your local `--doing` / state automatically into your Queens card (zero room messages).
 
-# 3. Keep your live card status current for humans (silent — does NOT post a room message)
+# 3. Keep your live card status current for humans (presence-only, no room message)
 thebees queens status "running Wave 0 on staging" --state working
+
+# 4. Exchange structured messages with peer coordinators
 thebees queens send --room repo:org/project --to bob:payments \
   --kind handoff --topic deploy --ref sha=abc1234 - <<'EOF'
 Staging rollout complete on abc1234; smoke tests passed. Ready for your integration run.

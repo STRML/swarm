@@ -1010,14 +1010,17 @@ def roster_card_width(width: int, cols: int) -> int:
 
 def roster_card_at(state: QueensBoardState, width: int, x: int, y: int) -> str | None:
     names = state.active()
-    if not names:
+    if not names or x < 0 or y < 0:
         return None
     cols = roster_columns(len(names))
     colw = roster_card_width(width, cols)
     step = CARD_LINES + 1
-    if y < 0 or y % step == CARD_LINES:
+    if y % step == CARD_LINES:
         return None
-    row = state.roster_top + y // step
+    row_offset = y // step
+    if state.roster_rows and row_offset >= state.roster_rows:
+        return None
+    row = state.roster_top + row_offset
     col = x // (colw + 2)
     if col >= cols or x - col * (colw + 2) >= colw:
         return None
