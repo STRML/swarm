@@ -997,6 +997,13 @@ class ReviewFixTest(LiveCase):
         self.assertAlmostEqual(seats["agy-claude"]["score"], 20 - 14 * 3, delta=1.5)
         self.assertEqual(len(self.calls(a_calls)), 1)
 
+    def test_safe_exe_redacts_secrets_flags_and_control_chars(self):
+        self.assertEqual(usage_live.safe_exe("claude"), "claude")
+        self.assertEqual(usage_live.safe_exe("/usr/local/bin/agy"), "/usr/local/bin/agy")
+        self.assertEqual(usage_live.safe_exe("TOKEN=secret"), "<redacted>")
+        self.assertEqual(usage_live.safe_exe("missing --token DEMO"), "<redacted>")
+        self.assertEqual(usage_live.safe_exe("bad\t-x"), "<redacted>")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,7 +26,7 @@ LIVE_READ_TIMEOUT = 8
 LIVE_FAIL_SECS = 60
 MAX_LIVE_STDOUT = 256 * 1024
 CODEX_MAX_LINES = 512
-ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir", "-P", "-S")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CLAUDE_USAGE_RE = re.compile(
     r"^Current (session|week \([^)]*\)):\s*(\d+(?:\.\d+)?)% used(?:[^\n]*?[·•-]\s*resets\s+(.+?)\s*\(([^)]+)\))?",
@@ -36,7 +36,7 @@ LIMIT_NAME_RE = re.compile(r"[^a-z0-9._-]+")
 CLOCK_NO_MIN_RE = re.compile(r"(\d+)(AM|PM)$")
 
 LIVE_PROCS = set()
-REGISTRY_LOCK = threading.Lock()
+REGISTRY_LOCK = threading.RLock()  # a signal handler may call kill_live while this thread holds it
 ACTIVE_LOCKS = set()
 
 
@@ -65,15 +65,14 @@ def kill_live():
         kill_group(proc)
 
 
-def run_bounded(argv, timeout, **options):
-    """Run a command with no stdin and kill its whole process group on timeout or exit, so a child that keeps the
+def run_bounded(argv, timeout, cancel=None, **options):
+    """Run a command with no stdin and kill its whole process group on timeout, cancel or exit, so a child that keeps the
     output pipes open or forks a sleeper cannot outlive it. Raises subprocess.TimeoutExpired or OSError."""
     proc = subprocess.Popen(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         encoding="utf-8", errors="replace", start_new_session=True, **options,
     )
-    with REGISTRY_LOCK:
-        LIVE_PROCS.add(proc)
+    register_live(proc, cancel)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -215,6 +214,27 @@ def try_refresh_lock(lock_path):
             ACTIVE_LOCKS.discard(key)
 
 
+def is_refresh_locked(lock_path):
+    """True when another thread or process currently holds `lock_path`, without creating it."""
+    key = os.path.abspath(lock_path)
+    with REGISTRY_LOCK:
+        if key in ACTIVE_LOCKS:
+            return True
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError as exc:
+        return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def read_failure(path, now, fail_secs=LIVE_FAIL_SECS):
     """The recorded failure reason when the cooldown still holds, else None."""
     age = now - mtime(path)
@@ -240,40 +260,246 @@ def clear_failure(path):
 
 # ---- launcher helpers --------------------------------------------------------------------------------
 
+_ENV_S_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v", "_": " "}
+
+
+def _split_env_s(operand, environ=None):
+    """Split an `env -S` operand following BSD/GNU `env -S` quoting, escape, and `${VAR}` rules."""
+    env = os.environ if environ is None else environ
+    tokens = []
+    buf = []
+    in_token = False
+    quote = None
+    k = 0
+    n = len(operand)
+    while k < n:
+        ch = operand[k]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+                k += 1
+            elif ch == "\\" and k + 1 < n and operand[k + 1] in ("'", "\\"):
+                buf.append(operand[k + 1])
+                k += 2
+            else:
+                buf.append(ch)
+                k += 1
+        elif quote == '"':
+            if ch == '"':
+                quote = None
+                k += 1
+            elif ch == "\\" and k + 1 < n:
+                nxt = operand[k + 1]
+                if nxt == "c":
+                    break
+                buf.append(_ENV_S_ESCAPES.get(nxt, nxt))
+                k += 2
+            elif ch == "$" and k + 1 < n and operand[k + 1] == "{":
+                end = operand.find("}", k + 2)
+                if end != -1:
+                    buf.append(env.get(operand[k + 2:end], ""))
+                    k = end + 1
+                else:
+                    buf.append(ch)
+                    k += 1
+            else:
+                buf.append(ch)
+                k += 1
+        else:
+            if ch in " \t\n\r":
+                if in_token:
+                    tokens.append("".join(buf))
+                    buf = []
+                    in_token = False
+                k += 1
+            elif ch == "#" and not in_token:
+                break
+            elif ch in ("'", '"'):
+                quote = ch
+                in_token = True
+                k += 1
+            elif ch == "\\" and k + 1 < n:
+                nxt = operand[k + 1]
+                if nxt == "c":
+                    break
+                if nxt == "_":
+                    if in_token:
+                        tokens.append("".join(buf))
+                        buf = []
+                        in_token = False
+                else:
+                    in_token = True
+                    buf.append(_ENV_S_ESCAPES.get(nxt, nxt))
+                k += 2
+            elif ch == "$" and k + 1 < n and operand[k + 1] == "{":
+                end = operand.find("}", k + 2)
+                if end != -1:
+                    val = env.get(operand[k + 2:end], "")
+                    if val:
+                        in_token = True
+                        buf.append(val)
+                    k = end + 1
+                else:
+                    in_token = True
+                    buf.append(ch)
+                    k += 1
+            else:
+                in_token = True
+                buf.append(ch)
+                k += 1
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _parse_env_launcher(launcher):
+    """Parse an `env ...` launcher into (cleared_all, unset_vars, assigned_vars, binary).
+
+    Matches POSIX / BSD `env` semantics: options precede `NAME=VALUE` words, `--` ends options,
+    attached `-uNAME` / `--unset=NAME` / `-iuNAME` are handled alongside `-u NAME` / `--unset NAME`,
+    and `-S` / `--split-string` expands its operand with BSD/GNU `env -S` rules (`${VAR}`, `\\_`, quotes).
+    """
+    cleared = False
+    unsets = set()
+    assigned = {}
+    tokens = list(launcher[1:])
+    i = 0
+    splits = 0
+
+    def splice_split(operand):
+        nonlocal splits
+        if splits >= 8:
+            return
+        splits += 1
+        tokens[i:i] = _split_env_s(operand)
+
+    while i < len(tokens):
+        word = tokens[i]
+        if word == "--":
+            i += 1
+            break
+        if word in ("-", "-i", "--ignore-environment"):
+            cleared = True
+            unsets.clear()
+            i += 1
+            continue
+        if word in ("-u", "--unset") and i + 1 < len(tokens):
+            unsets.add(tokens[i + 1])
+            i += 2
+            continue
+        if word.startswith("--unset="):
+            unsets.add(word[8:])
+            i += 1
+            continue
+        if word in ("-S", "--split-string") and i + 1 < len(tokens):
+            operand = tokens[i + 1]
+            i += 2
+            splice_split(operand)
+            continue
+        if word.startswith("--split-string="):
+            operand = word[15:]
+            i += 1
+            splice_split(operand)
+            continue
+        if word in ENV_OPTIONS_WITH_VALUE:
+            i += 2
+            continue
+        if word.startswith("--"):
+            i += 1
+            continue
+        if word.startswith("-") and len(word) > 1:
+            j = 1
+            while j < len(word):
+                ch = word[j]
+                if ch == "i":
+                    cleared = True
+                    unsets.clear()
+                    j += 1
+                elif ch == "u":
+                    if j + 1 < len(word):
+                        unsets.add(word[j + 1:])
+                    elif i + 1 < len(tokens):
+                        i += 1
+                        unsets.add(tokens[i])
+                    break
+                elif ch == "S":
+                    if j + 1 < len(word):
+                        operand = word[j + 1:]
+                    elif i + 1 < len(tokens):
+                        i += 1
+                        operand = tokens[i]
+                    else:
+                        operand = ""
+                    i += 1
+                    splice_split(operand)
+                    break
+                elif ch in ("C", "P"):
+                    if j + 1 >= len(word) and i + 1 < len(tokens):
+                        i += 1
+                    break
+                else:
+                    j += 1
+            else:
+                i += 1
+                continue
+            if ch != "S":
+                i += 1
+            continue
+        break
+    while i < len(tokens) and "=" in tokens[i]:
+        k, _, v = tokens[i].partition("=")
+        assigned[k] = v
+        i += 1
+    binary = tokens[i] if i < len(tokens) else None
+    extra_args = len(tokens) - i - 1 if binary is not None else 0
+    return cleared, unsets, assigned, binary, extra_args
+
+
+def is_plain_env_wrapper(launcher):
+    """True when `launcher` is `env <binary>` (no flags, unsets, assignments, or extra args)."""
+    if not launcher or os.path.basename(launcher[0]) != "env":
+        return False
+    cleared, unsets, assigned, binary, extra_args = _parse_env_launcher(launcher)
+    return bool(binary) and not cleared and not unsets and not assigned and extra_args == 0
+
+
 def launcher_binary(launcher):
     """The program a launcher runs: its first word, after `env`, its options and any VAR=value words."""
     if not launcher:
         return None
-    i = 0
     if os.path.basename(launcher[0]) == "env":
-        i = 1
-        while i < len(launcher) and (launcher[i].startswith("-") or "=" in launcher[i]):
-            i += 2 if launcher[i] in ENV_OPTIONS_WITH_VALUE else 1
-    return launcher[i] if i < len(launcher) else None
+        return _parse_env_launcher(launcher)[3]
+    return launcher[0]
+
+
+def launcher_env_effect(launcher, var):
+    """Effective ('set', value), ('unset', None), or ('inherit', None) for `var` under POSIX/BSD `env` semantics."""
+    if not launcher:
+        return "inherit", None
+    if os.path.basename(launcher[0]) == "env":
+        cleared, unsets, assigned, _, _ = _parse_env_launcher(launcher)
+        if var in assigned:
+            return "set", assigned[var]
+        if cleared or var in unsets:
+            return "unset", None
+        return "inherit", None
+    prefix = f"{var}="
+    state, value = "inherit", None
+    for part in launcher:
+        if part.startswith(prefix):
+            state, value = "set", part.partition("=")[2]
+    return state, value
 
 
 def launcher_env_var(launcher, var):
-    """The value of `VAR=...` passed through a launcher (e.g. `env VAR=val cmd`), or None."""
-    prefix = f"{var}="
-    for part in launcher or ():
-        if part.startswith(prefix):
-            return part.partition("=")[2]
-    return None
+    """The final effective value of `VAR=...` passed through a launcher (e.g. `env VAR=val cmd`), or None."""
+    state, value = launcher_env_effect(launcher, var)
+    return value if state == "set" else None
 
 
 def launcher_unsets(launcher, var):
-    """True when a launcher runs `env` with `-u VAR` or `--unset VAR`."""
-    if not launcher or os.path.basename(launcher[0]) != "env":
-        return False
-    i = 1
-    while i < len(launcher) and (launcher[i].startswith("-") or "=" in launcher[i]):
-        word = launcher[i]
-        if word in ("-u", "--unset") and i + 1 < len(launcher) and launcher[i + 1] == var:
-            return True
-        if word == f"--unset={var}":
-            return True
-        i += 2 if word in ENV_OPTIONS_WITH_VALUE else 1
-    return False
+    """True when a launcher's final effective action on `var` is to unset it (e.g. `env -u VAR` or `env -i`)."""
+    return launcher_env_effect(launcher, var)[0] == "unset"
 
 
 def user_home():
@@ -369,23 +595,34 @@ def claude_live_paths(cache_root, account):
     )
 
 
-def read_claude_live_cache(path, now):
-    """(limits dict, age_s) from a saved live Claude reading, or (None, inf)."""
+def read_claude_live_cache_ts(path, now):
+    """(limits dict, age_s, file_mtime) from one opened fd so mtime and payload match the same file version."""
     try:
-        age = max(0.0, now - os.path.getmtime(path))
         with open(path, encoding="utf-8") as f:
+            st_mtime = os.fstat(f.fileno()).st_mtime
             data = json.load(f)
     except (OSError, ValueError):
-        return None, float("inf")
+        return None, float("inf"), None
     limits = data.get("rate_limits") if isinstance(data, dict) else None
     if not isinstance(limits, dict) or not limits:
-        return None, float("inf")
+        return None, float("inf"), None
+    return limits, max(0.0, now - st_mtime), st_mtime
+
+
+def read_claude_live_cache(path, now):
+    """(limits dict, age_s) from a saved live Claude reading, or (None, inf)."""
+    limits, age, _ = read_claude_live_cache_ts(path, now)
     return limits, age
 
 
 def claude_live_cmd(seat_cfg, cfg, account, account_of):
     """(argv, env) to run `claude -p /usage` for this seat and account. Never called for local seats."""
-    extra = ["-p", "/usage", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
+    base, env = claude_login(seat_cfg, cfg, account, account_of)
+    return [*base, "-p", "/usage", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"], env
+
+
+def claude_login(seat_cfg, cfg, account, account_of):
+    """(launcher, env) that runs Claude on this account: the seat's own, else those of a Claude seat on the account."""
     if seat_cfg["kind"] == "claude":
         base = list(seat_cfg.get("launcher") or ["claude"])
         env = None
@@ -400,23 +637,31 @@ def claude_live_cmd(seat_cfg, cfg, account, account_of):
                 env.pop("CLAUDE_CONFIG_DIR", None)
             else:
                 env["CLAUDE_CONFIG_DIR"] = os.path.join(user_home(), f".{account}")
-        return [*base, *extra], env
+        return base, env
     for other in ((cfg or {}).get("seats") or {}).values():
         if other.get("kind") == "claude" and not thebees_config.is_local(other) and account_of(other) == account:
-            return claude_live_cmd(other, cfg, account, account_of)
+            return claude_login(other, cfg, account, account_of)
     env = dict(os.environ)
     home = user_home()
     if account == "claude":
         env.pop("CLAUDE_CONFIG_DIR", None)
-        return ["claude", *extra], env
+        return ["claude"], env
     cfg_dir = os.path.join(home, f".{account}")
     if os.path.isdir(cfg_dir):
         env["CLAUDE_CONFIG_DIR"] = cfg_dir
-        return ["claude", *extra], env
+        return ["claude"], env
     if shutil.which(account):
-        return [account, *extra], None
+        return [account], None
     env["CLAUDE_CONFIG_DIR"] = cfg_dir
-    return ["claude", *extra], env
+    return ["claude"], env
+
+
+def safe_exe(word):
+    """Display name for an executable in error notes; redacts inline secrets, flags, or control chars."""
+    text = str(word)
+    if "=" in text or any(ord(c) < 0x20 or ord(c) == 0x7F for c in text) or re.search(r"\s-", text):
+        return "<redacted>"
+    return text
 
 
 def ask_claude(argv, timeout, env=None, now=None, cancel=None):
@@ -433,13 +678,13 @@ def ask_claude(argv, timeout, env=None, now=None, cancel=None):
     except subprocess.TimeoutExpired:
         return {}, f"live read timed out after {timeout:g}s"
     except OSError as exc:
-        return {}, f"cannot run {argv[0]}: {exc.strerror or exc}"
+        return {}, f"cannot run {safe_exe(argv[0])}: {exc.strerror or exc}"
     if cancel is not None and cancel.is_set():
         return {}, "cancelled"
     if overflow:
         return {}, f"live read output exceeded {MAX_LIVE_STDOUT // 1024} KB"
     if returncode:
-        return {}, f"{argv[0]} exited {returncode}"
+        return {}, f"{safe_exe(argv[0])} exited {returncode}"
     limits = parse_claude_usage(stdout, now)
     if not limits:
         return {}, "no usage limits reported"
@@ -503,10 +748,15 @@ def refresh_claude(
 # ---- Codex live usage --------------------------------------------------------------------------------
 
 def codex_home_for(seat_cfg):
-    configured = launcher_env_var(seat_cfg.get("launcher") or [], "CODEX_HOME")
-    if configured:
-        return os.path.expanduser(configured)
-    return thebees_config.codex_home()
+    launcher = seat_cfg.get("launcher") or []
+    state, configured = launcher_env_effect(launcher, "CODEX_HOME")
+    if state == "unset":
+        raw = os.path.expanduser("~/.codex")
+    elif state == "set":
+        raw = os.path.expanduser(configured) if configured else os.path.expanduser("~/.codex")
+    else:
+        raw = thebees_config.codex_home()
+    return os.path.realpath(raw)
 
 
 def codex_live_cmd(seat_cfg, cfg):
@@ -650,7 +900,7 @@ def ask_codex(argv, timeout, env=None, cancel=None):
                 with REGISTRY_LOCK:
                     LIVE_PROCS.discard(proc)
     except OSError as exc:
-        return None, f"cannot run {argv[0]}: {exc.strerror or exc}"
+        return None, f"cannot run {safe_exe(argv[0])}: {exc.strerror or exc}"
     if cancel is not None and cancel.is_set():
         return None, "cancelled"
     if timed_out.is_set():
@@ -658,7 +908,7 @@ def ask_codex(argv, timeout, env=None, cancel=None):
     if overflow:
         return None, f"live read output exceeded {MAX_LIVE_STDOUT // 1024} KB"
     if reply is None:
-        return None, f"{argv[0]} gave no rateLimits reply"
+        return None, f"{safe_exe(argv[0])} gave no rateLimits reply"
     parsed = parse_codex_result(reply.get("result"))
     if parsed is None:
         return None, "no rateLimits in codex app-server reply"

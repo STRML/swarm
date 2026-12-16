@@ -62,8 +62,8 @@ When `thebees spawn` runs without `--harness`:
    A seat with `null` competes at `unknown_score` (default `0`), as a seat the picker cannot score counts as neutral. A seat
    whose meter failed (`"failed"`) is the one lower tier: eligible, but behind every other seat, so no number a penalty or a
    weight produces can lift it over one. The higher score wins, after the [Pareto dock](#ratings); `"throttled"` excludes
-   the seat. Ties go to the higher model `index`. Every score that reaches a pick, the picker's included, must be a finite
-   number that is not `true` or `false`, `"throttled"`, `"failed"` or `null`. Anything else counts as `"failed"`, with one line
+   the seat, and `"reserved"` excludes it even when it is the only one left. Ties go to the higher model `index`. Every score that reaches a pick, the picker's included, must be a finite
+   number that is not `true` or `false`, `"throttled"`, `"reserved"`, `"failed"` or `null`. Anything else counts as `"failed"`, with one line
    on stderr naming the seat. A picker that times out, exits non-zero or prints something other than a JSON object as its last
    line fails the spawn.
 3. **Pool spread penalty:** Cached quota readings do not move between rapid spawns. Under a per-room Redis lock
@@ -100,6 +100,7 @@ seats:
     kind: claude
     launcher: [env, CLAUDE_CONFIG_DIR=/path/to/.claude-work, claude]
     weight: 0.5                               # a shared plan: choose it last
+    reserve_pct: 80                           # keep 80% of its week for your own use
   omp: {kind: omp, meter: claude, account: claude-work}
   tool: {kind: cmd, meter: {command: [my-quota-script, --seat, tool]}}
 models:
@@ -112,6 +113,17 @@ left`. A seat that is ahead of pace scores low or below zero. A window with unde
 `"failed"` with a note. Spawn scores a `null` seat at `unknown_score` and puts a `"failed"` seat behind all the others, so a failed seat stays eligible but
 picks last, and it never sets the cost line for the others. A `weight` scales a positive score down and a negative one further down.
 
+`reserve_pct` on a seat, a number from 0 to below 100, keeps that percent of its long window out of reach of spawns:
+
+- At or under the reserve the seat scores `"reserved"`. This is checked before the reached limit and the floor. A `"throttled"`
+  seat with an overdue block mark can still be tried when it is the last one left. A `"reserved"` seat never is.
+- Above it the seat scores only the spendable part: `(free% - reserve_pct) - daily_pct * (100 - reserve_pct) / 100 * days left`.
+- Every seat that reads the same account keeps the largest `reserve_pct` any of them sets. Once one of them reads the reserve as
+  reached, all of them score `"reserved"`, even one whose own cache is older and shows more left.
+- A `reserve_pct` at or under `floor_pct` does nothing, and named limits (`limit: fable`) are scored without it.
+- It needs a built-in meter with a window of a day or longer. A `picker` or a command meter opts in by printing `"reserved"` for
+  a seat, and a `picker` also for a `seat:limit`. An explicit `--harness` is not a pick, so it still starts the seat.
+
 A model entry may name a per-model limit with `limit:` (such as `{model: claude-fable-5-2, limit: fable}`). When the seat reports
 that named limit (emitted as `seat:limit` in `--scores`), that model uses the tighter of the seat score and the named limit score,
 so a Fable limit near zero throttles only Fable while leaving other models on the same Claude account usable.
@@ -121,7 +133,7 @@ so a Fable limit near zero throttles only Fable while leaving other models on th
 | `claude` | The newer of the status line JSON (`session`) and a saved live read (`live`) from `<launcher> -p /usage --setting-sources '' --strict-mcp-config` (zero tokens, no model turn), refreshed when older than `refresh_minutes`. Uses `account:`, `CLAUDE_CONFIG_DIR` in `launcher`, or a `claude-*` launcher name. Also reads Fable's own weekly limit | `claude` on PATH (and optionally `thebees headroom tee` in the status line for in-session updates) |
 | `codex` | The newer by timestamp of the newest `rate_limits` across `$CODEX_HOME/sessions` rollouts (`session`) and a saved live read (`live`) from `<launcher> app-server` (`account/rateLimits/read`, zero tokens), refreshed when older than `refresh_minutes`. An out-of-credits or `ordinaryUsageAllowed: false` reading throttles the seat, and a later reading recovers it. A reached limit is judged only by the windows of the reading that reports it. A named limit (`primary` or `secondary`) stands until its own window has rolled, and with no usable window of its own it stands until a newer reading clears it. Windows borrowed from an older reading only draw the bars | Nothing |
 | `agy` | `agy -p /quota`, cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
-| `{command: [...]}` | The last line the command prints: a JSON number, `null` or `"throttled"` | A command that exits 0 |
+| `{command: [...]}` | The last line the command prints: a JSON number, `null`, `"throttled"` or `"reserved"` | A command that exits 0 |
 
 Live readings are refreshed when the newest reading is older than `headroom.refresh_minutes` (default `10`; `0` turns live
 reads off for Claude, Codex, and agy, including explicit refreshes). A newer status line or rollout always wins over an older live read, while keeping any
@@ -140,7 +152,8 @@ past or far ahead, a window that is not a table, and for agy a percent that is n
 window of no sensible length, or one with no used percent, is no data. A reset that is missing or null, or that agy prints as
 1970, is a window that has not started. A score that is not finite after the weight is applied, such as `1e308` with `weight: 2`, is a failed meter. Meters
 are read together under one 12 second deadline, and a meter that is late is a failed one: its process group is killed and its
-scratch folder removed before the read returns, so it leaves nothing behind. A hung agy holds up only seats that run the
+scratch folder removed before the read returns, so it leaves nothing behind. The same happens when `thebees headroom` is stopped by
+SIGTERM (exit `143`), SIGINT or SIGHUP, and no failure is remembered. A hung agy holds up only seats that run the
 same agy command. A meter command gets no stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
 
 Spawn reads the scores before it takes any lock, and runs only the meters of seats that serve a model in the role's band and may take its work, so a read-only seat is not read
@@ -148,6 +161,61 @@ for a role that writes. A slow meter or picker never holds a lock. That holds in
 runs. If a room's mode changes while a spawn waits, so that it needs scores it did not read, the spawn leaves the locks and
 reads them first. Load and free slots are still read under the locks. `weight` must be a finite number above 0, and
 `unknown_score` and `spread_penalty` must be finite, with `spread_penalty` not negative.
+
+### JSON for the Headroom app
+
+`thebees headroom --json` prints one object. The Headroom menu bar app draws its `accounts`, and scripts can keep reading `seats`.
+
+| Flag | Effect |
+|---|---|
+| `--cloud-only` | Leaves out local seats. Nothing connects to Redis or probes a local server |
+| `--refresh` | Reads every cloud seat live first, with the locks of `thebees headroom refresh`, then prints the same object |
+
+Both flags shape the report only. With `tee`, `detect`, `refresh` or `--pick` they exit `2`.
+
+| Key | Holds |
+|---|---|
+| `schema` | `1`. It changes only when a key is removed, renamed or changes type |
+| `now` | The epoch second every age and countdown is measured from |
+| `config_path` | The absolute path of the config file in effect, whether or not it exists |
+| `configured` | `true` when `config_path` exists on disk, `false` when running on built-in defaults |
+| `daily_pct`, `floor_pct`, `refresh_minutes` | The `headroom:` settings in effect |
+| `best` | The `id` of the account with the highest score that is ready and not blocked, or `null` |
+| `vendors` | `[{vendor, account_id}]`: the account that stands for each vendor. That is its best ready account, else its least used, else its first |
+| `accounts` | One row per metered cloud account, vendors together. A failed meter keeps its row, and a seat with no meter has none |
+| `seats` | Each seat's reading as before, plus its `account_id` and `resets_at` on every window and limit |
+
+Seats that read the same account share a row: `seats` names them, and `seat_scores` has each one's `score`, `state`, `reason`,
+`weight`, `reserve_pct` and `blocked`. A row's `score` is a number, or `null` unless its `state` is `ok`:
+
+| `state` | `reason` |
+|---|---|
+| `ok` | `null` |
+| `throttled` | `reserve`, `limit` or `floor` |
+| `failed` | `meter_failed` |
+| `unknown` | `no_data` |
+
+`blocked` is separate from `state`: every seat on the account has a block mark that is not overdue. `busy` means another process
+holds the refresh lock, so the row shows the cached reading. `refresh_failed` means the last live read of one of the seats failed. The
+row can still be `ok` on its cached windows, and `note` says what failed. `reading_at` is the unclipped epoch timestamp of the reading
+(`null` when there is none), alongside `age_s` (clipped at `>= 0`). `note` is for people to read.
+
+`command` opens the account by hand, or is `null` when there is no command to show. It names only the login:
+`CLAUDE_CONFIG_DIR=~/.claude-work claude`, `CODEX_HOME=~/.codex-work codex`, a bare `claude-*` wrapper, or a one-word agy command. The
+default login prints as `env -u CLAUDE_CONFIG_DIR claude` or `env -u CODEX_HOME codex`, so it opens even where the terminal exports
+another one. Other variables and flags of a launcher are left out, since they may hold a credential.
+
+The `id` is the meter and the login behind it: `claude:<account>`, `codex:<CODEX_HOME>` with the home directory as `~`,
+or `command:<seat>`. An agy id ends in the meter's pool, such as `Gemini Models`, and starts with one of these:
+
+| `id` | When |
+|---|---|
+| `agy:default:<meter pool>` | The command is a bare `agy` |
+| `agy:cmd-<hash>:<meter pool>` | Any other command, as the first 12 hex digits of its SHA-1, so the words never appear |
+| `agy:pool-<hash>:<meter pool>` | Seats that share a `pool:` run different commands, hashed to 12 hex digits |
+| `agy:invalid-<hash>:<meter pool>` | A malformed `command` config on an agy seat, hashed to 12 hex digits |
+
+A `command` on an agy seat must be a non-empty list of strings.
 
 ### Commands
 

@@ -63,11 +63,16 @@ def config_path():
 def read_file(path):
     try:
         with open(path) as f:
-            return yaml.safe_load(f) or {}
+            raw = yaml.safe_load(f) or {}
     except FileNotFoundError:
         return {}
     except OSError as exc:
         raise SystemExit(f"thebees config: cannot read {path}: {exc}")
+    except (yaml.YAMLError, ValueError) as exc:
+        raise SystemExit(f"thebees config: cannot parse {path}: {' '.join(str(exc).split())}")
+    if not isinstance(raw, dict):
+        raise SystemExit(f"thebees config: {path} must be a mapping, got {type(raw).__name__}")
+    return raw
 
 
 def check_seat(name, entry):
@@ -83,7 +88,9 @@ def check_seat(name, entry):
     if launcher is not None:
         isolate.refuse_terminator(launcher, f"thebees config: seats.{name}.launcher")
     command = entry.get("command")
-    if entry["kind"] == "agy" and isinstance(command, list):
+    if entry["kind"] == "agy" and command is not None:
+        if not (isinstance(command, list) and command and all(isinstance(word, str) for word in command)):
+            raise SystemExit(f"thebees config: seats.{name}.command must be a non-empty list of strings")
         isolate.refuse_terminator(command, f"thebees config: seats.{name}.command")
     if not is_local(entry):
         if "probe_timeout" in entry:
@@ -127,6 +134,9 @@ def check_meter(name, entry):
     weight = entry.get("weight", 1)
     if not is_finite(weight) or weight <= 0:
         raise SystemExit(f"thebees config: seats.{name}.weight must be a finite number above 0, got {weight!r}")
+    reserve = entry.get("reserve_pct")
+    if reserve is not None and not (is_finite(reserve) and 0 <= reserve < 100):
+        raise SystemExit(f"thebees config: seats.{name}.reserve_pct must be a number from 0 to below 100, got {reserve!r}")
     account = entry.get("account", "x")
     if not (isinstance(account, str) and re.fullmatch(r"[A-Za-z0-9._-]+", account)):
         raise SystemExit(f"thebees config: seats.{name}.account must be a name of letters, digits, dots, underscores and hyphens, got {account!r}")
@@ -547,7 +557,7 @@ def stall_minutes(raw=None):
         return validate_stall_minutes(raw)
     try:
         return validate_stall_minutes(read_file(config_path()))
-    except (OSError, yaml.YAMLError, UnicodeError, AttributeError, OverflowError, SystemExit):
+    except (OverflowError, SystemExit):
         return store.DEFAULT_STALL_MINUTES
 
 
@@ -678,13 +688,14 @@ def is_readonly_role(cfg, role):
 
 
 METERED, FAILED, OVERDUE, OVERDUE_THROTTLED = range(4)
+RESERVED = object()  # the rank of a seat at its reserve: never a candidate, not even as the last one left
 
 
-SCORE_WORDS = ("throttled", "failed")
+SCORE_WORDS = ("throttled", "reserved", "failed")
 
 
 def valid_score(value):
-    """What a score may be: a finite number that is not a boolean, "throttled", "failed" or null."""
+    """What a score may be: a finite number that is not a boolean, "throttled", "reserved", "failed" or null."""
     if value is None or (isinstance(value, str) and value in SCORE_WORDS):
         return True
     return is_finite(value)
@@ -695,20 +706,22 @@ def clean_scores(scores, warn):
     out = {}
     for name, value in scores.items():
         if not valid_score(value):
-            warn(f"thebees: seat {name} scored {str(value)[:40]!r}, which is not a number, null, \"throttled\" or \"failed\"; counting it as failed\n")
+            warn(f"thebees: seat {name} scored {str(value)[:40]!r}, which is not a number, null, \"throttled\", \"reserved\" or \"failed\"; counting it as failed\n")
             value = "failed"
         out[name] = value
     return out
 
 
 def seat_rank(cfg, scores, name):
-    """(tier, score) of a seat, or None when it is throttled. A seat with no score competes at unknown_score, as a seat the
+    """(tier, score) of a seat, None when it is throttled or RESERVED at its reserve. A seat with no score competes at unknown_score, as a seat the
     picker cannot score counts as neutral. A failed meter, "failed" in the scores, is the one lower tier and never a number."""
     value = scores.get(name)
     if not valid_score(value):
         return FAILED, cfg["unknown_score"]
     if value == "throttled":
         return None
+    if value == "reserved":
+        return RESERVED
     if value == "failed":
         return FAILED, cfg["unknown_score"]
     return METERED, cfg["unknown_score"] if value is None else float(value)
@@ -749,15 +762,15 @@ def eligible(cfg, band, name, *, marks=(), needs_tools=False):
 
 
 def model_rank(cfg, scores, name, limit=None):
-    """(tier, score) for a model on seat `name`, using `seat:limit` when the model names one and it is tighter."""
+    """The rank of a model on seat `name`, using `seat:limit` when the model names one and it is tighter."""
     rank = seat_rank(cfg, scores, name)
-    if rank is None or not limit:
-        return rank
-    key = f"{name}:{limit.lower()}"
-    if key not in scores or scores[key] is None:
+    key = f"{name}:{limit.lower()}" if limit else None
+    if scores.get(key) is None:
         return rank
     limit_rank = seat_rank(cfg, scores, key)
-    if limit_rank is None:
+    if RESERVED in (rank, limit_rank):
+        return RESERVED
+    if None in (rank, limit_rank):
         return None
     tier, base = rank
     limit_tier, limit_score = limit_rank
@@ -914,6 +927,8 @@ def candidates(cfg, band, scores, load=None, *, marked=None, model_override=None
             continue
         for name in model["seats"]:
             rank = model_rank(cfg, scores, name, limit_for_model(cfg, name, model, model_override))
+            if rank is RESERVED:
+                continue
             marks = applicable_marks(cfg, name, model_override or model["model"], marked.get(name, ()))
             if not eligible(cfg, band, name, marks=marks, needs_tools=needs_tools):
                 continue

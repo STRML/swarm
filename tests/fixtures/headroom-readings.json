@@ -1,0 +1,604 @@
+{
+  "schema": 1,
+  "now": 1765800000.0,
+  "config_path": "/Users/me/.config/thebees/config.yaml",
+  "configured": true,
+  "daily_pct": 14.0,
+  "floor_pct": 5.0,
+  "refresh_minutes": 10.0,
+  "best": "claude:claude",
+  "vendors": [
+    {
+      "vendor": "anthropic",
+      "account_id": "claude:claude"
+    },
+    {
+      "vendor": "google",
+      "account_id": "agy:default:Gemini Models"
+    },
+    {
+      "vendor": "openai",
+      "account_id": "codex:~/.codex"
+    }
+  ],
+  "accounts": [
+    {
+      "id": "claude:claude",
+      "name": "claude",
+      "subtitle": "",
+      "vendor": "anthropic",
+      "kind": "claude",
+      "meter": "claude",
+      "seats": [
+        "claude"
+      ],
+      "seat_scores": [
+        {
+          "seat": "claude",
+          "score": 52.0,
+          "state": "ok",
+          "reason": null,
+          "weight": 1,
+          "reserve_pct": null,
+          "blocked": false,
+          "age_s": 120.0,
+          "reading_at": 1765799880.0,
+          "busy": false,
+          "refresh_failed": false
+        }
+      ],
+      "windows": [
+        {
+          "length_h": 5.0,
+          "used": 20.0,
+          "left_h": 2.0,
+          "resets_at": 1765807200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 168.0,
+          "used": 20.0,
+          "left_h": 48.0,
+          "resets_at": 1765972800.0,
+          "rolled": false
+        }
+      ],
+      "limits": {
+        "fable": {
+          "length_h": 168.0,
+          "used": 45.0,
+          "left_h": 48.0,
+          "resets_at": 1765972800.0,
+          "rolled": false,
+          "score": 27.0
+        },
+        "sonnet": {
+          "length_h": 168.0,
+          "used": 0.0,
+          "left_h": 167.0,
+          "resets_at": 1766401200.0,
+          "rolled": true,
+          "score": 2.0
+        }
+      },
+      "state": "ok",
+      "reason": null,
+      "score": 52.0,
+      "reserve_pct": null,
+      "blocked": false,
+      "busy": false,
+      "refresh_failed": false,
+      "rolled": false,
+      "age_s": 120.0,
+      "reading_at": 1765799880.0,
+      "source": "session",
+      "note": "",
+      "command": "env -u CLAUDE_CONFIG_DIR claude"
+    },
+    {
+      "id": "claude:claude-rush",
+      "name": "claude-rush",
+      "subtitle": "",
+      "vendor": "anthropic",
+      "kind": "claude",
+      "meter": "claude",
+      "seats": [
+        "claude-rush"
+      ],
+      "seat_scores": [
+        {
+          "seat": "claude-rush",
+          "score": 2.1999999999999997,
+          "state": "ok",
+          "reason": null,
+          "weight": 1,
+          "reserve_pct": 80.0,
+          "blocked": false,
+          "age_s": 120.0,
+          "reading_at": 1765799880.0,
+          "busy": false,
+          "refresh_failed": false
+        }
+      ],
+      "windows": [
+        {
+          "length_h": 5.0,
+          "used": 20.0,
+          "left_h": 2.0,
+          "resets_at": 1765807200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 168.0,
+          "used": 15.0,
+          "left_h": 24.0,
+          "resets_at": 1765886400.0,
+          "rolled": false
+        }
+      ],
+      "limits": {},
+      "state": "ok",
+      "reason": null,
+      "score": 2.1999999999999997,
+      "reserve_pct": 80.0,
+      "blocked": false,
+      "busy": false,
+      "refresh_failed": false,
+      "rolled": false,
+      "age_s": 120.0,
+      "reading_at": 1765799880.0,
+      "source": "session",
+      "note": "",
+      "command": "CLAUDE_CONFIG_DIR=~/.claude-rush claude"
+    },
+    {
+      "id": "claude:claude-hold",
+      "name": "claude-hold",
+      "subtitle": "",
+      "vendor": "anthropic",
+      "kind": "claude",
+      "meter": "claude",
+      "seats": [
+        "claude-hold"
+      ],
+      "seat_scores": [
+        {
+          "seat": "claude-hold",
+          "score": null,
+          "state": "throttled",
+          "reason": "reserve",
+          "weight": 1,
+          "reserve_pct": 80.0,
+          "blocked": false,
+          "age_s": 120.0,
+          "reading_at": 1765799880.0,
+          "busy": false,
+          "refresh_failed": false
+        }
+      ],
+      "windows": [
+        {
+          "length_h": 5.0,
+          "used": 20.0,
+          "left_h": 2.0,
+          "resets_at": 1765807200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 168.0,
+          "used": 25.0,
+          "left_h": 72.0,
+          "resets_at": 1766059200.0,
+          "rolled": false
+        }
+      ],
+      "limits": {},
+      "state": "throttled",
+      "reason": "reserve",
+      "score": null,
+      "reserve_pct": 80.0,
+      "blocked": false,
+      "busy": false,
+      "refresh_failed": false,
+      "rolled": false,
+      "age_s": 120.0,
+      "reading_at": 1765799880.0,
+      "source": "session",
+      "note": "",
+      "command": "CLAUDE_CONFIG_DIR=~/.claude-hold claude"
+    },
+    {
+      "id": "claude:claude-blocked",
+      "name": "claude-blocked",
+      "subtitle": "",
+      "vendor": "anthropic",
+      "kind": "claude",
+      "meter": "claude",
+      "seats": [
+        "claude-blocked"
+      ],
+      "seat_scores": [
+        {
+          "seat": "claude-blocked",
+          "score": 84.0,
+          "state": "ok",
+          "reason": null,
+          "weight": 1,
+          "reserve_pct": null,
+          "blocked": true,
+          "age_s": 120.0,
+          "reading_at": 1765799880.0,
+          "busy": false,
+          "refresh_failed": false
+        }
+      ],
+      "windows": [
+        {
+          "length_h": 5.0,
+          "used": 20.0,
+          "left_h": 2.0,
+          "resets_at": 1765807200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 168.0,
+          "used": 2.0,
+          "left_h": 24.0,
+          "resets_at": 1765886400.0,
+          "rolled": false
+        }
+      ],
+      "limits": {},
+      "state": "ok",
+      "reason": null,
+      "score": 84.0,
+      "reserve_pct": null,
+      "blocked": true,
+      "busy": false,
+      "refresh_failed": false,
+      "rolled": false,
+      "age_s": 120.0,
+      "reading_at": 1765799880.0,
+      "source": "session",
+      "note": "blocked: out of credits",
+      "command": "CLAUDE_CONFIG_DIR=~/.claude-blocked claude"
+    },
+    {
+      "id": "agy:default:Gemini Models",
+      "name": "agy",
+      "subtitle": "agy, agy-worker",
+      "vendor": "google",
+      "kind": "agy",
+      "meter": "agy",
+      "seats": [
+        "agy",
+        "agy-worker"
+      ],
+      "seat_scores": [
+        {
+          "seat": "agy",
+          "score": 28.0,
+          "state": "ok",
+          "reason": null,
+          "weight": 1,
+          "reserve_pct": null,
+          "blocked": false,
+          "age_s": 60.0,
+          "reading_at": 1765799940.0,
+          "busy": false,
+          "refresh_failed": false
+        },
+        {
+          "seat": "agy-worker",
+          "score": 14.0,
+          "state": "ok",
+          "reason": null,
+          "weight": 0.5,
+          "reserve_pct": null,
+          "blocked": false,
+          "age_s": 60.0,
+          "reading_at": 1765799940.0,
+          "busy": false,
+          "refresh_failed": false
+        }
+      ],
+      "windows": [
+        {
+          "length_h": 168.0,
+          "used": 30.0,
+          "left_h": 72.0,
+          "resets_at": 1766059200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 5.0,
+          "used": 0.0,
+          "left_h": 4.0,
+          "resets_at": 1765814400.0,
+          "rolled": true
+        }
+      ],
+      "limits": {},
+      "state": "ok",
+      "reason": null,
+      "score": 28.0,
+      "reserve_pct": null,
+      "blocked": false,
+      "busy": false,
+      "refresh_failed": false,
+      "rolled": true,
+      "age_s": 60.0,
+      "reading_at": 1765799940.0,
+      "source": "live",
+      "note": "",
+      "command": "agy"
+    },
+    {
+      "id": "codex:~/.codex",
+      "name": "codex",
+      "subtitle": "",
+      "vendor": "openai",
+      "kind": "codex",
+      "meter": "codex",
+      "seats": [
+        "codex"
+      ],
+      "seat_scores": [
+        {
+          "seat": "codex",
+          "score": null,
+          "state": "failed",
+          "reason": "meter_failed",
+          "weight": 1,
+          "reserve_pct": null,
+          "blocked": false,
+          "age_s": null,
+          "reading_at": null,
+          "busy": false,
+          "refresh_failed": true
+        }
+      ],
+      "windows": [],
+      "limits": {},
+      "state": "failed",
+      "reason": "meter_failed",
+      "score": null,
+      "reserve_pct": null,
+      "blocked": false,
+      "busy": false,
+      "refresh_failed": true,
+      "rolled": false,
+      "age_s": null,
+      "reading_at": null,
+      "source": null,
+      "note": "unreadable value in the reading: secondary: resets_at is 'soon', not a number",
+      "command": "env -u CODEX_HOME codex"
+    }
+  ],
+  "seats": {
+    "claude": {
+      "kind": "claude",
+      "meter": "claude",
+      "score": 52.0,
+      "failed": false,
+      "rolled": false,
+      "age_s": 120.0,
+      "source": "session",
+      "note": "",
+      "windows": [
+        {
+          "length_h": 5.0,
+          "used": 20.0,
+          "left_h": 2.0,
+          "resets_at": 1765807200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 168.0,
+          "used": 20.0,
+          "left_h": 48.0,
+          "resets_at": 1765972800.0,
+          "rolled": false
+        }
+      ],
+      "limits": {
+        "fable": {
+          "length_h": 168.0,
+          "used": 45.0,
+          "left_h": 48.0,
+          "resets_at": 1765972800.0,
+          "rolled": false,
+          "score": 27.0
+        },
+        "sonnet": {
+          "length_h": 168.0,
+          "used": 0.0,
+          "left_h": 167.0,
+          "resets_at": 1766401200.0,
+          "rolled": true,
+          "score": 2.0
+        }
+      },
+      "account_id": "claude:claude"
+    },
+    "claude-rush": {
+      "kind": "claude",
+      "meter": "claude",
+      "score": 2.1999999999999997,
+      "failed": false,
+      "rolled": false,
+      "age_s": 120.0,
+      "source": "session",
+      "note": "",
+      "windows": [
+        {
+          "length_h": 5.0,
+          "used": 20.0,
+          "left_h": 2.0,
+          "resets_at": 1765807200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 168.0,
+          "used": 15.0,
+          "left_h": 24.0,
+          "resets_at": 1765886400.0,
+          "rolled": false
+        }
+      ],
+      "limits": {},
+      "account_id": "claude:claude-rush"
+    },
+    "claude-hold": {
+      "kind": "claude",
+      "meter": "claude",
+      "score": "reserved",
+      "failed": false,
+      "rolled": false,
+      "age_s": 120.0,
+      "source": "session",
+      "note": "",
+      "windows": [
+        {
+          "length_h": 5.0,
+          "used": 20.0,
+          "left_h": 2.0,
+          "resets_at": 1765807200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 168.0,
+          "used": 25.0,
+          "left_h": 72.0,
+          "resets_at": 1766059200.0,
+          "rolled": false
+        }
+      ],
+      "limits": {},
+      "account_id": "claude:claude-hold"
+    },
+    "agy": {
+      "kind": "agy",
+      "meter": "agy",
+      "score": 28.0,
+      "failed": false,
+      "rolled": true,
+      "age_s": 60.0,
+      "source": "live",
+      "note": "",
+      "windows": [
+        {
+          "length_h": 168.0,
+          "used": 30.0,
+          "left_h": 72.0,
+          "resets_at": 1766059200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 5.0,
+          "used": 0.0,
+          "left_h": 4.0,
+          "resets_at": 1765814400.0,
+          "rolled": true
+        }
+      ],
+      "limits": {},
+      "account_id": "agy:default:Gemini Models"
+    },
+    "agy-worker": {
+      "kind": "agy",
+      "meter": "agy",
+      "score": 14.0,
+      "failed": false,
+      "rolled": true,
+      "age_s": 60.0,
+      "source": "live",
+      "note": "",
+      "windows": [
+        {
+          "length_h": 168.0,
+          "used": 30.0,
+          "left_h": 72.0,
+          "resets_at": 1766059200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 5.0,
+          "used": 0.0,
+          "left_h": 4.0,
+          "resets_at": 1765814400.0,
+          "rolled": true
+        }
+      ],
+      "limits": {},
+      "account_id": "agy:default:Gemini Models"
+    },
+    "codex": {
+      "kind": "codex",
+      "meter": "codex",
+      "score": "failed",
+      "failed": true,
+      "rolled": false,
+      "age_s": null,
+      "source": null,
+      "note": "unreadable value in the reading: secondary: resets_at is 'soon', not a number",
+      "windows": [],
+      "limits": {},
+      "account_id": "codex:~/.codex"
+    },
+    "claude-blocked": {
+      "kind": "claude",
+      "meter": "claude",
+      "score": 84.0,
+      "failed": false,
+      "rolled": false,
+      "age_s": 120.0,
+      "source": "session",
+      "note": "blocked: out of credits",
+      "windows": [
+        {
+          "length_h": 5.0,
+          "used": 20.0,
+          "left_h": 2.0,
+          "resets_at": 1765807200.0,
+          "rolled": false
+        },
+        {
+          "length_h": 168.0,
+          "used": 2.0,
+          "left_h": 24.0,
+          "resets_at": 1765886400.0,
+          "rolled": false
+        }
+      ],
+      "limits": {},
+      "account_id": "claude:claude-blocked"
+    },
+    "omp": {
+      "kind": "omp",
+      "meter": null,
+      "score": null,
+      "failed": false,
+      "rolled": false,
+      "age_s": null,
+      "source": null,
+      "note": "no meter configured",
+      "windows": [],
+      "limits": {},
+      "account_id": null
+    },
+    "cmd": {
+      "kind": "cmd",
+      "meter": null,
+      "score": null,
+      "failed": false,
+      "rolled": false,
+      "age_s": null,
+      "source": null,
+      "note": "no meter configured",
+      "windows": [],
+      "limits": {},
+      "account_id": null
+    }
+  }
+}

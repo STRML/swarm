@@ -109,8 +109,8 @@ broader Google account. Read the current terms before you rely on this page.
 ### Plugging in a quota picker
 
 To route `thebees spawn` toward whichever subscription has the most headroom, point `picker:` at any script that
-prints one JSON object mapping seat names to numeric scores (`"throttled"` skips a seat, `null` falls back to
-`unknown_score`):
+prints one JSON object mapping seat names to numeric scores (`"throttled"` skips a seat, `"reserved"` skips it even when
+no other is left, `null` falls back to `unknown_score`):
 
 ```yaml
 picker: [python3, /path/to/picker.py]
@@ -118,6 +118,14 @@ picker: [python3, /path/to/picker.py]
 
 See [examples/picker.py](../examples/picker.py) for a minimal working template. Or skip the script: a `headroom:`
 section makes `thebees` read each seat's quota itself ([Built-in headroom](seats.md#built-in-headroom)).
+Add `reserve_pct: 80` to a seat to keep 80 percent of its week for your own use.
+
+### The Headroom menu bar app
+
+The macOS app in `apps/headroom-mac` draws what `thebees headroom --cloud-only --json` prints, so it has no seats of its own to
+configure: it shows the metered cloud seats in `~/.config/thebees/config.yaml`, with their `account`, `weight` and
+`reserve_pct`. With no config file it shows the default `claude`, `codex` and `agy` seats. Run `thebees init` to write one, and
+see [JSON for the Headroom app](seats.md#json-for-the-headroom-app) for the output.
 
 ## 3. Install the bundled skills
 

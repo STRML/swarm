@@ -19,14 +19,16 @@ Sources: `src/thebees/spawn.py`, `src/thebees/config.py`, `src/thebees/headroom.
 
 - `config.py::load`: reads `$THEBEES_CONFIG` or `~/.config/thebees/config.yaml` (seats, models, roles, bands, penalties, local hours, headroom).
 - `config.py::choose` / `choose_local`: filters seats by role band, `needs_tools` (`has_tools`), and blocks; honors ordered `lenses.<lens>.prefer` / `roles.<role>.prefer` seat/model priority lists (admitting preferred local seats even outside `local.roles`); ranks by `seat_rank` (headroom score, spread penalty, `vendor_dock` for cross-vendor diversity across `track_vendors`, `panel_vendors`, and `vendor_load`).
+- `config.py::RESERVED`: the rank `seat_rank`/`model_rank` give a `"reserved"` seat or `seat:limit`. `candidates` skips it before it looks at block marks, so it never becomes `OVERDUE_THROTTLED` and `choose` cannot restore it as the sole candidate.
 - `config.py::is_readonly_role` / `is_writer_member`: distinguishes verifiers (`writes: false`) from builders; `resolve_model` expands codex `*` wildcards.
 
 ## Headroom & Local Inference
 
 | Module | Symbols | Purpose |
 |---|---|---|
-| `src/thebees/headroom.py` | `scores`, `readings`, `read_claude`, `read_codex`, `read_agy`, `refresh_clouds`, `run_tee`, `detect` | Computes projected unused % at reset per seat pool; caches Claude status-line JSON (`tee`), Codex rollout logs, and `agy -p /quota` |
-| `src/thebees/usage_live.py` | Live usage probes | Invokes Claude `/usage` and Codex app-server when cached readings are stale |
+| `src/thebees/headroom.py` | `scores`, `readings`, `judge`, `read_claude`, `read_codex`, `read_agy`, `refresh_clouds`, `run_tee`, `detect` | Computes projected unused % at reset per seat pool (`judge` order: no data, reserve, limit, floor, score); caches Claude status-line JSON (`tee`), Codex rollout logs, and `agy -p /quota` |
+| `src/thebees/headroom.py` | `envelope`, `account_rows`, `meter_key`, `reserve_of`, `WINDOW_KEYS`, `SCHEMA` | The `schema: 1` JSON of `thebees headroom --json` (`best`, `vendors`, `accounts`, `seats`), drawn by `apps/headroom-mac`. `meter_key` groups seats by account (agy ids are `agy:default:`/`agy:cmd-<hash>:`/`agy:pool-<pool>:` + meter pool, never the command's words), `reserve_of` gives each the account's largest `reserve_pct`, and `propagate_reserved` holds every seat on an account once one is reserved (in `readings` and `scores`). `interactive_command` shows only the login, never launcher flags or variables Golden file: `tests/fixtures/headroom-readings.json` |
+| `src/thebees/usage_live.py` | Live usage probes | Invokes Claude `/usage` and Codex app-server when cached readings are stale. Meters lead their own sessions and register in `LIVE_PROCS`; `headroom.py::meters_stop_on_signal` kills them when the main thread gets SIGTERM/SIGINT/SIGHUP |
 | `src/thebees/local.py` | `status`, `pool_usage`, `get_mode`, `only_violation`, `pick_only`, `cmd_local` | Probes local OpenAI-compatible servers (with per-seat `probe_timeout`, default 2s), tracks shared pool slots across rooms, enforces room modes (`prefer`/`only`/`off`) |
 | `src/thebees/rates.py`, `ratings.py`, `ratings_fetch.py` | `rates`, ratings loader/fetcher | Token pricing & Artificial Analysis quality index for band ranking |
 
