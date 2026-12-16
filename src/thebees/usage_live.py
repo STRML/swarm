@@ -657,9 +657,11 @@ def claude_login(seat_cfg, cfg, account, account_of):
 
 
 def safe_exe(word):
-    """Display name for an executable in error notes; redacts inline KEY=VALUE secret typos."""
+    """Display name for an executable in error notes; redacts inline secrets, flags, or control chars."""
     text = str(word)
-    return "<redacted>" if "=" in text else text
+    if "=" in text or any(ord(c) < 0x20 or ord(c) == 0x7F for c in text) or re.search(r"\s-", text):
+        return "<redacted>"
+    return text
 
 
 def ask_claude(argv, timeout, env=None, now=None, cancel=None):

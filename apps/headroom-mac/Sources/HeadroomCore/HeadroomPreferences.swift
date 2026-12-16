@@ -294,7 +294,7 @@ public struct UserDefaultsPreferencesStore: PreferencesStore {
         let display = d.string(forKey: "headroom.displayMode").flatMap(UsageDisplayMode.init(rawValue:)) ?? .used
         let dualSeats = d.stringArray(forKey: "headroom.dualSeatIDs") ?? []
         let dualTitles = d.stringArray(forKey: "headroom.dualSeatTitles") ?? []
-        return HeadroomPreferences(
+        let prefs = HeadroomPreferences(
             iconMode: mode,
             useSemanticColors: semantic,
             refreshCadence: cadence,
@@ -303,6 +303,13 @@ public struct UserDefaultsPreferencesStore: PreferencesStore {
             dualSeatTitles: dualTitles,
             thebeesPath: d.string(forKey: "headroom.thebeesPath") ?? ""
         )
+        if d.object(forKey: "headroom.dualSeatIDs") != nil && prefs.dualSeatIDs != dualSeats {
+            d.set(prefs.dualSeatIDs, forKey: "headroom.dualSeatIDs")
+            if d.object(forKey: "headroom.dualSeatTitles") != nil || !prefs.dualSeatTitles.isEmpty {
+                d.set(prefs.dualSeatTitles, forKey: "headroom.dualSeatTitles")
+            }
+        }
+        return prefs
     }
 
     public func save(_ prefs: HeadroomPreferences) {

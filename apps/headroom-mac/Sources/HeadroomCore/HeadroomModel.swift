@@ -412,17 +412,22 @@ public final class HeadroomModel {
         staleReadings = next
 
         var sawBusy = false
-        for account in envelope.accounts where forced {
-            guard let cause = Self.staleCause(of: account) else { continue }
+        for account in envelope.accounts where forced || account.refreshFailed {
+            let cause: StaleCause? = forced
+                ? Self.staleCause(of: account)
+                : ((account.refreshFailed && !account.windows.isEmpty) ? .refreshFailed : nil)
+            guard let cause else { continue }
             let mergedAccountAt = Self.maxReadingAt(
                 staleReadings[account.id]?.readingAt,
                 Self.readingAt(account)
             )
-            let affectedSeats = account.seatScores.filter { $0.busy || ($0.refreshFailed && !account.windows.isEmpty) }
+            let affectedSeats = account.seatScores.filter {
+                (forced && $0.busy) || ($0.refreshFailed && !account.windows.isEmpty)
+            }
             var baselines = staleReadings[account.id]?.seatBaselines ?? [:]
             if !affectedSeats.isEmpty {
                 for seat in affectedSeats {
-                    let seatCause: StaleCause = seat.busy ? .busyElsewhere : .refreshFailed
+                    let seatCause: StaleCause = (forced && seat.busy) ? .busyElsewhere : .refreshFailed
                     let incoming = Self.seatReadingAt(seat)
                     let prior = baselines[seat.seat]?.readingAt
                     baselines[seat.seat] = SeatBaseline(cause: seatCause, readingAt: Self.maxReadingAt(prior, incoming))

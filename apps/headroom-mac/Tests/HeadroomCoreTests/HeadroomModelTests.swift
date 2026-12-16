@@ -1224,6 +1224,23 @@ struct HeadroomModelRefreshTests {
         #expect(model.isRefreshing == false)
     }
 
+    @Test("An ordinary refresh whose overdue live meter failed still marks cached windows stale")
+    func ordinaryRefreshFailureMarksCachedWindowsStale() async {
+        let client = ScriptedClient([
+            reading(at: 940, now: 1000, refreshFailed: true),
+            reading(at: 940, now: 1005, refreshFailed: false),
+            reading(at: 1010, now: 1010, refreshFailed: false),
+        ])
+        let model = model(client)
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == true)
+        #expect(model.activeBestAccount == nil)
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == true, "unchanged cached reading stays stale")
+        await model.refresh(forceLive: false).value
+        #expect(model.isStale == false, "newer reading clears stale")
+    }
+
     @Test("Row 7: a later busy response with a nil or older reading never lowers the freshness baseline")
     func busyBaselineNeverRegresses() async {
         // 940 -> nil -> 940 must stay stale (nil must not reset baseline so 940 looks "new").
@@ -1947,6 +1964,8 @@ struct ContractTests {
         let loaded = UserDefaultsPreferencesStore(suiteName: suite).load()
         #expect(loaded.dualSeatIDs == ["", "codex:~/work=dev"])
         #expect(loaded.dualSeatTitles == ["", "CDX"], "dropping an unsafe pin clears its paired custom title")
+        #expect(defaults.stringArray(forKey: "headroom.dualSeatIDs") == ["", "codex:~/work=dev"], "load() persists sanitized pins")
+        #expect(defaults.stringArray(forKey: "headroom.dualSeatTitles") == ["", "CDX"])
 
         defaults.set(
             ["agy:cmd-0123456789ab:Gemini Models", "agy:raw-unhashed:Gemini Models"],
