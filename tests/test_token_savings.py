@@ -223,9 +223,8 @@ SIMPLE_CMD_SEAT = textwrap.dedent("""\
 """)
 
 
-@unittest.skipUnless(redis_up(), "local Redis not reachable")
-class TokenSavingsE2E(unittest.TestCase):
-    """Items 1, 2, 3, 4 E2E on Redis db 15 with isolated scratch dirs; cleans up only its own keys."""
+class TokenSavingsE2EBase:
+    """Shared Redis E2E fixture for worker lifecycle tests (mixin: no test_* methods)."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -345,6 +344,11 @@ class TokenSavingsE2E(unittest.TestCase):
         if not os.path.exists(self.log):
             return []
         return [json.loads(line) for line in read_text(self.log).splitlines() if line.strip()]
+
+
+@unittest.skipUnless(redis_up(), "local Redis not reachable")
+class TokenSavingsE2E(TokenSavingsE2EBase, unittest.TestCase):
+    """Items 1, 2, 3, 4 E2E on Redis db 15 with isolated scratch dirs; cleans up only its own keys."""
 
     # ---- Item 1: Cold resumes ----
 

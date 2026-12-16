@@ -267,7 +267,8 @@ class ReplayAcceptance(unittest.TestCase):
         self.assertEqual(self.replay("--min-cut", "0.6").returncode, 1)
 
 
-class WorkerHoldE2E(test_token_savings.TokenSavingsE2E):
+@unittest.skipUnless(test_token_savings.redis_up(), "local Redis not reachable")
+class WorkerHoldE2E(test_token_savings.TokenSavingsE2EBase, unittest.TestCase):
     """A spawned worker: held posts start no turn and arrive, marked, with the next real wake."""
 
     def ready(self):
