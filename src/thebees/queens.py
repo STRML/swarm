@@ -1206,6 +1206,10 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
                 if once:
                     raise QueensError(3, f"cannot reach hub {client.url}: {field(reason)}") from exc
                 sys.stderr.write(f"thebees queens watch: {field(reason)}; reconnecting\n")
+            except QueensError as exc:
+                if not exc.transient or once:
+                    raise
+                sys.stderr.write(f"thebees queens watch: {field(str(exc))}; reconnecting\n")
             if once:
                 return 0
             if malformed_no_id > 0 and after == start_after:
