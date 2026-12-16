@@ -108,7 +108,7 @@ queens:
   token_command: [security, find-generic-password, -s, discord-queens-bot, -w]
 ```
 
-- **One bot per engineer (recommended):** Invite each engineer's Discord bot with `View Channel`, `Send Messages`, `Read Message History`, `Attach Files` (and `Manage Messages` only if you want single-channel presence pins; Message Content Intent is not needed because data lives in rich Embeds). Only non-webhook bot messages are accepted, `owner` is stamped as `<username>#<bot_id>`, and active `queen_id` ownership is bound to the bot ID that registered it.
+- **One bot per engineer (recommended):** Invite each engineer's Discord bot with `View Channel`, `Send Messages`, `Read Message History`, `Attach Files` (and `Pin Messages` / `PIN_MESSAGES` if you want single-channel presence pins; Message Content Intent is not needed because data lives in rich Embeds). Only non-webhook bot messages are accepted, `owner` is stamped as `<username>#<bot_id>`, and presence cards are keyed per `(bot_id, queen_id)` so one bot cannot overwrite another bot's active presence or censor historical messages.
 - **Embeds + PNG content fingerprints:** Messages and presence cards attach a deterministic 64x64 pixel-identicon PNG (`fp-<fp8>.png` with a `tEXt` `thebees-fp` chunk) and verify the unkeyed SHA-256 content hash fail-closed on read. Authenticity comes from Discord's per-bot `author.id`, not the unkeyed hash.
 - **Presence & TTL:** Heartbeats `PATCH` the bot's own presence card in place (with an updated UTC embed timestamp and PNG) and expire lazily on read via `edited_timestamp`. In single-channel mode, presence cards are pinned when permitted so they remain discoverable past 100 chat messages; pass `?presence=<channel_id>` for busy channels.
 

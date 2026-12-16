@@ -438,6 +438,8 @@ def fetch_room_snapshot(client: queens.Client, room: str, after: int = 0, limit:
     posts = [QueenPost.from_raw(m, fallback_room=room) for m in raw_msgs]
     posts.sort(key=lambda p: p.msg_id)
     new_last = max((p.msg_id for p in posts), default=query_after)
+    if isinstance(msg_data, dict):
+        new_last = max(new_last, _safe_int(msg_data.get("next_after")))
 
     return RoomSnapshot(
         room=room,

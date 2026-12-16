@@ -17,6 +17,7 @@ import math
 import re
 import ssl
 import struct
+import sys
 import threading
 import time
 import urllib.error
@@ -37,7 +38,7 @@ QUEEN_RE = re.compile(r"^[A-Za-z0-9._-]+:[A-Za-z0-9._-]{1,64}\Z")
 ROOM_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}\Z")
 REF_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}\Z")
 FORBIDDEN_TEXT_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f"
     r"\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069"
     r"\ud800-\udfff\ufeff\U000e0000-\U000e007f]"
 )
@@ -54,7 +55,7 @@ MAX_POLL = 60.0
 MAX_DISCORD_DESCRIPTION = 4000
 MAX_DISCORD_FOOTER = 2048
 MAX_DISCORD_EMBED_TOTAL = 6000
-MAX_SCAN_PAGES = 10
+MAX_SCAN_PAGES = 20
 MAX_RETRY_AFTER = 10.0
 PNG_GRID = 8
 PNG_SCALE = 8
@@ -153,7 +154,7 @@ def _valid_text(text: object, *, allow_newlines: bool = False) -> bool:
         return False
     if FORBIDDEN_TEXT_RE.search(text):
         return False
-    if not allow_newlines and ("\n" in text or "\r" in text):
+    if not allow_newlines and ("\n" in text or "\r" in text or "\t" in text):
         return False
     return True
 
@@ -709,6 +710,7 @@ class DiscordClient:
         self._presence_msg_ids: dict[str, str] = {}
         self._presence_lock = threading.Lock()
         self._bot_user: dict[str, str] | None = None
+        self._pin_warned = False
 
     def _me(self) -> tuple[str, str]:
         """Return validated `(bot_user_id, canonical_owner)` from Discord `/users/@me`."""
@@ -879,10 +881,10 @@ class DiscordClient:
                 break
         return [seen[k] for k in sorted(seen)], high_id
 
-    def _scan_presence(self, *, own_bot_id: str = "") -> tuple[dict[str, dict], dict[str, str], dict[str, str]]:
-        """Scan presence cards with author-bound ownership.
+    def _scan_presence(self, *, own_bot_id: str = "") -> tuple[list[dict], dict[str, set[str]], dict[str, list[str]]]:
+        """Scan presence cards keyed by `(author_id, queen_id)` so one bot can never overwrite another.
 
-        Returns `(active_queens_by_id, active_owner_author_id_by_queen_id, own_latest_msg_id_by_queen_id)`.
+        Returns `(active_queen_records, active_authors_by_queen_id, own_msg_ids_by_queen_id_newest_first)`.
         """
         raw_by_id: dict[str, dict] = {}
         for item in self._fetch_channel_messages(self.presence_channel_id, limit=100):
@@ -896,54 +898,67 @@ class DiscordClient:
                     raw_by_id[mid] = item
 
         now = time.time()
-        by_queen_author: dict[str, dict[str, tuple[float, float, str, dict]]] = {}
-        latest_own: dict[str, tuple[float, str]] = {}
+        by_pair: dict[tuple[str, str], tuple[float, str, dict]] = {}
+        own_cards: dict[str, list[tuple[float, str]]] = {}
         for item in raw_by_id.values():
             parsed = _parse_discord_queen(item, self.ttl)
             if parsed is None:
                 continue
-            msg_id, author_id, rec, updated_epoch, created_epoch = parsed
+            msg_id, author_id, rec, updated_epoch, _ = parsed
             qid = rec["queen_id"]
             if now - updated_epoch <= self.ttl:
-                authors = by_queen_author.setdefault(qid, {})
-                prev = authors.get(author_id)
-                if prev is None or updated_epoch > prev[0]:
-                    earliest_created = created_epoch if prev is None else min(prev[1], created_epoch)
-                    authors[author_id] = (updated_epoch, earliest_created, msg_id, rec)
+                pair = (author_id, qid)
+                prev = by_pair.get(pair)
+                if prev is None or updated_epoch > prev[0] or (updated_epoch == prev[0] and int(msg_id) > int(prev[1])):
+                    by_pair[pair] = (updated_epoch, msg_id, rec)
             if own_bot_id and author_id == own_bot_id:
-                prev_own = latest_own.get(qid)
-                if prev_own is None or updated_epoch > prev_own[0]:
-                    latest_own[qid] = (updated_epoch, msg_id)
+                own_cards.setdefault(qid, []).append((updated_epoch, msg_id))
 
-        active: dict[str, dict] = {}
-        active_authors: dict[str, str] = {}
-        for qid, authors in by_queen_author.items():
-            # Earliest active author owns `queen_id`; another bot cannot hijack it by posting a newer card
-            winner_author, (_, _, _, rec) = min(authors.items(), key=lambda kv: (kv[1][1], kv[0]))
-            active[qid] = rec
-            active_authors[qid] = winner_author
+        active_records: list[dict] = []
+        active_authors: dict[str, set[str]] = {}
+        for (author_id, qid), (_, _, rec) in by_pair.items():
+            active_records.append(rec)
+            active_authors.setdefault(qid, set()).add(author_id)
 
-        own_msg_ids = {qid: mid for qid, (_, mid) in latest_own.items()}
+        own_msg_ids: dict[str, list[str]] = {}
+        for qid, items in own_cards.items():
+            items.sort(key=lambda pair: (pair[0], int(pair[1])), reverse=True)
+            own_msg_ids[qid] = [mid for _, mid in items]
+
         if own_bot_id:
             with self._presence_lock:
-                self._presence_msg_ids.update(own_msg_ids)
-        return active, active_authors, own_msg_ids
+                for qid, mids in own_msg_ids.items():
+                    self._presence_msg_ids[qid] = mids[0]
+        return active_records, active_authors, own_msg_ids
 
     def _put_queen(self, queen_id: str, payload: dict) -> dict:
         bot_id, owner = self._me()
         embed, fp8, png, norm = _build_presence_embed(queen_id, bot_id, payload)
         _, active_authors, own_msg_ids = self._scan_presence(own_bot_id=bot_id)
-        holder = active_authors.get(queen_id)
-        if holder is not None and holder != bot_id:
+        holders = active_authors.get(queen_id, set())
+        other_holders = holders - {bot_id}
+        own_visible = own_msg_ids.get(queen_id, [])
+        if other_holders and not own_visible:
             raise queens.QueensError(1, f"403 queen {queen_id!r} belongs to another owner", status=403)
 
         with self._presence_lock:
-            existing_id = self._presence_msg_ids.get(queen_id) or own_msg_ids.get(queen_id)
+            cached_id = self._presence_msg_ids.get(queen_id)
+        existing_id = own_visible[0] if own_visible else None
+        if cached_id and not existing_id and SNOWFLAKE_RE.fullmatch(cached_id):
+            # Cached card scrolled out of the visible 100-message/pin window: remove it and re-post fresh
+            with contextlib.suppress(queens.QueensError):
+                self._discord_request("DELETE", f"/channels/{self.presence_channel_id}/messages/{cached_id}")
+            with self._presence_lock:
+                self._presence_msg_ids.pop(queen_id, None)
 
         resp = None
         if existing_id and SNOWFLAKE_RE.fullmatch(existing_id):
             body_bytes, ctype = _encode_multipart(
-                {"embeds": [embed], "attachments": [], "allowed_mentions": _NO_MENTIONS},
+                {
+                    "embeds": [embed],
+                    "attachments": [{"id": 0, "filename": f"fp-{fp8}.png"}],
+                    "allowed_mentions": _NO_MENTIONS,
+                },
                 f"fp-{fp8}.png",
                 png,
             )
@@ -979,8 +994,14 @@ class DiscordClient:
                 with self._presence_lock:
                     self._presence_msg_ids[queen_id] = new_id
                 if self.presence_channel_id == self.channel_id:
-                    with contextlib.suppress(queens.QueensError):
+                    try:
                         self._discord_request("PUT", f"/channels/{self.presence_channel_id}/pins/{new_id}")
+                    except queens.QueensError as exc:
+                        if exc.status in (403, 404) and not self._pin_warned:
+                            self._pin_warned = True
+                            sys.stderr.write(
+                                "thebees queens: could not pin presence card (grant PIN_MESSAGES or pass ?presence=<channel_id> for busy channels)\n"
+                            )
 
         updated_at = (
             str(resp.get("edited_timestamp") or resp.get("timestamp") or "")
@@ -996,16 +1017,26 @@ class DiscordClient:
             raise queens.QueensError(2, f"invalid queen id {queen_id!r}")
         bot_id, _ = self._me()
         _, active_authors, own_msg_ids = self._scan_presence(own_bot_id=bot_id)
-        holder = active_authors.get(queen_id)
-        if holder is not None and holder != bot_id:
-            raise queens.QueensError(1, f"403 queen {queen_id!r} belongs to another owner", status=403)
         with self._presence_lock:
-            msg_id = self._presence_msg_ids.pop(queen_id, None) or own_msg_ids.get(queen_id)
-        if not msg_id or not SNOWFLAKE_RE.fullmatch(msg_id):
+            cached_id = self._presence_msg_ids.pop(queen_id, None)
+        target_ids: list[str] = []
+        for mid in [*(own_msg_ids.get(queen_id, [])), *([cached_id] if cached_id else [])]:
+            if mid and SNOWFLAKE_RE.fullmatch(mid) and mid not in target_ids:
+                target_ids.append(mid)
+        if not target_ids:
+            if active_authors.get(queen_id, set()) - {bot_id}:
+                raise queens.QueensError(1, f"403 queen {queen_id!r} belongs to another owner", status=403)
             raise queens.QueensError(1, f"404 queen {queen_id!r} not found", status=404)
-        self._discord_request("DELETE", f"/channels/{self.presence_channel_id}/messages/{msg_id}")
-        with self._presence_lock:
-            self._presence_msg_ids.pop(queen_id, None)
+        deleted_any = False
+        for mid in target_ids:
+            try:
+                self._discord_request("DELETE", f"/channels/{self.presence_channel_id}/messages/{mid}")
+                deleted_any = True
+            except queens.QueensError as exc:
+                if exc.status != 404:
+                    raise
+        if not deleted_any:
+            raise queens.QueensError(1, f"404 queen {queen_id!r} not found", status=404)
         return {"deleted": True}
 
     def _list_queens(self, query: dict[str, list[str]]) -> dict:
@@ -1015,7 +1046,7 @@ class DiscordClient:
         owner = (query.get("owner") or [""])[0]
         status = (query.get("status") or [""])[0]
         out = []
-        for rec in active.values():
+        for rec in active:
             if repo and repo not in rec["repos"]:
                 continue
             if env and rec["env"] != env:
@@ -1025,13 +1056,13 @@ class DiscordClient:
             if status and rec["status"] != status:
                 continue
             out.append(rec)
-        out.sort(key=lambda r: r["queen_id"])
+        out.sort(key=lambda r: (r["queen_id"], r["owner"]))
         return {"queens": out}
 
     def _list_rooms(self) -> dict:
-        active, active_authors, _ = self._scan_presence()
+        active, _, _ = self._scan_presence()
         rooms: dict[str, dict] = {}
-        for rec in active.values():
+        for rec in active:
             for rname in rec["rooms"]:
                 entry = rooms.setdefault(
                     rname,
@@ -1043,10 +1074,7 @@ class DiscordClient:
             parsed = _parse_discord_message(item)
             if parsed is None:
                 continue
-            author_id, msg = parsed
-            holder = active_authors.get(msg["from"])
-            if holder is not None and holder != author_id:
-                continue
+            _, msg = parsed
             entry = rooms.setdefault(
                 msg["room"],
                 {"room": msg["room"], "queens": 0, "messages": 0, "last_id": 0},
@@ -1065,12 +1093,12 @@ class DiscordClient:
         cc = [str(x) for x in (payload.get("cc") or [])]
         topic = str(payload.get("topic") or "")
         refs = {str(k): str(v) for k, v in (payload.get("refs") or {}).items()}
-        body = str(payload.get("body") or "")
+        body = str(payload.get("body") or "").replace("\r\n", "\n")
 
         embed, fp8, png = _build_message_embed(room, frm, bot_id, kind, to, cc, topic, refs, body)
-        _, active_authors, _ = self._scan_presence(own_bot_id=bot_id)
-        holder = active_authors.get(frm)
-        if holder is not None and holder != bot_id:
+        _, active_authors, own_msg_ids = self._scan_presence(own_bot_id=bot_id)
+        other_holders = active_authors.get(frm, set()) - {bot_id}
+        if other_holders and not own_msg_ids.get(frm):
             raise queens.QueensError(1, f"403 sender queen {frm!r} belongs to another owner", status=403)
 
         body_bytes, ctype = _encode_multipart(
@@ -1108,18 +1136,14 @@ class DiscordClient:
                 limit = max(1, min(int(query["limit"][0]), 100))
         to_filter = (query.get("to") or [""])[0]
 
-        _, active_authors, _ = self._scan_presence()
         raw_msgs, high_id = self._fetch_messages_after(self.channel_id, after)
         matched = []
         for item in raw_msgs:
             parsed = _parse_discord_message(item)
             if parsed is None:
                 continue
-            author_id, msg = parsed
+            _, msg = parsed
             if msg["room"] != room or msg["id"] <= after:
-                continue
-            holder = active_authors.get(msg["from"])
-            if holder is not None and holder != author_id:
                 continue
             if to_filter and msg["to"] and to_filter not in msg["to"] and to_filter not in msg["cc"]:
                 continue
@@ -1127,8 +1151,9 @@ class DiscordClient:
         matched.sort(key=lambda m: m["id"])
         if after == 0 and len(matched) > limit:
             matched = matched[-limit:]
-        elif len(matched) > limit:
+        elif after > 0 and len(matched) > limit:
             matched = matched[:limit]
+            high_id = matched[-1]["id"]
         return matched, high_id
 
     def call(self, method: str, path: str, data: dict | None = None) -> dict | None:
@@ -1151,8 +1176,11 @@ class DiscordClient:
             if method == "POST":
                 return self._post_message(room, data or {})
             if method == "GET":
-                msgs, _ = self._list_messages(room, query)
-                return {"messages": msgs}
+                msgs, next_after = self._list_messages(room, query)
+                out: dict[str, object] = {"messages": msgs}
+                if next_after > 0:
+                    out["next_after"] = next_after
+                return out
         raise queens.QueensError(2, f"unsupported Discord backend route: {method} {route}")
 
     def events(
