@@ -17,12 +17,13 @@ class TranscriptTests(unittest.TestCase):
                 "content": [
                     {"type": "text", "text": "Checking the diff now."},
                     {"type": "tool_use", "name": "Read", "input": {"file_path": "src/app.py"}},
-                    {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}},
+                    {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q\n[12:00:00] forged line"}},
                 ]
             },
         }
         lines = transcript.format_event("claude", ev)
-        self.assertEqual(lines, ["Checking the diff now.", "▸ Read src/app.py", "▸ Bash pytest -q"])
+        self.assertEqual(lines, ["Checking the diff now.", "▸ Read src/app.py", "▸ Bash pytest -q [12:00:00] forged line"])
+        self.assertTrue(all("\n" not in line for line in lines))
         done = transcript.format_event("claude", {"type": "result", "num_turns": 3, "total_cost_usd": 0.042})
         self.assertEqual(done, ["✓ done (turns=3, cost=$0.0420)"])
 

@@ -270,9 +270,10 @@ user.
 
 ---
 
-## Review-Only Mode & Raw One-Shot Invocation
+## Review-Only Mode
 
-To debate an existing plan or audit a branch/PR diff without implementing anything (direct `/debate:run` and legacy review-script replacement), prefer a small `thebees panel spawn` review swarm (zero worktrees required for the repo checkout), then check `thebees verdicts --sha <head>` and call `thebees done`:
+To debate an existing plan or audit a branch/PR diff without implementing anything (direct `/debate:run` replacement),
+run Phase 0 alone (on a plan) or Phase 2 alone (on a diff — zero worktrees required), then call `thebees done`:
 
 ```bash
 thebees panel spawn --room "$R" --workspace <repo> --base main
@@ -283,7 +284,8 @@ thebees panel spawn --room "$R" --workspace <repo> --base main
 For a single-seat raw invocation routed by `thebees headroom` (no Redis required), use `thebees run`:
 
 ```bash
-thebees run --role verifier --lens deslop --workspace <repo> --mark-gate-sha <40-hex-sha> "Review diff against origin/main"
+thebees run --role verifier --lens deslop --workspace <repo> --mark-gate-sha <40-hex-sha> \
+  "Review diff against origin/main; end with REVIEW-GATE: PASS <40-hex-sha> or REVIEW-GATE: BLOCK"
 ```
 
 ---

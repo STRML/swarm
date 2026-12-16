@@ -1,5 +1,4 @@
 """Unit tests for `thebees review_gate` and `cmd_verdicts` merge-gate marker integration."""
-import json
 import os
 import tempfile
 import types
@@ -26,7 +25,6 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.env.start()
         self.addCleanup(self.env.stop)
-        self._scrub = mock.patch.dict(os.environ, {}, clear=False)
         for k in ("THEBEES_AGENT", "SWARM_AGENT"):
             os.environ.pop(k, None)
 
@@ -77,26 +75,34 @@ class ReviewGateTests(unittest.TestCase):
         self.assertIsNone(review_gate.mark_from_verdicts({"room": "demo", "target": SHA_B, "exit_code": 0, "rows": []}))
         self.assertIsNone(review_gate.mark_from_verdicts({**passing, "target": SHA_B, "exit_code": 1}))
         self.assertIsNone(review_gate.mark_from_verdicts({**passing, "target": "plan-abcdef012345"}))
+        self.assertIsNone(review_gate.mark_from_verdicts({**passing, "target": SHA_B, "track": "track-a"}))
 
-    def test_output_passes_gate_fail_closed(self):
+    def test_output_passes_gate_requires_exact_sha_pass_line(self):
         self.assertTrue(review_gate.output_passes_gate(f"All good.\nREVIEW-GATE: PASS {SHA_A}\n", SHA_A))
         self.assertFalse(review_gate.output_passes_gate(f"REVIEW-GATE: PASS {SHA_B}\n", SHA_A))
         self.assertFalse(review_gate.output_passes_gate(f"REVIEW-GATE: BLOCK\nREVIEW-GATE: PASS {SHA_A}\n", SHA_A))
-        self.assertTrue(review_gate.output_passes_gate("NO FINDINGS\n", SHA_A))
-        self.assertFalse(review_gate.output_passes_gate("## P1\nBug found\nNO FINDINGS\n", SHA_A))
+        self.assertFalse(review_gate.output_passes_gate("NO FINDINGS\n", SHA_A))
+        self.assertFalse(review_gate.output_passes_gate("### Security\n- **P0** injection\n\n### Style\nNO FINDINGS\n", SHA_A))
         self.assertFalse(review_gate.output_passes_gate("Looks pretty good to me!", SHA_A))
 
-    def test_cmd_verdicts_writes_marker_on_pass(self):
+    def test_cmd_verdicts_writes_marker_only_for_unfiltered_pass(self):
         r = fakeredis.FakeRedis(decode_responses=True)
         room = "gate-room"
         store.join_member(
             r, room, "v-deslop",
-            role="verifier-lite", model="claude-sonnet-5-5", harness="claude-sigint",
+            role="verifier-lite", model="claude-sonnet-5-5", harness="claude-sigint", track="track-a",
         )
         r.hset(store.k_member(room, "v-deslop"), "lens", "deslop")
         store.append_post(r, room, store.make_fields("v-deslop", "coordinator", "Clean.", kind=store.VERDICT, sha=SHA_A, status="PASS"))
-        args = types.SimpleNamespace(room=room, sha=SHA_A, track=None, archive=None, json=True)
         fake_cfg = {"roles": {"verifier-lite": {"writes": False}, "verifier": {"writes": False}}}
+
+        track_args = types.SimpleNamespace(room=room, sha=SHA_A, track="track-a", archive=None, json=True)
+        with mock.patch("thebees.cli.thebees_config.load", return_value=fake_cfg), mock.patch("builtins.print"):
+            rc = cli.cmd_verdicts(r, track_args)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, SHA_A)))
+
+        args = types.SimpleNamespace(room=room, sha=SHA_A, track=None, archive=None, json=True)
         with mock.patch("thebees.cli.thebees_config.load", return_value=fake_cfg), mock.patch("builtins.print"):
             rc = cli.cmd_verdicts(r, args)
         self.assertEqual(rc, 0)

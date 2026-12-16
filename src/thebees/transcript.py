@@ -14,11 +14,11 @@ import sys
 
 MAX_LINE_CHARS = 240
 MAX_TEXT_LINES = 6
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _clean_line(text: str, limit: int = MAX_LINE_CHARS) -> str:
-    cleaned = _CTRL_RE.sub(" ", (text or "").replace("\r", "")).strip()
+    cleaned = _CTRL_RE.sub(" ", text or "").strip()
     if len(cleaned) > limit:
         return cleaned[: limit - 1] + "…"
     return cleaned
@@ -50,30 +50,32 @@ def _text_lines(text: str) -> list[str]:
     return out
 
 
+def _blocks_to_lines(content) -> list[str]:
+    if isinstance(content, str):
+        return _text_lines(content)
+    if not isinstance(content, list):
+        return []
+    lines: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype in ("tool_use", "toolCall"):
+            lines.append(_tool_summary(str(block.get("name") or "tool"), block.get("input") or block.get("arguments")))
+        elif btype == "text":
+            lines.extend(_text_lines(str(block.get("text") or "")))
+    return lines
+
+
 def format_event(kind: str, obj: dict) -> list[str]:
     """Turn one parsed JSON event from a seat's stdout stream into 0..N readable lines."""
     if not isinstance(obj, dict):
         return []
     etype = obj.get("type")
 
-    # Claude Code stream-json (`--output-format stream-json --verbose`)
     if etype == "assistant":
         msg = obj.get("message") or {}
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if isinstance(content, list):
-            lines: list[str] = []
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "tool_use":
-                    lines.append(_tool_summary(str(block.get("name") or "tool"), block.get("input")))
-                elif btype == "text":
-                    lines.extend(_text_lines(str(block.get("text") or "")))
-            return lines
-        if isinstance(content, str):
-            return _text_lines(content)
-        return []
+        return _blocks_to_lines(msg.get("content") if isinstance(msg, dict) else None)
 
     if etype == "result":
         if obj.get("is_error"):
@@ -88,7 +90,6 @@ def format_event(kind: str, obj: dict) -> list[str]:
         suffix = f" ({', '.join(bits)})" if bits else ""
         return [f"✓ done{suffix}"]
 
-    # Codex (`codex exec --json`)
     if etype in ("item.started", "item.completed"):
         item = obj.get("item")
         if not isinstance(item, dict):
@@ -125,33 +126,20 @@ def format_event(kind: str, obj: dict) -> list[str]:
         return []
 
     if etype in ("error", "turn.failed"):
-        err = obj.get("message") or (obj.get("error") or {}).get("message") if isinstance(obj.get("error"), dict) else obj.get("message")
-        return [f"✗ {_clean_line(str(err or etype))}"]
+        raw_err = obj.get("error")
+        nested = raw_err.get("message") if isinstance(raw_err, dict) else None
+        err = obj.get("message") or nested or etype
+        return [f"✗ {_clean_line(str(err))}"]
 
-    # OMP (`omp -p --mode json`)
     if etype == "tool_execution_start":
         return [_tool_summary(str(obj.get("toolName") or obj.get("name") or "tool"), obj.get("args") or obj.get("input"))]
 
     if etype == "message_end":
         msg = obj.get("message")
         if isinstance(msg, dict) and msg.get("role") == "assistant":
-            content = msg.get("content")
-            if isinstance(content, list):
-                lines = []
-                for block in content:
-                    if not isinstance(block, dict):
-                        continue
-                    btype = block.get("type")
-                    if btype in ("toolCall", "tool_use"):
-                        lines.append(_tool_summary(str(block.get("name") or "tool"), block.get("arguments") or block.get("input")))
-                    elif btype == "text":
-                        lines.extend(_text_lines(str(block.get("text") or "")))
-                return lines
-            if isinstance(content, str):
-                return _text_lines(content)
+            return _blocks_to_lines(msg.get("content"))
         return []
 
-    # agy (`--output-format json`)
     if kind == "agy" and isinstance(obj.get("response"), str):
         return _text_lines(obj["response"])
 

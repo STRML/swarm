@@ -15,22 +15,22 @@ import subprocess
 import sys
 import tempfile
 import time
-import types
 
-from thebees import blocks, headroom, lenses, review_gate, store, worker
+import redis
+
+from thebees import blocks, headroom, isolate, lenses, local, review_gate, spawn, store, worker
 from thebees import config as thebees_config
 
-DEFAULT_TIMEOUT = 900.0
+READONLY_KINDS = ("claude", "codex", "agy")
 
 
 def _read_prompt(args) -> str:
-    if getattr(args, "prompt_file", None):
-        path = args.prompt_file
-        if path == "-":
+    if args.prompt_file:
+        if args.prompt_file == "-":
             return sys.stdin.read().strip()
-        with open(path, encoding="utf-8") as handle:
+        with open(args.prompt_file, encoding="utf-8") as handle:
             return handle.read().strip()
-    if getattr(args, "prompt", None) is not None:
+    if args.prompt is not None:
         if args.prompt == "-":
             return sys.stdin.read().strip()
         return args.prompt.strip()
@@ -43,12 +43,12 @@ def _read_system_prompt(args, lens_obj) -> str:
     parts = []
     if lens_obj is not None:
         parts.append(lens_obj.body.strip())
-    if getattr(args, "system_prompt_file", None):
+    if args.system_prompt_file:
         with open(args.system_prompt_file, encoding="utf-8") as handle:
             text = handle.read().strip()
             if text:
                 parts.append(text)
-    if getattr(args, "system_prompt", None):
+    if args.system_prompt:
         text = args.system_prompt.strip()
         if text:
             parts.append(text)
@@ -87,6 +87,9 @@ class _OneShotStub:
 
 def _build_command(stub: _OneShotStub, prompt: str, readonly: bool):
     kind = stub.seat["kind"]
+    if readonly and kind not in READONLY_KINDS:
+        raise ValueError(f"seat {stub.harness!r} (kind={kind!r}) has no enforceable read-only mode")
+
     if kind == "codex":
         head, env, writable_dirs = worker._codex_launch_with_cache(stub, "")
         model = ["-m", stub.model] if stub.model else []
@@ -98,7 +101,9 @@ def _build_command(stub: _OneShotStub, prompt: str, readonly: bool):
         return argv, sys_prefix + prompt, env
 
     if kind == "claude":
-        flags = list(shlex.split(os.environ["THEBEES_CLAUDE_FLAGS"]) if "THEBEES_CLAUDE_FLAGS" in os.environ else stub.claude_flags)
+        from_env = "THEBEES_CLAUDE_FLAGS" in os.environ
+        flags = list(shlex.split(os.environ["THEBEES_CLAUDE_FLAGS"]) if from_env else stub.claude_flags)
+        isolate.refuse_terminator(flags, "THEBEES_CLAUDE_FLAGS" if from_env else "claude_flags")
         flags = thebees_config.migrate_legacy_claude_flags(flags)
         if readonly:
             flags = worker._lockdown_claude_flags(flags)
@@ -116,26 +121,7 @@ def _build_command(stub: _OneShotStub, prompt: str, readonly: bool):
         if readonly:
             seat["writes"] = False
         stub.seat = seat
-        # Honor --no-snapshot and --base on tool-less read-only agy seats.
-        env_base = os.environ.get("THEBEES_BASE")
-        try:
-            if stub.base:
-                os.environ["THEBEES_BASE"] = stub.base
-            if stub.no_snapshot and not thebees_config.writes(stub.seat):
-                # Bypass workspace snapshot by temporarily wrapping worker.workspace_snapshot.
-                orig = worker.workspace_snapshot
-                worker.workspace_snapshot = lambda _ws: ""
-                try:
-                    return worker.agy_seat(stub, prompt, "")
-                finally:
-                    worker.workspace_snapshot = orig
-            return worker.agy_seat(stub, prompt, "")
-        finally:
-            if stub.base:
-                if env_base is None:
-                    os.environ.pop("THEBEES_BASE", None)
-                else:
-                    os.environ["THEBEES_BASE"] = env_base
+        return worker.agy_seat(stub, prompt, "")
 
     if kind == "omp":
         argv, stdin, env = worker.omp_seat(stub, prompt, "")
@@ -149,11 +135,14 @@ def _build_command(stub: _OneShotStub, prompt: str, readonly: bool):
     raise ValueError(f"unsupported seat kind {kind!r}")
 
 
-def _clean_env(env: dict) -> dict:
-    # One-shot runs are not room workers: do not leak THEBEES_AGENT/THEBEES_ROOM/SWARM_AGENT.
+def _child_env(env: dict) -> dict:
+    # Keep THEBEES_AGENT/SWARM_AGENT set so one-shot children cannot invoke coordinator-only verbs
+    # (spawn, stop, done, panel, gc, run) or stamp merge-gate markers; strip room/URL bindings.
     out = dict(env)
-    for key in ("THEBEES_AGENT", "THEBEES_ROOM", "SWARM_AGENT", "SWARM_ROOM", "THEBEES_URL"):
+    for key in ("THEBEES_ROOM", "SWARM_ROOM", "THEBEES_URL"):
         out.pop(key, None)
+    out["THEBEES_AGENT"] = "run"
+    out["SWARM_AGENT"] = "run"
     return out
 
 
@@ -188,15 +177,25 @@ def _pick_seat(cfg, args, role: str, *, needs_tools: bool, lens_label: str | Non
     return chosen
 
 
-def _git_tracked_state(workspace: str) -> str | None:
+def _git_snapshot(workspace: str) -> tuple[str, str] | None:
+    """Return `(HEAD_sha, full_porcelain_status)` or None on any git failure (fail-closed)."""
     try:
-        res = subprocess.run(
-            ["git", "-C", workspace, "status", "--porcelain", "--untracked-files=no"],
+        head_res = subprocess.run(
+            ["git", "-C", workspace, "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        status_res = subprocess.run(
+            ["git", "-C", workspace, "status", "--porcelain", "--untracked-files=all"],
             capture_output=True, text=True, timeout=15, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return res.stdout if res.returncode == 0 else None
+    if head_res.returncode != 0 or status_res.returncode != 0:
+        return None
+    head = head_res.stdout.strip()
+    if not review_gate.FULL_SHA_RE.fullmatch(head):
+        return None
+    return head, status_res.stdout
 
 
 def _run_process(argv, stdin_text, env, cwd, timeout_s: float):
@@ -231,8 +230,22 @@ def _run_process(argv, stdin_text, env, cwd, timeout_s: float):
 
 
 def cmd_run(args) -> int:
+    if (refused := spawn.refuse_if_worker("run")) is not None:
+        return refused
+
     cfg = thebees_config.load()
-    role = args.role or ("verifier-lite" if args.lens else "worker")
+    mark_sha = args.mark_gate_sha
+    if mark_sha and not review_gate.FULL_SHA_RE.fullmatch(mark_sha):
+        sys.stderr.write(f"thebees run: --mark-gate-sha must be a full 40-hex commit SHA, got {mark_sha!r}\n")
+        return 2
+
+    role = args.role or ("verifier" if mark_sha else ("verifier-lite" if args.lens else "worker"))
+    if mark_sha and not thebees_config.is_readonly_role(cfg, role):
+        sys.stderr.write(
+            f"thebees run: --mark-gate-sha requires a read-only role (such as 'verifier' or 'verifier-lite'), got {role!r}\n"
+        )
+        return 2
+
     lens_obj = None
     needs_tools = False
     lens_label = None
@@ -252,21 +265,29 @@ def cmd_run(args) -> int:
         needs_tools = lens_obj.needs_tools
         lens_label = lens_obj.label
 
-    readonly = bool(args.readonly or lens_obj is not None or thebees_config.is_readonly_role(cfg, role))
-    mark_sha = getattr(args, "mark_gate_sha", None)
-    if mark_sha and not review_gate.FULL_SHA_RE.fullmatch(mark_sha):
-        sys.stderr.write(f"thebees run: --mark-gate-sha must be a full 40-hex commit SHA, got {mark_sha!r}\n")
-        return 2
-    if mark_sha:
-        readonly = True
+    readonly = bool(args.readonly or mark_sha or lens_obj is not None or thebees_config.is_readonly_role(cfg, role))
 
     workspace = os.path.abspath(args.workspace or ".")
     if not os.path.isdir(workspace):
         sys.stderr.write(f"thebees run: workspace does not exist: {workspace}\n")
         return 2
 
+    git_before = None
+    if mark_sha and not args.dry_run:
+        git_before = _git_snapshot(workspace)
+        if git_before is None:
+            sys.stderr.write(f"thebees run: --mark-gate-sha requires a git checkout at {mark_sha}, but git failed in {workspace}\n")
+            return 2
+        head_before, status_before = git_before
+        if head_before != mark_sha:
+            sys.stderr.write(f"thebees run: workspace HEAD {head_before} does not match --mark-gate-sha {mark_sha}\n")
+            return 2
+        if status_before.strip():
+            sys.stderr.write("thebees run: workspace has uncommitted or untracked files; commit or clean before --mark-gate-sha\n")
+            return 2
+
     try:
-        if args.dry_run and args.prompt is None and not getattr(args, "prompt_file", None):
+        if args.dry_run and args.prompt is None and not args.prompt_file:
             prompt = "<dry-run>"
         else:
             prompt = _read_prompt(args)
@@ -280,7 +301,7 @@ def cmd_run(args) -> int:
 
     try:
         chosen = _pick_seat(cfg, args, role, needs_tools=needs_tools, lens_label=lens_label)
-    except Exception as exc:  # noqa: BLE001
+    except (ValueError, KeyError, OSError, redis.RedisError, local.Refused, SystemExit) as exc:
         sys.stderr.write(f"thebees run: cannot pick seat: {exc}\n")
         return 2
 
@@ -305,10 +326,10 @@ def cmd_run(args) -> int:
         )
         try:
             argv, stdin_text, raw_env = _build_command(stub, prompt or "<dry-run>", readonly)
-        except Exception as exc:  # noqa: BLE001
+        except (ValueError, KeyError, OSError, SystemExit) as exc:
             sys.stderr.write(f"thebees run: cannot build command for {seat_name}: {exc}\n")
             return 2
-        env = _clean_env(raw_env)
+        env = _child_env(raw_env)
 
         if args.dry_run:
             payload = {
@@ -335,7 +356,6 @@ def cmd_run(args) -> int:
         )
         sys.stderr.flush()
 
-        tracked_before = _git_tracked_state(workspace) if mark_sha else None
         started = time.monotonic()
         try:
             code, stdout, stderr, timed_out = _run_process(argv, stdin_text, env, workspace, float(args.timeout))
@@ -349,7 +369,6 @@ def cmd_run(args) -> int:
     if not output and code == 0:
         output = stdout.strip()
 
-    # Classify & persist quota/auth blocks so future headroom picks route around depleted seats.
     if code != 0 and not timed_out:
         failure = blocks.classify(seat["kind"], code, stdout, stderr)
         if failure is not None:
@@ -365,9 +384,9 @@ def cmd_run(args) -> int:
 
     marker_path = None
     if mark_sha and code == 0 and not timed_out:
-        tracked_after = _git_tracked_state(workspace)
-        if tracked_before is not None and tracked_after != tracked_before:
-            sys.stderr.write("thebees run: workspace tracked files changed during read-only review; gate marker NOT written\n")
+        git_after = _git_snapshot(workspace)
+        if git_after is None or git_after != git_before:
+            sys.stderr.write("thebees run: workspace HEAD or files changed during gated review; marker NOT written\n")
             code = 2
         elif review_gate.output_passes_gate(output, mark_sha):
             detail = f"run seat={seat_name} model={model or '-'} sha={mark_sha}"

@@ -2480,12 +2480,12 @@ def agy_seat(w, prompt, sid):
         ]
         return argv, None, base_env(w, sid)
     r = getattr(w, "r", None)
-    no_snapshot = bool(r and r.hget(store.k_member(w.room, w.agent), "no_snapshot") == "1")
+    no_snapshot = bool(getattr(w, "no_snapshot", False) or (r and r.hget(store.k_member(w.room, w.agent), "no_snapshot") == "1"))
     note = AGY_PLAN_NOTE if no_snapshot else AGY_NOTE
     sys_prompt = w.system_prompt()
     base_parts = [sys_prompt, note, prompt]
     base_text = "\n\n".join(base_parts)
-    snapshot = "" if no_snapshot else workspace_snapshot(w.workspace)
+    snapshot = "" if no_snapshot else workspace_snapshot(w.workspace, base_ref=getattr(w, "base", None))
     if snapshot:
         base_bytes = len(base_text.replace("\x00", "?").encode("utf-8"))
         snap_budget = max_text_bytes - base_bytes - 2
@@ -2542,29 +2542,29 @@ def git(workspace, *args):
     return res.stdout if res.returncode == 0 else None
 
 
-def snapshot_base(workspace):
-    """Commit the member's work starts from: THEBEES_BASE, else merge-base with the first ref that resolves."""
+def snapshot_base(workspace, base_ref=None):
+    """Commit the member's work starts from: `base_ref`, THEBEES_BASE, else merge-base with the first ref that resolves."""
     head = (git(workspace, "rev-parse", "HEAD") or "").strip()
-    for ref in filter(None, (os.environ.get("THEBEES_BASE"),) + BASE_CANDIDATES):
+    for ref in filter(None, (base_ref, os.environ.get("THEBEES_BASE"), *BASE_CANDIDATES)):
         base = (git(workspace, "merge-base", "HEAD", ref) or "").strip()
         if base and base != head:
             return base
     return None
 
 
-def committed_work(workspace):
-    base = snapshot_base(workspace)
+def committed_work(workspace, base_ref=None):
+    base = snapshot_base(workspace, base_ref=base_ref)
     if base:
         return f"----- commits since {base[:12]} -----\n" + (git(workspace, "log", "-p", "--reverse", f"{base}..HEAD") or "")
     shown = git(workspace, "show", "HEAD")
     return f"----- last commit -----\n{shown}" if shown else ""
 
 
-def workspace_snapshot(workspace):
+def workspace_snapshot(workspace, base_ref=None):
     """Committed work since base, uncommitted diff, and untracked files, capped at SNAPSHOT_LIMIT bytes."""
     if not workspace or not os.path.isdir(workspace):
         return ""
-    parts = [f"===== workspace {workspace} =====", committed_work(workspace)]
+    parts = [f"===== workspace {workspace} =====", committed_work(workspace, base_ref=base_ref)]
     diff = git(workspace, "diff", "HEAD")
     if diff:
         parts.append("----- uncommitted (git diff HEAD) -----\n" + diff)

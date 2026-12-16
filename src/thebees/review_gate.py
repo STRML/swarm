@@ -2,7 +2,8 @@
 
 Markers live at `${REVIEW_GATE_MARKER_DIR:-/tmp/claude/pr-review-markers}/<40-hex-sha>`.
 Presence of a non-empty file proves a verified thebees panel (or gated one-shot review) passed on
-that exact commit SHA. Workers (`THEBEES_AGENT` set) can never stamp a merge-gate marker.
+that exact commit SHA. Refuses to write when `THEBEES_AGENT` is set as a guard against accidental
+worker self-stamping.
 """
 from __future__ import annotations
 
@@ -18,8 +19,6 @@ DEFAULT_MARKER_DIR = "/tmp/claude/pr-review-markers"
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 GATE_PASS_RE = re.compile(r"^REVIEW-GATE:\s*PASS\s+([0-9a-f]{40})\s*$", re.M)
 GATE_BLOCK_RE = re.compile(r"^REVIEW-GATE:\s*BLOCK\b", re.M)
-NO_FINDINGS_RE = re.compile(r"^\s*\*{0,2}NO FINDINGS\*{0,2}\.?\s*$", re.M)
-BLOCKING_HEADING_RE = re.compile(r"^(?:#{1,4}\s*)?\*{0,2}P[01]\*{0,2}\b", re.M)
 
 
 def marker_dir() -> str:
@@ -51,10 +50,6 @@ def write_marker(sha: str, detail: str) -> str | None:
         os.fchmod(fd, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(line)
-        if os.path.islink(dst):
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            return None
         os.replace(tmp, dst)
         return dst
     except OSError:
@@ -68,6 +63,8 @@ def mark_from_verdicts(result: dict) -> str | None:
     if store.worker_agent_env():
         return None
     if not isinstance(result, dict) or result.get("exit_code") != 0:
+        return None
+    if result.get("track"):
         return None
     target = result.get("target") or ""
     if not FULL_SHA_RE.fullmatch(target):
@@ -93,14 +90,12 @@ def mark_from_verdicts(result: dict) -> str | None:
 
 
 def output_passes_gate(output: str, sha: str) -> bool:
-    """Fail-closed check for `thebees run --mark-gate-sha <sha>` output."""
+    """Fail-closed check for `thebees run --mark-gate-sha <sha>` output.
+
+    Requires an explicit `REVIEW-GATE: PASS <40-hex-sha>` matching `sha` and no `REVIEW-GATE: BLOCK`.
+    """
     if not output or not FULL_SHA_RE.fullmatch(sha):
         return False
     if GATE_BLOCK_RE.search(output):
         return False
-    pass_shas = GATE_PASS_RE.findall(output)
-    if pass_shas:
-        return sha in pass_shas
-    if NO_FINDINGS_RE.search(output) and not BLOCKING_HEADING_RE.search(output):
-        return True
-    return False
+    return sha in GATE_PASS_RE.findall(output)

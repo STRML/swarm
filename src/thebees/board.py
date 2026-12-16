@@ -2167,7 +2167,7 @@ def log_rows(path, room, name, width):
         store.ident(name)
         lines = read_log_tail(path)
         if not lines:
-            lines = [f"(waiting for output from {name} — live transcript updates as the worker runs)"]
+            lines = [f"(waiting for output from {name})"]
     except (argparse.ArgumentTypeError, FileNotFoundError):
         lines = [f"(no log file at {path})"]
     except OSError as exc:

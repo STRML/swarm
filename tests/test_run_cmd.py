@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
 from unittest import mock
 
@@ -20,6 +19,7 @@ def _sample_cfg(cmd_script=None):
         "claude-sigint": {"kind": "claude", "launcher": ["claude-sigint"]},
         "codex": {"kind": "codex"},
         "agy": {"kind": "agy", "command": ["agy"]},
+        "omp": {"kind": "omp"},
         "cmd": {"kind": "cmd", "command": cmd_script or [sys.executable, "-c", "import sys; print(sys.stdin.read())"]},
     }
     return {
@@ -32,6 +32,22 @@ def _sample_cfg(cmd_script=None):
         "models": [],
         "claude_flags": ["--allowedTools", "Edit,Write,Read,Bash"],
     }
+
+
+def _init_git_repo(path: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "-C", path, "init", "-q"], check=True, env=env)
+    with open(os.path.join(path, "file.txt"), "w", encoding="utf-8") as handle:
+        handle.write("hello\n")
+    subprocess.run(["git", "-C", path, "add", "file.txt"], check=True, env=env)
+    subprocess.run(["git", "-C", path, "commit", "-q", "-m", "init"], check=True, env=env)
+    return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True, env=env).strip()
 
 
 class RunCmdTests(unittest.TestCase):
@@ -55,7 +71,6 @@ class RunCmdTests(unittest.TestCase):
 
     def test_dry_run_codex_readonly_and_claude_lockdown(self):
         cfg = _sample_cfg()
-        # Codex readonly uses `-s read-only`.
         buf = io.StringIO()
         args = self._parse("--dry-run", "--json", "--harness", "codex", "--model", "gpt-6.3-astra", "--effort", "medium", "--readonly", "--workspace", self.tmp.name, "check diff")
         with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg), mock.patch("sys.stdout", buf):
@@ -67,7 +82,6 @@ class RunCmdTests(unittest.TestCase):
         self.assertIn("-s", data["argv"])
         self.assertEqual(data["argv"][data["argv"].index("-s") + 1], "read-only")
 
-        # Claude readonly locks down Edit/Write/Bash(gh:*) and passes --no-session-persistence.
         buf = io.StringIO()
         args = self._parse("--dry-run", "--json", "--harness", "claude-sigint", "--model", "claude-sonnet-5-5", "--role", "verifier-lite", "--workspace", self.tmp.name, "review")
         with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg), mock.patch("sys.stdout", buf):
@@ -77,6 +91,32 @@ class RunCmdTests(unittest.TestCase):
         self.assertIn("--no-session-persistence", data["argv"])
         self.assertIn("--disallowedTools", data["argv"])
         self.assertIn("Edit", data["argv"])
+
+    def test_readonly_refuses_omp_and_cmd_and_claude_terminator(self):
+        cfg = _sample_cfg()
+        for seat in ("omp", "cmd"):
+            args = self._parse("--dry-run", "--harness", seat, "--readonly", "--workspace", self.tmp.name, "check")
+            with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
+                self.assertEqual(run_cmd.cmd_run(args), 2)
+
+        bad_cfg = {**cfg, "claude_flags": ["--allowedTools", "Read", "--"]}
+        args = self._parse("--dry-run", "--harness", "claude-sigint", "--readonly", "--workspace", self.tmp.name, "check")
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=bad_cfg):
+            self.assertEqual(run_cmd.cmd_run(args), 2)
+
+    def test_worker_env_refused_and_child_keeps_worker_identity(self):
+        cfg = _sample_cfg([sys.executable, "-c", "import os; print(os.environ.get('THEBEES_AGENT'), os.environ.get('SWARM_AGENT'), os.environ.get('THEBEES_ROOM'))"])
+        with mock.patch.dict(os.environ, {"THEBEES_AGENT": "w-builder"}):
+            args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "hi")
+            with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
+                self.assertEqual(run_cmd.cmd_run(args), 2)
+
+        buf = io.StringIO()
+        args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "hi")
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg), mock.patch("sys.stdout", buf):
+            rc = run_cmd.cmd_run(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "run run None")
 
     def test_headroom_pick_used_when_harness_omitted(self):
         cfg = _sample_cfg()
@@ -99,10 +139,8 @@ class RunCmdTests(unittest.TestCase):
         cfg = _sample_cfg()
         args = self._parse("--dry-run", "--role", "worker", "--lens", "deslop", "--workspace", self.tmp.name)
         with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
-            rc = run_cmd.cmd_run(args)
-        self.assertEqual(rc, 2)
+            self.assertEqual(run_cmd.cmd_run(args), 2)
 
-        # pentester lens requires verifier role -> auto-promotes from default verifier-lite.
         buf = io.StringIO()
         args = self._parse("--dry-run", "--json", "--cloud-only", "--lens", "pentester", "--workspace", self.tmp.name)
         with (
@@ -114,28 +152,53 @@ class RunCmdTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(pick_mock.call_args.args[1], "verifier")
 
-    def test_cmd_execution_and_mark_gate_sha(self):
-        cfg = _sample_cfg([sys.executable, "-c", f"import sys; _ = sys.stdin.read(); print('Clean.\\nREVIEW-GATE: PASS {SHA_A}')"])
+    def test_mark_gate_sha_binds_to_clean_git_head_and_fail_closes(self):
+        cfg = _sample_cfg()
+        non_git = os.path.join(self.tmp.name, "not-a-repo")
+        os.makedirs(non_git)
+        args = self._parse("--harness", "codex", "--workspace", non_git, "--mark-gate-sha", SHA_A, "review")
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
+            self.assertEqual(run_cmd.cmd_run(args), 2)
+
+        repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(repo)
+        head = _init_git_repo(repo)
+
+        # Wrong SHA rejected before run.
+        args_wrong = self._parse("--harness", "codex", "--workspace", repo, "--mark-gate-sha", SHA_A, "review")
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
+            self.assertEqual(run_cmd.cmd_run(args_wrong), 2)
+
+        # Matching clean HEAD + explicit REVIEW-GATE: PASS <head> writes marker.
         buf = io.StringIO()
-        args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "--mark-gate-sha", SHA_A, "--json", "review it")
-        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg), mock.patch("sys.stdout", buf):
-            rc = run_cmd.cmd_run(args)
+        args_ok = self._parse("--harness", "codex", "--workspace", repo, "--mark-gate-sha", head, "--json", "review")
+        with (
+            mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg),
+            mock.patch("thebees.run_cmd._run_process", return_value=(0, f"Clean.\nREVIEW-GATE: PASS {head}\n", "", False)),
+            mock.patch("sys.stdout", buf),
+        ):
+            rc = run_cmd.cmd_run(args_ok)
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
-        self.assertEqual(data["marker"], os.path.join(self.marker_dir, SHA_A))
+        self.assertEqual(data["marker"], os.path.join(self.marker_dir, head))
         self.assertTrue(os.path.isfile(data["marker"]))
 
-        # Blocking output must NOT write a marker.
-        sha_block = "d" * 40
-        cfg_block = _sample_cfg([sys.executable, "-c", "print('REVIEW-GATE: BLOCK\\nP1 bug')"])
+        # Untracked file created during review voids marker and exits 2.
+        os.unlink(data["marker"])
+        def dirty_seat(*_a, **_kw):
+            with open(os.path.join(repo, "stray.txt"), "w", encoding="utf-8") as handle:
+                handle.write("dirty\n")
+            return (0, f"REVIEW-GATE: PASS {head}\n", "", False)
+
         buf = io.StringIO()
-        args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "--mark-gate-sha", sha_block, "--json", "review it")
-        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg_block), mock.patch("sys.stdout", buf):
-            rc = run_cmd.cmd_run(args)
-        self.assertEqual(rc, 0)
-        data = json.loads(buf.getvalue())
-        self.assertIsNone(data["marker"])
-        self.assertFalse(os.path.exists(os.path.join(self.marker_dir, sha_block)))
+        with (
+            mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg),
+            mock.patch("thebees.run_cmd._run_process", side_effect=dirty_seat),
+            mock.patch("sys.stdout", buf),
+        ):
+            rc = run_cmd.cmd_run(args_ok)
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.marker_dir, head)))
 
     def test_timeout_kills_process_and_returns_124(self):
         cfg = _sample_cfg([sys.executable, "-c", "import time; time.sleep(10)"])
