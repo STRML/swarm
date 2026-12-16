@@ -63,8 +63,6 @@ from thebees.board import (
     Panel,
     ago,
     avatar_lines,
-    card_at,
-    card_width,
     clamp,
     comms_bus_view,
     copy_to_clipboard,
@@ -599,7 +597,7 @@ class QueensBoardState:
             "summary": _field(rec.get("summary")),
             "repos": rec.get("repos") if isinstance(rec.get("repos"), list) else [],
             "touching": rec.get("touching") if isinstance(rec.get("touching"), list) else [],
-            "last_seen": rec.get("last_seen"),
+            "last_seen": rec.get("updated_at") or rec.get("last_seen"),
             "ttl_seconds": rec.get("ttl_seconds"),
         }
 
@@ -873,7 +871,7 @@ def queen_status_text(rec: dict, now: float) -> Text:
     else:
         dot, style = "·", DIM
     out = Text(f"{dot} {st}", style=style)
-    seen_ms = parse_ts_ms(rec.get("last_seen"))
+    seen_ms = parse_ts_ms(rec.get("updated_at") or rec.get("last_seen"))
     if seen_ms:
         out.append(f" · {ago(seen_ms, now)}", style=DIM)
     return out
@@ -1000,6 +998,33 @@ def _env_branch_text(env: str, branch: str) -> str:
     return " · ".join(filter(None, (f"env:{env}" if env else "", branch))) or "-"
 
 
+def roster_columns(count: int) -> int:
+    """Adapt roster grid columns to active queen count so 1-2 queens use the full terminal width."""
+    return min(CARD_COLUMNS, max(count, 1))
+
+
+def roster_card_width(width: int, cols: int) -> int:
+    cols = max(cols, 1)
+    return max((width - 2 * (cols - 1)) // cols, 12)
+
+
+def roster_card_at(state: QueensBoardState, width: int, x: int, y: int) -> str | None:
+    names = state.active()
+    if not names:
+        return None
+    cols = roster_columns(len(names))
+    colw = roster_card_width(width, cols)
+    step = CARD_LINES + 1
+    if y < 0 or y % step == CARD_LINES:
+        return None
+    row = state.roster_top + y // step
+    col = x // (colw + 2)
+    if col >= cols or x - col * (colw + 2) >= colw:
+        return None
+    idx = row * cols + col
+    return names[idx] if 0 <= idx < len(names) else None
+
+
 def roster_view(state: QueensBoardState, width: int, now: float) -> Text:
     names = state.active()
     if not names:
@@ -1009,22 +1034,22 @@ def roster_view(state: QueensBoardState, width: int, now: float) -> Text:
                 style=DIM,
             )
         return Text("no active queens in this room yet", style=DIM)
-    colw = card_width(width)
+    cols = roster_columns(len(names))
+    colw = roster_card_width(width, cols)
     selected = state.member_name()
     cells = [queen_card_lines(state, n, colw, n == selected, now, slot=i + 1) for i, n in enumerate(names)]
     blank = [Text(" " * colw)] * CARD_LINES
-    rows = [cells[i:i + CARD_COLUMNS] for i in range(0, len(cells), CARD_COLUMNS)]
-    idx = (names.index(selected) if selected in names else 0) // CARD_COLUMNS
+    rows = [cells[i:i + cols] for i in range(0, len(cells), cols)]
+    idx = (names.index(selected) if selected in names else 0) // cols
     if state.roster_rows:
         top = keep_visible(state.roster_top, idx, idx, state.roster_rows)
         state.roster_top = min(top, max(len(rows) - state.roster_rows, 0))
     lines: list[Text] = []
     for row in rows[state.roster_top:state.roster_top + state.roster_rows]:
-        padded = row + [blank] * (CARD_COLUMNS - len(row))
+        padded = row + [blank] * (cols - len(row))
         lines.extend(Text("  ").join(cell[i] for cell in padded) for i in range(CARD_LINES))
         lines.append(Text(""))
     return Text("\n").join(lines[:-1])
-
 
 def detail_view(state: QueensBoardState, width: int, now: float) -> Text:
     name = state.member_name()
@@ -1525,7 +1550,8 @@ class QueensBoardScreen(Screen):
         if self.state.zoom:
             return 0, max(total_h - foot_h - 4, MIN_MESSAGE_ROWS)
         n_q = len(self.state.queens)
-        n_rows = max((n_q + CARD_COLUMNS - 1) // CARD_COLUMNS, 1) if n_q else 0
+        cols = roster_columns(n_q)
+        n_rows = max((n_q + cols - 1) // cols, 1) if n_q else 0
         self.state.roster_rows = min(n_rows, 2) if n_rows else 1
         roster_h = (self.state.roster_rows * (CARD_LINES + 1) - 1) if n_rows else 1
         detail_h = 8 if (self.state.focus == "roster" and n_q) else 0
@@ -1598,7 +1624,7 @@ class QueensBoardScreen(Screen):
         self.state.focus = pane_id
         if pane_id == "roster":
             width = max(self.query_one("#roster").size.width, 20)
-            name = card_at(self.state, width, offset.x, offset.y)
+            name = roster_card_at(self.state, width, offset.x, offset.y)
             if name and name in self.state.active():
                 self.state.member_sel = self.state.active().index(name)
         elif pane_id == "posts":
@@ -1638,7 +1664,7 @@ class QueensBoardScreen(Screen):
 
     def action_move(self, delta: int) -> None:
         if self.state.focus == "roster":
-            self.state.move_roster(delta * CARD_COLUMNS)
+            self.state.move_roster(delta * roster_columns(len(self.state.active())))
         elif self.state.focus == "posts":
             self.state.move_posts(delta)
         else:

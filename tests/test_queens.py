@@ -1672,5 +1672,53 @@ class TestQueensCLI(unittest.TestCase):
         self.assertEqual(put_bodies[0]["summary"], "after")
 
 
+    def test_client_refreshes_token_once_on_401(self) -> None:
+        self.hub.require_bearer = "sk-fresh"
+        tokens = iter(["sk-fresh", "sk-unused"])
+        client = queens.Client(self.base_url, token="sk-stale", token_refresher=lambda: next(tokens))
+        data = client.call("GET", "/v1/queens")
+        self.assertIsInstance(data, dict)
+        self.assertEqual(client.token, "sk-fresh")
+
+    def test_keepalive_sync_room_mirrors_local_doing_and_state(self) -> None:
+        self.hub.requests.clear()
+        with mock.patch.object(queens.store, "connect", return_value=object()), mock.patch.object(
+            queens.store,
+            "roster_entry",
+            return_value={"state": "idle", "doing": "Waiting on CI checks"},
+        ), mock.patch.object(queens.time, "sleep") as fake_sleep:
+            calls = [0]
+
+            def _tick(_sec: float) -> None:
+                calls[0] += 1
+                if calls[0] >= 2:
+                    raise KeyboardInterrupt
+
+            fake_sleep.side_effect = _tick
+            rc, _, err = self.run_cli(
+                [
+                    "queens",
+                    "join",
+                    "--id",
+                    "alice:sync",
+                    "--summary",
+                    "initial",
+                    "--keepalive",
+                    "--interval",
+                    "1",
+                    "--sync-room",
+                    "local-room",
+                ]
+            )
+        self.assertEqual(rc, 0, err)
+        put_bodies = [body for m, _, _, body in self.hub.requests if m == "PUT"]
+        self.assertEqual(len(put_bodies), 2)
+        self.assertEqual(put_bodies[0]["summary"], "initial")
+        self.assertEqual(put_bodies[1]["summary"], "Waiting on CI checks")
+        self.assertEqual(put_bodies[1]["status"], "waiting")
+        # Strictly presence updates — zero room messages posted
+        post_reqs = [m for m, _, _, _ in self.hub.requests if m == "POST"]
+        self.assertEqual(post_reqs, [])
+
 if __name__ == "__main__":
     unittest.main()
