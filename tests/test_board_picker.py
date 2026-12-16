@@ -66,7 +66,8 @@ class HiddenPickerTests(unittest.IsolatedAsyncioTestCase):
         app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0.05, board_interval=0)
         with mock.patch.object(store, "list_rooms", wraps=store.list_rooms) as listed:
             async with app.run_test(size=SIZE) as pilot:
-                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.loaded)
+                await pilot.pause(0.2)
                 picker = app.screen_stack[0]
                 await settle(pilot, lambda: not picker.polling)
                 calls, frame = listed.call_count, picker.radar_frame
