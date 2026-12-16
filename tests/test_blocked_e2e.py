@@ -688,7 +688,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertIn("process this once", self.seat_calls()[-1]["prompt"])
 
     def test_fatal_retries_double_delay_up_to_the_cap(self):
-        self.env["THEBEES_BLOCK_PROBE_SECS"] = "0.25"
+        self.env["THEBEES_BLOCK_PROBE_SECS"] = "0.5"
         proc, body = self.blocked()
         failure_id = self.member()["failure_id"]
         self.assertRegex(body.lower(), r"(?:next )?retry.*(?:\d|utc)")
@@ -696,11 +696,11 @@ class BillingWorkerE2E(BlockedRoom):
         self.mode("clean", "w1")
         self.wait_for(lambda: len(self.seat_calls()) >= 4, timeout=11)
         initial, first, second, third = [call["at"] for call in self.seat_calls()[:4]]
-        self.assertGreaterEqual(first - initial, 0.22)
-        self.assertGreaterEqual(second - first, 0.45)
-        self.assertGreaterEqual(third - second, 0.9)
+        self.assertGreaterEqual(first - initial, 0.4)
+        self.assertGreaterEqual(second - first, 0.85)
+        self.assertGreaterEqual(third - second, 1.8)
         path, = self.mark_files()
-        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 2)
+        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 4)
         capped = json.loads(path.read_text())
         now = time.time()
         capped.update(delay=500, created_at=now - 1, next_probe_at=now - 0.1)
@@ -1081,7 +1081,7 @@ worker.Worker.report_wake_error = report
             "command": [*self.cfg["seats"]["billing-a"]["launcher"][:-1], "agy"],
         }
         self.write_config()
-        proc, _ = self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25")
+        proc, _ = self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
         proc.kill()
         proc.wait(timeout=4)
         self.mode("success", "w2")

@@ -519,7 +519,11 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await settle(pilot, lambda: "headline 29" in preview.content.plain)
             for height in (24, 55, 80):
                 await pilot.resize_terminal(80, height)
-                await settle(pilot, lambda: len(preview.content.plain.splitlines()) == preview.content_size.height)
+                await settle(
+                    pilot,
+                    lambda h=height: abs(app.query_one("#preview-sec").size.height - h * 0.4) <= 1
+                    and len(preview.content.plain.splitlines()) == preview.content_size.height,
+                )
                 rows = preview.content.plain.splitlines()
                 self.assertEqual(rows[-3:], ["headline 29", "second", "third"])
                 headline = preview.content.plain.index("headline 29")
@@ -581,7 +585,7 @@ class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=SIZE) as pilot:
             await self.select(app, pilot, room)
             await pilot.press("a")
-            await pilot.pause()
+            await settle(pilot, lambda: app.pending_archive == room and app.pending is None)
             self.assertEqual(self.r.exists(store.k_stream(room)), 1)
             self.assertEqual(app.pending_archive, room)
             self.assertIn("press a again", app.query_one("#status").content.plain)

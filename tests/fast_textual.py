@@ -53,7 +53,7 @@ def install() -> None:
     async def _fast_resize_terminal(self, width: int, height: int) -> None:
         await orig_resize(self, width, height)
         # Textual debounces/composes resize across a short timer; drain screen + 1 tick.
-        await asyncio.sleep(0.002)
+        await asyncio.sleep(0.005)
         await self._wait_for_screen()
 
     textual.pilot.Pilot.resize_terminal = _fast_resize_terminal
