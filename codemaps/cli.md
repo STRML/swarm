@@ -24,13 +24,13 @@ Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`sr
 | Rooms & logs | `rooms`, `room` (`roll`), `archive`, `unarchive`, `clear`, `logs`/`log`, `stats` | `cli.py::cmd_*` + `wakeups.py::count_room` |
 | Spawning & lifecycle | `spawn`, `restart`, `worker` | `spawn.py::run_spawn`, `spawn.py::run_restart`, `worker.py::run_worker` |
 | Review, panels, run & mutator | `panel-check`, `panel`, `lenses`, `verdicts`, `run`, `mutate` | `panel.py::cmd_panel_check`, `panel_cmd.py::cmd_panel`, `lenses.py::cmd_lenses`, `cli.py::cmd_verdicts`, `review_gate.py::mark_from_verdicts`, `run_cmd.py::cmd_run`, `mutate.py::cmd_mutate` |
-| Coordinator mesh | `queens` (`join`/`status`/`who`/`rooms`/`send`/`tail`/`watch`/`leave`/`board`) | `queens.py::cmd_queens`, `queens_board.py::run_queens_board` |
+| Coordinator mesh | `queens` (`join`/`status`/`who`/`rooms`/`send`/`tail`/`watch`/`leave`/`board`/`serve`) | `queens.py::cmd_queens`, `queens_board.py::run_queens_board`, `queens_hub.py::run_server` |
 | Quotas & seats | `headroom` (`refresh`/`tee`/`detect`, `--pick`/`--scores`/`--cloud-only`/`--refresh`), `local`, `rates`, `ratings`, `unblock` | `headroom.py::run`, `local.py::cmd_local`, `cli.py::cmd_rates`, `ratings_fetch.py::run`, `cli.py::cmd_unblock` |
 | TUI & setup | `board`, `view`, `doctor`, `gc`, `init`, `selfupdate`/`self-update` | `board.py::run_board`, `cli.py::cmd_doctor`, `gc.py::run_gc`, `setup.py::run_init`, `selfupdate.py::run` |
 
 ## Direct-Dispatch Commands (bypass `DISPATCH`)
 
-Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `queens`, `mutate`, `rates`, `doctor`, `gc`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `run`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`queens` write actions (`join`/`status`/`send`/`leave`)/`mutate`/`gc`/`stop`/`done` with exit `2` when `THEBEES_AGENT` is set.
+Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `queens`, `mutate`, `rates`, `doctor`, `gc`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `run`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`queens` write actions (`join`/`status`/`send`/`leave`/`serve`)/`mutate`/`gc`/`stop`/`done` with exit `2` when `THEBEES_AGENT` is set.
 
 ## Key CLI Contracts & Exit Codes
 

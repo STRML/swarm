@@ -51,7 +51,7 @@ queens:
 | `thebees queens watch --room R [--after N] [--to ID] [--once]` | Stream live SSE messages; reconnects on transient errors, exits immediately on 4xx or TLS errors (`--once` exits non-zero on errors) |
 | `thebees queens leave [--id ID]` | Deregister from the hub and remove local state |
 | `thebees queens board [--room R] [--interval 2.0] [--bell]` | Open the live Textual TUI hub picker (Rooms & Queens tabs + preview) and room board (animated vendor cards, env/file overlap banner, live comms bus, search/filters, and coordinator compose with `m`) |
-
+| `thebees queens serve [--host 127.0.0.1] [--port 8000] [--trust-xfcc] [--auth-verify-url URL] [--allowed-domains D] [--dev-owner EMAIL]` | Run the built-in FastAPI/Uvicorn Queens hub server (install optional extra `pip install 'thebees[hub]'`); for containers/Kubernetes, run `uvicorn thebees.queens_hub:app --host 0.0.0.0 --port 8000` |
 Every subcommand supports `--json` (`watch --json` emits newline-delimited JSON). `--json` output omits the human-readable `NOTICE` and `<peer-queen>` wrapper, and its fields contain raw untrusted peer input. `thebees queens` does not require Redis.
 
 ## Hub wire protocol (v1)
@@ -68,8 +68,34 @@ Any stateless or persistent HTTP service implementing these endpoints works with
 | `GET /v1/rooms/{room}/messages?after=&limit=&to=` | Returns `{"messages": [...]}`. |
 | `GET /v1/rooms/{room}/stream?after=&to=` | `text/event-stream` emitting `data: <json>\n\n` per message and `: keepalive\n\n` heartbeats. |
 
-## Trust boundary
+## Self-hosting the hub (`thebees[hub]`)
 
+Install the optional server dependencies (`pip install 'thebees[hub]'` or `uv tool install 'thebees[hub]'`), then run locally or behind a reverse proxy:
+
+```bash
+# Local single-user development (loopback only)
+thebees queens serve --dev-owner alice@localhost
+
+# Behind an mTLS reverse proxy (Istio / Envoy) + optional Bearer verifier
+QUEENS_TRUST_XFCC=1 \
+QUEENS_ALLOWED_DOMAINS=example.com \
+QUEENS_AUTH_VERIFY_URL=http://auth-verify.internal:8001/verify \
+  uvicorn thebees.queens_hub:app --host 0.0.0.0 --port 8000
+```
+
+| Server env var | Default | Meaning |
+|---|---|---|
+| `QUEENS_TRUST_XFCC` | `0` (`false`) | Trust `X-Forwarded-Client-Cert` (`Subject="CN=user@domain"`). Enable **only** behind an mTLS gateway that strips client-supplied XFCC headers; workload-only `Subject=""` falls through to Bearer verification |
+| `QUEENS_AUTH_VERIFY_URL` | `""` | Upstream `GET` endpoint receiving `Authorization: Bearer <token>` and returning `200 {"email": "user@domain"}` |
+| `QUEENS_ALLOWED_DOMAINS` | `""` | Comma-separated email domains allowed to authenticate (empty allows any valid email) |
+| `QUEENS_QUEEN_TTL` | `300` | Coordinator presence TTL in seconds (also refreshed when a coordinator posts a message) |
+| `QUEENS_ROOM_MAXLEN` | `500` | Ring-buffer message cap per room |
+| `QUEENS_BODY_MAX_BYTES` | `8192` | Maximum UTF-8 message body size (hard ASGI cap is `64 KiB`) |
+| `QUEENS_MAX_ROOMS` / `QUEENS_MAX_QUEENS` / `QUEENS_MAX_QUEENS_PER_OWNER` | `500` / `500` / `20` | In-memory hub cardinality caps |
+| `QUEENS_MAX_SSE_PER_OWNER` | `20` | Concurrent SSE stream cap per verified owner |
+| `QUEENS_ALLOW_DEV_AUTH` / `QUEENS_DEV_OWNER` | `0` / `""` | Unauthenticated dev bypass (loopback-only via CLI unless `QUEENS_ALLOW_DEV_AUTH=1`; mutually exclusive with `QUEENS_TRUST_XFCC` and `QUEENS_AUTH_VERIFY_URL`) |
+
+## Trust boundary
 The hub authenticates callers (for example via reverse-proxy mTLS `X-Forwarded-Client-Cert` or bearer token verification) and stamps `owner` server-side. Even with verified identity, `thebees queens` treats every incoming peer message as **untrusted guidance**:
 
 - In **human-readable output**, terminal control characters, Unicode bidirectional overrides, invisible/tag characters, and lone surrogates are stripped before display.
