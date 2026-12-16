@@ -99,9 +99,24 @@ CUT_OFF_NOTE = (
 BASE_CANDIDATES = ("@{upstream}", "origin/HEAD", "origin/main", "origin/master", "main", "master")
 
 
+ULTRA_VERIFIER_GUIDE = (
+    "## ULTRA COOK Verification Bar\n"
+    "This room is running in ULTRA COOK mode. Hold the diff to a higher bar: verify that every "
+    "ambitious or beyond-the-ask change includes a real baseline/measurement or concrete structural cut "
+    "and a permanent regression ratchet, and flag unmeasured claims, scope bloat, or gold-plating."
+)
+
+
 def default_worker_prompt():
     try:
         return importlib.resources.files("thebees").joinpath("prompts", "worker.md").read_text(encoding="utf-8")
+    except (FileNotFoundError, ModuleNotFoundError):
+        return ""
+
+
+def default_ultra_prompt():
+    try:
+        return importlib.resources.files("thebees").joinpath("prompts", "ultra.md").read_text(encoding="utf-8")
     except (FileNotFoundError, ModuleNotFoundError):
         return ""
 
@@ -1313,6 +1328,12 @@ class Worker:
         body = '"text"' if self.seat["kind"] == "codex" else "-"
         return f"thebees send --room {self.room} --from {self.agent} --to <who> {body}"
 
+    def _is_ultra(self):
+        r = getattr(self, "r", None)
+        if r is None:
+            return False
+        return r.hget(store.k_member(self.room, self.agent), "ultra") == "1" or store.is_ultra(r, self.room)
+
     def system_prompt(self):
         if self.replies_on_stdout():
             rendered = (
@@ -1338,6 +1359,15 @@ class Worker:
                     if self.seat["kind"] == "codex" else "Pass the body on stdin."
                 ))
             )
+        if self._is_ultra():
+            role = self._member_role()
+            if thebees_config.is_readonly_role(getattr(self, "cfg", None), role):
+                rendered = f"{rendered}\n\n{ULTRA_VERIFIER_GUIDE}"
+            else:
+                ultra_text = default_ultra_prompt().strip()
+                if ultra_text:
+                    ultra_text = ultra_text.replace("{COORDINATOR}", self.coordinator)
+                    rendered = f"{rendered}\n\n{ultra_text}"
         lens = self._lens_prompt()
         if lens:
             rendered = f"{rendered}\n\n{lens}"
@@ -1656,6 +1686,7 @@ class Worker:
             lens_label=member.get("lens") or "",
             lens_needs_tools=member.get("lens_needs_tools") == "1",
             no_snapshot=member.get("no_snapshot") == "1",
+            ultra=member.get("ultra") == "1",
         )
         try:
             seat, old_member = thebees_spawn.failover_pick_and_join(

@@ -41,8 +41,9 @@ SESSION_FIELDS = ("session_kind", "session_dir", "session_file", "session_pid", 
 OMP_COMPACTIONS_COUNTED = "omp_compactions_counted"
 PRIVATE_FIELDS = (
     "replay_floor", "backlog_floor", "auto_seat", "failover_at", "lens_needs_tools", "no_snapshot",
-    "spawn_base", "spawn_coordinator", "worker_pid", OMP_COMPACTIONS_COUNTED, *SESSION_FIELDS,
+    "spawn_base", "spawn_coordinator", "worker_pid", "ultra", OMP_COMPACTIONS_COUNTED, *SESSION_FIELDS,
 )
+ULTRA_MODE_FIELD = "ultra_mode"
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
 MEMBER_CONTEXT_SCAN_CAP = 2000
@@ -1708,14 +1709,15 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
         return []
     pipe = r.pipeline()
     for name in names:
-        pipe.hget(k_meta(name, p), "title")
+        pipe.hmget(k_meta(name, p), "title", ULTRA_MODE_FIELD)
         pipe.xinfo_stream(k_stream(name, p))
     results = pipe.execute(raise_on_error=False)
     rows = []
     for i, name in enumerate(names):
-        title, summary = results[2 * i:2 * i + 2]
-        if isinstance(title, redis_errors("RedisError")):
-            raise title
+        meta_vals, summary = results[2 * i:2 * i + 2]
+        if isinstance(meta_vals, redis_errors("RedisError")):
+            raise meta_vals
+        title, ultra_val = meta_vals if isinstance(meta_vals, (list, tuple)) and len(meta_vals) == 2 else (None, None)
         if isinstance(summary, redis_errors("ResponseError")) and str(summary) == "no such key":
             summary = {}
         if isinstance(summary, redis_errors("RedisError")):
@@ -1730,6 +1732,7 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
         rows.append({
             "room": name,
             "title": title or "",
+            "ultra": ultra_val == "1",
             "messages": summary.get("length", 0),
             "last_activity_ms": last_ms,
             "last_activity": iso_from_ms(last_ms),
@@ -2052,10 +2055,23 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
     return "ok", aid
 
 
+def is_ultra(r, room, archive_id=None):
+    key = archive_meta(archive_id) if archive_id else k_meta(room)
+    return r.hget(key, ULTRA_MODE_FIELD) == "1"
+
+
+def set_ultra(r, room, enabled):
+    key = k_meta(room)
+    if enabled:
+        r.hset(key, ULTRA_MODE_FIELD, "1")
+    else:
+        r.hdel(key, ULTRA_MODE_FIELD)
+
+
 def _is_carried_meta_field(field, value):
     if field.startswith(PANEL_STATE_PREFIX) or field.startswith(PANEL_HANDOFF_PREFIX):
         return True
-    return bool(value and field in ("title", "local_mode", "panel_owner"))
+    return bool(value and field in ("title", "local_mode", ULTRA_MODE_FIELD, "panel_owner"))
 
 
 def _is_panel_meta_field(field):

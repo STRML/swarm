@@ -105,3 +105,12 @@ Press `?` anywhere in `thebees` for the full shortcut overlay. The essentials:
 | [Architecture](docs/architecture.md) | How rooms, cursors, loop guards, and atomic archiving work under the hood |
 | [Queens mesh](docs/queens.md) | Coordinator-to-coordinator discovery, structured handoffs, wire protocol, and trust boundary |
 | [Agent skills](skills/) & [examples](examples/) | Drop-in `SKILL.md` files, starter configs, briefs, and global rules |
+
+<details>
+<summary><sub>🔥</sub></summary>
+
+Don't tell your coordinator `ULTRA COOK + MEGA SWARM`.
+
+![ULTRA COOK hive overdrive](docs/assets/ultra-hive.gif)
+
+</details>

@@ -18,7 +18,7 @@ Sources: `src/thebees/board.py`, `src/thebees/hive.py`, `src/thebees/personality
 ## State & Data Fetching
 
 - `board.py::Post`, `Snapshot`, `BoardState`: immutable snapshot + UI cursor/filter/zoom/pending state for one room.
-- `board.py::fetch` -> `fetch_title`, `fetch_members`, `fetch_entries`, `store.py::latest_verdict_by_verifier`: runs on worker threads (`run_worker(..., thread=True)`) and posts updates via `call_from_thread`.
+- `board.py::fetch` -> `fetch_meta_header` (`title` + `ultra_mode`), `fetch_members`, `fetch_entries`, `store.py::latest_verdict_by_verifier`: runs on worker threads (`run_worker(..., thread=True)`) and posts updates via `call_from_thread`. `header_text` shows `★ ULTRA COOK` when `state.ultra` is set.
 - `board.py::fetch_preview`: loads selected room's compact roster + tail posts for `PickerScreen`.
 - `board.py::read_log_tail` / `log_rows`: tails `<state_dir>/<room>/<agent>.log` (`LOG_TAIL_LINES=200`, `LOG_TAIL_BYTES=128 KiB`), auto-selecting a working/non-coordinator worker on `l`, refreshing on animation ticks, and borrowing rows on short terminals so `l` always opens.
 
@@ -26,8 +26,8 @@ Sources: `src/thebees/board.py`, `src/thebees/hive.py`, `src/thebees/personality
 
 | Area | Symbols | Notes |
 |---|---|---|
-| Pure views | `board.py::roster_view`, `posts_view`, `detail_view`, `message_view`, `log_view`, `graph_view`, `preview_view`, `header_text`, `mission_banner` | Sanitize untrusted Redis text via `store.py::terminal_line` / `clean` |
-| Hive roster | `src/thebees/hive.py` (`HIVE_*`, honeycomb layout & half-block pixel canvas) | Groups members by `track`, renders lens badges, verdict icons, working/blocked/gone states |
+| Pure views | `board.py::roster_view`, `posts_view`, `detail_view`, `message_view`, `log_view`, `graph_view`, `preview_view`, `header_text`, `ultra_banner`, `mission_banner` | Sanitize untrusted Redis text via `store.py::terminal_line` / `clean`; `.ultra-cook` CSS class and molten overdrive styling when `state.ultra` is active |
+| Hive roster | `src/thebees/hive.py` (`HIVE_*`, honeycomb layout & half-block pixel canvas) | Groups members by `track`, renders lens badges, verdict icons, working/blocked/gone states; `ultra=True` adds molten honeycomb cells, rising embers, Super-Saiyan flame auras, chef toques, and blazing queen crown |
 | Avatars & habits | `src/thebees/personality.py`, `src/thebees/pixels.py` | Deterministic per-(room, agent) colors, eyes/arms animation, and traits |
 | Board prefs | `src/thebees/settings.py::Settings`, `default_path` | Persists view mode (`cards`/`hive`), alert bell, message pane visibility separately from `config.yaml` |
 

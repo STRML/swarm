@@ -17,8 +17,11 @@ from thebees import personality
 
 S3 = math.sqrt(3)
 BG, CELL, EDGE = (11, 14, 20), (18, 23, 33), (42, 50, 64)
+ULTRA_BG, ULTRA_CELL, ULTRA_EDGE = (21, 7, 5), (36, 13, 9), (204, 78, 18)
+ULTRA_HONEY, ULTRA_PICKED, ULTRA_QUEEN_EDGE = (176, 92, 12), (96, 42, 10), (255, 168, 36)
 HONEY, PICKED = (58, 42, 14), (31, 51, 77)
 TITLE, MUTED, GOLD, RED, GREEN = (230, 237, 243), (139, 148, 158), (242, 204, 96), (248, 81, 73), (126, 231, 135)
+ULTRA_TITLE, ULTRA_MUTED = (255, 242, 204), (224, 148, 92)
 GHOST = (89, 96, 106)
 BLOCKED_GLYPH = "⊘"
 BLOCKED_HEX = "#f0883e"
@@ -60,6 +63,16 @@ MINI_FLAP = (
     *MINI[2:],
 )
 CROWN = ("y.y.y", "yyryy")
+ULTRA_CROWN = (".f.f.f.", "y.y.y.y", "yyryryy")
+CHEF_HAT = (".WWW.", "WWWWW", ".rYr.")
+MINI_CHEF_HAT = ("WWW", "rYr")
+ULTRA_HAT_COLORS = {
+    "W": (252, 250, 255),
+    "r": (238, 64, 42),
+    "Y": (255, 214, 68),
+    "y": (255, 224, 96),
+    "f": (255, 252, 212),
+}
 # Art stamped on a bee: (x, y, rows). `.` leaves the pixel alone; g and G are accent colors, m the marking color.
 GEAR = {
     "halo": (1, 0, ("yyyy",)),
@@ -168,10 +181,11 @@ def style(fg, bg, bold=False):
 
 
 class Canvas:
-    def __init__(self, cols, rows):
+    def __init__(self, cols, rows, bg=BG):
         self.cols, self.rows = cols, rows
         self.width, self.height = cols, rows * 2
-        self.px = [BG] * (self.width * self.height)
+        self.bg = bg
+        self.px = [bg] * (self.width * self.height)
         self.text = {}
         self.touched = set()
 
@@ -344,10 +358,11 @@ def title_lines(words, width, count):
 class Hive:
     """One laid out hive. Rebuilt when the members, counts, selection or size change."""
 
-    def __init__(self, state, tracks, queen, cols, rows, done, total):
+    def __init__(self, state, tracks, queen, cols, rows, done, total, ultra=False):
         self.queen = queen
+        self.ultra = bool(ultra)
         self.spots = []
-        self.canvas = Canvas(cols, rows)
+        self.canvas = Canvas(cols, rows, bg=ULTRA_BG if self.ultra else BG)
         self.radius, centers = layout(len(tracks) + 1, self.canvas.width, self.canvas.height)
         self.selected = state.member_name()
         self.order = {name: i + 1 for i, name in enumerate(state.active())}
@@ -359,17 +374,34 @@ class Hive:
         self.spot_of = {spot.name: spot for spot in self.spots}
         self.still = [self.canvas.row(row) for row in range(rows)]
 
-    def draw_cell(self, cx, cy, fill, picked=False):
+    def draw_cell(self, cx, cy, fill, picked=False, is_queen=False):
         radius, apothem, canvas = self.radius, self.radius * S3 / 2, self.canvas
-        edge = mix(EDGE, (88, 166, 255), 0.6) if picked else EDGE
-        for y in range(int(cy - radius) - 1, int(cy + radius) + 2):
-            for x in range(int(cx - radius) - 1, int(cx + radius) + 2):
+        if self.ultra:
+            base_edge = ULTRA_QUEEN_EDGE if is_queen else ULTRA_EDGE
+            edge = (255, 232, 112) if picked else base_edge
+            cell_bg = ULTRA_CELL
+            honey_col = ULTRA_HONEY
+        else:
+            edge = mix(EDGE, (88, 166, 255), 0.6) if picked else EDGE
+            cell_bg = CELL
+            honey_col = HONEY
+        pad = 2 if self.ultra else 1
+        for y in range(int(cy - radius) - pad, int(cy + radius) + pad + 1):
+            for x in range(int(cx - radius) - pad, int(cx + radius) + pad + 1):
                 away = hex_distance(x + 0.5 - cx, y + 0.5 - cy, radius - 0.9)
-                if away >= 1:
+                if away >= (2.2 if self.ultra else 1):
                     continue
-                honey = (cy + apothem - y) / (2 * apothem) < fill
-                canvas.blend(x, y, HONEY if honey else CELL, min(1, 0.5 - away))
-                canvas.blend(x, y, edge, 1 - abs(away + 0.3))
+                if away < 1:
+                    level = (cy + apothem - y) / (2 * apothem)
+                    honey = level < fill
+                    col = honey_col if honey else cell_bg
+                    if self.ultra and honey and abs(level - fill) < 0.08:
+                        col = (255, 198, 62)
+                    canvas.blend(x, y, col, min(1, 0.5 - away))
+                    canvas.blend(x, y, edge, 1 - abs(away + 0.3))
+                elif self.ultra:
+                    glow = max(0.0, 1.0 - (away - 0.8) / 1.4)
+                    canvas.blend(x, y, (255, 96, 18) if not is_queen else (255, 174, 42), glow * 0.34)
 
     def width_at(self, cy, row):
         """Text columns available inside a cell on a terminal row."""
@@ -383,12 +415,14 @@ class Hive:
         bottom = math.floor((cy + self.radius * S3 / 2 - 1) / 2)
         roomy = bottom - top >= 13
         lines = title_lines(track.title, self.width_at(cy, top), 2 if roomy else 1)
+        title_col = ULTRA_TITLE if self.ultra else TITLE
+        muted_col = ULTRA_MUTED if self.ultra else MUTED
         for i, line in enumerate(lines):
-            self.canvas.label(cx, top + i, line, TITLE, True)
+            self.canvas.label(cx, top + i, line, title_col, True)
         row = top + len(lines)
         hidden = self.place_bees(state, track, cx, cy, row + 1, bottom)
         tally = f"{finished}/{len(track.members)}" if track.counted else str(len(track.members))
-        self.canvas.label(cx, row, tally + (f" +{hidden} hidden" if hidden else ""), MUTED)
+        self.canvas.label(cx, row, tally + (f" +{hidden} hidden" if hidden else ""), muted_col)
 
     def place_bees(self, state, track, cx, cy, first, bottom):
         """Stand bees in rows below the title, using the small sprite when the large one cannot show everyone."""
@@ -428,17 +462,21 @@ class Hive:
         slot = self.order.get(name)
         words = f"{slot} {name}" if slot and slot <= 9 else name
         picked = name == self.selected
-        self.canvas.label(x, row, clip(words, step - 1), TITLE if picked else MUTED, picked)
+        title_col = ULTRA_TITLE if self.ultra else TITLE
+        muted_col = ULTRA_MUTED if self.ultra else MUTED
+        self.canvas.label(x, row, clip(words, step - 1), title_col if picked else muted_col, picked)
 
     def draw_queen(self, done, total, members):
         cx, cy = self.hub
-        self.draw_cell(cx, cy, done / total if total else 0, self.selected == self.queen)
+        self.draw_cell(cx, cy, done / total if total else 0, self.selected == self.queen, is_queen=True)
         row = math.floor(cy / 2) + 3
         tally = f"{done} of {total} done" if total else f"{members} member{'' if members == 1 else 's'}"
         if total and cell_len(tally) > self.width_at(cy, row + 1):
             tally = f"{done}/{total}"
-        self.canvas.label(cx, row, clip(self.queen or "no coordinator", self.width_at(cy, row)), TITLE, True)
-        self.canvas.label(cx, row + 1, clip(tally, self.width_at(cy, row + 1)), MUTED)
+        title_col = (255, 226, 104) if self.ultra else TITLE
+        muted_col = ULTRA_MUTED if self.ultra else MUTED
+        self.canvas.label(cx, row, clip(self.queen or "no coordinator", self.width_at(cy, row)), title_col, True)
+        self.canvas.label(cx, row + 1, clip(tally, self.width_at(cy, row + 1)), muted_col)
         if self.queen:
             self.spots.append(Spot(self.queen, round(cx), math.floor(cy / 2) * 2 - 7, False))
 
@@ -452,8 +490,10 @@ class Hive:
     def frame(self, state, now):
         """The rows to show now. Rows that no bee or arc touches are the same objects every time."""
         canvas = self.canvas.copy()
+        if self.ultra:
+            draw_ultra_embers(canvas, state.frame)
         for source, target, color, age in beams(state, now, self.spot_of):
-            draw_beam(canvas, self.middle(source), self.middle(target), self.hub, color, age / BEAM_SECONDS)
+            draw_beam(canvas, self.middle(source), self.middle(target), self.hub, color, age / BEAM_SECONDS, ultra=self.ultra)
         for spot in self.spots:
             self.draw_bee(canvas, state, spot, now)
         return [canvas.row(row) if row in canvas.touched else self.still[row] for row in range(canvas.rows)]
@@ -477,21 +517,40 @@ class Hive:
             colors = {**colors, "e": colors["b"]}
         phase = sum(map(ord, name))
         crowned = name == self.queen
-        flap = bool(step.flap and state.frame % 2 or busy and (personality.beat(who, state.frame) + phase) // 2 % 2)
+        turbo = self.ultra and busy
+        flap = bool(
+            (turbo and (state.frame + phase) % 2)
+            or (step.flap and state.frame % 2)
+            or (busy and (personality.beat(who, state.frame) + phase) // 2 % 2)
+        )
         mirror = bool(who.faces and not crowned) != step.flip
         mark, gear = (0, 0) if crowned else (who.mark, state.accessory(name))
         rows = dressed(spot.mini, flap, mark, gear, mirror)
         half = len(rows[0]) // 2
         if name == self.selected:
+            sel_bg = ULTRA_PICKED if self.ultra else PICKED
             for y in range(spot.y - 1, spot.y + len(rows) + 1):
                 for x in range(spot.x - half - 1, spot.x + half + 2):
-                    canvas.blend(x, y, PICKED, 0.7)
+                    canvas.blend(x, y, sel_bg, 0.72)
         raised = personality.COLUMNS.get(status) is not None and (step.up or personality.raised(who, now))
         top = spot.y + (0 if spot.mini else 1 - raised)
-        sheen = math.tau * (2 * state.frame + phase) / LOOP if busy else None
+        if turbo:
+            draw_ultra_aura(canvas, spot.x, top + len(rows) // 2, half, len(rows), state.frame, phase, crowned=crowned)
+            draw_ultra_exhaust(canvas, spot.x, top, half, len(rows), mirror, state.frame, phase, spot.mini)
+        sheen = math.tau * ((3 if turbo else 2) * state.frame + phase) / LOOP if busy else None
         canvas.sprite(rows, colors, spot.x - half, top, sheen)
         if crowned:
-            canvas.sprite(CROWN, colors, spot.x - half + (len(rows[0]) - 7 if mirror else 2), top + 1)
+            if self.ultra:
+                crown_colors = {**colors, **ULTRA_HAT_COLORS}
+                if (state.frame + phase) % 2:
+                    crown_colors["f"] = (255, 160, 32)
+                canvas.sprite(ULTRA_CROWN, crown_colors, spot.x - half + (len(rows[0]) - 8 if mirror else 1), top)
+            else:
+                canvas.sprite(CROWN, colors, spot.x - half + (len(rows[0]) - 7 if mirror else 2), top + 1)
+        elif turbo:
+            hat = MINI_CHEF_HAT if spot.mini else CHEF_HAT
+            hat_x = spot.x - half + ((len(rows[0]) - 4 if mirror else 1) if spot.mini else (len(rows[0]) - 7 if mirror else 2))
+            canvas.sprite(hat, ULTRA_HAT_COLORS, hat_x, top if not spot.mini else top - 1)
         if act and not spot.mini:
             canvas.label(spot.x + (-6 if mirror else 6) + 0.5, spot.y // 2, act.action.emote, rgb(act.action.color), True)
         self.draw_badge(canvas, state, spot, shown)
@@ -535,7 +594,72 @@ def recipients(state, to, spot_of):
     return list(dict.fromkeys(names))
 
 
-def draw_beam(canvas, start, end, hub, color, progress):
+def draw_ultra_embers(canvas, frame):
+    """Rising volcanic embers drifting across the hive canvas in ULTRA COOK mode."""
+    count = max(16, min(48, (canvas.width * canvas.height) // 240))
+    w, h = max(canvas.width, 1), max(canvas.height, 1)
+    for i in range(count):
+        base_x = (i * 37 + 13) % w
+        speed = 1 + (i % 3)
+        y = (h - 1) - ((i * 19 + frame * speed) % h)
+        sway = round(math.sin((frame + i * 3) * 0.45))
+        x = (base_x + sway) % w
+        life = y / max(h - 1, 1)
+        if life > 0.65:
+            col, amt = (255, 240, 128), 0.72
+        elif life > 0.3:
+            col, amt = (255, 118, 24), 0.58
+        else:
+            col, amt = (188, 38, 12), 0.42
+        canvas.blend(x, y, col, amt)
+        if i % 3 == 0 and y + 1 < h:
+            canvas.blend(x, y + 1, (255, 72, 16), amt * 0.45)
+
+
+def draw_ultra_aura(canvas, cx, cy, half, tall, frame, phase, *, crowned=False):
+    """Flickering Super-Saiyan golden-fire aura behind a cooking bee."""
+    rx = half + (4 if crowned else 3)
+    ry = tall // 2 + (4 if crowned else 3)
+    top_extra = 4 if crowned else 3
+    for py in range(cy - ry - top_extra, cy + ry + 1):
+        for px in range(cx - rx, cx + rx + 1):
+            dx = (px - cx) / max(rx, 1)
+            dy = (py - cy) / max(ry, 1)
+            dist = math.hypot(dx, dy)
+            tongue = (
+                0.26 * math.sin(px * 0.85 + frame * 0.95 + phase)
+                + 0.18 * math.cos(py * 0.65 - frame * 1.1 - phase)
+            )
+            up = max(0.0, (cy - py) / max(ry + top_extra, 1)) * 0.44
+            heat = 1.08 + tongue + up - dist
+            if heat <= 0.08:
+                continue
+            if heat > 0.72:
+                col = (255, 250, 196) if crowned else (255, 232, 92)
+            elif heat > 0.42:
+                col = (255, 196, 44)
+            else:
+                col = (255, 72, 14)
+            canvas.blend(px, py, col, min(heat * 0.78, 0.85))
+
+
+def draw_ultra_exhaust(canvas, cx, top, half, tall, mirror, frame, phase, mini):
+    """Tiny flickering rocket flame behind a cooking bee's stinger."""
+    stinger_y = top + (3 if mini else 6)
+    direction = -1 if mirror else 1
+    start_x = cx + direction * (half + 1)
+    jet_len = 2 + (frame + phase) % (2 if mini else 3)
+    colors = ((255, 250, 196), (255, 194, 48), (255, 78, 16), (188, 28, 8))
+    for step_i in range(jet_len):
+        px = start_x + direction * step_i
+        col = colors[min(step_i, len(colors) - 1)]
+        canvas.blend(px, stinger_y, col, 0.95 - 0.18 * step_i)
+        if not mini and step_i < 2:
+            canvas.blend(px, stinger_y - 1, (255, 128, 24), 0.55)
+            canvas.blend(px, stinger_y + 1, (255, 128, 24), 0.55)
+
+
+def draw_beam(canvas, start, end, hub, color, progress, *, ultra=False):
     """An arc that grows from start to end, bending away from the queen's cell, then fades."""
     dx, dy = end[0] - start[0], end[1] - start[1]
     mid = ((start[0] + end[0]) / 2, (start[1] + end[1]) / 2)
@@ -543,6 +667,7 @@ def draw_beam(canvas, start, end, hub, color, progress):
     bend = (mid[0] - dy * 0.18 * side, mid[1] + dx * 0.18 * side)
     head = 1 - (1 - min(progress * 1.5, 1)) ** 3
     fade = 1.0 if progress < 0.7 else (1 - progress) / 0.3
+    beam_color = mix(color, (255, 186, 48), 0.55) if ultra else color
 
     def at(s):
         u = 1 - s
@@ -557,12 +682,13 @@ def draw_beam(canvas, start, end, hub, color, progress):
             weight = (1 - abs(x - px - 0.5)) * (1 - abs(y - py - 0.5)) * (0.35 + 0.65 * i / steps)
             cover[(px, py)] = max(cover.get((px, py), 0), weight)
     for (px, py), weight in cover.items():
-        canvas.blend(px, py, color, min(weight * 1.2, 1) * fade)
+        canvas.blend(px, py, beam_color, min(weight * (1.45 if ultra else 1.2), 1) * fade)
     x, y = at(head)
-    for px in range(int(x) - 2, int(x) + 3):
-        for py in range(int(y) - 2, int(y) + 3):
-            near = min(1.8 - math.hypot(px + 0.5 - x, py + 0.5 - y), 1)
-            canvas.blend(px, py, mix(color, (255, 255, 255), 0.5), near * fade)
+    reach = 3 if ultra else 2
+    for px in range(int(x) - reach, int(x) + reach + 1):
+        for py in range(int(y) - reach, int(y) + reach + 1):
+            near = min((2.4 if ultra else 1.8) - math.hypot(px + 0.5 - x, py + 0.5 - y), 1)
+            canvas.blend(px, py, mix(beam_color, (255, 255, 255), 0.7 if ultra else 0.5), near * fade)
 
 
 def build(state, cols, rows):
@@ -573,8 +699,9 @@ def build(state, cols, rows):
     tracks = fit_tracks(tracks, cols, rows * 2)
     if tracks is None:
         return None
+    ultra = bool(getattr(state, "ultra", False))
     key = (cols, rows, queen, done, len(counted), tuple(tracks), state.member_name(), tuple(state.active()),
-           tuple((n, state.status(n), state.verified(n)) for t in tracks for n in t.members))
+           tuple((n, state.status(n), state.verified(n)) for t in tracks for n in t.members), ultra)
     if state.hive_scene is None or state.hive_scene[0] != key:
-        state.hive_scene = (key, Hive(state, tracks, queen, cols, rows, done, len(counted)))
+        state.hive_scene = (key, Hive(state, tracks, queen, cols, rows, done, len(counted), ultra=ultra))
     return state.hive_scene[1]

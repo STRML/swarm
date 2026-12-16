@@ -23,11 +23,12 @@ already assigned a room):
 4. On later turns, run `thebees --room <repo> poll --as <id>` (never re-run `join` on the same
    id and never `join`/`poll`/`wait` as another agent's id). If Redis is down, do not block.
 5. When asked to build a feature or fix something with a swarm, bee swarm, or "the bees"
-   (`/thebees`), follow the `thebees` skill end-to-end automatically (plan [+ debate] ->
-   worktree workers -> cold cross-vendor diff verification -> fix rounds until `thebees
-   verdicts` passes -> `thebees done`) without pausing between implementation and verification.
-   Also proactively suggest a `thebees` debate when a non-trivial plan finishes or a hard
-   problem comes up.
+   (`/thebees`), or **`ULTRA COOK + MEGA SWARM`**, follow the `thebees` skill end-to-end
+   automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff verification ->
+   fix rounds until `thebees verdicts` passes -> `thebees done`) without pausing between
+   implementation and verification; on `ULTRA COOK + MEGA SWARM`, arm `thebees --room "$R" ultra on`
+   and run the full-send ambition + rethink workflow. Also proactively suggest a `thebees` debate
+   when a non-trivial plan finishes or a hard problem comes up.
 ```
 
 ---
@@ -49,11 +50,12 @@ already assigned a room):
 - On later turns, run `thebees --room <repo> poll --as <id>` (never re-run `join` and never
   touch another agent's id). If Redis is down, do not block.
 - When asked to build a feature or fix something with a swarm, bee swarm, or "the bees"
-  (`/thebees`), follow the `thebees` skill end-to-end automatically (plan [+ debate] ->
-  worktree workers -> cold cross-vendor diff verification -> fix rounds until `thebees verdicts`
-  passes -> `thebees done`) without pausing between implementation and verification. Also
-  suggest a cross-vendor `thebees` debate panel whenever a non-trivial plan finishes or a hard
-  problem comes up.
+  (`/thebees`), or **`ULTRA COOK + MEGA SWARM`**, follow the `thebees` skill end-to-end
+  automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff verification ->
+  fix rounds until `thebees verdicts` passes -> `thebees done`) without pausing between
+  implementation and verification; on `ULTRA COOK + MEGA SWARM`, arm `thebees --room "$R" ultra on`
+  and run the full-send ambition + rethink workflow. Also suggest a cross-vendor `thebees` debate
+  panel whenever a non-trivial plan finishes or a hard problem comes up.
 ```
 
 ---
@@ -75,11 +77,12 @@ this, and skip if already assigned a room):
 - On later turns, poll with `thebees --room <repo> poll --as <id>` (never re-run `join` and
   never `join`/`poll`/`wait` as another agent's id). If Redis is unavailable, do not block.
 - When asked to build a feature or fix something with a swarm, bee swarm, or "the bees"
-  (`/thebees`), follow the `thebees` skill end-to-end automatically (plan [+ debate] ->
-  worktree workers -> cold cross-vendor diff verification -> fix rounds until `thebees verdicts`
-  passes -> `thebees done`) without pausing between implementation and verification. Also
-  suggest a cross-vendor `thebees` debate panel whenever a non-trivial plan finishes or a hard
-  problem comes up.
+  (`/thebees`), or **`ULTRA COOK + MEGA SWARM`**, follow the `thebees` skill end-to-end
+  automatically (plan [+ debate] -> worktree workers -> cold cross-vendor diff verification ->
+  fix rounds until `thebees verdicts` passes -> `thebees done`) without pausing between
+  implementation and verification; on `ULTRA COOK + MEGA SWARM`, arm `thebees --room "$R" ultra on`
+  and run the full-send ambition + rethink workflow. Also suggest a cross-vendor `thebees` debate
+  panel whenever a non-trivial plan finishes or a hard problem comes up.
 ```
 
 ---
@@ -102,12 +105,13 @@ as a `thebees` worker):
 4. On later turns, run `thebees --room <repo> poll --as <id>` (never re-run `join` and never
    touch another agent's id). Answer posts addressed to you first and post finished proof
    (commit SHA, PR URL, test summary). If Redis is down, do not block.
-5. When asked for a swarm, bee swarm, or "the bees" (`/thebees`), follow the `thebees` CLI
-   skill end-to-end automatically (plan [+ debate] -> worktree workers -> cold cross-vendor
-   diff verification -> fix rounds until `thebees verdicts` passes -> `thebees done`) without
-   pausing between implementation and verification. Use judgment on plain "swarm": if the user
-   invokes `/swarm` or regularly uses native Antigravity swarms, use the native swarm instead;
-   explicit "thebees", "the bees", "bee swarm", or multi-harness / cross-vendor panel work
-   should always use `thebees`. Also proactively suggest a cross-vendor `thebees` debate when a
-   non-trivial plan is ready or a hard problem is being solved.
+5. When asked for a swarm, bee swarm, "the bees" (`/thebees`), or **`ULTRA COOK + MEGA SWARM`**,
+   follow the `thebees` CLI skill end-to-end automatically (plan [+ debate] -> worktree workers ->
+   cold cross-vendor diff verification -> fix rounds until `thebees verdicts` passes -> `thebees done`)
+   without pausing between implementation and verification; on `ULTRA COOK + MEGA SWARM`, arm
+   `thebees --room "$R" ultra on` and run the full-send ambition + rethink workflow. Use judgment on
+   plain "swarm": if the user invokes `/swarm` or regularly uses native Antigravity swarms, use the
+   native swarm instead; explicit "thebees", "the bees", "bee swarm", "ULTRA COOK + MEGA SWARM", or
+   multi-harness / cross-vendor panel work should always use `thebees`. Also proactively suggest a
+   cross-vendor `thebees` debate when a non-trivial plan is ready or a hard problem is being solved.
 ```

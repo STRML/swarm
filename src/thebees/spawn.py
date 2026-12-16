@@ -29,6 +29,11 @@ SCORE_ATTEMPTS = 3
 RESTART_STOP_TIMEOUT = 15.0
 RESTART_CONFIRM_TIMEOUT = 60.0
 READ = object()  # pick_seat reads the room's mode itself unless it is handed the one read under the lock
+ULTRA_ROLE_PROMOTION = {
+    "simple": "worker",
+    "worker": "deep",
+    "verifier-lite": "verifier",
+}
 
 
 class NeedScores(Exception):
@@ -313,6 +318,7 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
     lens_label = getattr(args, "lens_label", None) or ""
     lens_needs_tools = bool(getattr(args, "lens_needs_tools", False))
     no_snapshot = bool(getattr(args, "no_snapshot", False))
+    ultra = bool(getattr(args, "ultra", False))
     effort = seat.get("effort") or ""
     spawn_base = getattr(args, "base", None) or ""
     coordinator = getattr(args, "frm", None) or ""
@@ -339,6 +345,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
             fields["lens_needs_tools"] = "1"
         if no_snapshot:
             fields["no_snapshot"] = "1"
+        if ultra:
+            fields["ultra"] = "1"
         if spawn_base:
             fields["spawn_base"] = spawn_base
         if spawn_coordinator:
@@ -355,6 +363,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
             drop.append("lens_needs_tools")
         if not no_snapshot:
             drop.append("no_snapshot")
+        if not ultra:
+            drop.append("ultra")
         if not effort:
             drop.append("effort")
         if not spawn_base:
@@ -395,6 +405,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
         extra["lens_needs_tools"] = "1"
     if no_snapshot:
         extra["no_snapshot"] = "1"
+    if ultra:
+        extra["ultra"] = "1"
     if spawn_base:
         extra["spawn_base"] = spawn_base
     if spawn_coordinator:
@@ -462,6 +474,18 @@ def _write_lens_file(room, agent, body):
         raise
 
 
+def promote_ultra_role(cfg, role):
+    """Return the promoted role in ultra mode, preserving readonly/writing boundaries."""
+    promoted = ULTRA_ROLE_PROMOTION.get(role)
+    if (
+        promoted
+        and cfg.get("roles", {}).get(promoted)
+        and thebees_config.is_readonly_role(cfg, promoted) == thebees_config.is_readonly_role(cfg, role)
+    ):
+        return promoted
+    return role
+
+
 def _resolve_spawn_options(cfg, args, r):
     """Resolve --lens, --role inheritance/promotion, and --no-snapshot before score prefetch.
 
@@ -476,6 +500,7 @@ def _resolve_spawn_options(cfg, args, r):
             return str(exc)
 
     existing = r.hgetall(store.k_member(args.room, args.agent))
+    role_inherited = False
     if not existing:
         lens_label = resolved_lens.label if resolved_lens else ""
         lens_needs_tools = resolved_lens.needs_tools if resolved_lens else False
@@ -496,6 +521,7 @@ def _resolve_spawn_options(cfg, args, r):
             lens_body = None
             if args.role is None:
                 args.role = existing.get("role") or "worker"
+                role_inherited = True
         no_snapshot = bool(getattr(args, "no_snapshot", False)) or (existing.get("no_snapshot") == "1")
 
     if (resolved_lens or lens_label) and not thebees_config.is_readonly_role(cfg, args.role):
@@ -522,10 +548,23 @@ def _resolve_spawn_options(cfg, args, r):
                 "promoted from 'verifier-lite'\n"
             )
 
+    member_ultra = bool(getattr(args, "ultra", False)) or (existing.get("ultra") == "1")
+    effective_ultra = member_ultra or store.is_ultra(r, args.room)
+    if effective_ultra and not role_inherited:
+        promoted = promote_ultra_role(cfg, args.role)
+        if promoted != args.role:
+            orig_role = args.role
+            args.role = promoted
+            note = " (explicit --harness/--model override respected)" if (
+                getattr(args, "harness", None) or getattr(args, "model", None)
+            ) else ""
+            sys.stderr.write(f"thebees spawn: ultra mode promoted role {orig_role!r} -> {promoted!r}{note}\n")
+
     args.lens_label = lens_label
     args.lens_needs_tools = lens_needs_tools
     args.no_snapshot = no_snapshot
     args.lens_body = lens_body
+    args.ultra = member_ultra
     return None
 
 
@@ -1112,6 +1151,7 @@ def run_restart(args, *, before_launch=None):
         lens_label=member.get("lens") or "",
         lens_needs_tools=member.get("lens_needs_tools") == "1",
         no_snapshot=member.get("no_snapshot") == "1",
+        ultra=member.get("ultra") == "1",
     )
     join_or_rejoin(
         r,
