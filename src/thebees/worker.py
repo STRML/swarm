@@ -32,7 +32,7 @@ import redis
 
 from thebees import config as thebees_config
 from thebees import spawn as thebees_spawn
-from thebees import blocks, build_cache, headroom, isolate, local, panel, rates, store, usage_live
+from thebees import blocks, build_cache, headroom, isolate, local, panel, rates, store, transcript, usage_live
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -896,7 +896,13 @@ class Worker:
         with open(paths["stdin"], "w") as f:
             f.write(stdin or "")
         done = threading.Event()
-        watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done), daemon=True)
+        seat_kind = (getattr(self, "seat", None) or {}).get("kind") or "cmd"
+        seat_label = getattr(self, "harness", None) or seat_kind
+        model_label = getattr(self, "model", None) or "-"
+        tailer = transcript.TranscriptTailer(paths["stdout"], paths["stderr"], seat_kind)
+        tailer.emit(f"── turn start: {seat_label} {model_label} ──")
+        started = time.monotonic()
+        watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done, tailer), daemon=True)
         with open(paths["stdin"]) as sin, open(paths["stdout"], "w") as sout, open(paths["stderr"], "w") as serr:
             proc = None
             idle = False
@@ -922,6 +928,10 @@ class Worker:
                 done.set()
                 if watcher.is_alive():
                     watcher.join()
+                tailer.drain(final=True)
+                elapsed = time.monotonic() - started
+                exit_code = IDLE_EXIT if (idle and killed) else (proc.returncode if proc else -1)
+                tailer.emit(f"── turn end: exit={exit_code} ({elapsed:.1f}s) ──")
         stdout, stderr = read_text(paths["stdout"]), read_text(paths["stderr"])
         self.record_model(paths["stdout"])
         if idle and killed:
@@ -1010,11 +1020,17 @@ class Worker:
             elif limit > 0 and now - last_output >= limit:
                 return proc.poll() is None
 
-    def watch_model(self, out_path, done):
-        delay = MODEL_POLL_SECS
-        while not done.wait(delay):
-            if self.record_model(out_path):
-                delay = MODEL_RECHECK_SECS
+    def watch_model(self, out_path, done, tailer=None):
+        model_every = MODEL_POLL_SECS
+        next_model_check = 0.0
+        while not done.wait(MODEL_POLL_SECS):
+            if tailer is not None:
+                tailer.drain()
+            now = time.monotonic()
+            if now >= next_model_check:
+                if self.record_model(out_path):
+                    model_every = MODEL_RECHECK_SECS
+                next_model_check = now + model_every
 
     def codex_home(self):
         return isolate.codex_home(self) if isolated(self.seat) and self.seat["kind"] == "codex" else thebees_config.codex_home()

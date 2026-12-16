@@ -655,6 +655,9 @@ def cmd_verdicts(r, args):
         archive=archive,
         is_readonly=lambda role: thebees_config.is_readonly_role(cfg, role),
     )
+    if result["exit_code"] == 0 and not archive:
+        from thebees import review_gate
+        review_gate.mark_from_verdicts(result)
     if args.json:
         print(json.dumps(result))
         return result["exit_code"]
@@ -1558,6 +1561,26 @@ def build_parser():
     options.add_argument("--track", help="only include verifiers on this track")
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
 
+    options = command("run", "one-shot headroom-routed invocation across any configured seat (no Redis required)")
+    options.add_argument("prompt", nargs="?", help="prompt text, or '-' for stdin; omit when piping stdin or using --prompt-file")
+    options.add_argument("--prompt-file", metavar="PATH", help="read prompt from PATH (or '-' for stdin)")
+    options.add_argument("--role", default=None, help="role band for seat picking (default: worker, or verifier-lite with --lens)")
+    options.add_argument("--lens", help="verifier lens name or .md path (implies --readonly and enforces lens min_role)")
+    options.add_argument("--harness", help="explicit seat override (omit to pick via headroom)")
+    options.add_argument("--model", help="explicit model override")
+    options.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
+    options.add_argument("--workspace", "--cwd", dest="workspace", default=".", help="working directory for the child CLI (default: .)")
+    options.add_argument("--base", help="git base ref for read-only snapshot seats")
+    options.add_argument("--readonly", action="store_true", help="enforce read-only sandbox and tool lockdown")
+    options.add_argument("--no-snapshot", action="store_true", help="skip workspace snapshot on tool-less read-only seats")
+    options.add_argument("--system-prompt", help="optional system prompt text")
+    options.add_argument("--system-prompt-file", metavar="PATH", help="read optional system prompt from PATH")
+    options.add_argument("--timeout", type=float, default=900.0, help="timeout in seconds (default: 900)")
+    options.add_argument("--cloud-only", action="store_true", help="skip local servers and Redis when picking seat")
+    options.add_argument("--track", help="optional track title for cross-vendor verifier picking")
+    options.add_argument("--mark-gate-sha", metavar="SHA", help="write PR review-gate marker for 40-hex SHA if output passes gate")
+    options.add_argument("--dry-run", action="store_true", help="print picked seat and command argv without running")
+
     options = command("lenses", "list built-in and user verifier lenses (no Redis needed)")
     options.add_argument("--lenses-dir", help="user lenses directory (default: $THEBEES_LENSES_DIR or ~/.config/thebees/lenses)")
 
@@ -1688,7 +1711,7 @@ split_tee_command = split_tail_command
 def _uses_room(args):
     if args.cmd in (
         "doctor", "gc", "init", "selfupdate", "self-update", "rates", "ratings",
-        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate", "queens",
+        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate", "queens", "run",
     ):
         return False
     if args.cmd == "panel" and getattr(args, "panel_action", None) == "check":
@@ -1776,6 +1799,9 @@ def main(argv=None):
     if args.cmd == "headroom":
         from thebees import headroom
         return headroom.run(args)
+    if args.cmd == "run":
+        from thebees import run_cmd
+        return run_cmd.cmd_run(args)
     if args.cmd == "spawn":
         from thebees import spawn
         return spawn.run_spawn(args)

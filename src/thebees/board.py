@@ -1369,13 +1369,38 @@ class BoardState:
     def coordinator_name(self):
         return next(filter(self.is_coordinator, self.roster()), "coordinator")
 
+    def _preferred_log_member(self):
+        current = self.member_name()
+        if current is None:
+            return None
+        if not self.is_coordinator(current):
+            return current
+        current_log = os.path.join(store.state_root(), self.room, f"{current}.log")
+        if os.path.isfile(current_log):
+            return current
+        # Coordinators normally have no worker .log file; pick a worker automatically when available.
+        candidates = [n for n in (self.active() or self.roster()) if not self.is_coordinator(n)]
+        if not candidates:
+            return current
+        working = [n for n in candidates if self.is_working(n)]
+        if working:
+            return working[0]
+        for name in candidates:
+            path = os.path.join(store.state_root(), self.room, f"{name}.log")
+            if os.path.isfile(path):
+                return name
+        return candidates[0]
+
     def toggle_log(self):
         if self.show_log:
             self.close_log()
-        elif self.member_name() is not None:
-            self.show_graph = False
-            self.show_log, self.log_name = True, None
-            self.log_return, self.focus = self.focus, "message"
+        else:
+            target = self._preferred_log_member()
+            if target is not None:
+                self.member = target
+                self.show_graph = False
+                self.show_log, self.log_name = True, None
+                self.log_return, self.focus = self.focus, "message"
 
     def close_log(self):
         self.show_log = False
@@ -2141,6 +2166,8 @@ def log_rows(path, room, name, width):
         store.ident(room)
         store.ident(name)
         lines = read_log_tail(path)
+        if not lines:
+            lines = [f"(waiting for output from {name} — live transcript updates as the worker runs)"]
     except (argparse.ArgumentTypeError, FileNotFoundError):
         lines = [f"(no log file at {path})"]
     except OSError as exc:
@@ -2581,7 +2608,7 @@ class BoardScreen(Screen):
                     self.query_one("#posts", Pane).update(posts_view(st, width, height, now), layout=False)
                 if st.finished() and (has_shimmer or (st.finished_at is not None and (now - st.finished_at) < SHIMMER_SECONDS + 0.25)):
                     self.query_one("#banner", Static).update(mission_banner(st, now))
-                if st.show_graph and self.query_one("#msg-sec").display:
+                if (st.show_graph or st.show_log) and self.query_one("#msg-sec").display:
                     self.render_message(*self.pane_size("message"), now)
         except NoMatches:
             return
@@ -2745,7 +2772,11 @@ class BoardScreen(Screen):
         if st.hive_alone:
             return 0, 0
         posts_min, message_min = MIN_POST_ROWS + 2, MIN_MESSAGE_ROWS + 2
-        if not st.message_visible or room < posts_min + message_min:
+        if not st.message_visible:
+            return room, 0
+        if room < posts_min + message_min:
+            if st.show_log or st.show_graph:
+                return 0, room
             return room, 0
         if st.show_log or st.show_graph or st.browsing:
             message = room - (room * 2 // 5)
