@@ -298,15 +298,26 @@ Triggered when the user says **`ULTRA COOK + MEGA SWARM`** (or `ultra cook` / `m
 measurement-ratcheted leap end-to-end without stopping for intermediate approval (pause only on irreversible
 external actions such as force-pushing, merging to a shared remote, or deploying to prod).
 
-1. **Arm the room immediately:**
+1. **Arm the room immediately (and open the live ULTRA board in cmux if present):**
    ```bash
    thebees --room "$R" ultra on
    ```
-   Setting `ultra on` persists `ultra_mode` on the room (surviving room rolls and archives), displays the
-   `★ ULTRA COOK` badge on `thebees board`, auto-promotes spawn role bands (`simple -> worker`, `worker -> deep`,
+   Setting `ultra on` persists `ultra_mode` on the room (surviving room rolls and archives), switches `thebees board`
+   into volcanic overdrive mode (animated flame marquee, live heat gauge, `COOKING` avatars, and molten honeycomb
+   chef-bees in hive view), auto-promotes spawn role bands (`simple -> worker`, `worker -> deep`,
    `verifier-lite -> verifier`, respecting `headroom` reserves and explicit `local only`), auto-injects
    bundled `prompts/ultra.md` (inner `/ambition` + `/rethink` protocol) into every writer worker's system prompt,
    and adds `simplifier` + the higher ultra verification bar to `thebees panel spawn`.
+
+   If the session is running inside **cmux** (`$CMUX_WORKSPACE_ID` is set and `cmux` is on `PATH`), open a non-focused
+   split pane beside this one watching the live ULTRA COOK board right after arming the room (run outside the sandbox so
+   it can reach the cmux socket; open once per room, and ignore failures so cmux never blocks the run):
+   ```bash
+   if [ -n "${CMUX_WORKSPACE_ID:-}" ] && command -v cmux >/dev/null 2>&1; then
+     cmux new-pane --workspace "$CMUX_WORKSPACE_ID" --direction right --focus false \
+       --command "exec thebees board --room $(printf '%q' "$R")" || true
+   fi
+   ```
 2. **Mandatory Phase 0 Rethink & Ambition Expansion:** Before cutting worktrees, read the real codebase, run a
    first-principles `/rethink` + `/ambition` pass, compute the physics floor / structural ceiling, and write a plan
    that delivers both what the user asked for **and** the highest-leverage structural leap beyond it (10x-100x faster
