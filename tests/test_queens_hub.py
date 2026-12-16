@@ -518,3 +518,183 @@ class TestQueensHub(unittest.TestCase):
                 rc = cli.main(["queens", "serve", "--ttl", "120", "--dev-owner", "dev@localhost"])
             self.assertEqual(rc, 0)
             self.assertEqual(mocked.call_args.kwargs["settings"].queen_ttl, 120)
+
+    def test_filtered_sse_non_matching_message_does_not_freeze_hub(self) -> None:
+        # STRML-PRBot #1: non-matching message must advance cursor so event loop never spins
+        import socket
+        import threading
+        import time
+        import uvicorn
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        cfg = queens_hub.Settings(trust_xfcc=True, allowed_domains="example.com", allow_dev_auth=False, dev_owner="")
+        server = uvicorn.Server(uvicorn.Config(queens_hub.create_app(cfg), host="127.0.0.1", port=port, log_level="error"))
+        server.install_signal_handlers = lambda: None
+        t = threading.Thread(target=server.run, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(server.started)
+            base = f"http://127.0.0.1:{port}"
+            received: list[str] = []
+            stream_ready = threading.Event()
+
+            def watch_bob() -> None:
+                with httpx.Client(timeout=5.0) as hc:
+                    with hc.stream("GET", f"{base}/v1/rooms/repo:org/app/stream?after=0&to=bob:b&limit=1", headers=BOB_XFCC) as resp:
+                        for line in resp.iter_lines():
+                            if line == ": connected":
+                                stream_ready.set()
+                            if line.startswith("data: "):
+                                received.append(line[6:])
+
+            wt = threading.Thread(target=watch_bob, daemon=True)
+            wt.start()
+            self.assertTrue(stream_ready.wait(timeout=3.0))
+            with httpx.Client(timeout=2.0) as hc:
+                # Post a non-matching message (for carol:c, not bob:b)
+                r1 = hc.post(
+                    f"{base}/v1/rooms/repo:org/app/messages",
+                    json={"from": "alice:a", "to": ["carol:c"], "body": "only carol"},
+                    headers=ALICE_XFCC,
+                )
+                self.assertEqual(r1.status_code, 201)
+                # /health must respond immediately (would time out if event loop froze)
+                for _ in range(3):
+                    rh = hc.get(f"{base}/health")
+                    self.assertEqual(rh.status_code, 200)
+                # Now post a matching message for bob:b -> watcher receives it and exits
+                r2 = hc.post(
+                    f"{base}/v1/rooms/repo:org/app/messages",
+                    json={"from": "alice:a", "to": ["bob:b"], "body": "hello bob"},
+                    headers=ALICE_XFCC,
+                )
+                self.assertEqual(r2.status_code, 201)
+            wt.join(timeout=3.0)
+            self.assertFalse(wt.is_alive())
+            self.assertEqual(len(received), 1)
+            self.assertEqual(json.loads(received[0])["body"], "hello bob")
+        finally:
+            server.should_exit = True
+            t.join(timeout=5.0)
+
+    def test_trailing_newline_regex_empty_room_segments_and_xfcc_strict_syntax(self) -> None:
+        async def fake_verify(token: str):
+            return "Alice@Example.COM" if token == "good" else None
+
+        c, _ = self._make_client(allowed_domains="example.com", trust_xfcc=True, verifier=fake_verify)
+        # STRML-PRBot #5: trailing \n rejected on queen_id, room, and ref keys; empty segments rejected
+        self.assertEqual(c.put("/v1/queens/alice:foo%0A", json={}, headers=ALICE_XFCC).status_code, 400)
+        self.assertEqual(
+            c.post("/v1/rooms/repo:org/app/messages", json={"from": "alice:foo\n", "body": "hi"}, headers=ALICE_XFCC).status_code,
+            400,
+        )
+        self.assertEqual(
+            c.post("/v1/rooms/repo:org/app/messages", json={"from": "alice:a", "refs": {"sha\n": "abc"}, "body": "hi"}, headers=ALICE_XFCC).status_code,
+            422,
+        )
+        with self.assertRaises(queens_hub.HTTPException) as cm_room:
+            queens_hub.check_room("repo:org/..\n")
+        self.assertEqual(cm_room.exception.status_code, 400)
+        self.assertIn(c.get("/v1/rooms/repo:org/..%0A/messages", headers=ALICE_XFCC).status_code, (400, 404))
+        self.assertEqual(c.get("/v1/rooms/repo:org//app/messages", headers=ALICE_XFCC).status_code, 400)
+        self.assertEqual(c.get("/v1/rooms/repo:org/app//messages", headers=ALICE_XFCC).status_code, 400)
+        # Suffix-spoofed domain rejected
+        spoof_dom = {"X-Forwarded-Client-Cert": 'Subject="CN=alice@evil-example.com"'}
+        self.assertEqual(c.get("/v1/queens", headers=spoof_dom).status_code, 403)
+        # STRML-PRBot #3: malformed/unquoted XFCC fails closed even with a valid Bearer token
+        for bad_xfcc in (
+            "garbage-not-xfcc",
+            "Subject=CN=alice@example.com",
+            'Subject="CN=unterminated',
+            'By=spiffe://x,,Subject=""',
+            "   ",
+        ):
+            self.assertEqual(
+                c.get("/v1/queens", headers={"X-Forwarded-Client-Cert": bad_xfcc, "Authorization": "Bearer good"}).status_code,
+                401,
+                f"bad XFCC should fail closed: {bad_xfcc!r}",
+            )
+        # STRML-PRBot #10: require_owner lowercases mixed-case verifier identity
+        r = c.put("/v1/queens/alice:mix", json={}, headers={"Authorization": "Bearer good"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["owner"], "alice@example.com")
+
+    def test_bearer_verifier_response_byte_cap_chunked_size_limit_and_serve_flags(self) -> None:
+        # STRML-PRBot #6: oversized (>16 KiB) verify response rejected; follow_redirects=False
+        def big_handler(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"email": "alice@example.com", "pad": "x" * (32 * 1024)})
+
+        async def run_big() -> None:
+            v = queens_hub.BearerVerifier("https://auth.example.com/verify", ttl=60.0)
+            self.assertFalse(v.client.follow_redirects)
+            await v.client.aclose()
+            v.client = httpx.AsyncClient(transport=httpx.MockTransport(big_handler), follow_redirects=False)
+            try:
+                self.assertIsNone(await v("valid-tok"))
+            finally:
+                await v.client.aclose()
+
+        asyncio.run(run_big())
+
+        # STRML-PRBot #7: chunked >64 KiB body with NO Content-Length rejected with 413
+        async def run_chunked() -> int:
+            sent: list[dict] = []
+
+            async def inner(scope, receive, send):
+                while True:
+                    msg = await receive()
+                    if not msg.get("more_body", False):
+                        break
+                await JSONResponse({"ok": True})(scope, receive, send)
+
+            chunks = [
+                {"type": "http.request", "body": b"a" * (40 * 1024), "more_body": True},
+                {"type": "http.request", "body": b"b" * (40 * 1024), "more_body": False},
+            ]
+            idx = 0
+
+            async def receive():
+                nonlocal idx
+                c = chunks[idx]
+                idx += 1
+                return c
+
+            async def send(msg):
+                sent.append(msg)
+
+            await queens_hub.SizeLimit(inner)({"type": "http", "headers": []}, receive, send)
+            return sent[0]["status"]
+
+        from fastapi.responses import JSONResponse
+        self.assertEqual(asyncio.run(run_chunked()), 413)
+
+        # Idempotent release() called twice keeps streams_by_owner clean
+        c, _ = self._make_client()
+        h = c.app.state.hub
+        _, rel = h.open_stream("idem-room", "alice@example.com")
+        self.assertEqual(h.streams_by_owner["alice@example.com"], 1)
+        rel()
+        rel()
+        self.assertNotIn("alice@example.com", h.streams_by_owner)
+
+        # STRML-PRBot #9: `queens serve` rejects dead client flags like --cert / --hub
+        with self.assertRaises(SystemExit) as cm:
+            err = io.StringIO()
+            with redirect_stderr(err):
+                cli.main(["queens", "serve", "--cert", "/tmp/x.pem"])
+        self.assertEqual(cm.exception.code, 2)
+
+        # STRML-PRBot #8: missing uvicorn inside run_server caught cleanly with exit 2
+        with mock.patch.object(queens_hub, "run_server", side_effect=ModuleNotFoundError("No module named 'uvicorn'", name="uvicorn")):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cli.main(["queens", "serve", "--dev-owner", "dev@localhost"])
+        self.assertEqual(rc, 2)
+        self.assertIn("thebees[hub]", err.getvalue())

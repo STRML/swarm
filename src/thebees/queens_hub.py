@@ -33,15 +33,16 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.background import BackgroundTask
 
-QUEEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-ROOM_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
-REF_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
+QUEEN_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
+ROOM_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}\Z")
+REF_KEY_RE = re.compile(r"\A[a-zA-Z0-9._-]{1,32}\Z")
+XFCC_KEY_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_-]*\Z")
 EMAIL_RE = re.compile(
-    r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
+    r"\A[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
     r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
-    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
+    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\Z"
 )
-BEARER_TOKEN_RE = re.compile(r"^[\x21-\x7e]{1,4096}$")
+BEARER_TOKEN_RE = re.compile(r"\A[\x21-\x7e]{1,4096}\Z")
 # Reject C0/C1 controls (except \t and \n), ANSI/OSC ESC (\x1b), CR, bidi overrides/isolates/marks,
 # zero-width/invisible formatters, Unicode line/paragraph separators, lone surrogates, and
 # Unicode Tag characters (U+E0000-U+E007F — invisible LLM prompt-injection smuggling).
@@ -51,8 +52,9 @@ FORBIDDEN_TEXT_RE = re.compile(
     r"\ud800-\udfff\U000e0000-\U000e007f]"
 )
 SINGLE_LINE_WS_RE = re.compile(r"[\t\n\r]")
-BAD_ROOM_SEGMENTS = ("..", ".")
+BAD_ROOM_SEGMENTS = ("..", ".", "")
 MAX_REQUEST = 64 * 1024  # hard HTTP body cap (bytes), enforced in ASGI middleware
+MAX_VERIFY_RESPONSE_BYTES = 16 * 1024  # cap upstream BearerVerifier JSON body
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 Status = Literal["working", "waiting", "blocked", "done"]
@@ -462,13 +464,16 @@ class Hub:
         try:
             yield ": connected\n\n"
             while True:
-                batch = [m for m in r.messages if m["id"] > cursor and self._matches(m, to)]
+                high = r.next_id - 1
+                batch = [m for m in r.messages if cursor < m["id"] <= high and self._matches(m, to)]
                 for m in batch:
                     cursor = m["id"]
                     yield f"id: {m['id']}\nevent: message\ndata: {json.dumps(m, separators=(',', ':'))}\n\n"
                     sent += 1
                     if limit is not None and sent >= limit:
                         return
+                if high > cursor:
+                    cursor = high
                 try:
                     async with r.cond:
                         await asyncio.wait_for(
@@ -525,35 +530,46 @@ def _xfcc_subjects(xfcc: str) -> Optional[List[str]]:
     Returns ``None`` if the XFCC header syntax is malformed (fail-closed), or a list
     of all non-empty ``Subject`` strings found across XFCC elements.
     """
+    if not xfcc.strip():
+        return None
     elements = _split_quoted(xfcc, ",")
-    if elements is None:
+    if elements is None or not elements:
         return None
     subjects: List[str] = []
     for elem in elements:
         elem = elem.strip()
         if not elem:
-            continue
-        pairs = _split_quoted(elem, ";")
-        if pairs is None:
             return None
+        pairs = _split_quoted(elem, ";")
+        if pairs is None or not pairs:
+            return None
+        saw_pair = False
         for pair in pairs:
             pair = pair.strip()
-            if not pair or "=" not in pair:
+            if not pair:
                 continue
+            if "=" not in pair:
+                return None
             key, val = pair.split("=", 1)
-            if key.strip() != "Subject":
+            key = key.strip()
+            if not XFCC_KEY_RE.fullmatch(key):
+                return None
+            saw_pair = True
+            if key != "Subject":
                 continue
             val = val.strip()
-            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-                val = val[1:-1]
-            if val:
-                subjects.append(val)
+            if len(val) < 2 or val[0] != '"' or val[-1] != '"':
+                return None
+            inner = val[1:-1]
+            if inner:
+                subjects.append(inner)
+        if not saw_pair:
+            return None
     return subjects
 
 
 def _valid_email(value: str) -> bool:
-    return bool(EMAIL_RE.match(value))
-
+    return bool(EMAIL_RE.fullmatch(value))
 
 def parse_xfcc_email(xfcc: str) -> Optional[str]:
     """Extract CN email from a single-subject Istio/Envoy XFCC header.
@@ -594,13 +610,14 @@ class BearerVerifier:
             raise ValueError(f"invalid verify_timeout: {timeout!r}")
         self.url = url
         self.ttl = ttl
+        self.timeout = timeout
         self.max_entries = max(1, max_entries)
         self.cache: OrderedDict[str, tuple[str, float]] = collections.OrderedDict()
         # trust_env=False prevents HTTP_PROXY / ~/.netrc from hijacking bearer verification.
         self.client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False)
 
     async def __call__(self, token: str) -> Optional[str]:
-        if not token or not BEARER_TOKEN_RE.match(token):
+        if not token or not BEARER_TOKEN_RE.fullmatch(token):
             return None
         key = hashlib.sha256(token.encode("ascii")).hexdigest()
         now = time.monotonic()
@@ -619,16 +636,21 @@ class BearerVerifier:
             self.cache.pop(key, None)
         return owner
 
+    async def _read_bounded_json(self, token: str) -> Optional[Any]:
+        async with self.client.stream("GET", self.url, headers={"Authorization": f"Bearer {token}"}) as r:
+            if r.status_code != 200:
+                return None
+            buf = bytearray()
+            async for chunk in r.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > MAX_VERIFY_RESPONSE_BYTES:
+                    return None
+        return json.loads(buf.decode("utf-8"))
+
     async def _lookup(self, token: str) -> Optional[str]:
         try:
-            r = await self.client.get(self.url, headers={"Authorization": f"Bearer {token}"})
-        except (httpx.HTTPError, UnicodeError, ValueError):
-            return None
-        if r.status_code != 200:
-            return None
-        try:
-            data = r.json()
-        except ValueError:
+            data = await asyncio.wait_for(self._read_bounded_json(token), timeout=self.timeout)
+        except (asyncio.TimeoutError, httpx.HTTPError, UnicodeError, ValueError):
             return None
         if not isinstance(data, dict):
             return None
@@ -641,14 +663,13 @@ class BearerVerifier:
 
 async def require_owner(request: Request) -> str:
     s: Settings = request.app.state.settings
-    owner = await _authenticate(request)
+    owner = (await _authenticate(request)).lower()
     if not _valid_email(owner):
         raise HTTPException(401, "Invalid identity")
     domain = owner.rsplit("@", 1)[1].lower()
     if s.domains and domain not in s.domains:
         raise HTTPException(403, f"domain {domain!r} not allowed")
     return owner
-
 
 async def _authenticate(request: Request) -> str:
     s: Settings = request.app.state.settings
@@ -681,18 +702,17 @@ async def _authenticate(request: Request) -> str:
 
 
 def check_queen_id(qid: str, owner: str) -> None:
-    if not QUEEN_RE.match(qid):
+    if not QUEEN_RE.fullmatch(qid):
         raise HTTPException(400, "queen_id must look like <username>:<name>")
-    if not hmac.compare_digest(qid.split(":", 1)[0], username(owner)):
+    if not hmac.compare_digest(qid.split(":", 1)[0].encode("utf-8"), username(owner).encode("utf-8")):
         raise HTTPException(403, "queen_id must be scoped under your own username")
 
 
 def check_room(room: str) -> None:
-    if not ROOM_RE.match(room):
+    if not ROOM_RE.fullmatch(room):
         raise HTTPException(400, "invalid room name")
     if any(seg in BAD_ROOM_SEGMENTS for seg in room.split("/")):
         raise HTTPException(400, "invalid room name")
-
 
 # ---------------------------------------------------------------- app
 

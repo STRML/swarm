@@ -1234,10 +1234,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             overrides["allow_dev_auth"] = True
         settings = queens_hub.Settings(**overrides)
         return queens_hub.run_server(host=args.host, port=port, settings=settings)
+    except ModuleNotFoundError as exc:
+        sys.stderr.write(
+            f"thebees queens serve: missing hub dependency ({exc.name}); "
+            "install with: pip install 'thebees[hub]'\n"
+        )
+        return 2
     except ValueError as exc:
         sys.stderr.write(f"thebees queens serve: {exc}\n")
         return 2
-
 
 ACTIONS = {
     "join": _cmd_join,
@@ -1347,7 +1352,11 @@ def add_arguments(options: argparse.ArgumentParser) -> None:
     )
     sub.add_argument("--bell", action="store_true", default=False, help="ring terminal bell on question/handoff/lock/verdict")
 
-    sub = action("serve", "run the hosted Queens hub HTTP/SSE server (requires thebees[hub])")
+    sub = actions.add_parser(
+        "serve",
+        help="run the hosted Queens hub HTTP/SSE server (requires thebees[hub])",
+        allow_abbrev=False,
+    )
     sub.add_argument("--host", default=os.environ.get("QUEENS_HOST", "127.0.0.1"), help="bind host (default: 127.0.0.1)")
     sub.add_argument("--port", type=int, default=None, help="bind port (default: QUEENS_PORT or 8000)")
     sub.add_argument("--allowed-domains", default=None, help="comma-separated email domains (empty = allow any)")
@@ -1365,18 +1374,16 @@ def add_arguments(options: argparse.ArgumentParser) -> None:
 
 def cmd_queens(args: argparse.Namespace) -> int:
     action = getattr(args, "queens_action", None)
-    if action == "serve":
-        if (refused := spawn.refuse_if_worker("queens serve")) is not None:
-            return refused
-        return _cmd_serve(args)
-    handler = ACTIONS.get(action) if isinstance(action, str) else None
-    if handler is None:
+    if not isinstance(action, str) or (action != "serve" and action not in ACTIONS):
         names = ", ".join([*ACTIONS, "serve"])
         sys.stderr.write(f"thebees queens: choose one of {names}\n")
         return 2
     if action in WRITE_ACTIONS:
         if (refused := spawn.refuse_if_worker(f"queens {action}")) is not None:
             return refused
+    if action == "serve":
+        return _cmd_serve(args)
+    handler = ACTIONS[action]
     try:
         qcfg = _load_queens_config()
         client = _build_client(args, qcfg)

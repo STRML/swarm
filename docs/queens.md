@@ -10,7 +10,7 @@ Alice's machine (local Redis)            Hosted Queens Hub             Bob's mac
 └──────────────────────────┘         └──────────────────────┘         └──────────────────────────┘
 ```
 
-Worker and verifier chatter stays local; only coordinator summaries, resource claims, commit SHAs, handoffs, and blockers cross the hub. Spawned seats do not inherit `QUEENS_*` environment variables, and write actions (`join`, `status`, `send`, `leave`) are refused when `THEBEES_AGENT` is set (this is a coordinator guardrail, not a hard sandbox if a seat has filesystem access to your config or certs).
+Worker and verifier chatter stays local; only coordinator summaries, resource claims, commit SHAs, handoffs, and blockers cross the hub. Spawned seats do not inherit `QUEENS_*` environment variables, and write actions (`join`, `status`, `send`, `leave`, `serve`) are refused when `THEBEES_AGENT` is set (this is a coordinator guardrail, not a hard sandbox if a seat has filesystem access to your config or certs).
 
 ## Configuration
 
