@@ -240,6 +240,30 @@ public struct HeadroomEnvelope: Equatable, Sendable, Decodable {
     /// True when `thebees` loaded an existing config file; false on built-in defaults (first run).
     public var configured: Bool { configuredFlag ?? false }
 
+    public init(
+        schema: Int? = HeadroomEnvelope.supportedSchema,
+        now: TimeInterval,
+        dailyPct: Double,
+        floorPct: Double,
+        refreshMinutes: Double,
+        best: String?,
+        vendors: [VendorSummary],
+        accounts: [AccountReading],
+        configPath: String? = nil,
+        configured: Bool = false
+    ) {
+        self.schema = schema
+        self.now = now
+        self.dailyPct = dailyPct
+        self.floorPct = floorPct
+        self.refreshMinutes = refreshMinutes
+        self.best = best
+        self.vendors = vendors
+        self.accounts = accounts
+        self.configPath = configPath
+        self.configuredFlag = configured
+    }
+
     enum CodingKeys: String, CodingKey {
         case schema, now, best, vendors, accounts
         case dailyPct = "daily_pct"

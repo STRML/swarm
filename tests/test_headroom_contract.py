@@ -1045,11 +1045,17 @@ class AccountTest(ContractCase):
                     self.assertEqual(headroom.meter_key(cfg, "c"), expected_key)
                     self.assertEqual(headroom.interactive_command(cfg, "c"), expected_cmd)
                 # Verify against the real OS `env` binary so our parser matches actual runtime behavior.
-                actual = subprocess.run(
-                    [*launcher[:-1], sys.executable, probe],
-                    env=child_env, capture_output=True, text=True, check=True,
-                ).stdout.strip()
-                self.assertEqual(actual, expected_env)
+                # GNU coreutils `env -S` keeps empty `${VAR}` expansions as an empty argv token (unlike BSD `env -S`),
+                # so only run the host `env -S` subprocess check for empty-expansion cases on macOS.
+                is_bsd_empty_expansion = any(
+                    tok in arg for arg in launcher for tok in ("OPTIONAL_ENV_FLAG", "EMPTY_ENV_FLAG")
+                )
+                if sys.platform == "darwin" or not is_bsd_empty_expansion:
+                    actual = subprocess.run(
+                        [*launcher[:-1], sys.executable, probe],
+                        env=child_env, capture_output=True, text=True, check=True,
+                    ).stdout.strip()
+                    self.assertEqual(actual, expected_env)
 
         # env -S with ${HOME} and empty/unset optional expansions shares account identity and reserve with an explicit path.
         now = time.time()
