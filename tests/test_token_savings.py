@@ -196,11 +196,16 @@ OMP_COLD_SEAT = textwrap.dedent("""\
     log = os.environ["FAKE_LOG"]
     with open(log, "a") as f:
         f.write(json.dumps({"resumed": resumed, "argv": argv, "prompt": prompt}) + "\\n")
-    subprocess.run([
-        sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
-        "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
-        "--to", "coord", "omp progress",
-    ], check=True, capture_output=True, timeout=10)
+    import contextlib, io
+    from thebees import cli as _thebees_cli
+    with contextlib.redirect_stdout(io.StringIO()):
+        _rc = _thebees_cli.main([
+            "--url", os.environ["THEBEES_REDIS_URL"],
+            "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
+            "--to", "coord", "omp progress",
+        ])
+    if _rc:
+        sys.exit(_rc)
     peak = int(os.environ.get("FAKE_PEAK_CONTEXT", "200000"))
     print(json.dumps({"type": "turn_end", "message": {
         "role": "assistant", "content": [{"type": "text", "text": "ok"}],
@@ -214,11 +219,16 @@ SIMPLE_CMD_SEAT = textwrap.dedent("""\
     log = os.environ["FAKE_LOG"]
     with open(log, "a") as f:
         f.write(json.dumps({"session": os.environ.get("THEBEES_SESSION", ""), "prompt": prompt, "pid": os.getpid()}) + "\\n")
-    subprocess.run([
-        sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
-        "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
-        "--to", "coord", "ack",
-    ], check=True, capture_output=True, timeout=10)
+    import contextlib, io
+    from thebees import cli as _thebees_cli
+    with contextlib.redirect_stdout(io.StringIO()):
+        _rc = _thebees_cli.main([
+            "--url", os.environ["THEBEES_REDIS_URL"],
+            "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
+            "--to", "coord", "ack",
+        ])
+    if _rc:
+        sys.exit(_rc)
     print(json.dumps({"type": "result", "session_id": "sess-1", "usage": {"input_tokens": 10, "output_tokens": 5}}))
 """)
 
@@ -312,9 +322,14 @@ class TokenSavingsE2EBase:
             f.write(text)
 
     def thebees(self, *args, env=None, timeout=20):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
-            capture_output=True, text=True, env={**self.env, **(env or {})}, timeout=timeout,
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        return run_cli_inproc(
+            ("--url", URL, "--room", self.room, *args),
+            env={**self.env, **(env or {})},
+            timeout=timeout,
         )
 
     def start_worker(self, agent="w1", harness="cmd", **extra_env):

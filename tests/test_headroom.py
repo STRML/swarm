@@ -20,10 +20,12 @@ from thebees import headroom
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
+    from tests.inproc_cli import run_cli_inproc
     from tests.probe_server import ProbeServer
     from tests.test_worker_e2e import SRC, URL, wait_gone
 except ModuleNotFoundError:
     from e2e_isolation import isolate_redis_keys
+    from inproc_cli import run_cli_inproc
     from probe_server import ProbeServer
     from test_worker_e2e import SRC, URL, wait_gone
 
@@ -192,9 +194,11 @@ class CliCase(unittest.TestCase):
         return path
 
     def thebees(self, *args, stdin=None, env=None):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", *args], input=stdin, capture_output=True, text=True,
-            env={**self.env, **(env or {})}, timeout=60,
+        return run_cli_inproc(
+            args,
+            stdin=stdin,
+            env={**self.env, **(env or {})},
+            timeout=60,
         )
 
     def seats(self):

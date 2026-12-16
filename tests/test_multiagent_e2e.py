@@ -41,14 +41,12 @@ class MultiAgentE2E(ThebeesE2E):
             super().tearDown()
 
     def cli(self, *args, prefix=None, expected=0):
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
         env = self.env if prefix is None else dict(self.env, THEBEES_KEY_PREFIX=prefix)
-        result = subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, *args],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=10,
-        )
+        result = run_cli_inproc(("--url", URL, *args), env=env, timeout=10)
         self.assertEqual(result.returncode, expected, f"{args}: {result.stdout}{result.stderr}")
         return result
 

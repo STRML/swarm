@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 from thebees import store
 try:
+    from tests.inproc_cli import run_cli_inproc
     from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
+    from inproc_cli import run_cli_inproc
     from test_worker_e2e import URL, ThebeesE2E, redis_up
 
 DEADLINE = 20  # seconds; only a broken CLI ever gets near it
@@ -61,11 +63,9 @@ class CliE2E(ThebeesE2E):
     # -- process helpers ----------------------------------------------------
 
     def cli(self, *argv, stdin="", **env):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", *argv],
-            input=stdin,
-            capture_output=True,
-            encoding="utf-8",
+        return run_cli_inproc(
+            argv,
+            stdin=stdin,
             env={**self.env, **env},
             timeout=DEADLINE,
         )
@@ -868,6 +868,16 @@ print(json.dumps({"decision": "prompt" if args[args.index("thebees") + 1] == "ta
         res = self.cli("--url", URL, "send", "--from", "a", "defaulted")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual([m["body"] for m in self.stored()], ["defaulted"])
+
+    def test_real_subprocess_cli_entrypoint_smoke(self):
+        """Keep real `python -m thebees` process invocation covered end-to-end."""
+        res = subprocess.run(
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "--json", "send", "--from", "a", "subproc-smoke"],
+            input="", capture_output=True, encoding="utf-8", env=self.env, timeout=DEADLINE,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["room"], self.room)
+        self.assertEqual([m["body"] for m in self.stored()], ["subproc-smoke"])
 
 
 if __name__ == "__main__":

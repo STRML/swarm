@@ -520,10 +520,11 @@ class VendorDiversityE2E(ScratchEnvMixin, ThebeesE2E):
         self.env["THEBEES_CONFIG"] = path
 
     def run_cli(self, *args):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, *args],
-            capture_output=True, text=True, env=self.env, timeout=30,
-        )
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        return run_cli_inproc(("--url", URL, *args), env=self.env, timeout=30)
 
     def spawn_member(self, *args):
         res = self.run_cli("--room", self.room, "spawn", *args)

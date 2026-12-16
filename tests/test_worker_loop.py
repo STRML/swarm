@@ -385,9 +385,14 @@ class WorkerLoopE2E(unittest.TestCase):
         return read_text(path).splitlines() if os.path.exists(path) else []
 
     def thebees(self, *args, timeout=20):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
-            capture_output=True, text=True, env=self.env, timeout=timeout,
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        return run_cli_inproc(
+            ("--url", URL, "--room", self.room, *args),
+            env=self.env,
+            timeout=timeout,
         )
 
     def start_worker(self, agent="w1", harness="cmd", **extra_env):

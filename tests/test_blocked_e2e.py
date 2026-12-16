@@ -14,6 +14,7 @@ from unittest import mock
 
 from thebees import blocks, store
 from tests.fake_blocked_seat import CREDITS, RESET, STALE
+from tests.inproc_cli import run_cli_inproc
 from tests.test_worker_e2e import ThebeesE2E, URL, redis_up
 
 
@@ -70,7 +71,8 @@ class BlockedRoom(ThebeesE2E):
         return command + (["--room", self.room] if room else []) + list(args)
 
     def run_cli(self, *args, room=True, check=True, stdin=None):
-        result = subprocess.run(self.cli(*args, room=room), input=stdin, capture_output=True, text=True, env=self.env, timeout=10)
+        argv = ["--url", URL] + (["--room", self.room] if room else []) + list(args)
+        result = run_cli_inproc(argv, stdin=stdin, env=self.env, timeout=10)
         if check:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result

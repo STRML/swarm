@@ -76,11 +76,11 @@ class LiveCase(unittest.TestCase):
         return path
 
     def thebees(self, *args, env=None):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", *args],
-            capture_output=True, text=True,
-            env={**self.env, **(env or {})}, timeout=60,
-        )
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        return run_cli_inproc(args, env={**self.env, **(env or {})}, timeout=60)
 
     def seats(self, env=None):
         res = self.thebees("--json", "headroom", env=env)

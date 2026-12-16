@@ -16,9 +16,11 @@ from unittest import mock
 from thebees import local, spawn, store
 
 try:
+    from tests.inproc_cli import run_cli_inproc
     from tests.probe_server import ProbeServer, closed_port_url
     from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
+    from inproc_cli import run_cli_inproc
     from probe_server import ProbeServer, closed_port_url
     from test_worker_e2e import URL, ThebeesE2E, redis_up
 
@@ -75,10 +77,7 @@ class LocalE2E(ThebeesE2E):
 
     def run_thebees(self, *args, room=None, timeout=60):
         argv = ["--url", URL, "--room", room or self.room, *args]
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", *argv],
-            capture_output=True, text=True, env=self.env, timeout=timeout,
-        )
+        return run_cli_inproc(argv, env=self.env, timeout=timeout)
 
     def spawn(self, *args, room=None):
         return self.run_thebees("spawn", *args, room=room)

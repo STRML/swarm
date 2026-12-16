@@ -18,8 +18,10 @@ except ImportError:  # pragma: no cover
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
+    from tests.inproc_cli import run_cli_inproc
 except ImportError:  # run from inside tests/
     from e2e_isolation import isolate_redis_keys
+    from inproc_cli import run_cli_inproc
 from thebees import store
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -84,9 +86,14 @@ FAKE_SEAT = textwrap.dedent("""\
         print(json.dumps({"type": "result", "result": text, "session_id": "s",
                           "usage": {"input_tokens": 1, "output_tokens": 1}}))
         sys.exit(0)
-    subprocess.run([sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
-                    "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
-                    "--to", "coord", "ack"], check=True, capture_output=True)
+    import contextlib, io
+    from thebees import cli as _thebees_cli
+    with contextlib.redirect_stdout(io.StringIO()):
+        _rc = _thebees_cli.main(["--url", os.environ["THEBEES_REDIS_URL"],
+                                 "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
+                                 "--to", "coord", "ack"])
+    if _rc:
+        sys.exit(_rc)
     print(json.dumps({"type": "result", "session_id": "sess-1", "total_cost_usd": 0.25,
                       "usage": {"input_tokens": 100, "output_tokens": 10,
                                 "cache_read_input_tokens": 900, "cache_creation_input_tokens": 0}}))
@@ -178,13 +185,11 @@ class ThebeesE2E(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def thebees(self, *args, stdin=None, timeout=None):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
-            input=stdin,
-            capture_output=True,
-            text=True,
+        return run_cli_inproc(
+            ("--url", URL, "--room", self.room, *args),
+            stdin=stdin,
             env=self.env,
-            timeout=timeout,
+            timeout=timeout or 60,
         )
 
     def join_coordinator(self):
