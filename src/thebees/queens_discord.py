@@ -1,0 +1,1206 @@
+"""Discord REST backend for `thebees queens`: structured Embeds + pure-stdlib PNG fingerprints.
+
+Implements the same 7-route `call()` + `events()` interface as `queens.Client` so every
+`thebees queens` subcommand and `thebees queens board` work directly over a Discord channel.
+
+URL format:
+    discord://<channel_id>[?presence=<presence_channel_id>&ttl=<seconds>&poll=<seconds>]
+"""
+from __future__ import annotations
+
+import contextlib
+import datetime
+import hashlib
+import http.client
+import json
+import math
+import re
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zlib
+from typing import Callable, Iterator
+
+from thebees import config as thebees_config
+from thebees import queens
+from thebees.ratings_fetch import NoRedirect
+
+DISCORD_API_BASE = "https://discord.com/api/v10"
+DISCORD_USER_AGENT = "DiscordBot (https://github.com/STRML/thebees, 1.0)"
+SNOWFLAKE_RE = re.compile(r"^[0-9]{15,22}\Z")
+QUEEN_RE = re.compile(r"^[A-Za-z0-9._-]+:[A-Za-z0-9._-]{1,64}\Z")
+ROOM_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}\Z")
+REF_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}\Z")
+FORBIDDEN_TEXT_RE = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f"
+    r"\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069"
+    r"\ud800-\udfff\ufeff\U000e0000-\U000e007f]"
+)
+BAD_ROOM_SEGMENTS = frozenset({"", ".", ".."})
+ALLOWED_KINDS = frozenset(queens.KINDS)
+ALLOWED_STATUSES = frozenset({"working", "waiting", "blocked", "done"})
+ENVELOPE_PREFIX = "thebees:v1|"
+DEFAULT_TTL = 300
+MIN_TTL = 30
+MAX_TTL = 86400
+DEFAULT_POLL = 3.0
+MIN_POLL = 1.0
+MAX_POLL = 60.0
+MAX_DISCORD_DESCRIPTION = 4000
+MAX_DISCORD_FOOTER = 2048
+MAX_DISCORD_EMBED_TOTAL = 6000
+MAX_SCAN_PAGES = 20
+MAX_RETRY_AFTER = 10.0
+PNG_GRID = 8
+PNG_SCALE = 8
+
+KIND_COLORS = {
+    "handoff": 0x3FB950,
+    "verdict": 0xD29922,
+    "lock": 0xF85149,
+    "question": 0xA371F7,
+    "fyi": 0x58A6FF,
+}
+STATUS_COLORS = {
+    "working": 0x3FB950,
+    "waiting": 0x58A6FF,
+    "blocked": 0xF85149,
+    "done": 0x8B949E,
+}
+STATUS_DOTS = {
+    "working": "●",
+    "waiting": "◐",
+    "blocked": "✖",
+    "done": "✓",
+}
+_ALLOWED_QUERY_KEYS = frozenset({"presence", "ttl", "poll"})
+_NO_MENTIONS = {"parse": []}
+
+
+def parse_discord_url(url: str) -> dict:
+    """Parse and strictly validate a `discord://<channel_id>[?...]` Queens backend URL."""
+    if not isinstance(url, str):
+        raise ValueError(f"discord URL must be a string, got {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "discord":
+        raise ValueError(f"expected discord:// scheme, got {url!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("discord:// URL must not contain userinfo")
+    if parsed.port is not None:
+        raise ValueError("discord:// URL must not contain a port")
+    if parsed.path not in ("", "/") or parsed.fragment:
+        raise ValueError(f"discord:// URL must not include a path or fragment: {url!r}")
+    channel_id = parsed.netloc
+    if not SNOWFLAKE_RE.fullmatch(channel_id):
+        raise ValueError(f"discord:// channel id must be a 15-22 digit snowflake, got {channel_id!r}")
+
+    presence_id = channel_id
+    ttl = DEFAULT_TTL
+    poll = DEFAULT_POLL
+    seen_keys: set[str] = set()
+    if parsed.query:
+        for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+            if key not in _ALLOWED_QUERY_KEYS:
+                raise ValueError(f"unknown discord:// query parameter {key!r}")
+            if key in seen_keys:
+                raise ValueError(f"duplicate discord:// query parameter {key!r}")
+            seen_keys.add(key)
+            if key == "presence":
+                if not SNOWFLAKE_RE.fullmatch(value):
+                    raise ValueError(f"discord:// presence channel id must be a 15-22 digit snowflake, got {value!r}")
+                presence_id = value
+            elif key == "ttl":
+                try:
+                    ttl = int(value)
+                except ValueError as exc:
+                    raise ValueError(f"discord:// ttl must be an integer, got {value!r}") from exc
+                if not (MIN_TTL <= ttl <= MAX_TTL):
+                    raise ValueError(f"discord:// ttl must be between {MIN_TTL} and {MAX_TTL}, got {ttl}")
+            elif key == "poll":
+                try:
+                    poll = float(value)
+                except ValueError as exc:
+                    raise ValueError(f"discord:// poll must be a number, got {value!r}") from exc
+                if not math.isfinite(poll) or not (MIN_POLL <= poll <= MAX_POLL):
+                    raise ValueError(f"discord:// poll must be between {MIN_POLL} and {MAX_POLL}, got {poll}")
+
+    params = []
+    if presence_id != channel_id:
+        params.append(("presence", presence_id))
+    if ttl != DEFAULT_TTL:
+        params.append(("ttl", str(ttl)))
+    if poll != DEFAULT_POLL:
+        params.append(("poll", f"{poll:g}"))
+    canonical = f"discord://{channel_id}"
+    if params:
+        canonical += "?" + urllib.parse.urlencode(params)
+    return {
+        "url": canonical,
+        "channel_id": channel_id,
+        "presence_channel_id": presence_id,
+        "ttl": ttl,
+        "poll": poll,
+    }
+
+
+def _valid_text(text: object, *, allow_newlines: bool = False) -> bool:
+    if not isinstance(text, str):
+        return False
+    if FORBIDDEN_TEXT_RE.search(text):
+        return False
+    if not allow_newlines and ("\n" in text or "\r" in text or "\t" in text):
+        return False
+    return True
+
+
+def _valid_queen_id(queen_id: object) -> bool:
+    return isinstance(queen_id, str) and bool(QUEEN_RE.fullmatch(queen_id))
+
+
+def _valid_room(room: object) -> bool:
+    if not isinstance(room, str) or not ROOM_RE.fullmatch(room):
+        return False
+    return not any(seg in BAD_ROOM_SEGMENTS for seg in room.split("/"))
+
+
+def _valid_repo(repo: object) -> bool:
+    return isinstance(repo, str) and bool(repo) and _valid_room(f"repo:{repo}")
+
+
+def _valid_refs(refs: object) -> bool:
+    if not isinstance(refs, dict):
+        return False
+    for k, v in refs.items():
+        if not isinstance(k, str) or not REF_KEY_RE.fullmatch(k):
+            return False
+        if not _valid_text(v):
+            return False
+    return True
+
+
+def canonical_fingerprint(kind_tag: str, payload: dict) -> str:
+    """Return a deterministic 16-hex SHA-256 content hash for a Queens message or presence record."""
+    blob = f"thebees:v1:{kind_tag}:".encode("utf-8") + json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _sender_rgb(sender_id: str) -> tuple[int, int, int]:
+    """Derive a vivid, deterministic RGB foreground color from `sender_id`."""
+    digest = hashlib.sha256(f"sender:{sender_id}".encode("utf-8")).digest()
+    hue = (digest[0] / 255.0) * 6.0
+    sat = 0.68
+    val = 0.92
+    sector = int(hue) % 6
+    frac = hue - math.floor(hue)
+    p = val * (1.0 - sat)
+    q = val * (1.0 - sat * frac)
+    t = val * (1.0 - sat * (1.0 - frac))
+    rgb = (
+        (val, t, p),
+        (q, val, p),
+        (p, val, t),
+        (p, q, val),
+        (t, p, val),
+        (val, p, q),
+    )[sector]
+    return int(round(rgb[0] * 255)), int(round(rgb[1] * 255)), int(round(rgb[2] * 255))
+
+
+def render_fingerprint_png(sender_id: str, fp_hex: str, *, is_presence: bool = False) -> bytes:
+    """Render a deterministic 64x64 pixel-identicon PNG (pure stdlib) with an embedded `tEXt` fingerprint."""
+    fg = _sender_rgb(sender_id)
+    bg = (22, 27, 34)
+    accent = (242, 204, 96) if is_presence else (201, 209, 217)
+    bits_digest = hashlib.sha256(f"glyph:{fp_hex}".encode("ascii")).digest()
+
+    grid = [[bg for _ in range(PNG_GRID)] for _ in range(PNG_GRID)]
+    bit_idx = 0
+    for y in range(1, PNG_GRID - 1):
+        for x in range(1, PNG_GRID // 2):
+            on = bool((bits_digest[bit_idx // 8] >> (bit_idx % 8)) & 1)
+            bit_idx += 1
+            if on:
+                grid[y][x] = fg
+                grid[y][PNG_GRID - 1 - x] = fg
+    grid[0][0] = accent
+    grid[0][PNG_GRID - 1] = accent
+    if is_presence:
+        grid[PNG_GRID - 1][0] = accent
+        grid[PNG_GRID - 1][PNG_GRID - 1] = accent
+
+    width = PNG_GRID * PNG_SCALE
+    height = PNG_GRID * PNG_SCALE
+    rows = bytearray()
+    for gy in range(PNG_GRID):
+        row = bytearray([0])
+        for gx in range(PNG_GRID):
+            r, g, b = grid[gy][gx]
+            row.extend(bytes((r, g, b)) * PNG_SCALE)
+        for _ in range(PNG_SCALE):
+            rows.extend(row)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    text_data = b"thebees-fp\x00" + fp_hex.encode("ascii", errors="ignore")
+    idat = zlib.compress(bytes(rows), level=9)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"tEXt", text_data)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _encode_multipart(payload_json: dict, filename: str, file_bytes: bytes, content_type: str = "image/png") -> tuple[bytes, str]:
+    boundary = f"thebees-{uuid.uuid4().hex}"
+    body = bytearray()
+    body.extend(f"--{boundary}\r\n".encode("ascii"))
+    body.extend(b'Content-Disposition: form-data; name="payload_json"\r\n')
+    body.extend(b"Content-Type: application/json\r\n\r\n")
+    body.extend(json.dumps(payload_json, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    body.extend(b"\r\n")
+    body.extend(f"--{boundary}\r\n".encode("ascii"))
+    body.extend(f'Content-Disposition: form-data; name="files[0]"; filename="{filename}"\r\n'.encode("ascii"))
+    body.extend(f"Content-Type: {content_type}\r\n\r\n".encode("ascii"))
+    body.extend(file_bytes)
+    body.extend(f"\r\n--{boundary}--\r\n".encode("ascii"))
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_epoch(ts: object) -> float | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    raw = ts.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def _clamp(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(limit - 1, 0)] + "…"
+
+
+def _code_span(text: str) -> str:
+    cleaned = text.replace("`", "'").replace("\r", " ").replace("\n", " ")
+    return f"`{cleaned}`"
+
+
+def _embed_char_count(embed: dict) -> int:
+    total = len(embed.get("title") or "") + len(embed.get("description") or "")
+    footer = embed.get("footer")
+    if isinstance(footer, dict):
+        total += len(footer.get("text") or "")
+    for fld in embed.get("fields") or ():
+        if isinstance(fld, dict):
+            total += len(fld.get("name") or "") + len(fld.get("value") or "")
+    return total
+
+
+def _verified_bot_author(discord_msg: dict) -> tuple[str, str] | None:
+    """Return `(author_id, canonical_owner)` only for non-webhook Discord bot messages."""
+    if discord_msg.get("webhook_id"):
+        return None
+    author = discord_msg.get("author")
+    if not isinstance(author, dict) or author.get("bot") is not True:
+        return None
+    author_id = author.get("id")
+    username = author.get("username")
+    if not isinstance(author_id, str) or not SNOWFLAKE_RE.fullmatch(author_id):
+        return None
+    if not isinstance(username, str) or not username.strip() or not _valid_text(username):
+        return None
+    return author_id, f"{username.strip()}#{author_id}"
+
+
+def _parse_envelope(discord_msg: dict, expected_tag: str) -> tuple[str, dict, dict] | None:
+    """Extract `(fp8, meta_dict, embed_dict)` from a rich Discord embed carrying a `thebees:v1` footer."""
+    embeds = discord_msg.get("embeds")
+    if not isinstance(embeds, list):
+        return None
+    for embed in embeds:
+        if not isinstance(embed, dict):
+            continue
+        etype = embed.get("type")
+        if etype is not None and etype != "rich":
+            continue
+        footer = embed.get("footer")
+        if not isinstance(footer, dict):
+            continue
+        text = footer.get("text")
+        if not isinstance(text, str) or not text.startswith(ENVELOPE_PREFIX):
+            continue
+        parts = text.split("|", 3)
+        if len(parts) != 4 or parts[1] != expected_tag:
+            continue
+        fp8 = parts[2]
+        try:
+            meta = json.loads(parts[3])
+        except ValueError:
+            continue
+        if isinstance(meta, dict):
+            return fp8, meta, embed
+    return None
+
+
+def _queen_record(
+    *,
+    queen_id: str,
+    owner: str,
+    repos: list[str],
+    env: str,
+    branch: str,
+    status: str,
+    summary: str,
+    touching: list[str],
+    harness: str,
+    model: str,
+    updated_at: str,
+    ttl: int,
+) -> dict:
+    return {
+        "queen_id": queen_id,
+        "owner": owner,
+        "repos": repos,
+        "rooms": [f"repo:{r}" for r in repos],
+        "env": env,
+        "branch": branch,
+        "status": status,
+        "summary": summary,
+        "touching": touching,
+        "harness": harness,
+        "model": model,
+        "updated_at": updated_at,
+        "last_seen": updated_at,
+        "ttl_seconds": ttl,
+    }
+
+
+def _message_record(
+    *,
+    msg_id: int,
+    room: str,
+    frm: str,
+    owner: str,
+    to: list[str],
+    cc: list[str],
+    kind: str,
+    topic: str,
+    refs: dict[str, str],
+    body: str,
+    ts: str,
+) -> dict:
+    return {
+        "id": msg_id,
+        "room": room,
+        "from": frm,
+        "owner": owner,
+        "to": to,
+        "cc": cc,
+        "kind": kind,
+        "topic": topic,
+        "refs": refs,
+        "body": body,
+        "ts": ts,
+    }
+
+
+def _validate_message_fields(room: str, frm: str, kind: str, to: list[str], cc: list[str], topic: str, refs: dict[str, str], body: str) -> str | None:
+    if not _valid_room(room):
+        return f"invalid room {room!r}"
+    if not _valid_queen_id(frm):
+        return f"invalid sender queen id {frm!r}"
+    if kind not in ALLOWED_KINDS:
+        return f"invalid message kind {kind!r}"
+    if not all(_valid_queen_id(x) for x in to):
+        return "invalid recipient in to"
+    if not all(_valid_queen_id(x) for x in cc):
+        return "invalid recipient in cc"
+    if not _valid_text(topic):
+        return "invalid control characters in topic"
+    if not _valid_refs(refs):
+        return "invalid message refs"
+    if not body or not _valid_text(body, allow_newlines=True):
+        return "empty or forbidden characters in message body"
+    if len(body) > MAX_DISCORD_DESCRIPTION:
+        return f"discord message body exceeds {MAX_DISCORD_DESCRIPTION} character embed limit"
+    return None
+
+
+def _validate_queen_fields(queen_id: str, repos: list[str], env: str, branch: str, status: str, summary: str, touching: list[str], harness: str, model: str) -> str | None:
+    if not _valid_queen_id(queen_id):
+        return f"invalid queen id {queen_id!r}"
+    if not all(_valid_repo(r) for r in repos):
+        return "invalid repo name in repos"
+    if status not in ALLOWED_STATUSES:
+        return f"invalid status {status!r}"
+    for name, val in (("env", env), ("branch", branch), ("summary", summary), ("harness", harness), ("model", model)):
+        if not _valid_text(val):
+            return f"forbidden characters in {name}"
+    if not all(_valid_text(t) for t in touching):
+        return "forbidden characters in touching"
+    return None
+
+
+def _build_message_embed(
+    room: str, frm: str, author_id: str, kind: str, to: list[str], cc: list[str], topic: str, refs: dict[str, str], body: str
+) -> tuple[dict, str, bytes]:
+    if err := _validate_message_fields(room, frm, kind, to, cc, topic, refs, body):
+        raise queens.QueensError(2, err)
+    fp_payload = {
+        "r": room, "f": frm, "a": author_id, "k": kind,
+        "to": to, "cc": cc, "tp": topic, "rf": refs, "b": body,
+    }
+    fp16 = canonical_fingerprint("msg", fp_payload)
+    fp8 = fp16[:8]
+    meta = {
+        "r": room, "f": frm, "k": kind,
+        "to": to, "cc": cc, "tp": topic, "rf": refs,
+    }
+    footer_text = f"{ENVELOPE_PREFIX}msg|{fp8}|{json.dumps(meta, sort_keys=True, separators=(',', ':'), ensure_ascii=False)}"
+    if len(footer_text) > MAX_DISCORD_FOOTER:
+        raise queens.QueensError(2, f"discord message metadata exceeds {MAX_DISCORD_FOOTER} character footer limit")
+
+    title = f"[{kind}] {room}" + (f" · {topic}" if topic else "")
+    fields = [{"name": "From", "value": _clamp(_code_span(frm), 1024), "inline": True}]
+    if to:
+        fields.append({"name": "To", "value": _clamp(", ".join(_code_span(x) for x in to), 1024), "inline": True})
+    if cc:
+        fields.append({"name": "CC", "value": _clamp(", ".join(_code_span(x) for x in cc), 1024), "inline": True})
+    if refs:
+        refs_text = " ".join(_code_span(f"{k}={v}") for k, v in refs.items())
+        fields.append({"name": "Refs", "value": _clamp(refs_text, 1024), "inline": False})
+
+    embed = {
+        "title": _clamp(title, 256),
+        "description": body,
+        "color": KIND_COLORS.get(kind, 0x58A6FF),
+        "fields": fields,
+        "thumbnail": {"url": f"attachment://fp-{fp8}.png"},
+        "footer": {"text": footer_text},
+    }
+    if _embed_char_count(embed) > MAX_DISCORD_EMBED_TOTAL:
+        raise queens.QueensError(2, f"discord embed exceeds {MAX_DISCORD_EMBED_TOTAL} character combined limit")
+    png = render_fingerprint_png(frm, fp16, is_presence=False)
+    return embed, fp8, png
+
+
+def _build_presence_embed(queen_id: str, author_id: str, payload: dict) -> tuple[dict, str, bytes, dict]:
+    repos = [str(r) for r in (payload.get("repos") or [])]
+    env = str(payload.get("env") or "")
+    branch = str(payload.get("branch") or "")
+    status = str(payload.get("status") or "working")
+    summary = str(payload.get("summary") or "")
+    touching = [str(t) for t in (payload.get("touching") or [])]
+    harness = str(payload.get("harness") or "")
+    model = str(payload.get("model") or "")
+
+    if err := _validate_queen_fields(queen_id, repos, env, branch, status, summary, touching, harness, model):
+        raise queens.QueensError(2, err)
+
+    fp_payload = {
+        "q": queen_id, "a": author_id, "rp": repos, "e": env, "br": branch,
+        "s": status, "sm": summary, "t": touching, "h": harness, "m": model,
+    }
+    fp16 = canonical_fingerprint("queen", fp_payload)
+    fp8 = fp16[:8]
+    meta = {k: v for k, v in fp_payload.items() if k != "a"}
+    footer_text = f"{ENVELOPE_PREFIX}queen|{fp8}|{json.dumps(meta, sort_keys=True, separators=(',', ':'), ensure_ascii=False)}"
+    if len(footer_text) > MAX_DISCORD_FOOTER:
+        raise queens.QueensError(2, f"discord presence record exceeds {MAX_DISCORD_FOOTER} character footer limit")
+
+    dot = STATUS_DOTS.get(status, "·")
+    fields = []
+    if repos:
+        fields.append({"name": "Repos", "value": _clamp(", ".join(_code_span(r) for r in repos), 1024), "inline": True})
+    env_branch = " · ".join(filter(None, (f"env:{env}" if env else "", branch)))
+    if env_branch:
+        fields.append({"name": "Env / Branch", "value": _clamp(_code_span(env_branch), 1024), "inline": True})
+    if harness or model:
+        fields.append({"name": "Seat", "value": _clamp(_code_span(" / ".join(filter(None, (harness, model)))), 1024), "inline": True})
+    if touching:
+        fields.append({"name": "Touching", "value": _clamp(", ".join(_code_span(t) for t in touching), 1024), "inline": False})
+
+    embed = {
+        "title": _clamp(f"{dot} {queen_id} · {status}", 256),
+        "description": _clamp(summary or "-", MAX_DISCORD_DESCRIPTION),
+        "color": STATUS_COLORS.get(status, 0x58A6FF),
+        "fields": fields,
+        "thumbnail": {"url": f"attachment://fp-{fp8}.png"},
+        "timestamp": _now_iso(),
+        "footer": {"text": footer_text},
+    }
+    if _embed_char_count(embed) > MAX_DISCORD_EMBED_TOTAL:
+        raise queens.QueensError(2, f"discord presence embed exceeds {MAX_DISCORD_EMBED_TOTAL} character combined limit")
+    png = render_fingerprint_png(queen_id, fp16, is_presence=True)
+    norm = {
+        "repos": repos, "env": env, "branch": branch, "status": status,
+        "summary": summary, "touching": touching, "harness": harness, "model": model,
+    }
+    return embed, fp8, png, norm
+
+
+def _parse_discord_message(discord_msg: dict) -> tuple[str, dict] | None:
+    """Parse and fail-closed verify a Discord bot message; returns `(author_id, message_dict)` or None."""
+    verified = _verified_bot_author(discord_msg)
+    if verified is None:
+        return None
+    author_id, owner = verified
+    raw_id = discord_msg.get("id")
+    if not isinstance(raw_id, str) or not SNOWFLAKE_RE.fullmatch(raw_id):
+        return None
+    parsed = _parse_envelope(discord_msg, "msg")
+    if parsed is None:
+        return None
+    fp8, meta, embed = parsed
+    room = meta.get("r")
+    frm = meta.get("f")
+    kind = meta.get("k")
+    to = meta.get("to")
+    cc = meta.get("cc")
+    topic = meta.get("tp")
+    refs = meta.get("rf")
+    body = embed.get("description")
+    if not isinstance(to, list) or not isinstance(cc, list) or not isinstance(refs, dict):
+        return None
+    if not all(isinstance(x, str) for x in to) or not all(isinstance(x, str) for x in cc):
+        return None
+    if not isinstance(room, str) or not isinstance(frm, str) or not isinstance(kind, str) or not isinstance(topic, str) or not isinstance(body, str):
+        return None
+    if _validate_message_fields(room, frm, kind, to, cc, topic, refs, body) is not None:
+        return None
+    expected_fp = canonical_fingerprint("msg", {
+        "r": room, "f": frm, "a": author_id, "k": kind,
+        "to": to, "cc": cc, "tp": topic, "rf": refs, "b": body,
+    })[:8]
+    if fp8 != expected_fp:
+        return None
+    ts = str(discord_msg.get("timestamp") or "")
+    if _parse_iso_epoch(ts) is None:
+        return None
+    return author_id, _message_record(
+        msg_id=int(raw_id), room=room, frm=frm, owner=owner,
+        to=to, cc=cc, kind=kind, topic=topic, refs=refs, body=body, ts=ts,
+    )
+
+
+def _parse_discord_queen(discord_msg: dict, ttl: int) -> tuple[str, str, dict, float, float] | None:
+    """Parse and fail-closed verify a Discord bot presence card.
+
+    Returns `(msg_id, author_id, queen_dict, updated_epoch, created_epoch)` or None.
+    """
+    verified = _verified_bot_author(discord_msg)
+    if verified is None:
+        return None
+    author_id, owner = verified
+    msg_id = discord_msg.get("id")
+    if not isinstance(msg_id, str) or not SNOWFLAKE_RE.fullmatch(msg_id):
+        return None
+    parsed = _parse_envelope(discord_msg, "queen")
+    if parsed is None:
+        return None
+    fp8, meta, _ = parsed
+    queen_id = meta.get("q")
+    repos = meta.get("rp")
+    env = meta.get("e")
+    branch = meta.get("br")
+    status = meta.get("s")
+    summary = meta.get("sm")
+    touching = meta.get("t")
+    harness = meta.get("h")
+    model = meta.get("m")
+    if not isinstance(repos, list) or not isinstance(touching, list):
+        return None
+    if not all(isinstance(r, str) for r in repos) or not all(isinstance(t, str) for t in touching):
+        return None
+    if not all(isinstance(v, str) for v in (queen_id, env, branch, status, summary, harness, model)):
+        return None
+    if _validate_queen_fields(queen_id, repos, env, branch, status, summary, touching, harness, model) is not None:
+        return None
+    expected_fp = canonical_fingerprint("queen", {
+        "q": queen_id, "a": author_id, "rp": repos, "e": env, "br": branch,
+        "s": status, "sm": summary, "t": touching, "h": harness, "m": model,
+    })[:8]
+    if fp8 != expected_fp:
+        return None
+    created_at = str(discord_msg.get("timestamp") or "")
+    updated_at = str(discord_msg.get("edited_timestamp") or created_at)
+    updated_epoch = _parse_iso_epoch(updated_at)
+    created_epoch = _parse_iso_epoch(created_at)
+    if updated_epoch is None or created_epoch is None:
+        return None
+    rec = _queen_record(
+        queen_id=queen_id, owner=owner, repos=repos, env=env, branch=branch,
+        status=status, summary=summary, touching=touching, harness=harness,
+        model=model, updated_at=updated_at, ttl=ttl,
+    )
+    return msg_id, author_id, rec, updated_epoch, created_epoch
+
+
+class DiscordClient:
+    """Stdlib Discord REST adapter implementing the `queens.Client` interface."""
+
+    sparse_ids = True
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        token: str = "",
+        token_refresher: Callable[[], str] | None = None,
+        ca: str = "",
+        timeout: float = 30.0,
+        sse_timeout: float = 300.0,
+        api_base: str | None = None,
+    ) -> None:
+        try:
+            spec = parse_discord_url(url)
+        except ValueError as exc:
+            raise queens.QueensError(2, str(exc)) from exc
+        if not token:
+            raise queens.QueensError(2, "discord:// backend requires a bot token via QUEENS_TOKEN or queens.token_command")
+        raw_api = api_base or DISCORD_API_BASE
+        if raw_api.startswith("discord://"):
+            raise queens.QueensError(2, f"invalid Discord API base URL {raw_api!r}")
+        try:
+            validated_api = thebees_config.validate_queens_url(raw_api)
+        except ValueError as exc:
+            raise queens.QueensError(2, str(exc)) from exc
+
+        self.url = spec["url"]
+        self.channel_id = spec["channel_id"]
+        self.presence_channel_id = spec["presence_channel_id"]
+        self.ttl = spec["ttl"]
+        self.poll_interval = spec["poll"]
+        self.token = queens._validate_token(token, "Discord bot token")
+        self._token_refresher = token_refresher
+        self._token_lock = threading.Lock()
+        self.timeout = timeout
+        self.sse_timeout = sse_timeout
+        self.api_base = validated_api
+        try:
+            self.ctx = ssl.create_default_context(cafile=ca or None)
+        except (OSError, ssl.SSLError) as exc:
+            raise queens.QueensError(2, f"cannot load CA bundle: {exc}") from exc
+        self._opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=self.ctx))
+        self._presence_msg_ids: dict[str, str] = {}
+        self._presence_lock = threading.Lock()
+        self._bot_user: dict[str, str] | None = None
+        self._pin_warned = False
+
+    def _me(self) -> tuple[str, str]:
+        """Return validated `(bot_user_id, canonical_owner)` from Discord `/users/@me`."""
+        with self._presence_lock:
+            if self._bot_user is not None:
+                return self._bot_user["id"], self._bot_user["owner"]
+        data = self._discord_request("GET", "/users/@me")
+        if not isinstance(data, dict):
+            raise queens.QueensError(1, "invalid Discord /users/@me response")
+        bot_id = data.get("id")
+        username = data.get("username")
+        if not isinstance(bot_id, str) or not SNOWFLAKE_RE.fullmatch(bot_id):
+            raise queens.QueensError(1, "invalid Discord /users/@me response: missing snowflake id")
+        if not isinstance(username, str) or not username.strip() or not _valid_text(username):
+            raise queens.QueensError(1, "invalid Discord /users/@me response: missing username")
+        owner = f"{username.strip()}#{bot_id}"
+        with self._presence_lock:
+            self._bot_user = {"id": bot_id, "owner": owner}
+        return bot_id, owner
+
+    def refresh_token(self, failed_token: str | None = None) -> bool:
+        with self._token_lock:
+            if failed_token is not None and self.token != failed_token:
+                return True
+            if self._token_refresher is None:
+                return False
+            try:
+                fresh = self._token_refresher()
+            except queens.QueensError:
+                return False
+            if not fresh or fresh == self.token:
+                return False
+            self.token = queens._validate_token(fresh, "Discord bot token")
+            with self._presence_lock:
+                self._bot_user = None
+                self._presence_msg_ids.clear()
+            return True
+
+    def _discord_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict | None = None,
+        raw_body: bytes | None = None,
+        content_type: str | None = None,
+    ) -> object:
+        for attempt in range(3):
+            used_token = self.token
+            req = urllib.request.Request(self.api_base + path, method=method)
+            req.add_header("Authorization", f"Bot {used_token}")
+            req.add_header("User-Agent", DISCORD_USER_AGENT)
+            if raw_body is not None:
+                req.data = raw_body
+                if content_type:
+                    req.add_header("Content-Type", content_type)
+            elif json_body is not None:
+                req.data = json.dumps(json_body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                req.add_header("Content-Type", "application/json")
+            try:
+                with self._opener.open(req, timeout=self.timeout) as resp:
+                    raw = resp.read(queens.MAX_RESPONSE_BYTES + 1)
+                if len(raw) > queens.MAX_RESPONSE_BYTES:
+                    raise queens.QueensError(1, "Discord API response exceeds size limit")
+                if not raw:
+                    return None
+                try:
+                    return json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise queens.QueensError(1, f"invalid JSON response from Discord API: {exc}") from exc
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and attempt == 0 and self.refresh_token(failed_token=used_token):
+                    with contextlib.suppress(Exception):
+                        exc.close()
+                    continue
+                if exc.code == 429 and attempt < 2:
+                    retry_after = 1.0
+                    try:
+                        err_raw = exc.read(queens.MAX_ERROR_BYTES)
+                        parsed_err = json.loads(err_raw.decode("utf-8", errors="replace")) if err_raw else {}
+                        if isinstance(parsed_err, dict) and isinstance(parsed_err.get("retry_after"), (int, float)):
+                            retry_after = float(parsed_err["retry_after"])
+                    except (OSError, ValueError):
+                        hdr = exc.headers.get("Retry-After") if exc.headers else None
+                        with contextlib.suppress(ValueError, TypeError):
+                            if hdr is not None:
+                                retry_after = float(hdr)
+                    with contextlib.suppress(Exception):
+                        exc.close()
+                    if not math.isfinite(retry_after) or retry_after < 0:
+                        retry_after = 1.0
+                    time.sleep(min(retry_after, MAX_RETRY_AFTER))
+                    continue
+                raise queens.QueensError(
+                    1,
+                    queens._format_http_error(exc),
+                    transient=exc.code >= 500 or exc.code == 429,
+                    status=exc.code,
+                ) from exc
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                raise queens.QueensError(
+                    3,
+                    f"cannot reach Discord API ({self.url}): {queens.field(reason)}",
+                    transient=not queens._is_tls_error(exc),
+                ) from exc
+        raise AssertionError("unreachable")
+
+    def _fetch_channel_messages(self, channel_id: str, *, after: int = 0, limit: int = 100) -> list[dict]:
+        params: dict[str, object] = {"limit": max(1, min(limit, 100))}
+        if after > 0:
+            params["after"] = str(after)
+        query = urllib.parse.urlencode(params)
+        data = self._discord_request("GET", f"/channels/{channel_id}/messages?{query}")
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]
+
+    def _fetch_channel_pins(self, channel_id: str) -> list[dict]:
+        try:
+            data = self._discord_request("GET", f"/channels/{channel_id}/pins")
+        except queens.QueensError as exc:
+            if exc.status in (403, 404):
+                return []
+            raise
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]
+
+    def _fetch_messages_after(self, channel_id: str, after: int) -> tuple[list[dict], int]:
+        """Page forward past `after` until a short page or `MAX_SCAN_PAGES`.
+
+        Returns `(raw_messages_asc, highest_discord_id_seen)`.
+        """
+        cursor = max(0, int(after))
+        seen: dict[int, dict] = {}
+        high_id = cursor
+        if cursor == 0:
+            batch = self._fetch_channel_messages(channel_id, after=0, limit=100)
+            for item in batch:
+                raw_id = item.get("id")
+                if isinstance(raw_id, str) and SNOWFLAKE_RE.fullmatch(raw_id):
+                    mid = int(raw_id)
+                    seen[mid] = item
+                    if mid > high_id:
+                        high_id = mid
+            return [seen[k] for k in sorted(seen)], high_id
+
+        for _ in range(MAX_SCAN_PAGES):
+            batch = self._fetch_channel_messages(channel_id, after=cursor, limit=100)
+            if not batch:
+                break
+            page_high = cursor
+            for item in batch:
+                raw_id = item.get("id")
+                if isinstance(raw_id, str) and SNOWFLAKE_RE.fullmatch(raw_id):
+                    mid = int(raw_id)
+                    if mid > cursor:
+                        seen[mid] = item
+                    if mid > page_high:
+                        page_high = mid
+            if page_high <= cursor:
+                break
+            cursor = page_high
+            if page_high > high_id:
+                high_id = page_high
+            if len(batch) < 100:
+                break
+        return [seen[k] for k in sorted(seen)], high_id
+
+    def _scan_presence(self, *, own_bot_id: str = "") -> tuple[list[dict], dict[str, set[str]], dict[str, list[str]]]:
+        """Scan presence cards keyed by `(author_id, queen_id)` so one bot can never overwrite another.
+
+        Returns `(active_queen_records, active_authors_by_queen_id, own_msg_ids_by_queen_id_newest_first)`.
+        """
+        raw_by_id: dict[str, dict] = {}
+        for item in self._fetch_channel_messages(self.presence_channel_id, limit=100):
+            mid = item.get("id")
+            if isinstance(mid, str) and SNOWFLAKE_RE.fullmatch(mid):
+                raw_by_id[mid] = item
+        if self.presence_channel_id == self.channel_id:
+            for item in self._fetch_channel_pins(self.presence_channel_id):
+                mid = item.get("id")
+                if isinstance(mid, str) and SNOWFLAKE_RE.fullmatch(mid):
+                    raw_by_id[mid] = item
+
+        now = time.time()
+        by_pair: dict[tuple[str, str], tuple[float, str, dict]] = {}
+        own_cards: dict[str, list[tuple[float, str]]] = {}
+        for item in raw_by_id.values():
+            parsed = _parse_discord_queen(item, self.ttl)
+            if parsed is None:
+                continue
+            msg_id, author_id, rec, updated_epoch, _ = parsed
+            qid = rec["queen_id"]
+            if now - updated_epoch <= self.ttl:
+                pair = (author_id, qid)
+                prev = by_pair.get(pair)
+                if prev is None or updated_epoch > prev[0] or (updated_epoch == prev[0] and int(msg_id) > int(prev[1])):
+                    by_pair[pair] = (updated_epoch, msg_id, rec)
+            if own_bot_id and author_id == own_bot_id:
+                own_cards.setdefault(qid, []).append((updated_epoch, msg_id))
+
+        active_records: list[dict] = []
+        active_authors: dict[str, set[str]] = {}
+        for (author_id, qid), _ in by_pair.items():
+            active_authors.setdefault(qid, set()).add(author_id)
+        for (author_id, qid), (_, _, rec) in by_pair.items():
+            if len(active_authors[qid]) > 1:
+                rec = {**rec, "queen_id": f"{qid}@{author_id[-4:]}"}
+            active_records.append(rec)
+
+        own_msg_ids: dict[str, list[str]] = {}
+        for qid, items in own_cards.items():
+            items.sort(key=lambda pair: (pair[0], int(pair[1])), reverse=True)
+            own_msg_ids[qid] = [mid for _, mid in items]
+
+        if own_bot_id:
+            with self._presence_lock:
+                for qid, mids in own_msg_ids.items():
+                    self._presence_msg_ids[qid] = mids[0]
+        return active_records, active_authors, own_msg_ids
+
+    def _put_queen(self, queen_id: str, payload: dict) -> dict:
+        bot_id, owner = self._me()
+        embed, fp8, png, norm = _build_presence_embed(queen_id, bot_id, payload)
+        with self._presence_lock:
+            cached_id = self._presence_msg_ids.get(queen_id)
+        _, _, own_msg_ids = self._scan_presence(own_bot_id=bot_id)
+        own_visible = own_msg_ids.get(queen_id, [])
+        existing_id = own_visible[0] if own_visible else None
+
+        if cached_id and not existing_id and SNOWFLAKE_RE.fullmatch(cached_id):
+            # Cached card is no longer in the scan window (deleted or scrolled off): try in-place cleanup then repost
+            with contextlib.suppress(queens.QueensError):
+                self._discord_request("DELETE", f"/channels/{self.presence_channel_id}/messages/{cached_id}")
+            with self._presence_lock:
+                self._presence_msg_ids.pop(queen_id, None)
+
+        resp = None
+        if existing_id and SNOWFLAKE_RE.fullmatch(existing_id):
+            body_bytes, ctype = _encode_multipart(
+                {
+                    "embeds": [embed],
+                    "attachments": [{"id": 0, "filename": f"fp-{fp8}.png"}],
+                    "allowed_mentions": _NO_MENTIONS,
+                },
+                f"fp-{fp8}.png",
+                png,
+            )
+            try:
+                resp = self._discord_request(
+                    "PATCH",
+                    f"/channels/{self.presence_channel_id}/messages/{existing_id}",
+                    raw_body=body_bytes,
+                    content_type=ctype,
+                )
+            except queens.QueensError as exc:
+                if exc.status in (403, 404):
+                    existing_id = None
+                    with self._presence_lock:
+                        self._presence_msg_ids.pop(queen_id, None)
+                else:
+                    raise
+
+        if not existing_id:
+            body_bytes, ctype = _encode_multipart(
+                {"embeds": [embed], "allowed_mentions": _NO_MENTIONS},
+                f"fp-{fp8}.png",
+                png,
+            )
+            resp = self._discord_request(
+                "POST",
+                f"/channels/{self.presence_channel_id}/messages",
+                raw_body=body_bytes,
+                content_type=ctype,
+            )
+            new_id = resp.get("id") if isinstance(resp, dict) else None
+            if isinstance(new_id, str) and SNOWFLAKE_RE.fullmatch(new_id):
+                with self._presence_lock:
+                    self._presence_msg_ids[queen_id] = new_id
+                if self.presence_channel_id == self.channel_id:
+                    try:
+                        self._discord_request("PUT", f"/channels/{self.presence_channel_id}/pins/{new_id}")
+                    except queens.QueensError as exc:
+                        if exc.status in (403, 404) and not self._pin_warned:
+                            self._pin_warned = True
+                            sys.stderr.write(
+                                "thebees queens: could not pin presence card (grant PIN_MESSAGES or pass ?presence=<channel_id> for busy channels)\n"
+                            )
+
+        updated_at = (
+            str(resp.get("edited_timestamp") or resp.get("timestamp") or "")
+            if isinstance(resp, dict)
+            else ""
+        ) or _now_iso()
+        return _queen_record(
+            queen_id=queen_id, owner=owner, updated_at=updated_at, ttl=self.ttl, **norm,
+        )
+
+    def _delete_queen(self, queen_id: str) -> dict:
+        if not _valid_queen_id(queen_id):
+            raise queens.QueensError(2, f"invalid queen id {queen_id!r}")
+        bot_id, _ = self._me()
+        _, active_authors, own_msg_ids = self._scan_presence(own_bot_id=bot_id)
+        with self._presence_lock:
+            cached_id = self._presence_msg_ids.pop(queen_id, None)
+        target_ids: list[str] = []
+        for mid in [*(own_msg_ids.get(queen_id, [])), *([cached_id] if cached_id else [])]:
+            if mid and SNOWFLAKE_RE.fullmatch(mid) and mid not in target_ids:
+                target_ids.append(mid)
+        if not target_ids:
+            if active_authors.get(queen_id, set()) - {bot_id}:
+                raise queens.QueensError(1, f"403 queen {queen_id!r} belongs to another owner", status=403)
+            raise queens.QueensError(1, f"404 queen {queen_id!r} not found", status=404)
+        deleted_any = False
+        for mid in target_ids:
+            try:
+                self._discord_request("DELETE", f"/channels/{self.presence_channel_id}/messages/{mid}")
+                deleted_any = True
+            except queens.QueensError as exc:
+                if exc.status != 404:
+                    raise
+        if not deleted_any:
+            raise queens.QueensError(1, f"404 queen {queen_id!r} not found", status=404)
+        return {"deleted": True}
+
+    def _list_queens(self, query: dict[str, list[str]]) -> dict:
+        active, _, _ = self._scan_presence()
+        repo = (query.get("repo") or [""])[0]
+        env = (query.get("env") or [""])[0]
+        owner = (query.get("owner") or [""])[0]
+        status = (query.get("status") or [""])[0]
+        out = []
+        for rec in active:
+            if repo and repo not in rec["repos"]:
+                continue
+            if env and rec["env"] != env:
+                continue
+            if owner and rec["owner"] != owner:
+                continue
+            if status and rec["status"] != status:
+                continue
+            out.append(rec)
+        out.sort(key=lambda r: (r["queen_id"], r["owner"]))
+        return {"queens": out}
+
+    def _list_rooms(self) -> dict:
+        active, _, _ = self._scan_presence()
+        rooms: dict[str, dict] = {}
+        for rec in active:
+            for rname in rec["rooms"]:
+                entry = rooms.setdefault(
+                    rname,
+                    {"room": rname, "queens": 0, "messages": 0, "last_id": 0},
+                )
+                entry["queens"] += 1
+        raw_msgs, _ = self._fetch_messages_after(self.channel_id, 0)
+        for item in raw_msgs:
+            parsed = _parse_discord_message(item)
+            if parsed is None:
+                continue
+            _, msg = parsed
+            entry = rooms.setdefault(
+                msg["room"],
+                {"room": msg["room"], "queens": 0, "messages": 0, "last_id": 0},
+            )
+            entry["messages"] += 1
+            if msg["id"] > entry["last_id"]:
+                entry["last_id"] = msg["id"]
+        ordered = sorted(rooms.values(), key=lambda x: (-x["queens"], -x["last_id"], x["room"]))
+        return {"rooms": ordered}
+
+    def _post_message(self, room: str, payload: dict) -> dict:
+        bot_id, owner = self._me()
+        frm = str(payload.get("from") or "")
+        kind = str(payload.get("kind") or "fyi")
+        to = [str(x) for x in (payload.get("to") or [])]
+        cc = [str(x) for x in (payload.get("cc") or [])]
+        topic = str(payload.get("topic") or "")
+        refs = {str(k): str(v) for k, v in (payload.get("refs") or {}).items()}
+        body = str(payload.get("body") or "").replace("\r\n", "\n")
+
+        embed, fp8, png = _build_message_embed(room, frm, bot_id, kind, to, cc, topic, refs, body)
+
+        body_bytes, ctype = _encode_multipart(
+            {"embeds": [embed], "allowed_mentions": _NO_MENTIONS},
+            f"fp-{fp8}.png",
+            png,
+        )
+        resp = self._discord_request(
+            "POST",
+            f"/channels/{self.channel_id}/messages",
+            raw_body=body_bytes,
+            content_type=ctype,
+        )
+        raw_id = resp.get("id") if isinstance(resp, dict) else None
+        if not isinstance(raw_id, str) or not SNOWFLAKE_RE.fullmatch(raw_id):
+            raise queens.QueensError(1, "invalid Discord response: missing message snowflake id")
+        ts = (
+            str(resp.get("timestamp") or "") if isinstance(resp, dict) else ""
+        ) or _now_iso()
+        return _message_record(
+            msg_id=int(raw_id), room=room, frm=frm, owner=owner,
+            to=to, cc=cc, kind=kind, topic=topic, refs=refs, body=body, ts=ts,
+        )
+
+    def _list_messages(self, room: str, query: dict[str, list[str]]) -> tuple[list[dict], int]:
+        if not _valid_room(room):
+            raise queens.QueensError(2, f"invalid room {room!r}")
+        after = 0
+        if "after" in query and query["after"]:
+            with contextlib.suppress(ValueError):
+                after = max(0, int(query["after"][0]))
+        limit = 50
+        if "limit" in query and query["limit"]:
+            with contextlib.suppress(ValueError):
+                limit = max(1, min(int(query["limit"][0]), 100))
+        to_filter = (query.get("to") or [""])[0]
+
+        raw_msgs, high_id = self._fetch_messages_after(self.channel_id, after)
+        matched = []
+        for item in raw_msgs:
+            parsed = _parse_discord_message(item)
+            if parsed is None:
+                continue
+            _, msg = parsed
+            if msg["room"] != room or msg["id"] <= after:
+                continue
+            if to_filter and msg["to"] and to_filter not in msg["to"] and to_filter not in msg["cc"]:
+                continue
+            matched.append(msg)
+        matched.sort(key=lambda m: m["id"])
+        if after == 0 and len(matched) > limit:
+            matched = matched[-limit:]
+        elif after > 0 and len(matched) > limit:
+            matched = matched[:limit]
+            high_id = matched[-1]["id"]
+        return matched, high_id
+
+    def call(self, method: str, path: str, data: dict | None = None) -> dict | None:
+        split = urllib.parse.urlsplit(path)
+        route = split.path
+        query = urllib.parse.parse_qs(split.query)
+
+        if route == "/v1/queens" and method == "GET":
+            return self._list_queens(query)
+        if route.startswith("/v1/queens/"):
+            queen_id = urllib.parse.unquote(route[len("/v1/queens/"):])
+            if method == "PUT":
+                return self._put_queen(queen_id, data or {})
+            if method == "DELETE":
+                return self._delete_queen(queen_id)
+        if route == "/v1/rooms" and method == "GET":
+            return self._list_rooms()
+        if route.startswith("/v1/rooms/") and route.endswith("/messages"):
+            room = urllib.parse.unquote(route[len("/v1/rooms/"):-len("/messages")])
+            if method == "POST":
+                return self._post_message(room, data or {})
+            if method == "GET":
+                msgs, next_after = self._list_messages(room, query)
+                out: dict[str, object] = {"messages": msgs}
+                if next_after > 0:
+                    out["next_after"] = next_after
+                return out
+        raise queens.QueensError(2, f"unsupported Discord backend route: {method} {route}")
+
+    def events(
+        self,
+        room: str,
+        after: int = 0,
+        to: str = "",
+        *,
+        on_malformed: Callable[[str, int | None], None] | None = None,
+    ) -> Iterator[dict]:
+        """Poll the Discord channel for new messages matching `room` until `sse_timeout` elapses."""
+        cursor = max(0, int(after))
+        deadline = time.monotonic() + self.sse_timeout
+        while True:
+            query: dict[str, list[str]] = {"after": [str(cursor)], "limit": ["100"]}
+            if to:
+                query["to"] = [to]
+            batch, high_id = self._list_messages(room, query)
+            for msg in batch:
+                if msg["id"] > cursor:
+                    cursor = msg["id"]
+                yield msg
+            if high_id > cursor:
+                cursor = high_id
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(self.poll_interval, remaining))

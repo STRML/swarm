@@ -620,16 +620,19 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def validate_queens_url(url: str) -> str:
-    """Validate a Queens hub base URL: https:// required, except loopback http://."""
+    """Validate a Queens hub URL: https://, loopback http://, or discord://<channel_id>."""
     if not isinstance(url, str):
         raise ValueError(f"hub URL must be a string, got {url!r}")
+    if url.startswith("discord://"):
+        from thebees.queens_discord import parse_discord_url
+        return parse_discord_url(url)["url"]
     try:
         parsed = urllib.parse.urlsplit(url)
         _ = parsed.port
     except ValueError as exc:
         raise ValueError(f"invalid hub URL {url!r}: {exc}") from exc
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
-        raise ValueError(f"hub URL must be https:// (or http:// on loopback), got {url!r}")
+        raise ValueError(f"hub URL must be https://, loopback http://, or discord://<channel_id>, got {url!r}")
     if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
         raise ValueError(f"hub URL must use https:// (http:// is allowed only for loopback hosts), got {url!r}")
     return url.rstrip("/")

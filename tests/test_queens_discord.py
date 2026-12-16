@@ -1,0 +1,667 @@
+from __future__ import annotations
+
+import datetime
+import http.server
+import io
+import json
+import os
+import struct
+import tempfile
+import threading
+import unittest
+import urllib.parse
+from unittest import mock
+
+from thebees import cli, config, queens, queens_board, queens_discord
+
+
+class _MockDiscordState:
+    def __init__(self) -> None:
+        self.bots: dict[str, dict] = {
+            "tok-alice": {"id": "100000000000000001", "username": "alice-queens-bot", "bot": True},
+            "tok-alice-fresh": {"id": "100000000000000001", "username": "alice-queens-bot", "bot": True},
+            "tok-bob": {"id": "100000000000000002", "username": "bob-queens-bot", "bot": True},
+        }
+        self.channels: dict[str, list[dict]] = {}
+        self.pins: dict[str, list[str]] = {}
+        self.uploads: list[tuple[str, bytes]] = []
+        self.payloads: list[dict] = []
+        self._ms_base = 1797400000000 - 1420070400000
+        self._seq = 0
+        self.rate_limit_once = False
+        self.fail_get_502_once = False
+        self.forbid_pins = False
+        self.lock = threading.Lock()
+
+    def alloc_id(self) -> str:
+        with self.lock:
+            self._seq += 1
+            # Realistic time-shaped Discord snowflake spaced 1s apart (ms << 22)
+            ms = self._ms_base + self._seq * 1000
+            return str((ms << 22) + (self._seq & 0xFFF))
+
+
+def _extract_multipart_parts(body: bytes, content_type: str) -> tuple[dict, list[tuple[str, bytes]]]:
+    boundary = content_type.split("boundary=", 1)[1].strip().encode("ascii")
+    payload: dict = {}
+    files: list[tuple[str, bytes]] = []
+    for raw_part in body.split(b"--" + boundary)[1:]:
+        if raw_part.startswith(b"--"):
+            break
+        raw_part = raw_part.lstrip(b"\r\n")
+        if raw_part.endswith(b"\r\n"):
+            raw_part = raw_part[:-2]
+        head_bytes, _, data = raw_part.partition(b"\r\n\r\n")
+        head = head_bytes.decode("utf-8", errors="replace")
+        if 'name="payload_json"' in head:
+            payload = json.loads(data.decode("utf-8"))
+        elif 'filename="' in head:
+            fname = head.split('filename="', 1)[1].split('"', 1)[0]
+            files.append((fname, data))
+    return payload, files
+
+
+class _MockDiscordHandler(http.server.BaseHTTPRequestHandler):
+    state: _MockDiscordState
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+    def _send_json(self, code: int, obj: object) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _auth_bot(self) -> dict | None:
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bot "):
+            self._send_json(401, {"message": "401: Unauthorized"})
+            return None
+        bot = self.state.bots.get(auth[4:])
+        if bot is None:
+            self._send_json(401, {"message": "401: Unauthorized"})
+            return None
+        return bot
+
+    def _read_body_payload(self) -> dict:
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length)
+        ctype = self.headers.get("Content-Type") or ""
+        if ctype.startswith("multipart/form-data"):
+            payload, files = _extract_multipart_parts(raw, ctype)
+            with self.state.lock:
+                self.state.uploads.extend(files)
+                self.state.payloads.append(payload)
+            return payload
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        with self.state.lock:
+            self.state.payloads.append(payload)
+        return payload
+
+    def do_GET(self) -> None:
+        bot = self._auth_bot()
+        if bot is None:
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/users/@me":
+            self._send_json(200, bot)
+            return
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "channels" and parts[2] == "pins":
+            cid = parts[1]
+            with self.state.lock:
+                pin_ids = set(self.state.pins.get(cid, []))
+                pinned = [m for m in self.state.channels.get(cid, []) if m["id"] in pin_ids]
+            self._send_json(200, list(reversed(pinned)))
+            return
+        if len(parts) == 3 and parts[0] == "channels" and parts[2] == "messages":
+            with self.state.lock:
+                if self.state.fail_get_502_once:
+                    self.state.fail_get_502_once = False
+                    self._send_json(502, {"message": "Bad Gateway"})
+                    return
+                msgs = list(self.state.channels.get(parts[1], []))
+            qs = urllib.parse.parse_qs(parsed.query)
+            after = int(qs["after"][0]) if "after" in qs else 0
+            limit = int(qs["limit"][0]) if "limit" in qs else 100
+            if after > 0:
+                # Discord `after` returns the oldest `limit` messages strictly after `after`, newest-first
+                newer = [m for m in msgs if int(m["id"]) > after][:limit]
+                self._send_json(200, list(reversed(newer)))
+            else:
+                self._send_json(200, list(reversed(msgs))[:limit])
+            return
+        self._send_json(404, {"message": "Not Found"})
+
+    def do_PUT(self) -> None:
+        bot = self._auth_bot()
+        if bot is None:
+            return
+        parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
+        if len(parts) == 4 and parts[0] == "channels" and parts[2] == "pins":
+            with self.state.lock:
+                if self.state.forbid_pins:
+                    self._send_json(403, {"message": "Missing Permissions"})
+                    return
+                cid, mid = parts[1], parts[3]
+                pins = self.state.pins.setdefault(cid, [])
+                if mid not in pins:
+                    pins.append(mid)
+            self.send_response(204)
+            self.end_headers()
+            return
+        self._send_json(404, {"message": "Not Found"})
+
+    def do_POST(self) -> None:
+        bot = self._auth_bot()
+        if bot is None:
+            return
+        with self.state.lock:
+            if self.state.rate_limit_once:
+                self.state.rate_limit_once = False
+                self._send_json(429, {"message": "You are being rate limited.", "retry_after": 0.01})
+                return
+        parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "channels" and parts[2] == "messages":
+            cid = parts[1]
+            payload = self._read_body_payload()
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+            msg = {
+                "id": self.state.alloc_id(),
+                "channel_id": cid,
+                "author": dict(bot),
+                "embeds": payload.get("embeds") or [],
+                "timestamp": now_iso,
+                "edited_timestamp": None,
+            }
+            with self.state.lock:
+                self.state.channels.setdefault(cid, []).append(msg)
+            self._send_json(200, msg)
+            return
+        self._send_json(404, {"message": "Not Found"})
+
+    def do_PATCH(self) -> None:
+        bot = self._auth_bot()
+        if bot is None:
+            return
+        parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
+        if len(parts) == 4 and parts[0] == "channels" and parts[2] == "messages":
+            cid, mid = parts[1], parts[3]
+            payload = self._read_body_payload()
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+            with self.state.lock:
+                for msg in self.state.channels.get(cid, []):
+                    if msg["id"] == mid:
+                        if msg["author"]["id"] != bot["id"]:
+                            self._send_json(403, {"message": "Cannot edit a message authored by another user"})
+                            return
+                        msg["embeds"] = payload.get("embeds") or []
+                        msg["edited_timestamp"] = now_iso
+                        self._send_json(200, msg)
+                        return
+            self._send_json(404, {"message": "Unknown Message"})
+            return
+        self._send_json(404, {"message": "Not Found"})
+
+    def do_DELETE(self) -> None:
+        bot = self._auth_bot()
+        if bot is None:
+            return
+        parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
+        if len(parts) == 4 and parts[0] == "channels" and parts[2] == "messages":
+            cid, mid = parts[1], parts[3]
+            with self.state.lock:
+                items = self.state.channels.get(cid, [])
+                for i, msg in enumerate(items):
+                    if msg["id"] == mid:
+                        if msg["author"]["id"] != bot["id"]:
+                            self._send_json(403, {"message": "Missing Permissions"})
+                            return
+                        items.pop(i)
+                        if mid in self.state.pins.get(cid, []):
+                            self.state.pins[cid].remove(mid)
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+            self._send_json(404, {"message": "Unknown Message"})
+            return
+        self._send_json(404, {"message": "Not Found"})
+
+
+class TestQueensDiscord(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_env = {k: os.environ.get(k) for k in ("THEBEES_AGENT", "SWARM_AGENT", "QUEENS_STATE", "QUEENS_TOKEN", "QUEENS_URL")}
+        for k in ("THEBEES_AGENT", "SWARM_AGENT", "QUEENS_TOKEN", "QUEENS_URL"):
+            os.environ.pop(k, None)
+        os.environ["QUEENS_STATE"] = os.path.join(self._tmp.name, "queens.json")
+        self.state = _MockDiscordState()
+        handler = type("Handler", (_MockDiscordHandler,), {"state": self.state})
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = self.server.server_address[1]
+        self.api_base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def _run_queens_cli(self, argv: list[str], *, token: str = "tok-alice", sse_timeout: float = 0.05) -> tuple[int, str, str]:
+        orig_cls = queens_discord.DiscordClient
+
+        def factory(url, **kw):
+            kw.setdefault("api_base", self.api_base)
+            kw.setdefault("sse_timeout", sse_timeout)
+            return orig_cls(url, **kw)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"QUEENS_TOKEN": token}, clear=False), mock.patch.object(
+            queens_discord, "DiscordClient", side_effect=factory
+        ), mock.patch.object(queens, "_load_queens_config", return_value={}), mock.patch(
+            "sys.stdout", out
+        ), mock.patch("sys.stderr", err):
+            rc = cli.main(["queens", *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_parse_discord_url_api_base_tls_and_config_integration(self) -> None:
+        ok = queens_discord.parse_discord_url(
+            "discord://123456789012345678?presence=987654321098765432&ttl=600&poll=2.5"
+        )
+        self.assertEqual(ok["channel_id"], "123456789012345678")
+        self.assertEqual(ok["presence_channel_id"], "987654321098765432")
+        self.assertEqual(ok["ttl"], 600)
+        self.assertEqual(ok["poll"], 2.5)
+        self.assertEqual(
+            config.validate_queens_url("discord://123456789012345678"),
+            "discord://123456789012345678",
+        )
+        self.assertEqual(queens_board.hub_host("discord://123456789012345678"), "discord:#123456789012345678")
+
+        for bad in (
+            "discord://not-a-snowflake",
+            "discord://12345",
+            "discord://user@123456789012345678",
+            "discord://123456789012345678/extra",
+            "discord://123456789012345678#frag",
+            "discord://123456789012345678?unknown=1",
+            "discord://123456789012345678?presence=bad",
+            "discord://123456789012345678?ttl=5",
+            "discord://123456789012345678?poll=nan",
+            "discord://123456789012345678?ttl=60&ttl=120",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    config.validate_queens_url(bad)
+
+        with self.assertRaises(queens.QueensError) as ctx:
+            queens_discord.DiscordClient("discord://123456789012345678", token="")
+        self.assertEqual(ctx.exception.code, 2)
+
+        # Non-loopback cleartext http:// api_base must fail closed
+        with self.assertRaises(queens.QueensError) as ctx2:
+            queens_discord.DiscordClient(
+                "discord://123456789012345678", token="tok-alice", api_base="http://evil.example/api"
+            )
+        self.assertEqual(ctx2.exception.code, 2)
+
+    def test_render_fingerprint_png_is_valid_deterministic_with_text_chunk(self) -> None:
+        fp = queens_discord.canonical_fingerprint("msg", {"r": "repo:org/app", "b": "hello"})
+        png1 = queens_discord.render_fingerprint_png("alice:api", fp, is_presence=False)
+        png2 = queens_discord.render_fingerprint_png("alice:api", fp, is_presence=False)
+        png_other = queens_discord.render_fingerprint_png("bob:api", fp, is_presence=False)
+        self.assertEqual(png1, png2)
+        self.assertNotEqual(png1, png_other)
+        self.assertTrue(png1.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(png1.endswith(b"IEND\xaeB`\x82"))
+        width, height = struct.unpack(">II", png1[16:24])
+        self.assertEqual((width, height), (64, 64))
+        self.assertIn(b"thebees-fp\x00" + fp.encode("ascii"), png1)
+
+    def test_cli_and_board_end_to_end_with_snowflakes_and_reconnect(self) -> None:
+        chan = "123456789012345678"
+        url = f"discord://{chan}?ttl=120&poll=1"
+
+        rc, out, err = self._run_queens_cli([
+            "join", "--hub", url, "--id", "alice:api", "--repo", "org/app",
+            "--env", "staging", "--branch", "feat/a", "--summary", "running tests", "--json",
+        ])
+        self.assertEqual(rc, 0, err)
+        joined = json.loads(out)
+        self.assertEqual(joined["owner"], "alice-queens-bot#100000000000000001")
+        self.assertEqual(joined["rooms"], ["repo:org/app"])
+        self.assertEqual(len(self.state.pins[chan]), 1)
+        self.assertEqual(self.state.payloads[-1]["allowed_mentions"], {"parse": []})
+
+        # `queens status` updates the pinned presence card in place with a fresh PNG upload
+        rc, out, err = self._run_queens_cli(["status", "--hub", url, "--id", "alice:api", "tests green", "--state", "waiting"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.state.channels[chan]), 1)
+        self.assertEqual(len(self.state.uploads), 2)
+
+        # Send 5 messages through real `queens send` (verifies `ts` contract + 429 retry)
+        self.state.rate_limit_once = True
+        sent_ids = []
+        for i in range(5):
+            rc, out, err = self._run_queens_cli([
+                "send", "--hub", url, "--room", "repo:org/app", "--id", "alice:api",
+                "--to", "bob:ui", "--kind", "handoff", "--topic", "deploy", "--ref", f"n={i}",
+                "--json", f"msg-{i}",
+            ])
+            self.assertEqual(rc, 0, err)
+            rec = json.loads(out)
+            self.assertTrue(rec["ts"])
+            self.assertEqual(rec["owner"], "alice-queens-bot#100000000000000001")
+            sent_ids.append(rec["id"])
+
+        # `queens rooms` reports exact queens/messages counts (not 0)
+        rc, out, err = self._run_queens_cli(["rooms", "--hub", url, "--json"])
+        self.assertEqual(rc, 0, err)
+        rooms = json.loads(out)["rooms"]
+        self.assertEqual(rooms[0]["room"], "repo:org/app")
+        self.assertEqual(rooms[0]["queens"], 1)
+        self.assertEqual(rooms[0]["messages"], 5)
+
+        # `queens_board` snapshot & preview with sparse snowflakes return ALL 5 posts (not 1)
+        bob_client = queens_discord.DiscordClient(url, token="tok-bob", api_base=self.api_base, sse_timeout=0.05)
+        snap = queens_board.fetch_room_snapshot(bob_client, "repo:org/app", limit=50)
+        self.assertEqual([p.body for p in snap.posts], [f"msg-{i}" for i in range(5)])
+        preview = queens_board.fetch_room_preview(bob_client, "repo:org/app", limit=12, last_id=sent_ids[-1])
+        self.assertEqual([p.body for p in preview["posts"]], [f"msg-{i}" for i in range(5)])
+        hub_snap = queens_board.fetch_hub_snapshot(bob_client)
+        self.assertEqual(hub_snap.rooms[0]["queens"], 1)
+        self.assertEqual(hub_snap.rooms[0]["messages"], 5)
+
+        # `queens tail` honors --to filter and --limit newest-first slicing
+        rc, out, err = self._run_queens_cli([
+            "tail", "--hub", url, "--room", "repo:org/app", "--to", "carol:x", "--json",
+        ], token="tok-bob")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["messages"], [])
+
+        rc, out, err = self._run_queens_cli([
+            "tail", "--hub", url, "--room", "repo:org/app", "--to", "bob:ui", "--limit", "2", "--json",
+        ], token="tok-bob")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([m["body"] for m in json.loads(out)["messages"]], ["msg-3", "msg-4"])
+
+        # Continuous `queens watch` reconnects on a transient 502 instead of exiting
+        self.state.fail_get_502_once = True
+        sleep_calls = [0]
+
+        def fake_sleep(_sec):
+            sleep_calls[0] += 1
+            if sleep_calls[0] >= 2:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(queens.time, "sleep", side_effect=fake_sleep):
+            rc, out, err = self._run_queens_cli([
+                "watch", "--hub", url, "--room", "repo:org/app", "--to", "bob:ui", "--json",
+            ], token="tok-bob")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("reconnecting", err)
+        self.assertIn("msg-4", out)
+
+        # `queens leave` removes alice's card and cleans up local state
+        rc, out, err = self._run_queens_cli(["leave", "--hub", url, "--id", "alice:api"])
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self._run_queens_cli(["who", "--hub", url, "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["queens"], [])
+
+    def test_pagination_past_100_non_matching_messages_and_single_channel_pin_durability(self) -> None:
+        chan = "123456789012345678"
+        url = f"discord://{chan}?ttl=300&poll=1"
+        alice = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base, sse_timeout=0.05)
+
+        alice.call("PUT", "/v1/queens/alice:api", {
+            "repos": ["org/app"], "summary": "holding staging", "status": "working",
+        })
+        first = alice.call("POST", "/v1/rooms/repo:org/app/messages", {
+            "from": "alice:api", "to": ["bob:ui"], "kind": "fyi", "body": "first-a",
+        })
+        # Flood 110 messages in another room so the presence card and `first` scroll past 100 messages
+        for i in range(110):
+            alice.call("POST", "/v1/rooms/repo:other/noise/messages", {
+                "from": "alice:api", "to": [], "kind": "fyi", "body": f"noise-{i}",
+            })
+        second = alice.call("POST", "/v1/rooms/repo:org/app/messages", {
+            "from": "alice:api", "to": ["bob:ui"], "kind": "fyi", "body": "second-a",
+        })
+
+        # Single-channel pinned presence card is still visible in `who` past 110 messages
+        who = alice.call("GET", "/v1/queens")["queens"]
+        self.assertEqual([q["queen_id"] for q in who], ["alice:api"])
+
+        # Fresh client instance (empty in-memory cache) finds the pinned card and PATCHes in place
+        fresh_alice = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base, sse_timeout=0.05)
+        before_count = len(self.state.channels[chan])
+        fresh_alice.call("PUT", "/v1/queens/alice:api", {
+            "repos": ["org/app"], "summary": "still here", "status": "waiting",
+        })
+        self.assertEqual(len(self.state.channels[chan]), before_count)
+
+        # `events()` pages forward across all 110 noise messages and delivers `second-a`
+        bob = queens_discord.DiscordClient(url, token="tok-bob", api_base=self.api_base, sse_timeout=0.05)
+        streamed = list(bob.events("repo:org/app", after=first["id"], to="bob:ui"))
+        self.assertEqual([m["id"] for m in streamed], [second["id"]])
+
+        burst_cursor = second["id"]
+        now_iso = queens_discord._now_iso()
+        burst_ids = []
+        for i in range(150):
+            emb, _, _ = queens_discord._build_message_embed(
+                "repo:org/burst", "alice:api", "100000000000000001", "fyi", [], [], "", {}, f"burst-{i}",
+            )
+            mid = self.state.alloc_id()
+            burst_ids.append(int(mid))
+            self.state.channels[chan].append({
+                "id": mid, "channel_id": chan, "author": dict(self.state.bots["tok-alice"]),
+                "embeds": [emb], "timestamp": now_iso, "edited_timestamp": None,
+            })
+        bob_fast = queens_discord.DiscordClient(url, token="tok-bob", api_base=self.api_base, sse_timeout=0.3)
+        bob_fast.poll_interval = 0.01
+        got_burst = []
+        for msg in bob_fast.events("repo:org/burst", after=burst_cursor):
+            got_burst.append(msg["id"])
+            if len(got_burst) >= 150:
+                break
+        self.assertEqual(got_burst, burst_ids)
+
+        gap_cursor = burst_ids[-1]
+        for i in range(2150):
+            emb, _, _ = queens_discord._build_message_embed(
+                "repo:other/flood", "alice:api", "100000000000000001", "fyi", [], [], "", {}, f"flood-{i}",
+            )
+            self.state.channels[chan].append({
+                "id": self.state.alloc_id(), "channel_id": chan, "author": dict(self.state.bots["tok-alice"]),
+                "embeds": [emb], "timestamp": now_iso, "edited_timestamp": None,
+            })
+        tail_msg = alice.call("POST", "/v1/rooms/repo:org/burst/messages", {
+            "from": "alice:api", "kind": "fyi", "body": "after-2150-gap",
+        })
+        snap1 = queens_board.fetch_room_snapshot(bob, "repo:org/burst", after=gap_cursor, limit=50)
+        self.assertEqual(snap1.posts, [])
+        self.assertGreater(snap1.last_id, gap_cursor)
+        snap2 = queens_board.fetch_room_snapshot(bob, "repo:org/burst", after=snap1.last_id, limit=50)
+        self.assertEqual([p.msg_id for p in snap2.posts], [tail_msg["id"]])
+
+        self.state.forbid_pins = True
+        self.state.pins[chan] = []
+        warn_err = io.StringIO()
+        with mock.patch("sys.stderr", warn_err):
+            alice2 = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base)
+            alice2.call("PUT", "/v1/queens/alice:nopin", {"repos": ["org/app"], "summary": "v1", "status": "working"})
+            self.assertIn("could not pin presence card", warn_err.getvalue())
+            old_card_id = alice2._presence_msg_ids["alice:nopin"]
+            for i in range(105):
+                emb, _, _ = queens_discord._build_message_embed(
+                    "repo:other/scroll", "alice:api", "100000000000000001", "fyi", [], [], "", {}, f"s-{i}",
+                )
+                self.state.channels[chan].append({
+                    "id": self.state.alloc_id(), "channel_id": chan, "author": dict(self.state.bots["tok-alice"]),
+                    "embeds": [emb], "timestamp": now_iso, "edited_timestamp": None,
+                })
+            # Foreign shadow card while Alice's card scrolled off must NOT 403 Alice's heartbeat or send
+            bob.call("PUT", "/v1/queens/alice:nopin", {"repos": ["org/app"], "summary": "shadow", "status": "done"})
+            alice2.call("PUT", "/v1/queens/alice:nopin", {"repos": ["org/app"], "summary": "v2", "status": "working"})
+            alice2.call("POST", "/v1/rooms/repo:org/app/messages", {"from": "alice:nopin", "kind": "fyi", "body": "still-ok"})
+            self.assertNotIn(old_card_id, [m["id"] for m in self.state.channels[chan]])
+            who_ids = [q["queen_id"] for q in alice2.call("GET", "/v1/queens")["queens"]]
+            self.assertIn("alice:nopin@0001", who_ids)
+            self.assertIn("alice:nopin@0002", who_ids)
+
+    def test_security_ownership_webhooks_tampering_validation_and_refresh(self) -> None:
+        chan = "123456789012345678"
+        pres = "987654321098765432"
+        url = f"discord://{chan}?presence={pres}&ttl=120&poll=1"
+
+        alice = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base)
+        bob = queens_discord.DiscordClient(url, token="tok-bob", api_base=self.api_base)
+
+        alice.call("PUT", "/v1/queens/alice:api", {
+            "repos": ["org/app"], "env": "staging", "summary": "mine", "touching": ["a.py"], "status": "working",
+        })
+
+        # Cross-bot DELETE fails closed with 403; missing queen returns 404
+        with self.assertRaises(queens.QueensError) as c_del:
+            bob.call("DELETE", "/v1/queens/alice:api")
+        self.assertEqual(c_del.exception.status, 403)
+
+        with self.assertRaises(queens.QueensError) as c_404:
+            alice.call("DELETE", "/v1/queens/alice:missing")
+        self.assertEqual(c_404.exception.status, 404)
+
+        # Backdated PATCH of an earlier Bob card disambiguates BOTH on who & board (never replaces Alice)
+        bob_embed, _, _, _ = queens_discord._build_presence_embed(
+            "alice:api", "100000000000000002", {"repos": ["org/app"], "status": "done", "summary": "forged"}
+        )
+        now_iso = queens_discord._now_iso()
+        old_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        self.state.channels[pres].append({
+            "id": self.state.alloc_id(),
+            "author": dict(self.state.bots["tok-bob"]),
+            "embeds": [bob_embed],
+            "timestamp": old_iso,
+            "edited_timestamp": now_iso,
+        })
+        # Tampered presence card (valid tag, wrong fp8 in parts[2]) must be dropped by fp check
+        fp_parts = bob_embed["footer"]["text"].split("|", 3)
+        fp_parts[2] = "00000000"
+        bad_pres_embed = {**bob_embed, "footer": {"text": "|".join(fp_parts)}}
+        self.state.channels[pres].append({
+            "id": self.state.alloc_id(),
+            "author": dict(self.state.bots["tok-bob"]),
+            "embeds": [bad_pres_embed],
+            "timestamp": now_iso,
+            "edited_timestamp": now_iso,
+        })
+        who = alice.call("GET", "/v1/queens")["queens"]
+        self.assertEqual({q["queen_id"] for q in who}, {"alice:api@0001", "alice:api@0002"})
+        st = queens_board.QueensBoardState("repo:org/app", url)
+        st.apply(queens_board.RoomSnapshot(room="repo:org/app", queens=who, all_queens=who))
+        self.assertEqual(st.queens["alice:api@0001"]["summary"], "mine")
+        self.assertEqual(st.queens["alice:api@0002"]["summary"], "forged")
+        alice.call("PUT", "/v1/queens/alice:api", {"repos": ["org/app"], "env": "staging", "summary": "still mine", "status": "working"})
+        self.assertEqual(self.state.payloads[-1]["attachments"][0]["id"], 0)
+
+        # CRLF body normalizes cleanly to LF and verifies on read
+        good = alice.call("POST", "/v1/rooms/repo:org/app/messages", {
+            "from": "alice:api", "kind": "fyi", "body": "clean\r\nline2",
+        })
+        self.assertEqual(good["body"], "clean\nline2")
+        orig_msg = dict(self.state.channels[chan][-1])
+        wh_msg = {**orig_msg, "id": self.state.alloc_id(), "webhook_id": "999999999999999999"}
+        human_msg = {**orig_msg, "id": self.state.alloc_id(), "author": {**orig_msg["author"], "bot": False}}
+        tampered = {
+            **orig_msg,
+            "id": self.state.alloc_id(),
+            "embeds": [{**orig_msg["embeds"][0], "description": "TAMPERED"}],
+        }
+        self.state.channels[chan].extend([wh_msg, human_msg, tampered])
+        msgs = bob.call("GET", "/v1/rooms/repo:org/app/messages")["messages"]
+        self.assertEqual([m["id"] for m in msgs], [good["id"]])
+
+        dup_embed, _, _, _ = queens_discord._build_presence_embed(
+            "alice:api", "100000000000000001", {"repos": ["org/app"], "summary": "dup", "status": "working"}
+        )
+        self.state.channels[pres].append({
+            "id": self.state.alloc_id(), "author": dict(self.state.bots["tok-alice"]),
+            "embeds": [dup_embed], "timestamp": now_iso, "edited_timestamp": now_iso,
+        })
+        alice.call("DELETE", "/v1/queens/alice:api")
+        self.assertEqual([q for q in alice.call("GET", "/v1/queens")["queens"] if q["owner"].startswith("alice-")], [])
+        msgs_after_leave = bob.call("GET", "/v1/rooms/repo:org/app/messages")["messages"]
+        self.assertEqual([m["id"] for m in msgs_after_leave], [good["id"]])
+        self.assertEqual(msgs_after_leave[0]["owner"], "alice-queens-bot#100000000000000001")
+
+        # Egress rejects control chars, bare \r, \t in metadata, Unicode tag smuggling, bad rooms, and >6000 combined embed
+        for bad_payload in (
+            {"from": "alice:api", "kind": "fyi", "body": "hi \U000e0049hidden"},
+            {"from": "alice:api", "kind": "fyi", "body": "hi \x1b]52;c;abc\x07"},
+            {"from": "alice:api", "kind": "fyi", "body": "ok\rFAKE"},
+            {"from": "alice:api", "kind": "fyi", "topic": "bad\ttopic", "body": "ok"},
+            {"from": "alice:api", "kind": "fyi", "body": "x" * 4001},
+            {"from": "alice:api", "kind": "fyi", "body": "x" * 3990, "refs": {f"k{i}": "v" * 40 for i in range(25)}, "to": [f"u:q{i}" for i in range(40)]},
+        ):
+            with self.assertRaises(queens.QueensError) as ctx:
+                alice.call("POST", "/v1/rooms/repo:org/app/messages", bad_payload)
+            self.assertEqual(ctx.exception.code, 2)
+
+        with self.assertRaises(queens.QueensError) as bad_room:
+            alice.call("POST", "/v1/rooms/repo:org/..%2Fevil/messages", {"from": "alice:api", "kind": "fyi", "body": "ok"})
+        self.assertEqual(bad_room.exception.code, 2)
+
+        alice.call("PUT", "/v1/queens/alice:solo", {"repos": ["org/app"], "summary": "ok", "status": "working"})
+        alice.call("POST", "/v1/rooms/repo:org/app/messages", {
+            "from": "alice:solo", "kind": "fyi", "refs": {"note": "a` [link](https://x) `b"}, "body": "safe",
+        })
+        refs_field = self.state.channels[chan][-1]["embeds"][0]["fields"][-1]["value"]
+        self.assertEqual(refs_field.count("`"), 2)
+
+        # Direct PATCH 404 (card deleted between scan and PATCH) falls back to POST creating a fresh card
+        orig_scan = alice._scan_presence
+
+        def scan_then_delete(*, own_bot_id=""):
+            res = orig_scan(own_bot_id=own_bot_id)
+            self.state.channels[pres].clear()
+            return res
+
+        with mock.patch.object(alice, "_scan_presence", side_effect=scan_then_delete):
+            alice.call("PUT", "/v1/queens/alice:solo", {"repos": ["org/app"], "summary": "recreated", "status": "working"})
+        self.assertEqual(len(self.state.channels[pres]), 1)
+
+        # 401 refresh rotates token and clears cached bot identity
+        refreshed = queens_discord.DiscordClient(
+            url, token="tok-stale", token_refresher=lambda: "tok-alice-fresh", api_base=self.api_base,
+        )
+        res = refreshed.call("GET", "/v1/queens")
+        self.assertEqual(len(res["queens"]), 1)
+        self.assertEqual(refreshed.token, "tok-alice-fresh")
+
+        # Lazy TTL hides stale presence cards
+        stale_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=3600)).isoformat().replace("+00:00", "Z")
+        self.state.channels[pres][0]["timestamp"] = stale_iso
+        self.state.channels[pres][0]["edited_timestamp"] = stale_iso
+        self.assertEqual(alice.call("GET", "/v1/queens")["queens"], [])
+
+    def test_build_client_routes_discord_url_to_discord_client(self) -> None:
+        args = queens.argparse.Namespace(hub="discord://123456789012345678", cert="", key="", ca="")
+        with mock.patch.dict(os.environ, {"QUEENS_TOKEN": "tok-alice"}, clear=False):
+            client = queens._build_client(args, {})
+        self.assertIsInstance(client, queens_discord.DiscordClient)
+        self.assertEqual(client.channel_id, "123456789012345678")
+
+
+if __name__ == "__main__":
+    unittest.main()

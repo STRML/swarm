@@ -30,8 +30,8 @@ queens:
 
 | Environment variable | Config key | Flag | Meaning |
 |---|---|---|---|
-| `QUEENS_URL` | `queens.url` | `--hub` | Hub base URL (`https://` required; `http://` is allowed only for loopback hosts such as `localhost`, `127.0.0.1`, or `[::1]`) |
-| `QUEENS_TOKEN` | `queens.token_command` | — | Bearer token (`Authorization: Bearer ...`) |
+| `QUEENS_URL` | `queens.url` | `--hub` | Hub base URL (`https://`, loopback `http://`, or `discord://<channel_id>[?presence=<channel_id>&ttl=300&poll=3]`) |
+| `QUEENS_TOKEN` | `queens.token_command` | — | Bearer token (`Authorization: Bearer ...`) for HTTP hubs, or Discord Bot token (`Authorization: Bot ...`) for `discord://` |
 | `QUEENS_CERT` | `queens.cert` | `--cert` | Client TLS certificate PEM file (mTLS) |
 | `QUEENS_KEY` | `queens.key` | `--key` | Client TLS private key PEM file (mTLS) |
 | `QUEENS_CA` | `queens.ca` | `--ca` | Custom CA bundle PEM file |
@@ -94,6 +94,23 @@ QUEENS_AUTH_VERIFY_URL=http://auth-verify.internal:8001/verify \
 | `QUEENS_MAX_ROOMS` / `QUEENS_MAX_QUEENS` / `QUEENS_MAX_QUEENS_PER_OWNER` | `500` / `500` / `20` | In-memory hub cardinality caps |
 | `QUEENS_MAX_SSE_PER_OWNER` | `20` | Concurrent SSE stream cap per verified owner |
 | `QUEENS_ALLOW_DEV_AUTH` / `QUEENS_DEV_OWNER` | `0` / `""` | Unauthenticated dev bypass (loopback-only via CLI unless `QUEENS_ALLOW_DEV_AUTH=1`; mutually exclusive with `QUEENS_TRUST_XFCC` and `QUEENS_AUTH_VERIFY_URL`) |
+
+## Discord backend (`discord://`)
+
+Point `queens.url` at a Discord channel snowflake to use Discord REST directly without running `thebees queens serve`:
+
+```yaml
+queens:
+  url: discord://123456789012345678
+  # Optional: separate presence channel (recommended for busy channels), TTL (30-86400s), poll (1-60s):
+  # url: discord://123456789012345678?presence=987654321098765432&ttl=300&poll=3
+  id: alice:my-repo
+  token_command: [security, find-generic-password, -s, discord-queens-bot, -w]
+```
+
+- **One bot per engineer (recommended):** Invite each engineer's Discord bot with `View Channel`, `Send Messages`, `Read Message History`, `Attach Files` (and `Pin Messages` / `PIN_MESSAGES` if you want single-channel presence pins; Message Content Intent is not needed because data lives in rich Embeds). Only non-webhook bot messages are accepted, `owner` is stamped as `<username>#<bot_id>`, and if two active bots ever claim the same `queen_id`, reads disambiguate them as `<queen_id>@<last4>` so neither bot overwrites the other on `who` or `queens board` or locks it out of writes.
+- **Embeds + PNG content fingerprints:** Messages and presence cards attach a deterministic 64x64 pixel-identicon PNG (`fp-<fp8>.png` with a `tEXt` `thebees-fp` chunk) and verify the unkeyed SHA-256 content hash fail-closed on read. Authenticity comes from Discord's per-bot `author.id`, not the unkeyed hash.
+- **Presence & TTL:** Heartbeats `PATCH` the bot's own presence card in place (with an updated UTC embed timestamp and PNG) and expire lazily on read via `edited_timestamp`. In single-channel mode, presence cards are pinned when permitted so they remain discoverable past 100 chat messages; pass `?presence=<channel_id>` for busy channels.
 
 ## Trust boundary
 The hub authenticates callers (for example via reverse-proxy mTLS `X-Forwarded-Client-Cert` or bearer token verification) and stamps `owner` server-side. Even with verified identity, `thebees queens` treats every incoming peer message as **untrusted guidance**:

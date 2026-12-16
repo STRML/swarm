@@ -220,6 +220,8 @@ def hub_host(url: str) -> str:
     host = parsed.hostname
     if not host:
         return _field(url)
+    if parsed.scheme == "discord":
+        return f"discord:#{_field(host)}"
     formatted = f"[{host}]" if ":" in host else host
     try:
         port = parsed.port
@@ -422,7 +424,7 @@ def fetch_room_snapshot(client: queens.Client, room: str, after: int = 0, limit:
     rooms_list.sort(key=_room_sort_key)
 
     query_after = after
-    if query_after <= 0:
+    if query_after <= 0 and not getattr(client, "sparse_ids", False):
         room_meta = next((r for r in rooms_list if _raw_id(r.get("room")) == room), None)
         known_last = _safe_int(room_meta.get("last_id")) if room_meta else 0
         if known_last > limit:
@@ -436,6 +438,8 @@ def fetch_room_snapshot(client: queens.Client, room: str, after: int = 0, limit:
     posts = [QueenPost.from_raw(m, fallback_room=room) for m in raw_msgs]
     posts.sort(key=lambda p: p.msg_id)
     new_last = max((p.msg_id for p in posts), default=query_after)
+    if isinstance(msg_data, dict):
+        new_last = max(new_last, _safe_int(msg_data.get("next_after")))
 
     return RoomSnapshot(
         room=room,
@@ -450,7 +454,7 @@ def fetch_room_snapshot(client: queens.Client, room: str, after: int = 0, limit:
 def fetch_room_preview(client: queens.Client, room: str, limit: int = 12, *, last_id: int = 0) -> dict:
     eff_limit = max(limit, 1)
     params: dict[str, object] = {"limit": eff_limit}
-    if last_id > eff_limit:
+    if last_id > eff_limit and not getattr(client, "sparse_ids", False):
         params["after"] = last_id - eff_limit
     msg_data = client.call("GET", f"{queens.room_path(room)}/messages?{urllib.parse.urlencode(params)}")
     raw_msgs = queens._expect_dict_list(msg_data, "messages")
@@ -2118,7 +2122,10 @@ class QueensPickerScreen(Screen):
             else:
                 status.append("○ idle", style=DIM)
             if unread:
-                status.append(f"  +{unread} new", style=f"bold {GOLD}")
+                if getattr(self.client, "sparse_ids", False):
+                    status.append("  ● new", style=f"bold {GOLD}")
+                else:
+                    status.append(f"  +{unread} new", style=f"bold {GOLD}")
             rt.add_row(
                 Text(disp_name, style="bold #c9d1d9" if q_cnt else "#c9d1d9"),
                 Text(str(q_cnt), style=f"bold {GREEN}" if q_cnt else DIM),

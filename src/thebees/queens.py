@@ -857,9 +857,17 @@ def _build_client(args: argparse.Namespace, qcfg: dict) -> Client:
     token = _resolve_token(qcfg)
     cmd = qcfg.get("token_command")
     token_refresher = (lambda c=list(cmd): _run_token_command(c)) if (cmd and not os.environ.get("QUEENS_TOKEN")) else None
+    ca = getattr(args, "ca", None) or os.environ.get("QUEENS_CA") or qcfg.get("ca") or ""
+    if str(url).startswith("discord://"):
+        from thebees.queens_discord import DiscordClient
+        return DiscordClient(
+            url,
+            token=token,
+            token_refresher=token_refresher,
+            ca=os.path.expanduser(ca) if ca else "",
+        )
     cert = getattr(args, "cert", None) or os.environ.get("QUEENS_CERT") or qcfg.get("cert") or ""
     key = getattr(args, "key", None) or os.environ.get("QUEENS_KEY") or qcfg.get("key") or ""
-    ca = getattr(args, "ca", None) or os.environ.get("QUEENS_CA") or qcfg.get("ca") or ""
     return Client(
         url,
         token=token,
@@ -1198,6 +1206,10 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
                 if once:
                     raise QueensError(3, f"cannot reach hub {client.url}: {field(reason)}") from exc
                 sys.stderr.write(f"thebees queens watch: {field(reason)}; reconnecting\n")
+            except QueensError as exc:
+                if not exc.transient or once:
+                    raise
+                sys.stderr.write(f"thebees queens watch: {field(str(exc))}; reconnecting\n")
             if once:
                 return 0
             if malformed_no_id > 0 and after == start_after:
