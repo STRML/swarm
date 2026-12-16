@@ -18,7 +18,7 @@ Sources: `src/thebees/board.py`, `src/thebees/hive.py`, `src/thebees/personality
 ## State & Data Fetching
 
 - `board.py::Post`, `Snapshot`, `BoardState`: immutable snapshot + UI cursor/filter/zoom/pending state for one room.
-- `board.py::fetch` -> `fetch_title`, `fetch_members`, `fetch_entries`, `store.py::latest_verdict_by_verifier`: runs on worker threads (`run_worker(..., thread=True)`) and posts updates via `call_from_thread`.
+- `board.py::fetch` -> `fetch_meta_header` (`title` + `ultra_mode`), `fetch_members`, `fetch_entries`, `store.py::latest_verdict_by_verifier`: runs on worker threads (`run_worker(..., thread=True)`) and posts updates via `call_from_thread`. `header_text` shows `★ ULTRA COOK` when `state.ultra` is set.
 - `board.py::fetch_preview`: loads selected room's compact roster + tail posts for `PickerScreen`.
 - `board.py::read_log_tail` / `log_rows`: tails `<state_dir>/<room>/<agent>.log` (`LOG_TAIL_LINES=200`, `LOG_TAIL_BYTES=128 KiB`), auto-selecting a working/non-coordinator worker on `l`, refreshing on animation ticks, and borrowing rows on short terminals so `l` always opens.
 

@@ -1320,12 +1320,12 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
     return new_wt, report
 
 
-def _spawn_verifier(ctx, spec, label, base, workspace, sha, brief):
+def _spawn_verifier(ctx, spec, label, base, workspace, sha, brief, *, ultra=False):
     """Spawn one lens verifier in the panel worktree; returns (agent id, None) or (agent id, failure dict)."""
     agent = agent_id(ctx.track, label)
     args = SimpleNamespace(
         url=ctx.url, room=ctx.room, room_given=True, agent=agent, harness=None, effort=None, model=None,
-        role=None, lens=spec, no_snapshot=False, track=ctx.track or None, group=None, workspace=workspace,
+        role=None, lens=spec, no_snapshot=False, ultra=ultra, track=ctx.track or None, group=None, workspace=workspace,
         brief=None, brief_text=brief, brief_topic=store.panel_review_topic(sha), frm=ctx.frm, base=base,
     )
     code, _, err = _run_quiet(spawn.run_spawn, args)
@@ -1376,7 +1376,7 @@ def _context(args, r, room, track, repo):
     )
 
 
-def _lens_plan(args, check):
+def _lens_plan(args, check, *, ultra=False):
     """(every expected lens, the ones this run may spawn), each as [(spec, label)]."""
     if getattr(args, "lenses", None):
         specs = [spec for spec in args.lenses.split(",") if spec]
@@ -1386,7 +1386,9 @@ def _lens_plan(args, check):
                 f"thebees panel spawn: warning: --lenses leaves out required lens(es) {', '.join(skipped)}\n"
             )
     else:
-        specs = check["required_lenses"] + (check["suggested_lenses"] if getattr(args, "include_suggested", False) else [])
+        specs = list(check["required_lenses"]) + (list(check["suggested_lenses"]) if getattr(args, "include_suggested", False) else [])
+        if ultra and not check.get("docs_only") and "simplifier" not in specs:
+            specs.append("simplifier")
     expected = _resolved_lenses(specs)
     if not expected:
         raise PanelError(2, "no lenses to spawn")
@@ -1413,7 +1415,8 @@ def _cmd_spawn(args, r):
 
     track = getattr(args, "track", None) or ""
     ctx = _context(args, r, room, track, repo)
-    expected, staged = _lens_plan(args, check)
+    ultra = bool(getattr(args, "ultra", False)) or store.is_ultra(r, room)
+    expected, staged = _lens_plan(args, check, ultra=ultra)
     invariants = _checked_invariants(getattr(args, "invariants", None), workspace, check)
     mutants = _mutant_rows(getattr(args, "mutate_file", None), workspace, head, merge_base)
     if not dry_run:
@@ -1446,7 +1449,7 @@ def _cmd_spawn(args, r):
                     lens=label, head=head, base=merge_base, range_from=merge_base, check=check,
                     invariants=invariants, mutants=mutants,
                 )
-                agent, failure = _spawn_verifier(ctx, spec, label, merge_base, panel_wt, head, brief)
+                agent, failure = _spawn_verifier(ctx, spec, label, merge_base, panel_wt, head, brief, ultra=ultra)
                 result["failed" if failure else "spawned"].append(failure or agent)
     return _finish(args, "spawn", result)
 
@@ -1834,6 +1837,7 @@ def add_arguments(options):
     sub.add_argument("--invariants", help="file of invariants for the verifiers, untouched by the diff")
     sub.add_argument("--mutate-file", help="`thebees mutate --json` report for this commit, kept outside the workspace")
     sub.add_argument("--from", dest="frm", type=store.ident, default="coordinator", help="who posts the review requests")
+    sub.add_argument("--ultra", action="store_true", help="enable ULTRA COOK verifier bar (adds simplifier + promotes verifier-lite)")
     sub.add_argument("--dry-run", action="store_true", help="show what would be spawned and change nothing")
 
     sub = action("reverify", "move a track's panel to a new commit and ask it to review again")

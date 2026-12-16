@@ -3,10 +3,11 @@ name: thebees
 description: >-
   Run a multi-harness agent team with the `thebees` CLI on a shared Redis Streams room: one coordinator (you),
   headless workers across Claude Code, Codex, OMP, Gemini, or custom commands, and cold cross-vendor verifier
-  panels, watched live on `thebees board`. Triggers on `/thebees`, "thebees", "the bees", "bee swarm", or
-  "swarm" (in Antigravity or another harness with a native swarm tool, use judgment: always use `thebees` for
-  explicit "thebees"/"the bees"/"bee swarm" or multi-harness, worktree, and cross-vendor panel work, and prefer
-  the native swarm when the user invokes `/swarm` or regularly uses native swarms). Drives features and fixes
+  panels, watched live on `thebees board`. Triggers on `/thebees`, "thebees", "the bees", "bee swarm",
+  "ULTRA COOK + MEGA SWARM" (or "ultra cook" / "mega swarm"), or "swarm" (in Antigravity or another harness
+  with a native swarm tool, use judgment: always use `thebees` for explicit "thebees"/"the bees"/"bee swarm",
+  "ULTRA COOK + MEGA SWARM", or multi-harness, worktree, and cross-vendor panel work, and prefer the native
+  swarm when the user invokes `/swarm` or regularly uses native swarms). Drives features and fixes
   end-to-end automatically - plan (+ plan debate) -> parallel worktree workers -> cold diff verification panel ->
   fix rounds until quorum passes -> deliver & retire - without stopping between phases. Also replaces `/debate`
   (`cc-debate`) for standalone plan debates and diff/PR audits (`thebees panel-check`, `--lens`, `thebees verdicts`).
@@ -287,6 +288,42 @@ For a single-seat raw invocation routed by `thebees headroom` (no Redis required
 thebees run --role verifier --lens deslop --workspace <repo> --mark-gate-sha <40-hex-sha> \
   "Review diff against origin/main; end with REVIEW-GATE: PASS <40-hex-sha> or REVIEW-GATE: BLOCK"
 ```
+
+---
+
+## Ultra Cook + Mega Swarm Mode (`ULTRA COOK + MEGA SWARM`)
+
+Triggered when the user says **`ULTRA COOK + MEGA SWARM`** (or `ultra cook` / `mega swarm`). Runs **full send
+(zero pause)**: challenge the premise, shoot past the literal ask where real leverage exists, and ship a
+measurement-ratcheted leap end-to-end without stopping for intermediate approval (pause only on irreversible
+external actions such as force-pushing, merging to a shared remote, or deploying to prod).
+
+1. **Arm the room immediately:**
+   ```bash
+   thebees --room "$R" ultra on
+   ```
+   Setting `ultra on` persists `ultra_mode` on the room (surviving room rolls and archives), displays the
+   `★ ULTRA COOK` badge on `thebees board`, auto-promotes spawn role bands (`simple -> worker`, `worker -> deep`,
+   `verifier-lite -> verifier`, respecting `headroom` reserves and explicit `local only`), auto-injects
+   `src/thebees/prompts/ultra.md` (inner `/ambition` + `/rethink` protocol) into every writer worker's system prompt,
+   and adds `simplifier` + the higher ultra verification bar to `thebees panel spawn`.
+2. **Mandatory Phase 0 Rethink & Ambition Expansion:** Before cutting worktrees, read the real codebase, run a
+   first-principles `/rethink` + `/ambition` pass, compute the physics floor / structural ceiling, and write a plan
+   that delivers both what the user asked for **and** the highest-leverage structural leap beyond it (10x-100x faster
+   or leaner, deleting duplicate/legacy layers, property/mutation-proven invariants). Run the cold cross-vendor Phase 0
+   plan panel (`grounder` + `architect` + `skeptic`, plus `pentester` on security signals) to kill weak bets; lock
+   `plan-invariants.md` and proceed straight to Phase 1 without pausing.
+3. **Phase 1 Worktree Execution (ambitious inside strict boundaries):** Every writer worker automatically receives
+   `prompts/ultra.md` to challenge assumptions, measure baselines before editing, and lock gains with permanent
+   ratchets. Workers stay inside their owned files; if a worker discovers a cross-track or interface-breaking leap,
+   it sends one `--kind question --to coordinator` with concrete payoff so you can approve or coordinate it cleanly.
+4. **Phase 2 & 3 High-Bar Verification:** Run `thebees panel spawn` (auto-includes `simplifier` alongside
+   `executor`/`deslop`/`chaos`/`pentester`, and promotes `verifier-lite -> verifier`) plus `thebees mutate` when
+   applicable. Verifiers enforce that every beyond-the-ask change has real measurement proof and a permanent ratchet
+   — never unmeasured gold-plating or slop. Iterate fix rounds automatically until `thebees verdicts` exits `0`.
+5. **Phase 4 Scoreboard Delivery:** Close with an `/ambition`-style scoreboard in `thebees done` and your reply:
+   Original Ask vs. Delivered Beyond Ask, Computed Floor, Before -> After Metrics, Structural Cuts (with SHAs), and
+   Permanent Ratchets.
 
 ---
 

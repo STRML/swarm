@@ -748,6 +748,21 @@ def cmd_title(r, args):
     return 0
 
 
+def cmd_ultra(r, args):
+    mode = getattr(args, "mode", None)
+    if mode is not None:
+        from thebees import spawn
+        if (refused := spawn.refuse_if_worker("ultra")) is not None:
+            return refused
+        store.set_ultra(r, args.room, mode == "on")
+    enabled = store.is_ultra(r, args.room)
+    if args.json:
+        print(json.dumps({"room": args.room, "ultra": enabled}))
+    else:
+        print(f"room {args.room}: ultra mode {'on' if enabled else 'off'}")
+    return 0
+
+
 def cmd_roster(r, args):
     thebees_config = _lazy("thebees_config")
     archive = getattr(args, "archive", None)
@@ -1558,6 +1573,8 @@ def build_parser():
     command("unblock", "remove the seat and quota pool block marks").add_argument("seat")
     options = command("local", "show or set the room's local inference mode: prefer, only or off")
     options.add_argument("mode", nargs="?", choices=("prefer", "only", "off"), help="omit to show the mode, seats and free slots")
+    options = command("ultra", "show or set the room's ULTRA COOK ambition mode: on or off")
+    options.add_argument("mode", nargs="?", choices=("on", "off"), help="omit to show the current mode")
 
     options = command("headroom", "show each seat's spare quota, refresh live caches, wrap a status line (tee) or detect local servers")
     options.add_argument(
@@ -1590,6 +1607,10 @@ def build_parser():
     options.add_argument("--brief", help="file with the member's brief, or - for stdin")
     options.add_argument("--from", dest="frm", type=store.ident, default="coordinator", help="who posts the brief")
     options.add_argument("--base", help="ref the member's work starts from; read-only seats see commits since it")
+    options.add_argument(
+        "--ultra", action="store_true",
+        help="enable ULTRA COOK ambition mode for this spawn (auto-enabled in ultra rooms)",
+    )
 
     options = command("restart", "stop a waiting worker and respawn it in place with its recorded flags")
     options.add_argument("agent", type=store.ident, help="member id to restart")
@@ -1725,6 +1746,7 @@ DISPATCH = {
     "verify": cmd_verify,
     "verdicts": cmd_verdicts,
     "title": cmd_title,
+    "ultra": cmd_ultra,
     "roster": cmd_roster,
     "local": lambda r, args: _lazy("local").cmd_local(r, args),
 }

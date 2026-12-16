@@ -628,11 +628,18 @@ class Snapshot:
     entries: list = field(default_factory=list)
     reset: bool = False
     stalled: bool = False
+    ultra: bool = False
 
 
 def fetch_title(r, room, archive_id=None):
     key = store.archive_meta(archive_id) if archive_id else store.k_meta(room)
     return r.hget(key, "title") or ""
+
+
+def fetch_meta_header(r, room, archive_id=None):
+    key = store.archive_meta(archive_id) if archive_id else store.k_meta(room)
+    title, ultra = r.hmget(key, "title", store.ULTRA_MODE_FIELD)
+    return title or "", ultra == "1"
 
 
 def fetch_member_names(r, room, archive_id=None):
@@ -692,12 +699,14 @@ def fetch(r, room, last_id, loaded, archive_id=None, *, stall_minutes=store.DEFA
     entries = fetch_entries(r, room, last_id, archive_id=archive_id)
     members = fetch_members(r, room, archive_id=archive_id)
     stalled = not archive_id and bool(store.stalled_room(r, room, stall_minutes, members=members))
+    title, ultra = fetch_meta_header(r, room, archive_id=archive_id)
     return Snapshot(
-        fetch_title(r, room, archive_id=archive_id),
+        title,
         members,
         entries,
         reset,
         stalled,
+        ultra,
     )
 
 
@@ -961,6 +970,7 @@ class BoardState:
         self.bell = bell
         self.title = ""
         self.stalled = False
+        self.ultra = False
         self.members = {}
         self.posts = []
         self.last_id = "-"
@@ -1046,6 +1056,7 @@ class BoardState:
             self.last_beam = (latest.sender, latest.to, now)
         self.title = clean(snap.title)
         self.stalled = snap.stalled
+        self.ultra = bool(getattr(snap, "ultra", False))
         self.members = {clean(name): self.clean_info(info) for name, info in snap.members.items()}
         self.error = ""
         self.loaded = True
@@ -1576,6 +1587,8 @@ def header_text(state):
     text = Text()
     text.append("thebees archive " if state.archived else "thebees board ", style="bold")
     text.append(f'"{state.room}"', style="bold #c9d1d9")
+    if getattr(state, "ultra", False):
+        text.append(" · ", style=DIM).append("★ ULTRA COOK", style="bold #ffa657")
     if state.title and state.title != state.room:
         text.append(f" · {state.title}", style=DIM)
     text.append(f" · {plural(len(state.posts), 'post')} · ", style=DIM)
