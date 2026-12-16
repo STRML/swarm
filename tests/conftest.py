@@ -52,7 +52,8 @@ def pytest_collection_modifyitems(config, items):
     except ValueError as exc:
         raise pytest.UsageError(str(exc)) from None
     selected = partition_shard(items, index, total)
-    deselected = [item for item in items if item not in set(selected)]
+    selected_set = set(selected)
+    deselected = [item for item in items if item not in selected_set]
     if deselected:
         config.hook.pytest_deselected(items=deselected)
     items[:] = selected

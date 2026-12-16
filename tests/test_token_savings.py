@@ -185,7 +185,7 @@ CLAUDE_COLD_SEAT = textwrap.dedent("""\
 """)
 
 OMP_COLD_SEAT = textwrap.dedent("""\
-    import json, os, subprocess, sys
+    import json, os, sys
     argv = sys.argv[1:]
     resumed = "-c" in argv
     session_dir = argv[argv.index("--session-dir") + 1]
@@ -214,7 +214,7 @@ OMP_COLD_SEAT = textwrap.dedent("""\
 """)
 
 SIMPLE_CMD_SEAT = textwrap.dedent("""\
-    import json, os, subprocess, sys
+    import json, os, sys
     prompt = sys.stdin.read()
     log = os.environ["FAKE_LOG"]
     with open(log, "a") as f:

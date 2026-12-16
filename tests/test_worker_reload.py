@@ -69,5 +69,40 @@ class WorkerReloadE2E(ThebeesE2E):
         self.assertIsNone(p.poll())
 
 
+class ReloadProbeTests(unittest.TestCase):
+    def test_reload_probe_rejects_broken_lazy_redis_or_codex_rule(self):
+        import shutil
+        import tempfile
+        from unittest import mock
+
+        from thebees import worker
+
+        src_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, "src"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "config.yaml")
+            with open(cfg, "w", encoding="utf-8") as handle:
+                handle.write("seats:\n  cmd: {kind: cmd}\n")
+
+            # Broken redis on PYTHONPATH must fail the probe even though store/worker lazy-import redis.
+            bad_redis = os.path.join(tmp, "bad-redis")
+            os.makedirs(bad_redis)
+            with open(os.path.join(bad_redis, "redis.py"), "w", encoding="utf-8") as handle:
+                handle.write("raise ImportError('broken redis install')\n")
+            with mock.patch.dict(os.environ, {"PYTHONPATH": os.pathsep.join((bad_redis, src_root)), "THEBEES_CONFIG": cfg}):
+                ok, err = worker.loads_cleanly("cmd")
+            self.assertFalse(ok)
+            self.assertIn("broken redis install", err)
+
+            # Broken lazily-imported codex_rule.py must also fail the probe.
+            bad_pkg = os.path.join(tmp, "bad-pkg")
+            shutil.copytree(os.path.join(src_root, "thebees"), os.path.join(bad_pkg, "thebees"))
+            with open(os.path.join(bad_pkg, "thebees", "codex_rule.py"), "w", encoding="utf-8") as handle:
+                handle.write("def broken(:\n")
+            with mock.patch.dict(os.environ, {"PYTHONPATH": bad_pkg, "THEBEES_CONFIG": cfg}):
+                ok, err = worker.loads_cleanly("cmd")
+            self.assertFalse(ok)
+            self.assertIn("SyntaxError", err)
+
+
 if __name__ == "__main__":
     unittest.main()

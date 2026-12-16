@@ -59,7 +59,10 @@ STDOUT_WORKER_PROMPT = (
 )
 SNAPSHOT_LIMIT = 60_000
 RELOAD = object()
-RELOAD_PROBE = "import sys; from thebees import cli, worker, config; config.seat(config.load(), sys.argv[1])"
+RELOAD_PROBE = (
+    "import sys, redis; from thebees import cli, codex_rule, session_model, worker, config; "
+    "config.seat(config.load(), sys.argv[1])"
+)
 RELOAD_PROBE_TIMEOUT = 60
 AGY_ARGV_LIMIT = 120_000  # below Linux MAX_ARG_STRLEN (128 KiB) and macOS ARG_MAX
 MODEL_POLL_SECS = 1

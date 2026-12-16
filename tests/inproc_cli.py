@@ -11,6 +11,7 @@ for commands that inherit OS file descriptors directly (`headroom tee`).
 """
 import io
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -19,13 +20,7 @@ from unittest import mock
 from thebees import blocks, cli, session_model
 
 _LOADED_SRC = os.path.realpath(os.path.dirname(os.path.dirname(cli.__file__)))
-
-
-class _BufferedTextStream(io.TextIOWrapper):
-    """Non-TTY text stream backed by BytesIO so both `.read()/write()` and `.buffer` work."""
-
-    def isatty(self):
-        return False
+_RESTORED_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
 def _subcommand(argv):
@@ -44,14 +39,15 @@ def _subcommand(argv):
     return None, []
 
 
-def _needs_subprocess(argv, env):
+def _needs_subprocess(argv, env, cmd=None, rest=None):
     # If a test points PYTHONPATH at a different package copy (e.g. stripped wheel),
     # it must run a fresh Python process to import from that path.
     if env is not None and "PYTHONPATH" in env:
         first = env["PYTHONPATH"].split(os.pathsep)[0]
         if first and os.path.realpath(first) != _LOADED_SRC:
             return True
-    cmd, rest = _subcommand(argv)
+    if cmd is None:
+        cmd, rest = _subcommand(argv)
     # `headroom tee` spawns a child inheriting OS fd 1/2 directly and forwards signals.
     if cmd == "headroom":
         pos = [t for t in rest if not t.startswith("-")]
@@ -69,7 +65,8 @@ def _reap_later(procs):
 def run_cli_inproc(argv, *, env=None, stdin=None, cwd=None, timeout=60):
     """Run `thebees <argv>` in-process and return a `subprocess.CompletedProcess`."""
     argv = [str(a) for a in argv]
-    if threading.current_thread() is not threading.main_thread() or _needs_subprocess(argv, env):
+    cmd, rest = _subcommand(argv)
+    if threading.current_thread() is not threading.main_thread() or _needs_subprocess(argv, env, cmd, rest):
         return subprocess.run(
             [sys.executable, "-m", "thebees", *argv],
             input=stdin,
@@ -81,18 +78,18 @@ def run_cli_inproc(argv, *, env=None, stdin=None, cwd=None, timeout=60):
         )
 
     in_bytes = b"" if stdin is None else (stdin if isinstance(stdin, bytes) else stdin.encode("utf-8"))
-    in_stream = _BufferedTextStream(io.BytesIO(in_bytes), encoding="utf-8", errors="replace")
+    in_stream = io.TextIOWrapper(io.BytesIO(in_bytes), encoding="utf-8", errors="replace")
     out_buf = io.BytesIO()
     err_buf = io.BytesIO()
-    out_stream = _BufferedTextStream(out_buf, encoding="utf-8", errors="replace", newline="\n")
-    err_stream = _BufferedTextStream(err_buf, encoding="utf-8", errors="replace", newline="\n")
+    out_stream = io.TextIOWrapper(out_buf, encoding="utf-8", errors="replace", newline="\n")
+    err_stream = io.TextIOWrapper(err_buf, encoding="utf-8", errors="replace", newline="\n")
 
     prev_argv = sys.argv
     prev_in, prev_out, prev_err = sys.stdin, sys.stdout, sys.stderr
     prev_cwd = os.getcwd() if cwd is not None else None
+    prev_signals = {sig: signal.getsignal(sig) for sig in _RESTORED_SIGNALS}
     env_patch = mock.patch.dict(os.environ, env, clear=True) if env is not None else None
 
-    cmd, _ = _subcommand(argv)
     spawned_procs = []
     popen_patch = None
     if cmd in ("spawn", "restart"):
@@ -135,6 +132,8 @@ def run_cli_inproc(argv, *, env=None, stdin=None, cwd=None, timeout=60):
         sys.stdin, sys.stdout, sys.stderr = prev_in, prev_out, prev_err
         if prev_cwd is not None:
             os.chdir(prev_cwd)
+        for sig, handler in prev_signals.items():
+            signal.signal(sig, handler)
         if popen_patch is not None:
             popen_patch.stop()
         if env_patch is not None:

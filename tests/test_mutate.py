@@ -1,4 +1,5 @@
 import ast
+import atexit
 import contextlib
 import errno
 import io
@@ -93,15 +94,14 @@ _SYSTEM_TMP = tempfile.gettempdir()
 def _make_repo(tmp, base_files, feature_files, commit=True, init_args=()):
     """A repo whose `main` holds base_files and whose `feat` branch adds feature_files."""
     global _MUTATE_BASE_TPL
-    import atexit
     repo = os.path.join(tmp, "repo")
-    if not init_args:
-        key = (tuple(sorted(base_files.items())), tuple(sorted(feature_files.items())), bool(commit))
-        cached = _MUTATE_REPO_CACHE.get(key)
-        if cached is None:
-            tpl_root = tempfile.mkdtemp(prefix="thebees-mut-tpl-", dir=_SYSTEM_TMP)
-            atexit.register(shutil.rmtree, tpl_root, True)
-            tpl_repo = os.path.join(tpl_root, "repo")
+    key = (tuple(sorted(base_files.items())), tuple(sorted(feature_files.items())), bool(commit), tuple(init_args))
+    cached = _MUTATE_REPO_CACHE.get(key)
+    if cached is None:
+        tpl_root = tempfile.mkdtemp(prefix="thebees-mut-tpl-", dir=_SYSTEM_TMP)
+        atexit.register(shutil.rmtree, tpl_root, True)
+        tpl_repo = os.path.join(tpl_root, "repo")
+        if not init_args:
             if _MUTATE_BASE_TPL is None:
                 base_root = tempfile.mkdtemp(prefix="thebees-mut-base-", dir=_SYSTEM_TMP)
                 atexit.register(shutil.rmtree, base_root, True)
@@ -113,35 +113,25 @@ def _make_repo(tmp, base_files, feature_files, commit=True, init_args=()):
                 _git(base_repo, "config", "commit.gpgsign", "false")
                 _MUTATE_BASE_TPL = base_repo
             shutil.copytree(_MUTATE_BASE_TPL, tpl_repo)
-            for rel, text in base_files.items():
-                _write(tpl_repo, rel, text)
+        else:
+            os.makedirs(tpl_repo)
+            _git(tpl_repo, "init", "-b", "main", *init_args)
+            _git(tpl_repo, "config", "user.email", "test@example.com")
+            _git(tpl_repo, "config", "user.name", "Test")
+            _git(tpl_repo, "config", "commit.gpgsign", "false")
+        for rel, text in base_files.items():
+            _write(tpl_repo, rel, text)
+        _git(tpl_repo, "add", "-A")
+        _git(tpl_repo, "commit", "-m", "base")
+        _git(tpl_repo, "checkout", "-b", "feat")
+        for rel, text in feature_files.items():
+            _write(tpl_repo, rel, text)
+        if commit:
             _git(tpl_repo, "add", "-A")
-            _git(tpl_repo, "commit", "-m", "base")
-            _git(tpl_repo, "checkout", "-b", "feat")
-            for rel, text in feature_files.items():
-                _write(tpl_repo, rel, text)
-            if commit:
-                _git(tpl_repo, "add", "-A")
-                _git(tpl_repo, "commit", "-m", "feature")
-            _MUTATE_REPO_CACHE[key] = tpl_repo
-            cached = tpl_repo
-        shutil.copytree(cached, repo)
-        return repo
-    os.makedirs(repo)
-    _git(repo, "init", "-b", "main", *init_args)
-    _git(repo, "config", "user.email", "test@example.com")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "config", "commit.gpgsign", "false")
-    for rel, text in base_files.items():
-        _write(repo, rel, text)
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-m", "base")
-    _git(repo, "checkout", "-b", "feat")
-    for rel, text in feature_files.items():
-        _write(repo, rel, text)
-    if commit:
-        _git(repo, "add", "-A")
-        _git(repo, "commit", "-m", "feature")
+            _git(tpl_repo, "commit", "-m", "feature")
+        _MUTATE_REPO_CACHE[key] = tpl_repo
+        cached = tpl_repo
+    shutil.copytree(cached, repo)
     return repo
 
 

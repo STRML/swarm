@@ -36,14 +36,14 @@ class TestCIRatchet(unittest.TestCase):
                         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")
                     ]
                     bases = [ast.unparse(b) for b in node.bases]
-                    classes[(rel, node.name)] = (bases, tests)
-                    by_name.setdefault(node.name, []).append((rel, bases, tests))
+                    classes[(rel, node.name)] = bases
+                    by_name.setdefault(node.name, []).append((rel, tests))
 
         duplicates = []
-        for (rel, name), (bases, _) in sorted(classes.items()):
+        for (rel, name), bases in sorted(classes.items()):
             for base in bases:
                 short = base.split(".")[-1]
-                for parent_rel, _, parent_tests in by_name.get(short, []):
+                for parent_rel, parent_tests in by_name.get(short, []):
                     if parent_tests:
                         duplicates.append(f"{rel}::{name} inherits {len(parent_tests)} tests from {parent_rel}::{short}")
         self.assertEqual(duplicates, [], "Accidental duplicate test inheritance:\n" + "\n".join(duplicates))

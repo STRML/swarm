@@ -60,15 +60,8 @@ class HeadroomSpawnE2E(ThebeesE2E):
             "spread_penalty: 10\n" + extra
         )
 
-    def run_thebees(self, *args):
-        try:
-            from tests.inproc_cli import run_cli_inproc
-        except ModuleNotFoundError:
-            from inproc_cli import run_cli_inproc
-        return run_cli_inproc(("--url", URL, "--room", self.room, *args), env=self.env, timeout=60)
-
     def spawn(self, *args):
-        res = self.run_thebees("spawn", *args)
+        res = self.thebees("spawn", *args)
         self.assertEqual(res.returncode, 0, res.stderr)
         out = json.loads(res.stdout)
         self.pids.append(out["pid"])
@@ -85,7 +78,7 @@ class HeadroomSpawnE2E(ThebeesE2E):
         self.assertEqual(self.spawn("--as", "w1")["harness"], "slow")
 
     def test_words_that_look_like_the_tee_command_are_just_arguments_to_other_commands(self):
-        res = self.run_thebees("send", "--from", "headroom", "--to", "tee", "--", "hello")
+        res = self.thebees("send", "--from", "headroom", "--to", "tee", "--", "hello")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual([p["body"] for p in self.posts()], ["hello"])
 
@@ -236,7 +229,7 @@ class HeadroomSpawnE2E(ThebeesE2E):
             with self.subTest(body=body):
                 self.picker_config(f"open({runs!r}, 'a').write('x')\nprint({body})\n")
                 started = time.monotonic()
-                res = self.run_thebees("spawn", "--as", "w9")
+                res = self.thebees("spawn", "--as", "w9")
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("picker", res.stderr)
                 self.assertNotIn("kept changing", res.stderr)
@@ -245,7 +238,7 @@ class HeadroomSpawnE2E(ThebeesE2E):
 
     def test_a_picker_score_that_is_not_a_score_counts_as_failed_and_is_named_on_stderr(self):
         self.picker_config("print('{\"fast\": NaN, \"slow\": 3}')\n")
-        res = self.run_thebees("spawn", "--as", "w1")
+        res = self.thebees("spawn", "--as", "w1")
         self.assertEqual(res.returncode, 0, res.stderr)
         out = json.loads(res.stdout)
         self.pids.append(out["pid"])
@@ -263,13 +256,13 @@ class HeadroomSpawnE2E(ThebeesE2E):
             f"seats:\n  gpu: {{kind: cmd, local: true, pool: gpu-{self.room}, capacity: 4, probe: '{server.url}'}}\n"
             f"  cloud: {{kind: cmd, {self.meter('cloud', 6)}}}\n" + SECTION
         )
-        res = self.run_thebees("--json", "headroom")
+        res = self.thebees("--json", "headroom")
         self.assertEqual(res.returncode, 0, res.stderr)
         seats = json.loads(res.stdout)["seats"]
         self.assertEqual((seats["gpu"]["score"], seats["gpu"]["meter"]), (100.0, "local"))
         self.assertEqual(seats["cloud"]["score"], 6.0)
         server.status = 500
-        down = json.loads(self.run_thebees("--json", "headroom").stdout)["seats"]["gpu"]
+        down = json.loads(self.thebees("--json", "headroom").stdout)["seats"]["gpu"]
         self.assertIsNone(down["score"])
         self.assertIn("HTTP 500", down["note"])
 
