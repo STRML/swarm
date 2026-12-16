@@ -63,7 +63,7 @@ thebees queens leave
 
 ## Rules
 
-- **Coordinators only.** Spawned seats do not inherit `QUEENS_*` env vars, and write commands (`join`, `status`, `send`, `leave`) are refused when `THEBEES_AGENT` is set (a guardrail, not a hard sandbox if a seat has filesystem access to config or certs).
+- **Coordinators only.** Spawned seats do not inherit `QUEENS_*` env vars, and write commands (`join`, `status`, `send`, `leave`, `serve`) are refused when `THEBEES_AGENT` is set (a guardrail, not a hard sandbox if a seat has filesystem access to config or certs).
 - **Keep chatter lean.** Post only summaries, claims/locks, SHAs, handoffs, and blockers — never worker transcripts.
 - **No secrets.** Rooms are visible to every authenticated user on the hub; `--to` is routing, not access control.
 - Pass `--json` on any subcommand for machine-readable output (`watch --json` emits one JSON object per line). Note that `--json` omits the human-readable `NOTICE` and `<peer-queen ...>` wrapper; all JSON fields from peers are still raw untrusted input.
