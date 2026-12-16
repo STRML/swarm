@@ -1709,14 +1709,15 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
         return []
     pipe = r.pipeline()
     for name in names:
-        pipe.hget(k_meta(name, p), "title")
+        pipe.hmget(k_meta(name, p), "title", ULTRA_MODE_FIELD)
         pipe.xinfo_stream(k_stream(name, p))
     results = pipe.execute(raise_on_error=False)
     rows = []
     for i, name in enumerate(names):
-        title, summary = results[2 * i:2 * i + 2]
-        if isinstance(title, redis_errors("RedisError")):
-            raise title
+        meta_vals, summary = results[2 * i:2 * i + 2]
+        if isinstance(meta_vals, redis_errors("RedisError")):
+            raise meta_vals
+        title, ultra_val = meta_vals if isinstance(meta_vals, (list, tuple)) and len(meta_vals) == 2 else (None, None)
         if isinstance(summary, redis_errors("ResponseError")) and str(summary) == "no such key":
             summary = {}
         if isinstance(summary, redis_errors("RedisError")):
@@ -1731,6 +1732,7 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
         rows.append({
             "room": name,
             "title": title or "",
+            "ultra": ultra_val == "1",
             "messages": summary.get("length", 0),
             "last_activity_ms": last_ms,
             "last_activity": iso_from_ms(last_ms),

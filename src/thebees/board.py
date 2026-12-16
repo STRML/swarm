@@ -51,6 +51,18 @@ GREEN, DIM, BLUE, GOLD = "#3fb950", "#8b949e", "#79c0ff", "#f2cc60"
 BG_HEX, RAIL_HEX = "#0b0e14", "#21262d"
 SELECTED_BG = "on #1f334d"
 UNFOCUSED_BG = "on #11161d"
+ULTRA_BG_HEX, ULTRA_RAIL_HEX = "#150705", "#5c1c0c"
+ULTRA_SELECTED_BG = "on #4a2308"
+ULTRA_UNFOCUSED_BG = "on #291107"
+ULTRA_GOLD, ULTRA_EMBER = "#ffbe2e", "#b86b42"
+ULTRA_FLAME_STOPS = ("#ff2400", "#ff5e00", "#ff9e00", "#ffd93d", "#fff6b3", "#ffd93d", "#ff6a00")
+ULTRA_MOTTOS = (
+    "FULL SEND · BEYOND THE BRIEF",
+    "COOKING WITH GAS · 10X OR BUST",
+    "AMBITION UNLEASHED · NO BRAKES",
+    "OVERCLOCKED · RETHINK EVERYTHING",
+)
+ULTRA_SPARK_ROWS = ("✦ · ✧", "· ✶ ·", "✧ · ✦", "✶ ✧ ·")
 CARD_COLUMNS = 3
 CARD_LINES = 4
 AVATAR_WIDTH = 5
@@ -473,6 +485,14 @@ def avatar_lines(state, name, frame=0, now=None):
             Text(rows[2], style=Style(color=body_style, bold=True)),
             Text(rows[3], style=Style(color=body_style if glow else burst, bold=True)),
         ]
+    elif status == "working" and state.ultra:
+        spark = ULTRA_SPARK_ROWS[(beat + phase) % len(ULTRA_SPARK_ROWS)]
+        top_row = rows[0] if rows[0].strip() else spark
+        top_line = Text()
+        for col, ch in enumerate(top_row):
+            top_line.append(ch, style=Style(color=flame_color(col * 2 + phase, beat), bold=True))
+        hot_body = lerp_hex(body_style, "#ffae33", 0.42)
+        lines = [top_line] + [copper_line(rows[y], hot_body, "#fff29e", y, (beat + phase) * 2) for y in (1, 2, 3)]
     elif status == "working" and glow:
         lines = [Text(rows[0])] + [copper_line(rows[y], body_style, glow, y, beat + phase) for y in (1, 2, 3)]
     elif status == "working":
@@ -1578,32 +1598,136 @@ def body_lines(body, width, state):
     return list(iter_body_lines(body, width, state)) or [Text("")]
 
 
+def flame_color(pos, frame):
+    """Smooth molten plasma gradient stop for character position `pos` at animation `frame`."""
+    n = len(ULTRA_FLAME_STOPS)
+    phase = (pos * 0.22 - frame * 0.45) % n
+    idx = int(phase)
+    return lerp_hex(ULTRA_FLAME_STOPS[idx], ULTRA_FLAME_STOPS[(idx + 1) % n], phase - idx)
+
+
+def flame_text(words, frame, *, bold=True, bg=None):
+    """Render `words` with a traveling molten-gold fire wave."""
+    out = Text()
+    for i, ch in enumerate(words):
+        out.append(ch, style=Style(color=flame_color(i, frame), bgcolor=bg, bold=bold))
+    return out
+
+
+def ultra_heat_f(state, now=None):
+    """Playful forge temperature in °F that rises with cooking workers, traffic, and recent bursts."""
+    working = sum(1 for n in state.active() if state.is_working(n))
+    pulsing = state.has_active_pulse(now) if now is not None else bool(state.recent_posts or state.last_beam)
+    return 4200 + working * 1850 + min(len(state.posts), 90) * 35 + (650 if pulsing else 0)
+
+
 def header_text(state):
     text = Text()
-    text.append("thebees archive " if state.archived else "thebees board ", style="bold")
-    text.append(f'"{state.room}"', style="bold #c9d1d9")
     if state.ultra:
-        text.append(" · ", style=DIM).append("★ ULTRA COOK", style="bold #ffa657")
+        text.append("🔥 ", style="bold #ff5e00")
+        text.append("thebees archive " if state.archived else "thebees board ", style="bold #ffd93d")
+        text.append(f'"{state.room}"', style="bold #fff4cc")
+        text.append(" · ", style=ULTRA_EMBER)
+        text.append_text(flame_text("⚡★ ULTRA COOK ★⚡", state.frame))
+    else:
+        text.append("thebees archive " if state.archived else "thebees board ", style="bold")
+        text.append(f'"{state.room}"', style="bold #c9d1d9")
+    sep_style = ULTRA_EMBER if state.ultra else DIM
     if state.title and state.title != state.room:
-        text.append(f" · {state.title}", style=DIM)
-    text.append(f" · {plural(len(state.posts), 'post')} · ", style=DIM)
+        text.append(f" · {state.title}", style="#ffcf99" if state.ultra else DIM)
+    text.append(f" · {plural(len(state.posts), 'post')} · ", style=sep_style)
     if state.finished():
-        text.append("✓ finished", style=f"bold {GREEN}").append(" · ", style=DIM)
+        text.append("✓ finished", style=f"bold {GREEN}").append(" · ", style=sep_style)
     elif state.stalled:
-        text.append("stalled", style=f"bold {hive.BLOCKED_HEX}").append(" · ", style=DIM)
-    text.append(plural(len(state.roster()), "member"), style=DIM)
+        text.append("stalled", style=f"bold {hive.BLOCKED_HEX}").append(" · ", style=sep_style)
+    text.append(plural(len(state.roster()), "member"), style=sep_style)
     usage = usage_text(*state.total_usage(), estimated=any(map(state.estimated, state.roster())))
     if usage:
-        text.append(" · " + usage, style=DIM)
+        text.append(" · " + usage, style=sep_style)
     if state.archived:
-        text.append(" · ", style=DIM).append("[read-only]", style=GOLD)
+        text.append(" · ", style=sep_style).append("[read-only]", style=GOLD)
     return text
 
 
+def ultra_banner(state, width, now=None, *, compact=False):
+    """Animated molten overdrive marquee + live forge telemetry shown while ULTRA COOK is live."""
+    width = max(width, 20)
+    frame = state.frame
+    bg_top = "#240a04"
+    bg_sub = "#1a0704"
+    if width >= 78:
+        core = "  🔥⚡  U L T R A   C O O K   +   M E G A   S W A R M  ⚡🔥  "
+    elif width >= 46:
+        core = "  🔥⚡ ULTRA COOK + MEGA SWARM ⚡🔥  "
+    else:
+        core = " 🔥 ULTRA COOK 🔥 "
+    core_w = cell_len(core)
+    wing = max((width - core_w) // 2, 0)
+    eq_chars = "▁▂▃▄▅▆▇█"
+    left_wing = Text()
+    right_wing = Text()
+    for i in range(wing):
+        if i >= wing - 4:
+            ch = "░▒▓█"[i - (wing - 4)]
+        else:
+            lvl = int((0.5 + 0.5 * math.sin((i * 0.7) + frame * 0.8)) * (len(eq_chars) - 1))
+            ch = eq_chars[lvl]
+        left_wing.append(ch, style=Style(color=flame_color(i, frame), bgcolor=bg_top, bold=True))
+    right_pad = max(width - core_w - wing, 0)
+    for i in range(right_pad):
+        if i < 4:
+            ch = "█▓▒░"[i]
+        else:
+            lvl = int((0.5 + 0.5 * math.sin(((right_pad - i) * 0.7) + frame * 0.8)) * (len(eq_chars) - 1))
+            ch = eq_chars[lvl]
+        right_wing.append(ch, style=Style(color=flame_color(wing + core_w + i, frame), bgcolor=bg_top, bold=True))
+    line1 = Text()
+    line1.append_text(left_wing)
+    line1.append_text(flame_text(core, frame, bold=True, bg=bg_top))
+    line1.append_text(right_wing)
+    line1 = fit(line1, width)
+    line1.stylize(f"on {bg_top}")
+    if compact or width < 56:
+        return line1
+
+    working = sum(1 for n in state.active() if state.is_working(n))
+    total = len(state.active())
+    temp_f = ultra_heat_f(state, now)
+    heat_frac = clamp((temp_f - 3500) / 8500.0, 0.2, 1.0)
+    gauge_w = 10
+    filled = max(1, min(gauge_w, round(heat_frac * gauge_w)))
+    line2 = Text("  HEAT [", style=Style(color="#ff9e4a", bgcolor=bg_sub, bold=True))
+    for i in range(gauge_w):
+        if i < filled:
+            line2.append("█", style=Style(color=flame_color(i * 2, frame), bgcolor=bg_sub, bold=True))
+        else:
+            line2.append("░", style=Style(color="#4a1d10", bgcolor=bg_sub))
+    temp_label = f"{temp_f:,}°F OVERDRIVE" if temp_f > 9000 else f"{temp_f:,}°F"
+    line2.append("] ", style=Style(color="#ff9e4a", bgcolor=bg_sub, bold=True))
+    line2.append(temp_label, style=Style(color="#fff2a6" if temp_f > 9000 else "#ffd166", bgcolor=bg_sub, bold=True))
+    line2.append("  ·  ", style=Style(color=ULTRA_EMBER, bgcolor=bg_sub))
+    cook_style = Style(color="#ff7b29" if working else ULTRA_EMBER, bgcolor=bg_sub, bold=bool(working))
+    line2.append(f"🔥 {working}/{total} COOKING", style=cook_style)
+    motto = ULTRA_MOTTOS[(frame // 10) % len(ULTRA_MOTTOS)]
+    if line2.cell_len + 5 + cell_len(motto) + 2 <= width:
+        line2.append("  ·  ", style=Style(color=ULTRA_EMBER, bgcolor=bg_sub))
+        line2.append(f"⚡ {motto}", style=Style(color="#ffd93d", bgcolor=bg_sub, bold=True))
+    line2 = fit(line2, width)
+    if line2.cell_len < width:
+        line2.append(" " * (width - line2.cell_len), style=Style(bgcolor=bg_sub))
+    line2.stylize(f"on {bg_sub}")
+    return Text("\n").join([line1, line2])
+
+
 def mission_banner(state, now=None):
+    lead = (
+        ("  👑🔥 ULTRA COOK COMPLETE — SWARM ASCENDED 🔥👑", "bold #ffe066")
+        if state.ultra
+        else ("  ✓ MISSION COMPLETE", f"bold {GREEN}")
+    )
     plain_parts = [
-        ("  ✓ MISSION COMPLETE", f"bold {GREEN}"),
-        (f" · {plural(len(state.posts), 'post')} · {plural(len(state.roster()), 'member')}", "#c9d1d9"),
+        lead,
+        (f" · {plural(len(state.posts), 'post')} · {plural(len(state.roster()), 'member')}", "#fff1d0" if state.ultra else "#c9d1d9"),
     ]
     dur = mission_duration(state.posts)
     if dur:
@@ -1631,6 +1755,7 @@ def mission_banner(state, now=None):
 def comms_bus_view(state, width, now):
     """1-line animated signal bus between Roster and Posts."""
     width = max(width, 20)
+    rail_hex = ULTRA_RAIL_HEX if state.ultra else RAIL_HEX
     if state.last_beam and (now - state.last_beam[2]) < BEAM_SECONDS:
         sender, to, ts = state.last_beam
         progress = ease_out((now - ts) / BEAM_SECONDS)
@@ -1638,11 +1763,11 @@ def comms_bus_view(state, width, now):
         s_color = state.color(sender)
         first_to = to.split(",")[0]
         r_name = first_to[1:] if first_to.startswith("@") else first_to
-        r_color = state.color(r_name) if state.knows(r_name) else BLUE
+        r_color = state.color(r_name) if state.knows(r_name) else (ULTRA_GOLD if state.ultra else BLUE)
 
-        label = Text(" ")
+        label = Text("⚡ " if state.ultra else " ", style="bold #ffd93d" if state.ultra else "")
         label.append(ellipsize(sender, 14), style=Style(color=s_color, bold=True))
-        label.append(" ▸ ", style=lerp_hex(RAIL_HEX, GOLD, 0.5 + 0.5 * fade))
+        label.append(" 🔥▸ " if state.ultra else " ▸ ", style=lerp_hex(rail_hex, GOLD, 0.5 + 0.5 * fade))
         label.append_text(recipients_text(to, state.color, state.knows, max_width=18))
         label.append(" ")
         lbl_w = label.cell_len
@@ -1652,23 +1777,47 @@ def comms_bus_view(state, width, now):
         right_w = max(rail_w - left_w, 4)
 
         head_pos = int(progress * (right_w - 1))
-        tail_len = 8
+        tail_len = 12 if state.ultra else 8
         right = Text()
         for i in range(right_w):
             d = head_pos - i
             if d == 0:
-                right.append("●", style=Style(color=lerp_hex(r_color, "#ffffff", 0.55 * fade), bold=True))
+                head_glyph = "★" if state.ultra else "●"
+                head_col = lerp_hex("#ffaa00" if state.ultra else r_color, "#ffffff", (0.8 if state.ultra else 0.55) * fade)
+                right.append(head_glyph, style=Style(color=head_col, bold=True))
             elif 1 <= d <= tail_len:
                 t = 1.0 - d / (tail_len + 1)
-                ch = "▸" if d <= 2 else ("═" if d <= 5 else "─")
-                col = lerp_hex(RAIL_HEX, lerp_hex(s_color, r_color, t), t * fade)
+                if state.ultra:
+                    ch = "▓" if d <= 2 else ("═" if d <= 6 else "━")
+                    col = lerp_hex(rail_hex, lerp_hex("#ff2e00", "#ffe866", t), t * fade)
+                else:
+                    ch = "▸" if d <= 2 else ("═" if d <= 5 else "─")
+                    col = lerp_hex(rail_hex, lerp_hex(s_color, r_color, t), t * fade)
                 right.append(ch, style=col)
             else:
-                right.append("─", style=RAIL_HEX)
-        out = Text("─" * left_w, style=RAIL_HEX)
+                right.append("═" if state.ultra else "─", style=rail_hex)
+        out = Text(("═" if state.ultra else "─") * left_w, style=rail_hex)
         out.append_text(label)
         out.append_text(right)
         return fit(out, width)
+
+    if state.ultra:
+        working = any(state.is_working(n) for n in state.active())
+        p1 = int((now * (22 if working else 8)) % width)
+        p2 = int((width - 1 - (now * (17 if working else 6))) % width)
+        out = Text()
+        for i in range(width):
+            d1 = min(abs(i - p1), width - abs(i - p1))
+            d2 = min(abs(i - p2), width - abs(i - p2))
+            d = min(d1, d2)
+            if d <= 5:
+                t = (1.0 - d / 6.0) * (0.95 if working else 0.55)
+                ch = "★" if d == 0 and working else ("━" if d <= 1 else ("═" if d <= 3 else "≋"))
+                col = lerp_hex(rail_hex, "#fff29e" if d == 0 else ("#ffae00" if d <= 2 else "#ff4500"), t)
+                out.append(ch, style=Style(color=col, bold=d <= 1))
+            else:
+                out.append("─", style=rail_hex)
+        return out
 
     if any(state.is_working(n) for n in state.active()):
         pos = int((now * 14) % width)
@@ -1762,12 +1911,14 @@ def graph_view(state, width, height, now):
     return label, Text("\n").join(lines[top:top + height])
 
 
-def label_text(label, focused):
+def label_text(label, focused, *, ultra=False):
+    if ultra:
+        return Text(label, style=f"bold {ULTRA_GOLD}" if focused else ULTRA_EMBER)
     return Text(label, style=f"bold {BLUE}" if focused else DIM)
 
 
 def roster_label(state):
-    kind = "Hive" if state.hive_shown else "Roster"
+    kind = ("🔥 ULTRA HIVE" if state.hive_shown else "🔥 ULTRA ROSTER") if state.ultra else ("Hive" if state.hive_shown else "Roster")
     label = f"{kind} · {plural(len(state.active()), 'member')}, {state.waiting_count()} waiting"
     if state.hive_shown and state.retired():
         label += f", {len(state.retired())} retired"
@@ -1775,7 +1926,7 @@ def roster_label(state):
         label += " · window too small for the hive"
     if state.common_model():
         label += f" · all on {state.common_model()}"
-    return label_text(label, state.focus == "roster")
+    return label_text(label, state.focus == "roster", ultra=state.ultra)
 
 
 def status_text(state, name, now):
@@ -1784,6 +1935,8 @@ def status_text(state, name, now):
         return Text(f"{hive.BLOCKED_GLYPH} blocked", style=f"bold {hive.BLOCKED_HEX}")
     if now - state.recent_speakers.get(name, 0) < PULSE_SECONDS:
         p = ease_out((now - state.recent_speakers[name]) / PULSE_SECONDS)
+        if state.ultra:
+            return Text("⚡ FIRED", style=Style(color=lerp_hex("#fff28c", state.color(name), p), bold=True))
         return Text("▸ posted", style=Style(color=lerp_hex("#7ee787", state.color(name), p), bold=True))
     if status == "gone":
         return Text("✕ gone", style=GONE_STYLE)
@@ -1793,30 +1946,38 @@ def status_text(state, name, now):
     suffix = f" {age}" if age else ""
     if status == "working":
         breath = 0.5 + 0.5 * math.sin((state.frame + member_hash(name) % 4) * 0.7)
-        dot_color = lerp_hex(GREEN, "#7ee787", breath)
         spinner = SPINNER_FRAMES[state.frame % len(SPINNER_FRAMES)]
+        if state.ultra:
+            hot = flame_color(member_hash(name) % 7, state.frame)
+            return Text("🔥 COOKING", style=Style(color=hot, bold=True)).append(suffix, style=ULTRA_EMBER).append(f" {spinner}", style=Style(color="#ffe066", bold=True))
+        dot_color = lerp_hex(GREEN, "#7ee787", breath)
         return Text("● working", style=dot_color).append(suffix, style=DIM).append(f" {spinner}", style=dot_color)
-    return Text("○ waiting" + suffix, style=DIM)
+    return Text("○ waiting" + suffix, style=ULTRA_EMBER if state.ultra else DIM)
 
 
 def name_line(state, name, colw, show_glyph=True, slot=None):
     color = DIM if state.status(name) == "gone" else state.color(name)
     tokens, cost, _ = state.member_usage(name)
     right = usage_text(tokens, cost, estimated=state.estimated(name))
-    crown = " ♛" if state.is_coordinator(name) else ""
+    if state.is_coordinator(name):
+        crown = " ♛🔥" if state.ultra else " ♛"
+    elif state.ultra and state.is_working(name):
+        crown = " ⚡"
+    else:
+        crown = ""
     show_slot = slot is not None and 1 <= slot <= 9 and colw >= 16
     lead_w = (2 if show_glyph else 0) + (2 if show_slot else 0)
-    room = colw - lead_w - len(crown) - (len(right) + 1 if right else 0)
+    room = colw - lead_w - cell_len(crown) - (len(right) + 1 if right else 0)
     head = Text()
     if show_slot:
-        head.append(f"{slot} ", style=DIM)
+        head.append(f"{slot} ", style=ULTRA_EMBER if state.ultra else DIM)
     if show_glyph:
         head.append(state.glyph(name) + " ", style=color)
     head.append(ellipsize(name, max(room, 4)), style=Style(color=color, bold=True))
-    head.append(crown, style=GOLD)
+    head.append(crown, style=f"bold {ULTRA_GOLD}" if state.ultra else GOLD)
     if right:
         gap = max(colw - head.cell_len - len(right), 1)
-        head.append(" " * gap).append(right, style=DIM)
+        head.append(" " * gap).append(right, style=ULTRA_EMBER if state.ultra else DIM)
     return head
 
 
@@ -1843,12 +2004,12 @@ def card_lines(state, name, colw, selected, now, slot=None):
     status = Text(pad).append_text(status_text(state, name, now))
     share = state.member_budget_share(name)
     if share is not None and text_w >= 18:
-        bar = budget_bar(share, state.color(name))
+        bar = budget_bar(share, "#ff9e00" if state.ultra else state.color(name))
         gap = text_w - status.cell_len - BUDGET_BAR_WIDTH
         if gap >= 1:
             status.append(" " * gap).append_text(bar)
-    runtime = Text(pad + runtime_text(info, avail), style=DIM)
-    doing = Text(pad + ellipsize(state.doing(name), avail), style=DOING_STYLE)
+    runtime = Text(pad + runtime_text(info, avail), style=ULTRA_EMBER if state.ultra else DIM)
+    doing = Text(pad + ellipsize(state.doing(name), avail), style="italic #e09f70" if state.ultra else DOING_STYLE)
     body = [
         fit(line, text_w)
         for line in (name_line(state, name, text_w, show_glyph=not show_avatar, slot=slot), status, runtime, doing)
@@ -1861,12 +2022,22 @@ def card_lines(state, name, colw, selected, now, slot=None):
     pulse_ts = state.recent_speakers.get(name, 0)
     pulsing = (now - pulse_ts) < PULSE_SECONDS
     if selected:
-        bg = SELECTED_BG if state.focus == "roster" else UNFOCUSED_BG
+        if state.ultra:
+            bg = ULTRA_SELECTED_BG if state.focus == "roster" else ULTRA_UNFOCUSED_BG
+        else:
+            bg = SELECTED_BG if state.focus == "roster" else UNFOCUSED_BG
         for line in lines:
             line.stylize(bg)
     elif pulsing:
         fade = 1.0 - ease_out((now - pulse_ts) / PULSE_SECONDS)
-        bg = f"on {lerp_hex(BG_HEX, state.color(name), 0.24 * fade)}"
+        base_bg = ULTRA_BG_HEX if state.ultra else BG_HEX
+        pulse_col = "#ff9e00" if state.ultra else state.color(name)
+        bg = f"on {lerp_hex(base_bg, pulse_col, (0.34 if state.ultra else 0.24) * fade)}"
+        for line in lines:
+            line.stylize(bg)
+    elif state.ultra and state.is_working(name):
+        breath = 0.5 + 0.5 * math.sin((state.frame + member_hash(name) % 7) * 0.55)
+        bg = f"on {lerp_hex(ULTRA_BG_HEX, '#381205', 0.35 + 0.65 * breath)}"
         for line in lines:
             line.stylize(bg)
     return lines
@@ -2019,7 +2190,8 @@ def last_post_text(state, name, now):
 
 
 def posts_label(state):
-    label = f"Posts · {len(state.posts)} total"
+    prefix = "🔥 ULTRA POSTS" if state.ultra else "Posts"
+    label = f"{prefix} · {len(state.posts)} total"
     if state.filter is not None:
         label += f" · sender: {state.filter} ({len(state.visible())})"
     if state.thread_seqs is not None:
@@ -2029,16 +2201,18 @@ def posts_label(state):
         label += f" · /{state.search_query} ({len(matches)} match{'es' if len(matches) != 1 else ''})"
     if state.post_rows:
         label += " · rows {}-{} of {}".format(*state.post_rows)
-    out = label_text(label, state.focus == "posts")
+    out = label_text(label, state.focus == "posts", ultra=state.ultra)
+    sep_style = ULTRA_EMBER if state.ultra else DIM
     if not state.archived:
-        out.append(" · ", style=DIM)
-        out.append(f"[follow: {'on' if state.follow else 'off'}]", style=GREEN if state.follow else DIM)
+        out.append(" · ", style=sep_style)
+        on_style = ULTRA_GOLD if state.ultra else GREEN
+        out.append(f"[follow: {'on' if state.follow else 'off'}]", style=on_style if state.follow else sep_style)
     spark = sparkline_text(state.posts)
     if spark.plain:
-        out.append(" · ", style=DIM).append_text(spark)
+        out.append(" · ", style=sep_style).append_text(spark)
     dur = mission_duration(state.posts)
     if dur:
-        out.append(f" · {dur}", style=DIM)
+        out.append(f" · {dur}", style=sep_style)
     if state.bell:
         out.append(" · [bell]", style=GOLD)
     return out
@@ -2049,20 +2223,24 @@ def post_row(post, state, widths, selected, focused):
     pulse_ts = state.recent_posts.get(post.seq, 0)
     pulsing = (now - pulse_ts) < PULSE_SECONDS
     fade = 1.0 - ease_out((now - pulse_ts) / PULSE_SECONDS) if pulsing else 0.0
+    muted = ULTRA_EMBER if state.ultra else DIM
     row = Text()
     if selected:
-        row.append("> ", style=("bold " + GREEN) if focused else DIM)
+        if state.ultra:
+            row.append("▸ " if focused else "> ", style=f"bold {ULTRA_GOLD}" if focused else muted)
+        else:
+            row.append("> ", style=("bold " + GREEN) if focused else DIM)
     elif pulsing:
-        row.append("▸ ", style=Style(color=lerp_hex(DIM, GOLD, fade), bold=True))
+        row.append("⚡" if state.ultra else "▸ ", style=Style(color=lerp_hex(muted, GOLD, fade), bold=True))
     else:
-        row.append("  ", style=DIM)
-    seq_style = Style(color=lerp_hex(DIM, GOLD, fade), bold=fade > 0.35) if pulsing else DIM
+        row.append("  ", style=muted)
+    seq_style = Style(color=lerp_hex(muted, GOLD, fade), bold=fade > 0.35) if pulsing else muted
     row.append(f"#{post.seq:<{seq_w}}  ", style=seq_style)
-    row.append(f"{fmt_when(post.ms, now):<{stamp_w}}  ", style=DIM)
+    row.append(f"{fmt_when(post.ms, now):<{stamp_w}}  ", style=muted)
     row.append_text(fit(sender_cell(post, state, cell_w), cell_w))
     row.append("  ")
     if post.reply_to:
-        row.append("↳ ", style=DIM)
+        row.append("↳ ", style=muted)
     tag = kind_tag(post.kind)
     if tag:
         row.append_text(tag).append(" ")
@@ -2073,9 +2251,14 @@ def post_row(post, state, widths, selected, focused):
     row.append_text(snippet)
     fit(row, width)
     if selected:
-        row.stylize(SELECTED_BG if focused else UNFOCUSED_BG)
+        if state.ultra:
+            row.stylize(ULTRA_SELECTED_BG if focused else ULTRA_UNFOCUSED_BG)
+        else:
+            row.stylize(SELECTED_BG if focused else UNFOCUSED_BG)
     elif pulsing:
-        row.stylize(f"on {lerp_hex(BG_HEX, state.color(post.sender), 0.22 * fade)}")
+        base_bg = ULTRA_BG_HEX if state.ultra else BG_HEX
+        pcol = "#ff8c00" if state.ultra else state.color(post.sender)
+        row.stylize(f"on {lerp_hex(base_bg, pcol, (0.30 if state.ultra else 0.22) * fade)}")
     return row
 
 
@@ -2228,7 +2411,7 @@ def message_view(state, width, height, now):
     state.msg_top = clamp(state.msg_top, 0, max(len(lines) - height, 0))
     top = state.msg_top
     span = f"{min(top + 1, len(lines))}-{min(top + height, len(lines))}"
-    label = label_text(f"Message · #{post.seq} {post.sender}", state.focus == "message")
+    label = label_text(f"Message · #{post.seq} {post.sender}", state.focus == "message", ultra=state.ultra)
     tag = kind_tag(post.kind)
     if tag:
         label.append(" ").append_text(tag)
@@ -2457,12 +2640,23 @@ class BoardScreen(Screen):
     DEFAULT_CSS = """
     BoardScreen { background: #0b0e14; color: #c9d1d9; overflow: hidden hidden; }
     BoardScreen Rule { margin: 0; color: #21262d; }
+    BoardScreen.ultra-cook,
+    BoardScreen.ultra-cook Vertical,
+    BoardScreen.ultra-cook Horizontal,
+    BoardScreen.ultra-cook Panel,
+    BoardScreen.ultra-cook Pane,
+    BoardScreen.ultra-cook Static { background: #150705; color: #f5e6d8; }
+    BoardScreen.ultra-cook Rule { background: #150705; color: #6b2109; }
     #top { height: auto; }
     #banner { height: 1; background: #102418; color: #7ee787; }
+    BoardScreen.ultra-cook #banner { background: #240a04; color: #ffe066; }
+    BoardScreen.ultra-cook #hints { color: #b86b42; }
     #roster, #detail { height: auto; }
     #detail { padding-top: 1; padding-left: 1; }
     #roster, #posts, #message { border-left: outer #21262d; }
     #roster.active-pane, #posts.active-pane, #message.active-pane { border-left: outer #58a6ff; }
+    BoardScreen.ultra-cook #roster, BoardScreen.ultra-cook #posts, BoardScreen.ultra-cook #message { border-left: outer #6b2109; }
+    BoardScreen.ultra-cook #roster.active-pane, BoardScreen.ultra-cook #posts.active-pane, BoardScreen.ultra-cook #message.active-pane { border-left: outer #ffbe2e; }
     #roster-label, #comms-bus, #posts-label, #message-label, #status, #hints { height: 1; }
     #posts, #message { height: 1fr; }
     #bottom { dock: bottom; height: auto; }
@@ -2471,6 +2665,7 @@ class BoardScreen(Screen):
     #compose-input, #search-input { width: 1fr; height: 1; border: none; padding: 0; }
     #foot { height: 3; }
     Pane:focus { background: #0b0e14; }
+    BoardScreen.ultra-cook Pane:focus { background: #150705; }
     """
     BINDINGS = [
         Binding("tab", "next_pane", "switch pane", priority=True),
@@ -2601,7 +2796,7 @@ class BoardScreen(Screen):
             return
         working = any(self.state.is_working(n) for n in self.state.active())
         waiting = any(self.state.status(n) == "waiting" for n in self.state.active())
-        if not fast_frame and not working and not waiting:
+        if not fast_frame and not working and not waiting and not self.state.ultra:
             return
         if step_avatar:
             self.state.frame = (self.state.frame + 1) % AVATAR_LOOP
@@ -2609,8 +2804,14 @@ class BoardScreen(Screen):
             st = self.state
             with self.app.batch_update():
                 self.draw_roster(now)
-                if fast_frame or working:
+                if fast_frame or working or st.ultra:
                     self.query_one("#comms-bus", Static).update(comms_bus_view(st, self.app.size.width, now), layout=False)
+                if st.ultra and step_avatar and not st.zoom:
+                    self.query_one("#header", Panel).update(header_text(st), layout=False)
+                    if not st.finished():
+                        banner_widget = self.query_one("#banner", Static)
+                        compact = banner_widget.styles.height is not None and banner_widget.styles.height.value == 1
+                        banner_widget.update(ultra_banner(st, self.app.size.width, now, compact=compact), layout=False)
                 if (had_pulse or has_pulse) and self.query_one("#posts-sec").display:
                     width, height = self.pane_size("posts")
                     self.query_one("#posts", Pane).update(posts_view(st, width, height, now), layout=False)
@@ -2708,8 +2909,13 @@ class BoardScreen(Screen):
         st = self.state
         header = self.query_one("#header", Panel)
         header.update(header_text(st), layout=False)
-        banner = int(st.finished())
         compact_posts = 0 if st.hive_alone else COMPACT_POST_ROWS + 2
+        if st.finished():
+            banner = 1
+        elif st.ultra:
+            banner = 2 if (width >= 56 and room >= compact_posts + 14) else 1
+        else:
+            banner = 0
         rule = self.query_one("#roster-rule")
         rule.display = room >= banner + compact_posts + 3
         chrome = banner + 1 + int(rule.display)
@@ -2717,7 +2923,12 @@ class BoardScreen(Screen):
         header_rows = min(header.visual.get_height(header.styles, width), header_limit)
         header.styles.height = header_rows
         if banner:
-            self.query_one("#banner", Static).update(mission_banner(st, now), layout=False)
+            banner_widget = self.query_one("#banner", Static)
+            banner_widget.styles.height = banner
+            if st.finished():
+                banner_widget.update(mission_banner(st, now), layout=False)
+            else:
+                banner_widget.update(ultra_banner(st, width, now, compact=(banner == 1)), layout=False)
         room = max(room - header_rows - chrome, 0)
 
         roster = self.query_one("#roster", Pane)
@@ -2800,8 +3011,9 @@ class BoardScreen(Screen):
 
     def apply_layout(self, post_rows, message_rows):
         st = self.state
+        self.set_class(st.ultra, "ultra-cook")
         self.query_one("#top").display = not st.zoom
-        self.query_one("#banner").display = st.finished() and not st.zoom
+        self.query_one("#banner").display = (st.finished() or st.ultra) and not st.zoom
         for name, rows in (("posts-sec", post_rows), ("msg-sec", message_rows)):
             section = self.query_one(f"#{name}")
             section.display = rows > 0
@@ -3221,7 +3433,11 @@ class BoardScreen(Screen):
         self.opener(path)
 
 
-APP_CSS = "Screen { background: #0b0e14; color: #c9d1d9; } Rule { margin: 0; color: #21262d; }"
+APP_CSS = """
+Screen { background: #0b0e14; color: #c9d1d9; }
+Screen.ultra-cook { background: #150705; color: #f5e6d8; }
+Rule { margin: 0; color: #21262d; }
+"""
 
 
 class ThebeesBoard(App):
@@ -3317,9 +3533,14 @@ def cli_command(url, *words):
 
 def room_cells(row, now, working=0, unread=0, radar_frame=0):
     last = row["last_activity_ms"]
+    ultra = bool(row.get("ultra"))
     if working > 0:
-        glyph = RADAR_GLYPHS[radar_frame % len(RADAR_GLYPHS)]
-        col = GREEN if radar_frame % 2 == 0 else "#7ee787"
+        if ultra:
+            glyph = "🔥" if radar_frame % 2 == 0 else "⚡"
+            col = "#ff8c00" if radar_frame % 2 == 0 else "#ffd93d"
+        else:
+            glyph = RADAR_GLYPHS[radar_frame % len(RADAR_GLYPHS)]
+            col = GREEN if radar_frame % 2 == 0 else "#7ee787"
         present = Text(f"{glyph} {working}/{row['present']}", style=Style(color=col, bold=True), justify="right")
     else:
         present = Text(str(row["present"]), style=GREEN if row["present"] else DIM, justify="right")
@@ -3329,7 +3550,10 @@ def room_cells(row, now, working=0, unread=0, radar_frame=0):
     msgs = Text(str(row["messages"]), justify="right")
     if unread > 0:
         msgs.append(f" +{unread}", style=f"bold {GOLD}")
-    name = Text(clean(row["room"]), style="bold")
+    name = Text(clean(row["room"]), style="bold #ffd93d" if ultra else "bold")
+    if ultra:
+        badge_col = "#ff5e00" if radar_frame % 2 == 0 else "#ffd93d"
+        name.append(" 🔥 ULTRA", style=f"bold {badge_col}")
     if row.get("stalled"):
         name.append(" · stalled", style=f"bold {hive.BLOCKED_HEX}")
     return (

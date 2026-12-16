@@ -9,7 +9,7 @@ from unittest import mock
 
 import fakeredis
 
-from thebees import board, cli, headroom, panel_cmd, spawn, store, worker
+from thebees import board, cli, headroom, hive, panel_cmd, spawn, store, worker
 
 
 def _fake_redis():
@@ -401,6 +401,83 @@ class TestUltraMode(unittest.TestCase):
         self.assertFalse(snap2.ultra)
         state.ingest(snap2)
         self.assertNotIn("ULTRA COOK", board.header_text(state).plain)
+
+    def test_ultra_board_overdrive_views_hive_and_picker(self):
+        store.set_ultra(self.r, "r-hot", True)
+        self.r.hset(store.k_meta("r-hot"), "title", "10x Engine")
+        store.join_member(self.r, "r-hot", "coordinator", role="coordinator", harness="claude", model="opus")
+        store.join_member(self.r, "r-hot", "w1", role="deep", track="Core", harness="codex", model="gpt-5")
+        self.r.hset(store.k_member("r-hot", "coordinator"), "state", "working")
+        self.r.hset(store.k_member("r-hot", "w1"), "state", "working")
+        self.r.xadd(store.k_stream("r-hot"), store.make_fields("coordinator", "@w1", "full send"))
+
+        rooms = store.list_rooms(self.r)
+        hot = next(row for row in rooms if row["room"] == "r-hot")
+        self.assertTrue(hot["ultra"])
+        cells = board.room_cells(hot, 1000.0, working=2, radar_frame=0)
+        self.assertIn("ULTRA", cells[0].plain)
+        self.assertIn("2/2", cells[-1].plain)
+
+        state = board.BoardState("r-hot")
+        state.ingest(board.fetch(self.r, "r-hot", "-", 0))
+        self.assertTrue(state.ultra)
+        self.assertIn("COOKING", board.status_text(state, "w1", 1000.0).plain)
+        self.assertIn("ULTRA ROSTER", board.roster_label(state).plain)
+        self.assertIn("ULTRA POSTS", board.posts_label(state).plain)
+
+        # Full and compact overdrive banner across wide and narrow terminal widths
+        wide_banner = board.ultra_banner(state, 120, now=1000.0, compact=False)
+        self.assertEqual(len(wide_banner.plain.splitlines()), 2)
+        self.assertIn("U L T R A", wide_banner.plain)
+        self.assertIn("HEAT", wide_banner.plain)
+        self.assertIn("COOKING", wide_banner.plain)
+        narrow_banner = board.ultra_banner(state, 36, now=1000.0, compact=True)
+        self.assertEqual(len(narrow_banner.plain.splitlines()), 1)
+        self.assertIn("ULTRA COOK", narrow_banner.plain)
+
+        # Comms bus renders without error in both beam and idle overdrive modes
+        self.assertEqual(board.comms_bus_view(state, 80, 1000.0).cell_len, 80)
+        state.last_beam = ("coordinator", "@w1", 999.6)
+        self.assertEqual(board.comms_bus_view(state, 80, 1000.0).cell_len, 80)
+
+        # Hive canvas preserves exact (cols, rows) geometry when ultra=True and rebuilds on toggle
+        for cols, rows in ((70, 14), (118, 22), (140, 32)):
+            scene = hive.build(state, cols, rows)
+            self.assertIsNotNone(scene)
+            self.assertTrue(scene.ultra)
+            frame_rows = scene.frame(state, 1000.0)
+            self.assertEqual([sum(seg.cell_length for seg in row) for row in frame_rows], [cols] * rows)
+        state.ultra = False
+        calm = hive.build(state, 118, 22)
+        self.assertFalse(calm.ultra)
+
+        # Ascended mission banner when finished in ultra mode
+        state.ultra = True
+        self.assertIn("SWARM ASCENDED", board.mission_banner(state, now=1000.0).plain)
+        state.ultra = False
+        self.assertIn("MISSION COMPLETE", board.mission_banner(state, now=1000.0).plain)
+
+    def test_ultra_board_screen_applies_class_and_live_banner(self):
+        import asyncio
+
+        store.set_ultra(self.r, "r-tui", True)
+        store.join_member(self.r, "r-tui", "coordinator", role="coordinator")
+        self.r.hset(store.k_member("r-tui", "coordinator"), "state", "working")
+        self.r.xadd(store.k_stream("r-tui"), store.make_fields("coordinator", "all", "cooking"))
+
+        async def check():
+            app = board.ThebeesBoard(self.r, "r-tui", interval=0)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.1)
+                self.assertTrue(app.board.has_class("ultra-cook"))
+                self.assertTrue(app.board.query_one("#banner").display)
+                store.set_ultra(self.r, "r-tui", False)
+                app.apply(board.fetch(self.r, "r-tui", app.state.last_id, len(app.state.posts)))
+                await pilot.pause(0.05)
+                self.assertFalse(app.board.has_class("ultra-cook"))
+                self.assertFalse(app.board.query_one("#banner").display)
+
+        asyncio.run(check())
 
 
 if __name__ == "__main__":

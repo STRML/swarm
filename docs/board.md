@@ -82,6 +82,19 @@ cards and the hive on any board, and `z` fills the screen with the hive while th
 - A crowded cell uses smaller bees, then shows `+N hidden`. If there are too many tracks, the last ones share a cell. If the window is
   too small for a hive, the board shows the cards and says so.
 
+## ULTRA COOK overdrive mode
+
+When a room has `thebees --room <R> ultra on` enabled, the board switches to a volcanic overdrive theme (`.ultra-cook`):
+
+- **Overdrive marquee & forge telemetry:** a live two-row animated molten-gradient marquee (`ULTRA COOK + MEGA SWARM`) with a rising heat gauge (`HEAT [██████████] ...°F OVERDRIVE`), cooking count, and rotating motto; collapses cleanly to one row on short or narrow terminals. When the room finishes, the victory banner upgrades to `ULTRA COOK COMPLETE — SWARM ASCENDED`.
+- **Cards view:** working cards switch from `● working` to `🔥 COOKING`, get a breathing volcanic-ember background, molten copper-gold avatar sweeps with crackling top-row sparks, and a supercharged plasma comms bus with dual colliding afterburner waves.
+- **Hive view:** honeycomb cells switch to molten copper/gold with glowing rims and rising volcanic embers; cooking bees wear pixel-art chef toques, radiate Super-Saiyan golden flame auras with rocket stinger exhaust, and fire incandescent gold-white plasma arcs. The coordinator wears a blazing flame crown.
+- **Room picker:** live `ultra` rooms stand out with a pulsing `🔥 ULTRA` badge and fiery working indicator.
+
+![ULTRA COOK board (cards)](assets/ultra-cards.png)
+
+![ULTRA COOK board (hive)](assets/ultra-hive.png)
+
 ## Settings
 
 `,` opens settings on the board and in the picker: roster view, alert bell and message pane. They are saved in
