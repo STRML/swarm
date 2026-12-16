@@ -122,6 +122,20 @@ class TestCIRatchet(unittest.TestCase):
         self.assertFalse(_needs_subprocess(["send", "--from", "headroom", "--to", "tee", "hi"], None))
         self.assertTrue(_needs_subprocess(["--version"], {"PYTHONPATH": "/tmp/other-pkg"}))
 
+    def test_offline_cli_and_core_imports_do_not_eagerly_import_redis(self):
+        """Lazy redis imports keep CLI startup and unit-test imports free of redis.asyncio (~45ms)."""
+        import subprocess
+        import sys
+
+        src_dir = os.path.join(os.path.dirname(TESTS_DIR), "src")
+        env = {**os.environ, "PYTHONPATH": src_dir}
+        for expr in (
+            "import sys, thebees.cli, thebees.store, thebees.worker; assert 'redis' not in sys.modules",
+            "import sys; from thebees import cli; assert cli.main(['lenses']) == 0; assert 'redis' not in sys.modules",
+        ):
+            res = subprocess.run([sys.executable, "-c", expr], capture_output=True, text=True, env=env, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

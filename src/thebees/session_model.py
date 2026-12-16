@@ -16,8 +16,6 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-import redis
-
 from thebees import config as thebees_config
 from thebees import store
 
@@ -540,7 +538,7 @@ def sync_caller_session(
         room = store.moved_to(r, room)
         member_key = store.k_member(room, agent)
         info = r.hgetall(member_key)
-    except redis.RedisError:
+    except store.redis_errors("RedisError"):
         return None
     if not info:
         return None
@@ -628,7 +626,7 @@ def sync_caller_session(
                 r.hdel(member_key, *deletes)
             if updates:
                 store.hset_if_exists(r, member_key, updates)
-        except redis.RedisError:
+        except store.redis_errors("RedisError"):
             return None
     return observed
 
@@ -638,7 +636,7 @@ def current_bound_model(r, room, agent):
     try:
         room = store.moved_to(r, room)
         info = r.hgetall(store.k_member(room, agent))
-    except redis.RedisError:
+    except store.redis_errors("RedisError"):
         return None
     if not info:
         return None
@@ -730,6 +728,6 @@ def refresh_member_model(r, room, agent, info):
     if updates:
         try:
             store.hset_if_exists(r, store.k_member(room, agent), updates)
-        except redis.RedisError:
+        except store.redis_errors("RedisError"):
             pass
     return observed

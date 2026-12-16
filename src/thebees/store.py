@@ -14,8 +14,6 @@ import sys
 import time
 from datetime import datetime, timezone
 
-import redis
-
 # Used when neither a flag nor the environment says otherwise.
 DEFAULT_URL = "redis://127.0.0.1:6379/0"
 DEFAULT_ROOM = "main"
@@ -291,8 +289,26 @@ def archive_groups(aid, agent, prefix=None):
 
 # ---- server and presence ---------------------------------------------------
 
+def redis_errors(*names):
+    """Return matching redis exception classes if `redis` is already loaded, else `()`."""
+    mod = sys.modules.get("redis")
+    if mod is None:
+        return ()
+    exc_mod = getattr(mod, "exceptions", None)
+    out = []
+    for name in names:
+        cls = getattr(mod, name, None)
+        if cls is None and exc_mod is not None:
+            cls = getattr(exc_mod, name, None)
+        if cls is not None:
+            out.append(cls)
+    return tuple(out)
+
+
 def connect(url=None):
     """Return a text-mode client that has already answered a ping, so a dead server fails right here."""
+    import redis
+
     client = redis.Redis.from_url(
         url or default_url(),
         socket_timeout=SOCKET_TIMEOUT,
@@ -486,7 +502,7 @@ def append_post(r, room, fields, prefix=None):
     try:
         actual, post_id = r.eval(_LUA_APPEND_POST, 0, p, room, *words)
         return actual, post_id
-    except redis.ResponseError as exc:
+    except redis_errors("ResponseError") as exc:
         if not _no_eval(exc):
             raise
         actual = moved_to(r, room, p)
@@ -506,7 +522,7 @@ def commit_cursor(r, room, agent, cursor, prefix=None):
     p = prefix or key_prefix()
     try:
         return bool(r.eval(_LUA_COMMIT_CURSOR, 0, p, room, agent, cursor))
-    except redis.ResponseError as exc:
+    except redis_errors("ResponseError") as exc:
         if not _no_eval(exc):
             raise
         if r.exists(k_moved(room, p)):
@@ -551,7 +567,7 @@ def set_member_state(r, room, agent, state=None, doing=None, *, extra_fields=Non
         return r.eval(
             _LUA_SET_MEMBER_STATE, 0, p, room, agent, PRESENCE_TTL, now, len(clear_fields), *clear_fields, *words,
         )
-    except redis.ResponseError as exc:
+    except redis_errors("ResponseError") as exc:
         if not _no_eval(exc):
             raise
         actual = moved_to(r, room, p)
@@ -578,7 +594,7 @@ def hset_if_exists(r, key, mapping):
     words = [word for pair in mapping.items() for word in pair]
     try:
         return bool(r.eval(_LUA_HSET_IF_EXISTS, 1, key, *words))
-    except redis.ResponseError as exc:
+    except redis_errors("ResponseError") as exc:
         if not _no_eval(exc):
             raise
         if not r.exists(key):
@@ -955,7 +971,7 @@ THREAD_SCAN_CAP = 20_000
 def _entry(r, stream, msg_id):
     try:
         entries = r.xrange(stream, msg_id, msg_id, count=1)
-    except redis.ResponseError:
+    except redis_errors("ResponseError"):
         return None
     return fields_to_msg(*entries[0]) if entries else None
 
@@ -1012,7 +1028,7 @@ def join_member(r, room, agent, *, replay=False, backlog=None, groups=None, role
         last = r.xrevrange(k_stream(room), count=1)
         if last:
             head_id = last[0][0]
-    except redis.ResponseError:
+    except redis_errors("ResponseError"):
         pass
     cursor = "0-0" if replay else head_id
     r.set(k_cursor(room, agent), cursor)
@@ -1698,11 +1714,11 @@ def list_rooms(r, prefix=None, *, stall_minutes=DEFAULT_STALL_MINUTES):
     rows = []
     for i, name in enumerate(names):
         title, summary = results[2 * i:2 * i + 2]
-        if isinstance(title, redis.RedisError):
+        if isinstance(title, redis_errors("RedisError")):
             raise title
-        if isinstance(summary, redis.ResponseError) and str(summary) == "no such key":
+        if isinstance(summary, redis_errors("ResponseError")) and str(summary) == "no such key":
             summary = {}
-        if isinstance(summary, redis.RedisError):
+        if isinstance(summary, redis_errors("RedisError")):
             raise summary
         last = summary.get("last-entry")
         last_ms = ms_of(last[0]) if last else None
@@ -2017,7 +2033,7 @@ def roll_room(r, old, new, retain_seconds, prefix=None):
         if archived["status"] != "ok":
             raise RuntimeError(f"archiving {old} returned {archived['status']}")
         aid = archived["archive_id"]
-    except (redis.RedisError, RuntimeError) as exc:
+    except (*redis_errors("RedisError"), RuntimeError) as exc:
         if archiving and not r.exists(k_stream(old, p)):
             recovered = _room_archive_ids(r, old, p) - prior_archives
             if not recovered:
@@ -2109,7 +2125,7 @@ def _reconcile_rolled_meta(r, new, aid, snap_meta, p):
                             break
                 pipe.unwatch()
                 break
-            except redis.WatchError:
+            except redis_errors("WatchError"):
                 continue
             finally:
                 pipe.reset()

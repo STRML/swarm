@@ -28,8 +28,6 @@ import threading
 import time
 import uuid
 
-import redis
-
 from thebees import config as thebees_config
 from thebees import spawn as thebees_spawn
 from thebees import blocks, build_cache, headroom, isolate, local, panel, rates, store, transcript, usage_live
@@ -663,7 +661,7 @@ class Worker:
 
     def heartbeat(self, done):
         while not done.wait(self.heartbeat_secs):
-            with contextlib.suppress(redis.RedisError):
+            with contextlib.suppress(*store.redis_errors("RedisError")):
                 target = store.moved_to(self.r, self.room) if self.r is not None else self.room
                 store.touch_presence(self.r, target, self.agent)
 
@@ -767,7 +765,7 @@ class Worker:
         try:
             self.follow_move()
             raw = self.r.hget(store.k_member(self.room, self.agent), store.OMP_COMPACTIONS_COUNTED)
-        except redis.RedisError as exc:  # the turn's own usage still records; the calls wait in the journal
+        except store.redis_errors("RedisError") as exc:  # the turn's own usage still records; the calls wait in the journal
             print(f"thebees worker: {self.agent}: cannot read counted compactions: {exc}", file=sys.stderr)
             return {}, None
         if raw is None:
@@ -948,7 +946,7 @@ class Worker:
             except Exception as exc:  # nothing may replace the stop; the calls stay in the journal for the next record
                 print(f"thebees worker: {self.agent}: could not record compaction usage on stop: {exc}", file=sys.stderr)
             return
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             self.follow_move()
         with open(self.path("cut-off"), "w"):
             pass
@@ -1046,7 +1044,7 @@ class Worker:
                 target = store.moved_to(self.r, self.room)
                 self.r.hset(store.k_member(target, self.agent), "model", model)
             return model
-        except (redis.RedisError, OSError, AttributeError, TypeError):
+        except (*store.redis_errors("RedisError"), OSError, AttributeError, TypeError):
             return ""
 
     def wake(self, msgs, retry=None, blocked_reason=None):
@@ -1067,22 +1065,22 @@ class Worker:
                 prompt, retry=retry, cut_off=bool(cut_off_note), incoming_ids={m["id"] for m in msgs},
             )
             resumed = self.resumed_session
-        except redis.RedisError as exc:
+        except store.redis_errors("RedisError") as exc:
             if retry is None or self.turn_started_at is not None:
                 raise
-            with contextlib.suppress(redis.RedisError):
+            with contextlib.suppress(*store.redis_errors("RedisError")):
                 self.report_wake_error(exc, keep_block=True)
             return False
         finally:
             stop.set()
             self.pause_quota_refresh()
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             self.follow_move()
         if fatal := self.fatal(result):
             self.remember_fatal(fatal, retry)
             try:
                 self.record_turn(result.stdout, resumed, save=bool(resumed), count_turn=False)
-            except (OSError, ValueError, redis.RedisError) as exc:
+            except (OSError, ValueError, *store.redis_errors("RedisError")) as exc:
                 print(f"thebees worker: cannot record blocked turn: {exc}", file=sys.stderr)
             return False
         if self.turn_started_at is not None:
@@ -1164,7 +1162,7 @@ class Worker:
             saved = False
         found = dict(self.current_blocks())
         found[key] = mark
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             self.announce_block(tuple((key, found[key]) for key in self.block_keys if key in found), saved=saved)
         with contextlib.suppress(OSError):
             with open(self.path("cut-off"), "w"):
@@ -1404,7 +1402,7 @@ class Worker:
     def record_spawn_flags(self):
         """Ensure runtime spawn flags are persisted in the member hash for `thebees restart`."""
         key = store.k_member(self.room, self.agent)
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             if not self.r.exists(key):
                 return
             fields = {"harness": self.harness}
@@ -1508,7 +1506,7 @@ class Worker:
         if ok:
             return True
         self.refused_reload = current
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             self.post(self.coordinator, f"{self.agent}: thebees changed on disk but does not load, so I keep running the "
                                         f"version I started with: {detail}", kind="system")
         return False
@@ -1538,7 +1536,7 @@ class Worker:
                         self.check_stall()
                     if pending and not self.should_stop():
                         self.retry_blocked(marks, *pending)
-                except redis.RedisError:
+                except store.redis_errors("RedisError"):
                     stopped = None
                 if stopped:
                     return self.retire(stopped)
@@ -1548,7 +1546,7 @@ class Worker:
                 blocked_reason = self.ready_state()
                 if blocked_reason and (exit_code := self.refuse_if_not_local()):
                     return exit_code
-            except redis.RedisError:
+            except store.redis_errors("RedisError"):
                 if not waiting_blocked:
                     raise
                 time.sleep(min(1, self.wait_secs))
@@ -1558,10 +1556,10 @@ class Worker:
             self.check_stall()
             if finished := self.wait_ready(blocked_reason):
                 return self.retire(finished)
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             if waiting_blocked or self.r.hget(store.k_member(self.room, self.agent), "state") == "blocked":
                 self.blocked_stop()
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             self.set_state("retired", doing=self.stop_reason())
         return 0
 
@@ -1601,7 +1599,7 @@ class Worker:
 
     def report_failover_error(self, exc):
         detail = store.terminal_line(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             self.post(self.coordinator, f"{self.agent}: failover from {self.harness} failed: {detail}", kind="system")
 
     def wait_handoff_ready(self, proc, ready_path):
@@ -1664,7 +1662,7 @@ class Worker:
             self.failover_tried = None
             self.report_failover_error(exc)
             return False
-        except (thebees_spawn.NeedScores, SystemExit, local.Refused, redis.RedisError, OSError) as exc:
+        except (thebees_spawn.NeedScores, SystemExit, local.Refused, *store.redis_errors("RedisError"), OSError) as exc:
             self.report_failover_error(exc)
             return False
         if not seat:
@@ -1717,7 +1715,7 @@ class Worker:
             self.wait_handoff_ready(proc, ready_path)
             with contextlib.suppress(FileNotFoundError, OSError):
                 os.remove(ready_path)
-            with contextlib.suppress(redis.RedisError):
+            with contextlib.suppress(*store.redis_errors("RedisError")):
                 self.post(
                     self.coordinator,
                     f"{self.agent} moved from {self.harness} to {seat['harness']}: {reason}",
@@ -1741,9 +1739,9 @@ class Worker:
                     with open(cut_off_path, "w"):
                         pass
             if sent_brief_id:
-                with contextlib.suppress(redis.RedisError):
+                with contextlib.suppress(*store.redis_errors("RedisError")):
                     self.r.xdel(store.k_stream(self.room), sent_brief_id)
-            with contextlib.suppress(redis.RedisError):
+            with contextlib.suppress(*store.redis_errors("RedisError")):
                 pipe = self.r.pipeline()
                 pipe.delete(member_key)
                 if old_member:
@@ -1762,7 +1760,7 @@ class Worker:
             episode = store.stalled_room(self.r, self.room, self.cfg["stall_minutes"])
             if not episode or not store.claim_stall_alert(self.r, self.room, episode[0]):
                 return
-        except redis.RedisError:
+        except store.redis_errors("RedisError"):
             return
         latest, reasons = episode
         lines = [f"thebees room {self.room} stalled after a worker failure at {store.iso_from_ms(store.ms_of(latest))}."]
@@ -1792,7 +1790,7 @@ class Worker:
             detail = str(exc)
         body = f"{self.agent}: stall alert command failed ({detail})."
         fields = store.make_fields(self.agent, self.coordinator, body, kind="system", topic=store.STALL_ALERT_TOPIC)
-        with contextlib.suppress(redis.RedisError):
+        with contextlib.suppress(*store.redis_errors("RedisError")):
             store.append_post(self.r, self.room, fields)
 
     def wait_for_alert(self, proc, message):
