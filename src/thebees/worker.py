@@ -1332,12 +1332,7 @@ class Worker:
         r = getattr(self, "r", None)
         if r is None:
             return False
-        try:
-            if r.hget(store.k_member(self.room, self.agent), "ultra") == "1":
-                return True
-            return store.is_ultra(r, self.room)
-        except (redis.RedisError, AttributeError, TypeError):
-            return False
+        return r.hget(store.k_member(self.room, self.agent), "ultra") == "1" or store.is_ultra(r, self.room)
 
     def system_prompt(self):
         if self.replies_on_stdout():
@@ -1691,6 +1686,7 @@ class Worker:
             lens_label=member.get("lens") or "",
             lens_needs_tools=member.get("lens_needs_tools") == "1",
             no_snapshot=member.get("no_snapshot") == "1",
+            ultra=member.get("ultra") == "1",
         )
         try:
             seat, old_member = thebees_spawn.failover_pick_and_join(

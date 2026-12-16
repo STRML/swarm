@@ -1415,7 +1415,8 @@ def _cmd_spawn(args, r):
 
     track = getattr(args, "track", None) or ""
     ctx = _context(args, r, room, track, repo)
-    ultra = bool(getattr(args, "ultra", False)) or store.is_ultra(r, room)
+    explicit_ultra = bool(getattr(args, "ultra", False))
+    ultra = explicit_ultra or store.is_ultra(r, room)
     expected, staged = _lens_plan(args, check, ultra=ultra)
     invariants = _checked_invariants(getattr(args, "invariants", None), workspace, check)
     mutants = _mutant_rows(getattr(args, "mutate_file", None), workspace, head, merge_base)
@@ -1449,7 +1450,7 @@ def _cmd_spawn(args, r):
                     lens=label, head=head, base=merge_base, range_from=merge_base, check=check,
                     invariants=invariants, mutants=mutants,
                 )
-                agent, failure = _spawn_verifier(ctx, spec, label, merge_base, panel_wt, head, brief, ultra=ultra)
+                agent, failure = _spawn_verifier(ctx, spec, label, merge_base, panel_wt, head, brief, ultra=explicit_ultra)
                 result["failed" if failure else "spawned"].append(failure or agent)
     return _finish(args, "spawn", result)
 

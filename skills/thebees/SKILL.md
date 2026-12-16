@@ -305,7 +305,7 @@ external actions such as force-pushing, merging to a shared remote, or deploying
    Setting `ultra on` persists `ultra_mode` on the room (surviving room rolls and archives), displays the
    `★ ULTRA COOK` badge on `thebees board`, auto-promotes spawn role bands (`simple -> worker`, `worker -> deep`,
    `verifier-lite -> verifier`, respecting `headroom` reserves and explicit `local only`), auto-injects
-   `src/thebees/prompts/ultra.md` (inner `/ambition` + `/rethink` protocol) into every writer worker's system prompt,
+   bundled `prompts/ultra.md` (inner `/ambition` + `/rethink` protocol) into every writer worker's system prompt,
    and adds `simplifier` + the higher ultra verification bar to `thebees panel spawn`.
 2. **Mandatory Phase 0 Rethink & Ambition Expansion:** Before cutting worktrees, read the real codebase, run a
    first-principles `/rethink` + `/ambition` pass, compute the physics floor / structural ceiling, and write a plan

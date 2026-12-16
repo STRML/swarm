@@ -18,7 +18,7 @@ deliver an order-of-magnitude leap with a hard measurement ratchet and zero regr
    green light before touching shared interfaces.
 4. **Baseline and ratchet everything.** Measure before editing; never claim an unmeasured win.
    Lock every ambitious improvement with a permanent ratchet (regression/property test, benchmark
-   ceiling, or static/type check), clear `thebees panel-check` slop signals, and keep tests green.
+   ceiling, or static/type check) and keep tests green.
 5. **Report a scoreboard in `--kind done`.** Alongside branch, full HEAD SHA, and verbatim test
    output, include: `Ask vs. Delivered Beyond Ask`, `Baseline -> After`, `Structural Cuts`, and
    `Permanent Ratchets`.

@@ -1773,6 +1773,9 @@ def run(args):
 
         if r is not None and room:
             room = store.moved_to(r, room)
+            if store.is_ultra(r, room):
+                from thebees import spawn as thebees_spawn
+                role = thebees_spawn.promote_ultra_role(cfg, role)
         elif r is None:
             room = None
 

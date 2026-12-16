@@ -754,12 +754,15 @@ def cmd_ultra(r, args):
         from thebees import spawn
         if (refused := spawn.refuse_if_worker("ultra")) is not None:
             return refused
+        if not getattr(args, "room_given", False):
+            sys.stderr.write("thebees ultra: --room is required to set a mode (it never falls back to the default room)\n")
+            return 2
         store.set_ultra(r, args.room, mode == "on")
     enabled = store.is_ultra(r, args.room)
     if args.json:
         print(json.dumps({"room": args.room, "ultra": enabled}))
     else:
-        print(f"room {args.room}: ultra mode {'on' if enabled else 'off'}")
+        print(f"room {store.terminal_line(args.room)}: ultra mode {'on' if enabled else 'off'}")
     return 0
 
 

@@ -474,6 +474,18 @@ def _write_lens_file(room, agent, body):
         raise
 
 
+def promote_ultra_role(cfg, role):
+    """Return the promoted role in ultra mode, preserving readonly/writing boundaries."""
+    promoted = ULTRA_ROLE_PROMOTION.get(role)
+    if (
+        promoted
+        and promoted in cfg.get("roles", {})
+        and thebees_config.is_readonly_role(cfg, promoted) == thebees_config.is_readonly_role(cfg, role)
+    ):
+        return promoted
+    return role
+
+
 def _resolve_spawn_options(cfg, args, r):
     """Resolve --lens, --role inheritance/promotion, and --no-snapshot before score prefetch.
 
@@ -488,6 +500,7 @@ def _resolve_spawn_options(cfg, args, r):
             return str(exc)
 
     existing = r.hgetall(store.k_member(args.room, args.agent))
+    role_inherited = False
     if not existing:
         lens_label = resolved_lens.label if resolved_lens else ""
         lens_needs_tools = resolved_lens.needs_tools if resolved_lens else False
@@ -508,6 +521,7 @@ def _resolve_spawn_options(cfg, args, r):
             lens_body = None
             if args.role is None:
                 args.role = existing.get("role") or "worker"
+                role_inherited = True
         no_snapshot = bool(getattr(args, "no_snapshot", False)) or (existing.get("no_snapshot") == "1")
 
     if (resolved_lens or lens_label) and not thebees_config.is_readonly_role(cfg, args.role):
@@ -534,29 +548,23 @@ def _resolve_spawn_options(cfg, args, r):
                 "promoted from 'verifier-lite'\n"
             )
 
-    ultra = bool(getattr(args, "ultra", False)) or store.is_ultra(r, args.room) or (existing.get("ultra") == "1")
-    if ultra:
-        promoted = ULTRA_ROLE_PROMOTION.get(args.role)
-        if (
-            promoted
-            and promoted in cfg.get("roles", {})
-            and thebees_config.is_readonly_role(cfg, promoted) == thebees_config.is_readonly_role(cfg, args.role)
-        ):
+    member_ultra = bool(getattr(args, "ultra", False)) or (existing.get("ultra") == "1")
+    effective_ultra = member_ultra or store.is_ultra(r, args.room)
+    if effective_ultra and not role_inherited:
+        promoted = promote_ultra_role(cfg, args.role)
+        if promoted != args.role:
             orig_role = args.role
             args.role = promoted
-            if getattr(args, "harness", None) or getattr(args, "model", None):
-                sys.stderr.write(
-                    f"thebees spawn: ultra mode promoted role {orig_role!r} -> {promoted!r} "
-                    "(explicit --harness/--model override respected)\n"
-                )
-            else:
-                sys.stderr.write(f"thebees spawn: ultra mode promoted role {orig_role!r} -> {promoted!r}\n")
+            note = " (explicit --harness/--model override respected)" if (
+                getattr(args, "harness", None) or getattr(args, "model", None)
+            ) else ""
+            sys.stderr.write(f"thebees spawn: ultra mode promoted role {orig_role!r} -> {promoted!r}{note}\n")
 
     args.lens_label = lens_label
     args.lens_needs_tools = lens_needs_tools
     args.no_snapshot = no_snapshot
     args.lens_body = lens_body
-    args.ultra = ultra
+    args.ultra = member_ultra
     return None
 
 

@@ -1,13 +1,15 @@
 import io
 import json
 import os
+import subprocess
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import fakeredis
 
-from thebees import board, cli, panel_cmd, spawn, store, worker
+from thebees import board, cli, headroom, panel_cmd, spawn, store, worker
 
 
 def _fake_redis():
@@ -28,6 +30,21 @@ def _sample_cfg():
     }
 
 
+def _make_worker(r, room, agent, cfg, *, coordinator="coordinator", harness="claude", workspace="/tmp/w"):
+    w = worker.Worker.__new__(worker.Worker)
+    w.r = r
+    w.room = room
+    w.agent = agent
+    w.coordinator = coordinator
+    w.seat = {"kind": "claude"}
+    w.harness = harness
+    w.url = "redis://127.0.0.1:6379/15"
+    w.workspace = workspace
+    w.cfg = cfg
+    w.state_dir = None
+    return w
+
+
 class TestUltraMode(unittest.TestCase):
     def setUp(self):
         self._orig_env = {k: os.environ.get(k) for k in ("THEBEES_AGENT", "SWARM_AGENT")}
@@ -42,14 +59,22 @@ class TestUltraMode(unittest.TestCase):
             else:
                 os.environ[k] = v
 
-    def test_ultra_cli_toggle_json_and_worker_guard(self):
-        args_show = SimpleNamespace(room="r1", mode=None, json=True)
+    def test_ultra_cli_toggle_requires_room_json_and_worker_guard(self):
+        # E4: setting on/off without --room must fail closed (exit 2) without touching default room
+        args_no_room = SimpleNamespace(room="main", room_given=False, mode="on", json=False)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.assertEqual(cli.cmd_ultra(self.r, args_no_room), 2)
+        self.assertIn("--room is required", err.getvalue())
+        self.assertFalse(store.is_ultra(self.r, "main"))
+
+        args_show = SimpleNamespace(room="r1", room_given=True, mode=None, json=True)
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
             self.assertEqual(cli.cmd_ultra(self.r, args_show), 0)
         self.assertEqual(json.loads(buf.getvalue()), {"room": "r1", "ultra": False})
 
-        args_on = SimpleNamespace(room="r1", mode="on", json=True)
+        args_on = SimpleNamespace(room="r1", room_given=True, mode="on", json=True)
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
             self.assertEqual(cli.cmd_ultra(self.r, args_on), 0)
@@ -57,7 +82,7 @@ class TestUltraMode(unittest.TestCase):
         self.assertTrue(store.is_ultra(self.r, "r1"))
 
         os.environ["THEBEES_AGENT"] = "w1"
-        args_off = SimpleNamespace(room="r1", mode="off", json=False)
+        args_off = SimpleNamespace(room="r1", room_given=True, mode="off", json=False)
         err = io.StringIO()
         with mock.patch("sys.stderr", err):
             self.assertEqual(cli.cmd_ultra(self.r, args_off), 2)
@@ -79,44 +104,139 @@ class TestUltraMode(unittest.TestCase):
         self.assertTrue(store.is_ultra(self.r, "new"))
         self.assertTrue(store.is_ultra(self.r, "old", archive_id=aid))
 
-    def test_spawn_promotes_roles_in_ultra_room_and_persists_private_flag(self):
+    def test_spawn_promotes_once_obeys_ultra_off_and_preserves_explicit_ultra(self):
         cfg = _sample_cfg()
         store.set_ultra(self.r, "r1", True)
-        for requested, expected in (
-            ("simple", "worker"),
-            ("worker", "deep"),
-            ("deep", "deep"),
-            ("verifier-lite", "verifier"),
-            ("verifier", "verifier"),
-        ):
-            args = SimpleNamespace(
-                room="r1", agent=f"a-{requested}", role=requested, lens=None,
-                no_snapshot=False, ultra=False, harness=None, model=None,
-            )
-            with mock.patch("sys.stderr", io.StringIO()):
-                err = spawn._resolve_spawn_options(cfg, args, self.r)
-            self.assertIsNone(err)
-            self.assertEqual(args.role, expected)
-            self.assertTrue(args.ultra)
 
-        # Persists private `ultra` flag on member hash without leaking to roster
-        join_args = SimpleNamespace(
-            room="r1", agent="w1", role="deep", track="t1", workspace="/tmp/w1",
+        # E1: initial spawn promotes simple -> worker, but does NOT set member ultra flag for room-level mode
+        a1 = SimpleNamespace(
+            room="r1", agent="w1", role="simple", lens=None,
+            no_snapshot=False, ultra=False, harness=None, model=None,
+            track="t1", workspace="/tmp/w1", group=None, base=None, frm="coordinator",
+        )
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertIsNone(spawn._resolve_spawn_options(cfg, a1, self.r))
+        self.assertEqual(a1.role, "worker")
+        self.assertFalse(a1.ultra)
+        spawn.join_or_rejoin(self.r, a1, {"harness": "claude", "model": "m1", "effort": "high"})
+        self.assertIsNone(self.r.hget(store.k_member("r1", "w1"), "ultra"))
+
+        # E1: respawn inheriting role from Redis must NOT re-promote worker -> deep
+        a1_respawn = SimpleNamespace(
+            room="r1", agent="w1", role=None, lens=None,
+            no_snapshot=False, ultra=False, harness=None, model=None,
+        )
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertIsNone(spawn._resolve_spawn_options(cfg, a1_respawn, self.r))
+        self.assertEqual(a1_respawn.role, "worker")
+
+        # E3: toggling room ultra off immediately turns off room-spawned member's ultra prompt
+        w1 = _make_worker(self.r, "r1", "w1", cfg)
+        self.assertIn("ULTRA COOK + MEGA SWARM Mode", w1.system_prompt())
+        store.set_ultra(self.r, "r1", False)
+        self.assertNotIn("ULTRA COOK", w1.system_prompt())
+
+        # Explicit --ultra in a non-ultra room persists private flag, survives respawn (M8), rejoin (M10/M11), and drives prompt (M15)
+        a2 = SimpleNamespace(
+            room="r1", agent="w2", role="worker", lens=None,
+            no_snapshot=False, ultra=True, harness=None, model=None,
+            track="t2", workspace="/tmp/w2", group=None, base=None, frm="coordinator",
+        )
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertIsNone(spawn._resolve_spawn_options(cfg, a2, self.r))
+        self.assertEqual(a2.role, "deep")
+        self.assertTrue(a2.ultra)
+        spawn.join_or_rejoin(self.r, a2, {"harness": "claude", "model": "m1", "effort": "high"})
+        self.assertEqual(self.r.hget(store.k_member("r1", "w2"), "ultra"), "1")
+        roster = store.list_roster(self.r, "r1")
+        self.assertNotIn("ultra", next(m for m in roster if m["agent"] == "w2"))
+
+        w2 = _make_worker(self.r, "r1", "w2", cfg)
+        self.assertIn("ULTRA COOK + MEGA SWARM Mode", w2.system_prompt())
+
+        # M8 + M10: respawn inherits member ultra flag and keeps role without double-promoting
+        a2_re = SimpleNamespace(
+            room="r1", agent="w2", role=None, lens=None,
+            no_snapshot=False, ultra=False, harness=None, model=None,
+            track="t2", workspace="/tmp/w2", group=None, base=None, frm="coordinator",
+        )
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertIsNone(spawn._resolve_spawn_options(cfg, a2_re, self.r))
+        self.assertTrue(a2_re.ultra)
+        self.assertEqual(a2_re.role, "deep")
+        self.r.hdel(store.k_member("r1", "w2"), "ultra")
+        spawn.join_or_rejoin(self.r, a2_re, {"harness": "claude", "model": "m1", "effort": "high"})
+        self.assertEqual(self.r.hget(store.k_member("r1", "w2"), "ultra"), "1")
+
+        # M11: rejoin with ultra=False drops the flag
+        a2_clear = SimpleNamespace(**{**vars(a2_re), "ultra": False})
+        spawn.join_or_rejoin(self.r, a2_clear, {"harness": "claude", "model": "m1", "effort": "high"})
+        self.assertIsNone(self.r.hget(store.k_member("r1", "w2"), "ultra"))
+        self.assertNotIn("ULTRA COOK", w2.system_prompt())
+
+    def test_failover_and_restart_preserve_member_ultra_flag(self):
+        cfg = _sample_cfg()
+        a = SimpleNamespace(
+            room="r1", agent="w-fo", role="deep", track="t1", workspace="/tmp/w",
             group=None, harness=None, model=None, lens_label="", lens_needs_tools=False,
             no_snapshot=False, ultra=True, base=None, frm="coordinator",
         )
-        spawn.join_or_rejoin(self.r, join_args, {"harness": "claude", "model": "m1", "effort": "high"})
-        self.assertEqual(self.r.hget(store.k_member("r1", "w1"), "ultra"), "1")
-        roster = store.list_roster(self.r, "r1")
-        self.assertEqual(len(roster), 1)
-        self.assertNotIn("ultra", roster[0])
+        spawn.join_or_rejoin(self.r, a, {"harness": "claude", "model": "m1", "effort": "high"})
+        self.assertEqual(self.r.hget(store.k_member("r1", "w-fo"), "ultra"), "1")
+
+        # E2: attempt_failover preserves ultra=True in spawn_args passed to failover_pick_and_join
+        w = _make_worker(self.r, "r1", "w-fo", cfg, harness="claude")
+        seen_args = []
+
+        def fake_failover(c, sa, r, now, cur):
+            seen_args.append(sa)
+            spawn.join_or_rejoin(r, sa, {"harness": "codex", "model": "m2", "effort": "high"}, preserve_stop=True)
+            return None, None
+
+        with mock.patch.object(spawn, "failover_pick_and_join", side_effect=fake_failover):
+            w.attempt_failover(["rate_limit"])
+        self.assertEqual(len(seen_args), 1)
+        self.assertTrue(seen_args[0].ultra)
+        self.assertEqual(self.r.hget(store.k_member("r1", "w-fo"), "ultra"), "1")
+
+        # M13: run_restart preserves ultra=True on the restarted member
+        restart_args = SimpleNamespace(
+            url="redis://127.0.0.1:6379/15", room="r1", agent="w-fo",
+            force=True, timeout=1.0, confirm_timeout=1.0, json=True,
+        )
+        seen_restart = []
+
+        def fake_launch(sa, seat, *, extra_env=None):
+            seen_restart.append(sa)
+            return SimpleNamespace(pid=42424), "/tmp/w-fo.log"
+
+        with mock.patch.object(spawn, "refuse_if_sandboxed"), mock.patch.object(
+            store, "connect", return_value=self.r
+        ), mock.patch.object(
+            spawn.thebees_config, "load", return_value={
+                **cfg, "seats": {"claude": {"kind": "claude"}, "codex": {"kind": "codex"}},
+            }
+        ), mock.patch.object(
+            spawn, "_read_pid_file", return_value=(99999, "", None)
+        ), mock.patch.object(
+            spawn, "_pid_alive", return_value=False
+        ), mock.patch.object(
+            spawn, "launch_worker", side_effect=fake_launch
+        ), mock.patch.object(
+            spawn, "_wait_for_restart_confirm", return_value=(True, "waiting", None)
+        ), mock.patch("sys.stdout", io.StringIO()):
+            rc = spawn.run_restart(restart_args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_restart), 1)
+        self.assertTrue(seen_restart[0].ultra)
+        self.assertEqual(self.r.hget(store.k_member("r1", "w-fo"), "ultra"), "1")
 
     def test_spawn_does_not_promote_across_readonly_boundary_or_missing_role(self):
         cfg = {
             "roles": {
                 "worker": {"writes": True},
                 "verifier-lite": {"writes": False},
-                "verifier": {"writes": True},  # misconfigured writing verifier must not be promoted into
+                "verifier": {"writes": True},
             },
             "seats": {},
             "models": [],
@@ -126,42 +246,30 @@ class TestUltraMode(unittest.TestCase):
             no_snapshot=False, ultra=True, harness=None, model=None,
         )
         self.assertIsNone(spawn._resolve_spawn_options(cfg, args_w, self.r))
-        self.assertEqual(args_w.role, "worker")  # `deep` missing -> unchanged
+        self.assertEqual(args_w.role, "worker")
 
         args_v = SimpleNamespace(
             room="r1", agent="v1", role="verifier-lite", lens=None,
             no_snapshot=False, ultra=True, harness=None, model=None,
         )
         self.assertIsNone(spawn._resolve_spawn_options(cfg, args_v, self.r))
-        self.assertEqual(args_v.role, "verifier-lite")  # readonly mismatch -> unchanged
+        self.assertEqual(args_v.role, "verifier-lite")
 
-    def test_worker_system_prompt_injects_ultra_for_writers_and_bar_for_verifiers(self):
+    def test_worker_system_prompt_substitutes_coordinator_and_separates_verifier_bar(self):
         cfg = _sample_cfg()
         store.set_ultra(self.r, "r1", True)
         store.join_member(self.r, "r1", "w1", role="deep")
         store.join_member(self.r, "r1", "v1", role="verifier")
 
-        w = worker.Worker.__new__(worker.Worker)
-        w.r = self.r
-        w.room = "r1"
-        w.agent = "w1"
-        w.coordinator = "coordinator"
-        w.seat = {"kind": "claude"}
-        w.cfg = cfg
-        w.state_dir = None
+        # M18: non-default coordinator name verifies {COORDINATOR} replacement inside ultra.md
+        w = _make_worker(self.r, "r1", "w1", cfg, coordinator="queen-bee")
         w_prompt = w.system_prompt()
         self.assertIn("ULTRA COOK + MEGA SWARM Mode", w_prompt)
-        self.assertIn("@coordinator", w_prompt)
+        self.assertIn("--to @queen-bee", w_prompt)
+        self.assertNotIn("{COORDINATOR}", w_prompt)
         self.assertNotIn("ULTRA COOK Verification Bar", w_prompt)
 
-        v = worker.Worker.__new__(worker.Worker)
-        v.r = self.r
-        v.room = "r1"
-        v.agent = "v1"
-        v.coordinator = "coordinator"
-        v.seat = {"kind": "claude"}
-        v.cfg = cfg
-        v.state_dir = None
+        v = _make_worker(self.r, "r1", "v1", cfg, coordinator="queen-bee")
         v_prompt = v.system_prompt()
         self.assertIn("ULTRA COOK Verification Bar", v_prompt)
         self.assertNotIn("ULTRA COOK + MEGA SWARM Mode", v_prompt)
@@ -170,7 +278,7 @@ class TestUltraMode(unittest.TestCase):
         self.assertNotIn("ULTRA COOK", w.system_prompt())
         self.assertNotIn("ULTRA COOK", v.system_prompt())
 
-    def test_panel_lens_plan_adds_simplifier_in_ultra_mode(self):
+    def test_panel_spawn_wiring_adds_simplifier_and_forwards_explicit_ultra(self):
         code_check = {"docs_only": False, "required_lenses": ["executor", "deslop"], "suggested_lenses": ["simplifier"]}
         docs_check = {"docs_only": True, "required_lenses": ["grounder"], "suggested_lenses": ["deslop"]}
         args = SimpleNamespace(lenses=None, include_suggested=False, stage="all")
@@ -183,6 +291,78 @@ class TestUltraMode(unittest.TestCase):
 
         expected_docs, _ = panel_cmd._lens_plan(args, docs_check, ultra=True)
         self.assertEqual([lbl for _, lbl in expected_docs], ["grounder"])
+
+        # M21 + M22: exercise _cmd_spawn end-to-end against a tiny real git repo
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*cmd):
+                subprocess.run(["git", "-C", tmp, *cmd], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            git("init", "-b", "main")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "t")
+            with open(os.path.join(tmp, "a.py"), "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+            git("add", "a.py")
+            git("commit", "-m", "base")
+            base_sha = subprocess.check_output(["git", "-C", tmp, "rev-parse", "HEAD"], text=True).strip()
+            with open(os.path.join(tmp, "a.py"), "w", encoding="utf-8") as fh:
+                fh.write("x = 2\n")
+            git("add", "a.py")
+            git("commit", "-m", "change")
+
+            # Room ultra on -> _cmd_spawn dry_run includes simplifier (kills M21)
+            store.set_ultra(self.r, "r-panel", True)
+            sp_args = SimpleNamespace(
+                url="redis://127.0.0.1:6379/15", room="r-panel", repo=tmp, workspace=tmp,
+                base=base_sha, track="tr", dry_run=True, json=True, ultra=False,
+            )
+            buf = io.StringIO()
+            with mock.patch.object(panel_cmd.thebees_config, "load", return_value=_sample_cfg()), mock.patch(
+                "sys.stdout", buf
+            ):
+                rc = panel_cmd._cmd_spawn(sp_args, self.r)
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertIn("simplifier", out["expected_lenses"])
+
+            # Explicit --ultra on _spawn_verifier passes ultra=True to spawn.run_spawn (kills M22)
+            seen_spawn = []
+
+            def fake_run_spawn(sa):
+                seen_spawn.append(sa)
+                return 0
+
+            ctx = panel_cmd.Context(
+                r=self.r, room="r-panel", track="tr", repo=panel_cmd._load_repo(tmp),
+                url="redis://127.0.0.1:6379/15", frm="coordinator",
+                readonly=lambda role: role in ("verifier", "verifier-lite"),
+            )
+            with mock.patch.object(spawn, "run_spawn", side_effect=fake_run_spawn):
+                _, fail = panel_cmd._spawn_verifier(ctx, "simplifier", "simplifier", base_sha, tmp, base_sha, "brief", ultra=True)
+            self.assertIsNone(fail)
+            self.assertEqual(len(seen_spawn), 1)
+            self.assertTrue(seen_spawn[0].ultra)
+
+    def test_headroom_pick_promotes_role_in_ultra_room(self):
+        cfg = _sample_cfg()
+        store.set_ultra(self.r, "r-hr", True)
+        seen_role = []
+
+        def fake_pick(c, role, r, **kw):
+            seen_role.append(role)
+            return {"harness": "claude", "model": "m1", "effort": "high"}
+
+        args = SimpleNamespace(
+            action=None, pick="worker", lens=None, room="r-hr", room_given=True,
+            track=None, url="redis://127.0.0.1:6379/15", json=True,
+            scores=False, cloud_only=False, refresh=False,
+        )
+        with mock.patch.object(headroom.thebees_config, "load", return_value=cfg), mock.patch.object(
+            store, "connect", return_value=self.r
+        ), mock.patch.object(headroom, "pick", side_effect=fake_pick), mock.patch("sys.stdout", io.StringIO()):
+            rc = headroom.run(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_role, ["deep"])
 
     def test_board_fetch_and_header_show_ultra_badge(self):
         store.set_ultra(self.r, "r1", True)
