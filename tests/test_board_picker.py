@@ -63,14 +63,14 @@ class HiddenPickerTests(unittest.IsolatedAsyncioTestCase):
         self.r.hset(store.k_member("thebees-new", "w0"), mapping={"role": "worker", "state": "working"})
 
     async def test_picker_under_a_board_does_no_work_and_wakes_on_return(self):
-        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0.02, board_interval=0)
+        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0.05, board_interval=0)
         with mock.patch.object(store, "list_rooms", wraps=store.list_rooms) as listed:
             async with app.run_test(size=SIZE) as pilot:
                 await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
-                await pilot.pause(0.06)
                 picker = app.screen_stack[0]
+                await settle(pilot, lambda: not picker.polling)
                 calls, frame = listed.call_count, picker.radar_frame
-                await pilot.pause(0.18)
+                await pilot.pause(0.25)
                 self.assertEqual((listed.call_count, picker.radar_frame), (calls, frame))
                 app.show_picker()
                 await settle(pilot, lambda: listed.call_count > calls and picker.radar_frame != frame)

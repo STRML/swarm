@@ -596,9 +596,9 @@ class BillingWorkerE2E(BlockedRoom):
         seat["launcher"] = ["env", "THEBEES_FAKE_PROFILE=account-a", *seat["launcher"]]
         self.write_config()
         self.account_mode("depleted")
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.8")
         path, = self.mark_files()
-        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 0.5)
+        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 1.6)
         self.assertEqual(len(self.seat_calls()), 1)
         self.assertEqual(self.member()["state"], "blocked")
 
@@ -606,7 +606,7 @@ class BillingWorkerE2E(BlockedRoom):
         before = json.loads(path.read_text())
         self.wait_for(lambda: json.loads(path.read_text())["next_probe_at"] > before["next_probe_at"])
         self.assertEqual(len(self.seat_calls()), 1)
-        self.assertEqual(json.loads(path.read_text())["delay"], 0.5)
+        self.assertEqual(json.loads(path.read_text())["delay"], 1.6)
 
         self.account_mode("ready")
         self.mode("success", "w1")
