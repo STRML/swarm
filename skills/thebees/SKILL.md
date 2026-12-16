@@ -277,7 +277,15 @@ run Phase 0 alone (on a plan) or Phase 2 alone (on a diff — zero worktrees req
 
 ```bash
 thebees panel spawn --room "$R" --workspace <repo> --base main
-# Wait for verdicts, collapse/refute overlapping findings, check `thebees verdicts --sha <head>`, then `thebees done`.
+# Wait for verdicts, collapse/refute overlapping findings, check `thebees verdicts --sha <head>`
+# (exiting 0 on a 40-hex commit SHA writes the PR merge-gate marker automatically), then `thebees done`.
+```
+
+For a single-seat raw invocation routed by `thebees headroom` (no Redis required), use `thebees run`:
+
+```bash
+thebees run --role verifier --lens deslop --workspace <repo> --mark-gate-sha <40-hex-sha> \
+  "Review diff against origin/main; end with REVIEW-GATE: PASS <40-hex-sha> or REVIEW-GATE: BLOCK"
 ```
 
 ---

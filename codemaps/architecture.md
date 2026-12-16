@@ -21,6 +21,8 @@ Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/
 | CLI verbs and flags | `src/thebees/cli.py::build_parser`, `DISPATCH`, `main` | `cli.md` |
 | Spawn, restart, locks | `src/thebees/spawn.py::run_spawn`, `run_restart`, `pick_and_join` | `routing.md` |
 | Posts and room lifecycle | `src/thebees/store.py::deliverable`, `collect_verdicts`, `roll_room`, `archive_room` | `store.md` |
+| One-shot raw run & PR gate | `src/thebees/run_cmd.py::cmd_run`, `src/thebees/review_gate.py::mark_from_verdicts`, `write_marker` | `cli.md` |
+| Live worker transcripts | `src/thebees/transcript.py::TranscriptTailer`, `format_event`, `board.py::log_view` | `worker.md` |
 | Worker loop and failover | `src/thebees/worker.py::Worker.loop`, `launcher`, `attempt_failover` | `worker.md` |
 | Fatal seats and cooldowns | `src/thebees/blocks.py::classify`, `record`, `find` | `worker.md` |
 | Headroom and seat choice | `src/thebees/headroom.py::scores`, `run_tee`, `src/thebees/local.py::pick_only`, `config.py::choose` | `routing.md` |
