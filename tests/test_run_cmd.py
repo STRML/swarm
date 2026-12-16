@@ -169,6 +169,20 @@ class RunCmdTests(unittest.TestCase):
         with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
             self.assertEqual(run_cmd.cmd_run(args_wrong), 2)
 
+        # Pre-run dirty/untracked workspace rejected before launching seat.
+        dirty_file = os.path.join(repo, "preexisting.txt")
+        with open(dirty_file, "w", encoding="utf-8") as handle:
+            handle.write("untracked\n")
+        with (
+            mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg),
+            mock.patch("thebees.run_cmd._run_process") as run_mock,
+        ):
+            rc = run_cmd.cmd_run(self._parse("--harness", "codex", "--workspace", repo, "--mark-gate-sha", head, "review"))
+        self.assertEqual(rc, 2)
+        run_mock.assert_not_called()
+        self.assertFalse(os.path.exists(os.path.join(self.marker_dir, head)))
+        os.unlink(dirty_file)
+
         # Matching clean HEAD + explicit REVIEW-GATE: PASS <head> writes marker.
         buf = io.StringIO()
         args_ok = self._parse("--harness", "codex", "--workspace", repo, "--mark-gate-sha", head, "--json", "review")
@@ -209,6 +223,37 @@ class RunCmdTests(unittest.TestCase):
         self.assertEqual(rc, 124)
         data = json.loads(buf.getvalue())
         self.assertTrue(data["timed_out"])
+
+    def test_timeout_bounded_when_setsid_grandchild_holds_pipes(self):
+        script = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], start_new_session=True); "
+            "time.sleep(6)"
+        )
+        cfg = _sample_cfg([sys.executable, "-c", script])
+        buf = io.StringIO()
+        args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "--timeout", "0.2", "--json", "spawn")
+        import time as _time
+        started = _time.monotonic()
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg), mock.patch("sys.stdout", buf):
+            rc = run_cmd.cmd_run(args)
+        elapsed = _time.monotonic() - started
+        self.assertEqual(rc, 124)
+        self.assertLess(elapsed, 3.0)
+
+    def test_invalid_timeout_and_binary_prompt_file(self):
+        cfg = _sample_cfg()
+        for bad in ("nan", "-1", "0", "inf"):
+            args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "--timeout", bad, "hi")
+            with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
+                self.assertEqual(run_cmd.cmd_run(args), 2)
+
+        bin_path = os.path.join(self.tmp.name, "prompt.bin")
+        with open(bin_path, "wb") as handle:
+            handle.write(b"\xff\xfe\x00\x80")
+        args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "--prompt-file", bin_path)
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
+            self.assertEqual(run_cmd.cmd_run(args), 2)
 
 
 if __name__ == "__main__":

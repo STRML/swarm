@@ -655,7 +655,7 @@ def cmd_verdicts(r, args):
         archive=archive,
         is_readonly=lambda role: thebees_config.is_readonly_role(cfg, role),
     )
-    if result["exit_code"] == 0 and not archive and not getattr(args, "track", None):
+    if result["exit_code"] == 0 and not archive:
         from thebees import review_gate
         review_gate.mark_from_verdicts(result)
     if args.json:

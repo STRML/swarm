@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import shlex
 import signal
@@ -198,6 +199,26 @@ def _git_snapshot(workspace: str) -> tuple[str, str] | None:
     return head, status_res.stdout
 
 
+def _close_pipes(proc) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
+def _drain_after_kill(proc, drain_timeout: float = 1.0) -> tuple[str, str]:
+    try:
+        stdout, stderr = proc.communicate(timeout=drain_timeout)
+        return stdout or "", stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        _close_pipes(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=1.0)
+        out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return out, err
+
+
 def _run_process(argv, stdin_text, env, cwd, timeout_s: float):
     proc = subprocess.Popen(
         argv,
@@ -217,21 +238,26 @@ def _run_process(argv, stdin_text, env, cwd, timeout_s: float):
     except subprocess.TimeoutExpired:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(proc.pid, signal.SIGKILL)
-        stdout, stderr = proc.communicate()
-        return 124, stdout or "", (stderr or "") + f"\nthebees run: timed out after {timeout_s:g}s\n", True
+        stdout, stderr = _drain_after_kill(proc)
+        return 124, stdout, stderr + f"\nthebees run: timed out after {timeout_s:g}s\n", True
     except KeyboardInterrupt:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(proc.pid, signal.SIGINT)
         with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=3)
+            proc.wait(timeout=2)
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(proc.pid, signal.SIGKILL)
-        return 130, "", "interrupted\n", False
+        stdout, stderr = _drain_after_kill(proc)
+        return 130, stdout, stderr or "interrupted\n", False
 
 
 def cmd_run(args) -> int:
     if (refused := spawn.refuse_if_worker("run")) is not None:
         return refused
+
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        sys.stderr.write(f"thebees run: --timeout must be a finite number > 0, got {args.timeout!r}\n")
+        return 2
 
     cfg = thebees_config.load()
     mark_sha = args.mark_gate_sha
@@ -292,7 +318,7 @@ def cmd_run(args) -> int:
         else:
             prompt = _read_prompt(args)
         system_text = _read_system_prompt(args, lens_obj)
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         sys.stderr.write(f"thebees run: cannot read prompt: {exc}\n")
         return 2
     if not prompt and not args.dry_run:

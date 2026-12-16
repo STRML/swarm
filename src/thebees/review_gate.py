@@ -17,8 +17,8 @@ from thebees import store
 
 DEFAULT_MARKER_DIR = "/tmp/claude/pr-review-markers"
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-GATE_PASS_RE = re.compile(r"^REVIEW-GATE:\s*PASS\s+([0-9a-f]{40})\s*$", re.M)
-GATE_BLOCK_RE = re.compile(r"^REVIEW-GATE:\s*BLOCK\b", re.M)
+GATE_PASS_LINE_RE = re.compile(r"^REVIEW-GATE:[ \t]*PASS[ \t]+([0-9a-f]{40})$")
+GATE_BLOCK_RE = re.compile(r"REVIEW-GATE:[ \t]*BLOCK\b", re.I)
 
 
 def marker_dir() -> str:
@@ -92,10 +92,15 @@ def mark_from_verdicts(result: dict) -> str | None:
 def output_passes_gate(output: str, sha: str) -> bool:
     """Fail-closed check for `thebees run --mark-gate-sha <sha>` output.
 
-    Requires an explicit `REVIEW-GATE: PASS <40-hex-sha>` matching `sha` and no `REVIEW-GATE: BLOCK`.
+    Rejects any case-insensitive `REVIEW-GATE: BLOCK` anywhere in `output`, and requires the last
+    non-empty line to be an exact `REVIEW-GATE: PASS <sha>` on a single line.
     """
     if not output or not FULL_SHA_RE.fullmatch(sha):
         return False
     if GATE_BLOCK_RE.search(output):
         return False
-    return sha in GATE_PASS_RE.findall(output)
+    non_empty = [line.strip() for line in output.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    match = GATE_PASS_LINE_RE.fullmatch(non_empty[-1])
+    return bool(match and match.group(1) == sha)

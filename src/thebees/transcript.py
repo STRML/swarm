@@ -6,6 +6,7 @@ lines (tool calls, assistant text, errors, turn boundaries) to the worker's log 
 """
 from __future__ import annotations
 
+import codecs
 import datetime
 import json
 import os
@@ -14,7 +15,7 @@ import sys
 
 MAX_LINE_CHARS = 240
 MAX_TEXT_LINES = 6
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 
 def _clean_line(text: str, limit: int = MAX_LINE_CHARS) -> str:
@@ -153,7 +154,7 @@ def format_raw_line(kind: str, raw: str) -> list[str]:
     if stripped.startswith("{"):
         try:
             obj = json.loads(stripped)
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
         else:
             if isinstance(obj, dict):
@@ -171,6 +172,10 @@ class TranscriptTailer:
         self.stream = sys.stdout if stream is None else stream
         self._offsets = {out_path: 0, err_path: 0}
         self._buffers = {out_path: "", err_path: ""}
+        self._decoders = {
+            out_path: codecs.getincrementaldecoder("utf-8")("replace"),
+            err_path: codecs.getincrementaldecoder("utf-8")("replace"),
+        }
 
     def _ts(self) -> str:
         return datetime.datetime.now().strftime("%H:%M:%S")
@@ -197,7 +202,8 @@ class TranscriptTailer:
             return []
         if not chunk and not final:
             return []
-        data = self._buffers[path] + chunk.decode("utf-8", "replace")
+        decoded = self._decoders[path].decode(chunk, final=final)
+        data = self._buffers[path] + decoded
         if final:
             self._buffers[path] = ""
             return data.splitlines()

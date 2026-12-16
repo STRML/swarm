@@ -900,7 +900,8 @@ class Worker:
         seat_label = getattr(self, "harness", None) or seat_kind
         model_label = getattr(self, "model", None) or "-"
         tailer = transcript.TranscriptTailer(paths["stdout"], paths["stderr"], seat_kind)
-        tailer.emit(f"── turn start: {seat_label} {model_label} ──")
+        with contextlib.suppress(Exception):
+            tailer.emit(f"── turn start: {seat_label} {model_label} ──")
         started = time.monotonic()
         watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done, tailer), daemon=True)
         with open(paths["stdin"]) as sin, open(paths["stdout"], "w") as sout, open(paths["stderr"], "w") as serr:
@@ -928,10 +929,11 @@ class Worker:
                 done.set()
                 if watcher.is_alive():
                     watcher.join()
-                tailer.drain(final=True)
-                elapsed = time.monotonic() - started
-                exit_code = IDLE_EXIT if (idle and killed) else (proc.returncode if proc else -1)
-                tailer.emit(f"── turn end: exit={exit_code} ({elapsed:.1f}s) ──")
+                with contextlib.suppress(Exception):
+                    tailer.drain(final=True)
+                    elapsed = time.monotonic() - started
+                    exit_code = IDLE_EXIT if (idle and killed) else (proc.returncode if proc else -1)
+                    tailer.emit(f"── turn end: exit={exit_code} ({elapsed:.1f}s) ──")
         stdout, stderr = read_text(paths["stdout"]), read_text(paths["stderr"])
         self.record_model(paths["stdout"])
         if idle and killed:
@@ -1025,7 +1027,8 @@ class Worker:
         next_model_check = 0.0
         while not done.wait(MODEL_POLL_SECS):
             if tailer is not None:
-                tailer.drain()
+                with contextlib.suppress(Exception):
+                    tailer.drain()
             now = time.monotonic()
             if now >= next_model_check:
                 if self.record_model(out_path):

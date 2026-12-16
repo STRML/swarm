@@ -2,11 +2,12 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from thebees import board, transcript
+from thebees import board, transcript, worker
 
 
 class TranscriptTests(unittest.TestCase):
@@ -72,6 +73,57 @@ class TranscriptTests(unittest.TestCase):
                 handle.write("plain final line")
             tailer.drain(final=True)
             self.assertIn("plain final line", buf.getvalue())
+
+    def test_deeply_nested_json_does_not_raise_recursion_error(self):
+        nested = '{"a":' * 5000 + "1" + "}" * 5000
+        lines = transcript.format_raw_line("claude", nested)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith('{"a":'))
+
+    def test_split_multibyte_utf8_preserved_across_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "stdout")
+            err_path = os.path.join(tmp, "stderr")
+            buf = io.StringIO()
+            tailer = transcript.TranscriptTailer(out_path, err_path, "cmd", stream=buf)
+            encoded = "héllo\n".encode("utf-8")
+            with open(out_path, "wb") as handle:
+                handle.write(encoded[:2])
+            tailer.drain()
+            with open(out_path, "ab") as handle:
+                handle.write(encoded[2:])
+            tailer.drain()
+            self.assertIn("héllo", buf.getvalue())
+            self.assertNotIn("\ufffd", buf.getvalue())
+
+    def test_run_watched_streams_transcript_and_tolerates_drain_error(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.seat = {"kind": "cmd"}
+        w.harness = "cmd"
+        w.model = "test-model"
+        w.workspace = tempfile.gettempdir()
+        w.seat_timeout = 10
+        w.turn_started_at = None
+        w.record_model = lambda _p: ""
+
+        captured = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdout", captured):
+            res = w.run_watched([sys.executable, "-c", "print('hello from worker')"], "", os.environ.copy(), tmp)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "hello from worker")
+        log_text = captured.getvalue()
+        self.assertIn("turn start: cmd test-model", log_text)
+        self.assertIn("hello from worker", log_text)
+        self.assertIn("turn end: exit=0", log_text)
+
+        # A failing tailer.drain must never abort a turn or lose stdout.
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(transcript.TranscriptTailer, "drain", side_effect=RuntimeError("boom")),
+        ):
+            res2 = w.run_watched([sys.executable, "-c", "print('survived')"], "", os.environ.copy(), tmp)
+        self.assertEqual(res2.returncode, 0)
+        self.assertEqual(res2.stdout.strip(), "survived")
 
 
 class BoardLogSelectionTests(unittest.TestCase):
