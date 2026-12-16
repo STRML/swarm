@@ -479,7 +479,7 @@ def promote_ultra_role(cfg, role):
     promoted = ULTRA_ROLE_PROMOTION.get(role)
     if (
         promoted
-        and promoted in cfg.get("roles", {})
+        and cfg.get("roles", {}).get(promoted)
         and thebees_config.is_readonly_role(cfg, promoted) == thebees_config.is_readonly_role(cfg, role)
     ):
         return promoted
