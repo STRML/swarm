@@ -21,6 +21,7 @@ PYTHONPATH=src:tests:. python -m unittest tests/test_store.py tests/test_panel.p
 ## Repo Rules
 
 - **Keep skills, prompts, and docs in sync** in the same commit or PR - see `CONTRIBUTING.md` for the exact surface table (`skills/*/SKILL.md`, `src/thebees/prompts/worker.md`, `src/thebees/prompts/lenses/*.md`, `docs/*.md`, `examples/*`).
+- **Editable install:** `thebees` on `PATH` points directly at this checkout (`pip install -e`). Never edit Python modules directly on `main` while live rooms are running — cut a git worktree under `.claude/worktrees/` so in-progress edits cannot break active swarms.
 - **Package data:** `src/thebees/prompts/*.md` and `src/thebees/prompts/lenses/*.md` are bundled via `pyproject.toml`. Reinstall (or use editable install) after editing them or Python modules.
 - **Redis member privacy:** Any internal metadata added to `thebees:member:<room>:<agent>` must be listed in `src/thebees/store.py::PRIVATE_FIELDS` so `thebees roster` and board views stay clean.
 - **State paths & env:** Resolve room state files through `store.room_file()` (honoring `THEBEES_STATE_DIR` / `XDG_STATE_HOME`), Redis URL through `store.default_url()` (`THEBEES_REDIS_URL`), and prefix through `store.key_prefix()` (`THEBEES_KEY_PREFIX`).
