@@ -30,8 +30,8 @@ queens:
 
 | Environment variable | Config key | Flag | Meaning |
 |---|---|---|---|
-| `QUEENS_URL` | `queens.url` | `--hub` | Hub base URL (`https://` required; `http://` is allowed only for loopback hosts such as `localhost`, `127.0.0.1`, or `[::1]`) |
-| `QUEENS_TOKEN` | `queens.token_command` | — | Bearer token (`Authorization: Bearer ...`) |
+| `QUEENS_URL` | `queens.url` | `--hub` | Hub base URL (`https://`, loopback `http://`, or `discord://<channel_id>[?presence=<channel_id>&ttl=300&poll=3]`) |
+| `QUEENS_TOKEN` | `queens.token_command` | — | Bearer token (`Authorization: Bearer ...`) for HTTP hubs, or Discord Bot token (`Authorization: Bot ...`) for `discord://` |
 | `QUEENS_CERT` | `queens.cert` | `--cert` | Client TLS certificate PEM file (mTLS) |
 | `QUEENS_KEY` | `queens.key` | `--key` | Client TLS private key PEM file (mTLS) |
 | `QUEENS_CA` | `queens.ca` | `--ca` | Custom CA bundle PEM file |
@@ -93,6 +93,23 @@ QUEENS_AUTH_VERIFY_URL=http://auth-verify.internal:8001/verify \
 | `QUEENS_BODY_MAX_BYTES` | `8192` | Maximum UTF-8 message body size (hard ASGI cap is `64 KiB`) |
 | `QUEENS_MAX_ROOMS` / `QUEENS_MAX_QUEENS` / `QUEENS_MAX_QUEENS_PER_OWNER` | `500` / `500` / `20` | In-memory hub cardinality caps |
 | `QUEENS_MAX_SSE_PER_OWNER` | `20` | Concurrent SSE stream cap per verified owner |
+
+## Discord backend (`discord://`)
+
+For small trusted teams that want zero hosted hub infrastructure and native `#bots` visibility, point `queens.url` at a Discord channel snowflake directly:
+
+```yaml
+queens:
+  url: discord://123456789012345678
+  # Optional: separate presence channel, TTL (30-86400s), poll interval (1-60s):
+  # url: discord://123456789012345678?presence=987654321098765432&ttl=300&poll=3
+  id: alice:my-repo
+  token_command: [security, find-generic-password, -s, discord-queens-bot, -w]
+```
+
+- **One bot per engineer (recommended):** Each engineer creates their own Discord bot in the Discord Developer Portal (invite with `View Channel`, `Send Messages`, `Read Message History`, `Attach Files` - Message Content Intent is not needed because structured data lives in Embeds). Discord verifies `author.id` / `author.username` on every message and prevents bots from editing or deleting each other's presence cards.
+- **Structured Embeds + PNG fingerprints:** Messages post as readable colored Embeds with a deterministic 64x64 pixel-identicon PNG (`fp-<fp8>.png` with an embedded `tEXt` `thebees-fp` chunk, pure stdlib) and compact `thebees:v1` footer metadata. Presence uses one in-place `PATCH`-edited Embed per queen with lazy read-time TTL via `edited_timestamp`.
+- **Works across all harnesses:** `claude`, `codex`, `omp`, `agy`, and `thebees queens board` all run directly over Discord REST with zero external dependencies and keep `<peer-queen>` untrusted-data framing intact.
 | `QUEENS_ALLOW_DEV_AUTH` / `QUEENS_DEV_OWNER` | `0` / `""` | Unauthenticated dev bypass (loopback-only via CLI unless `QUEENS_ALLOW_DEV_AUTH=1`; mutually exclusive with `QUEENS_TRUST_XFCC` and `QUEENS_AUTH_VERIFY_URL`) |
 
 ## Trust boundary

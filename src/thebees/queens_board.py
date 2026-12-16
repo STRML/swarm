@@ -220,6 +220,8 @@ def hub_host(url: str) -> str:
     host = parsed.hostname
     if not host:
         return _field(url)
+    if parsed.scheme == "discord":
+        return f"discord:#{_field(host)}"
     formatted = f"[{host}]" if ":" in host else host
     try:
         port = parsed.port

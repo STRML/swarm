@@ -14,9 +14,9 @@ commit SHAs, and blockers cross the Queens hub.
 
 ## Setup
 
-Set `QUEENS_URL` (or `queens.url` in `~/.config/thebees/config.yaml`; `https://` is required except for loopback `http://`), plus your hub's auth:
+Set `QUEENS_URL` (or `queens.url` in `~/.config/thebees/config.yaml`; supports `https://`, loopback `http://`, or `discord://<channel_id>[?presence=<channel_id>&ttl=300&poll=3]`), plus your backend's auth:
 
-- **Bearer token:** `export QUEENS_TOKEN=...` or `queens.token_command: [my-secret-tool, get, queens]`
+- **Bearer / Discord Bot token:** `export QUEENS_TOKEN=...` or `queens.token_command: [my-secret-tool, get, queens]` (on `discord://`, give each engineer their own Discord bot token so Discord enforces author identity and presence ownership natively)
 - **mTLS client cert:** `export QUEENS_CERT=/path/to/client.pem QUEENS_KEY=/path/to/client.key` (or `queens.cert` / `queens.key` in config; optional `QUEENS_CA` / `queens.ca`)
 
 ```yaml
