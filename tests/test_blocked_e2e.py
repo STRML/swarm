@@ -1213,7 +1213,7 @@ worker.Worker.report_wake_error = report
         for agent, seat, account in (("w1", "billing-a", "ready"), ("w2", "billing-b", "error")):
             with self.subTest(account=account):
                 depleted(time.time() - 30)
-                self.blocked(agent=agent, seat=seat, THEBEES_BLOCK_PROBE_SECS="2")
+                self.blocked(agent=agent, seat=seat, THEBEES_BLOCK_PROBE_SECS="0.25")
                 reading = meter(seat)
                 self.assertEqual(reading["score"], "throttled")
                 self.assertIn(f"blocked: {CREDITS}", reading["note"])
@@ -1302,7 +1302,7 @@ worker.Worker.report_wake_error = report
             path.unlink()
             self.assertEqual(len(self.seat_calls()), 1)
             with self.assertRaises(subprocess.TimeoutExpired):
-                worker.wait(timeout=4)
+                worker.wait(timeout=0.5)
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")

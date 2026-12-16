@@ -266,8 +266,8 @@ class TokenSavingsE2EBase:
             "THEBEES_REDIS_URL": URL,
             "THEBEES_ROOM": self.room,
             "THEBEES_COORDINATOR": "coord",
-            "THEBEES_WAIT_SECS": "0.5",
-            "THEBEES_HEARTBEAT_SECS": "0.2",
+            "THEBEES_WAIT_SECS": "0.05",
+            "THEBEES_HEARTBEAT_SECS": "0.05",
             # Fast wakes by default; the four coalescing tests below opt back into their configured window.
             "THEBEES_COALESCE_SECS": "0",
             "THEBEES_SEAT_CMD": f"{sys.executable} {self.cmd_seat}",
@@ -298,7 +298,7 @@ class TokenSavingsE2EBase:
                     os.kill(pid, 0)
                 except ProcessLookupError:
                     break
-                time.sleep(0.05)
+                time.sleep(0.01)
             else:
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -349,7 +349,7 @@ class TokenSavingsE2EBase:
             value = predicate()
             if value:
                 return value
-            time.sleep(0.05)
+            time.sleep(0.01)
         self.fail("timed out waiting")
 
     def member(self, agent="w1"):
@@ -778,20 +778,21 @@ class TokenSavingsE2E(TokenSavingsE2EBase, unittest.TestCase):
         self.assertNotIn("unrelated", calls[0]["prompt"])
 
     def test_coalesce_caps_total_wait_at_max_seconds(self):
-        self.use_config("coalesce_seconds: 0.5\nseats:\n  cmd: {kind: cmd}\n")
+        self.use_config("coalesce_seconds: 0.3\nseats:\n  cmd: {kind: cmd}\n")
         self.env.pop("THEBEES_COALESCE_SECS", None)  # the window must come from coalesce_seconds in the config
-        self.start_worker(THEBEES_COALESCE_MAX_SECS="1.0")
+        self.start_worker(THEBEES_COALESCE_MAX_SECS="0.6")
         self.wait_for(lambda: self.member().get("state") == "waiting")
         t0 = time.monotonic()
-        # Keep writing every 0.2s for 4s. The 0.5s quiet window never closes while the drip runs, so only the
-        # 1.0s cap can wake the worker before the drip ends.
+        # Keep writing every 0.1s; the 0.3s quiet window never closes while the drip runs, so only the
+        # 0.6s cap can wake the worker before the drip ends.
         stream = store.k_stream(self.room)
         woke_at = None
-        for i in range(20):
+        for i in range(30):
             self.r.xadd(stream, store.make_fields("coord", "w1", f"drip-{i}"))
-            time.sleep(0.2)
-            if woke_at is None and self.seat_calls():
+            time.sleep(0.1)
+            if self.seat_calls():
                 woke_at = time.monotonic() - t0
+                break
         self.assertIsNotNone(woke_at, "the worker waited out the whole drip: the coalesce cap never fired")
         self.assertLess(woke_at, 3.0)
         first = self.seat_calls()[0]["prompt"]

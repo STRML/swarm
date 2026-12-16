@@ -46,10 +46,12 @@ def cell_text(app):
 
 async def settle(pilot, predicate, timeout=5):
     deadline = time.time() + timeout
+    spins = 0
     while time.time() < deadline:
         if predicate():
             return
-        await pilot.pause(0.005)
+        await pilot.pause(None if spins < 3 else 0.003)
+        spins += 1
     raise AssertionError("timed out waiting")
 
 

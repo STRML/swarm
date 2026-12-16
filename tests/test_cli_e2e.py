@@ -402,15 +402,17 @@ class PollWaitE2E(CliE2E):
                 ("--topic", "api", "--reply-to", parent),
             ),
         }
+        waiters = []
         for name, (filters, miss, hit) in cases.items():
+            agent = "w-" + name.replace(",", "").replace(" ", "-")
+            self.join(agent)
+            waiters.append((name, agent, miss, hit, self.start("--json", "wait", "--as", agent, "--timeout", "60", *filters)))
+        for name, agent, miss, hit, waiter in waiters:
             with self.subTest(name):
-                agent = "w-" + name.replace(",", "").replace(" ", "-")
-                self.join(agent)
-                waiter = self.start("--json", "wait", "--as", agent, "--timeout", "60", *filters)
-                skipped = self.send("miss", *miss)
-                self.wait_until(lambda: self.cursor(agent) == skipped, "wait to read past the filtered post")
+                skipped = self.send("miss", "--to", agent, *miss)
+                self.wait_until(lambda a=agent, s=skipped: self.cursor(a) == s, "wait to read past the filtered post")
                 self.assertIsNone(waiter.poll(), "wait returned for a filtered post")
-                wanted = self.send("hit", *hit)
+                wanted = self.send("hit", "--to", agent, *hit)
                 rc, out = self.finish(waiter)
                 self.assertEqual(rc, 0)
                 self.assertEqual([json.loads(line)["id"] for line in out.splitlines()], [wanted])

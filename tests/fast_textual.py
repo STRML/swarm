@@ -16,10 +16,9 @@ _INSTALLED = False
 
 
 async def _fast_wait_for_idle(min_sleep: float = 0.0, max_sleep: float = 1.0) -> None:
-    # A 1ms real sleep lets Textual's short timers/compositor ticks advance while
-    # eliminating its 20ms-1000ms CPU-busy wall-clock spin under parallel pytest.
-    await asyncio.sleep(0.001)
-    await asyncio.sleep(0)
+    # Yield a few event-loop ticks without Textual's 20ms-1000ms CPU-busy wall sleep.
+    for _ in range(4):
+        await asyncio.sleep(0)
 
 
 def install() -> None:
@@ -54,7 +53,7 @@ def install() -> None:
     async def _fast_resize_terminal(self, width: int, height: int) -> None:
         await orig_resize(self, width, height)
         # Textual debounces/composes resize across a short timer; drain screen + 1 tick.
-        await asyncio.sleep(0.005)
+        await asyncio.sleep(0.002)
         await self._wait_for_screen()
 
     textual.pilot.Pilot.resize_terminal = _fast_resize_terminal

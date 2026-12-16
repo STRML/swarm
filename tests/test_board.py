@@ -1014,8 +1014,7 @@ class MouseTests(BoardCase):
             self.assertEqual(app.state.member_name(), app.state.active()[3])
 
     async def settle(self, pilot):
-        for _ in range(4):
-            await pilot.pause()
+        await pilot.pause()
 
     async def test_tall_screen_shows_every_member_and_sizes_the_message_to_its_text(self):
         self.add_workers("w2", "w3", "w4", "w5")
