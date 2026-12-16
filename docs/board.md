@@ -91,9 +91,9 @@ When a room has `thebees --room <R> ultra on` enabled, the board switches to a v
 - **Hive view:** honeycomb cells switch to molten copper/gold with glowing rims and rising volcanic embers; cooking bees wear pixel-art chef toques, radiate Super-Saiyan golden flame auras with rocket stinger exhaust, and fire incandescent gold-white plasma arcs. The coordinator wears a blazing flame crown.
 - **Room picker:** live `ultra` rooms stand out with a pulsing `🔥 ULTRA` badge and fiery working indicator.
 
-![ULTRA COOK board (cards)](assets/ultra-cards.png)
+![ULTRA COOK board (cards)](assets/ultra-cards.gif)
 
-![ULTRA COOK board (hive)](assets/ultra-hive.png)
+![ULTRA COOK board (hive)](assets/ultra-hive.gif)
 
 ## Settings
 

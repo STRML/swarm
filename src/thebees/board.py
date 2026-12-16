@@ -2790,12 +2790,12 @@ class BoardScreen(Screen):
         had_pulse = bool(self.state.recent_posts or self.state.recent_speakers or self.state.last_beam)
         has_pulse = self.state.has_active_pulse(now)
         has_shimmer = self.state.has_active_shimmer(now)
-        fast_frame = had_pulse or has_pulse or has_shimmer
-        step_avatar = (self._anim_ticks % 3 == 0)
-        if not fast_frame and not step_avatar:
-            return
         working = any(self.state.is_working(n) for n in self.state.active())
         waiting = any(self.state.status(n) == "waiting" for n in self.state.active())
+        fast_frame = had_pulse or has_pulse or has_shimmer or (self.state.ultra and working)
+        step_avatar = (self._anim_ticks % (2 if self.state.ultra else 3) == 0)
+        if not fast_frame and not step_avatar:
+            return
         if not fast_frame and not working and not waiting and not self.state.ultra:
             return
         if step_avatar:
