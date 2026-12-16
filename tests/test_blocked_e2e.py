@@ -890,7 +890,7 @@ worker.Worker.set_state = guarded
             self.marks.chmod(0o700)
 
     def test_cannot_unlink_an_active_mark_does_not_reblock_a_recovered_worker(self):
-        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.8")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="2.5")
         path, = self.mark_files()
         path.with_suffix(".retry.lock").touch()
         self.marks.chmod(0o500)
