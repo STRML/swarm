@@ -631,10 +631,11 @@ class InspectE2E(CliE2E):
 
     def test_a_long_wait_keeps_the_agent_present(self):
         self.join("w1")
-        self.start("wait", "--as", "w1", "--timeout", "15")
         key = store.k_presence(self.room, "w1")
-        time.sleep(2)  # past the touch that starts the wait
-        self.r.delete(key)  # what TTL expiry does
+        self.r.delete(key)
+        self.start("wait", "--as", "w1", "--timeout", "15")
+        self.wait_for(lambda: self.r.exists(key), timeout=5)  # waiter started and touched presence
+        self.r.delete(key)  # simulate TTL expiry mid-wait
         self.wait_for(lambda: self.r.exists(key), timeout=5)
 
     def test_the_redis_url_goes_before_the_verb(self):
