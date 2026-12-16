@@ -1114,7 +1114,7 @@ class ProcessGroupTest(ScratchCase):
         )
         before = _snapshot(repo)
         started = time.monotonic()
-        code, report = self.run_mutations(repo, [sys.executable, "tests/check.py", pids], timeout=4.0)
+        code, report = self.run_mutations(repo, [sys.executable, "tests/check.py", pids], timeout=0.5)
         elapsed = time.monotonic() - started
         self.assertEqual(_snapshot(repo), before)
         self.assertLess(elapsed, 60.0)

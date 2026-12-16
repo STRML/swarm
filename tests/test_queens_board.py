@@ -145,7 +145,7 @@ def _start_hub(hub: _MockHub):
         daemon_threads = True
 
     srv = Server(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 

@@ -451,7 +451,7 @@ class LimitsAndCleanupTest(LiveCase):
         self.fake_claude("claude", "", body=body)
         self.use("headroom: {daily_pct: 14, floor_pct: 5}\nseats:\n  claude: {kind: claude}\n")
         self.put_claude_status("claude", week_used=20, age_s=3600)
-        self.inproc(LIVE_READ_TIMEOUT=5, METER_DEADLINE=8)
+        self.inproc(LIVE_READ_TIMEOUT=0.5, METER_DEADLINE=2.0)
         result = {}
         t0 = time.monotonic()
         reader = threading.Thread(target=lambda: result.update(headroom.read_clouds(self.cfg(), time.time())), daemon=True)
@@ -640,7 +640,7 @@ class EdgeCaseTest(LiveCase):
             "secondary": {"used_percent": 20, "window_minutes": 10080, "resets_at": int(time.time() + 3 * DAY)},
             "rate_limit_reached_type": None,
         })])
-        self.inproc(LIVE_READ_TIMEOUT=5, METER_DEADLINE=8)
+        self.inproc(LIVE_READ_TIMEOUT=0.5, METER_DEADLINE=2.0)
         result = {}
         t0 = time.monotonic()
         reader = threading.Thread(target=lambda: result.update(headroom.read_clouds(self.cfg(), time.time())), daemon=True)

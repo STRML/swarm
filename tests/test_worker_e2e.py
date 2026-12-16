@@ -31,7 +31,7 @@ URL = os.environ.get("THEBEES_TEST_URL", "redis://127.0.0.1:6379/15")
 FAKE_SEAT = textwrap.dedent("""\
     import json, os, signal, subprocess, sys, time
     if os.environ.get("FAKE_NOREAD"):
-        time.sleep(1)
+        time.sleep(0.2)
         print("never read the prompt")
         sys.exit(0)
     prompt = sys.stdin.read()
@@ -60,13 +60,13 @@ FAKE_SEAT = textwrap.dedent("""\
         time.sleep(30)
     if "STEADY" in prompt or "CHATTER" in prompt:
         stream = sys.stdout if "STEADY" in prompt else sys.stderr
-        for _ in range(6):
+        for _ in range(4):
             print("working", file=stream, flush=True)
-            time.sleep(0.8)
+            time.sleep(0.3)
         print("steady work finished")
         sys.exit(0)
     if "QUIET" in prompt:
-        time.sleep(5)
+        time.sleep(0.6)
         print("quiet work finished")
         sys.exit(0)
     if "CRASH" in prompt:
@@ -380,7 +380,7 @@ class TimedOutCodexE2E(ThebeesE2E):
         os.chmod(seat, 0o755)
         with open(self.env["THEBEES_CONFIG"], "w") as f:
             json.dump({"seats": {"fake": {"kind": "codex", "launcher": [seat], "models": {}}}}, f)
-        env = dict(self.env, THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="10", PATH=self.tmp + os.pathsep + os.environ["PATH"])
+        env = dict(self.env, THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="1", PATH=self.tmp + os.pathsep + os.environ["PATH"])
         self.join_coordinator()
         self.thebees("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "fake")
         self.procs.append(subprocess.Popen(
@@ -539,11 +539,11 @@ class ThebeesWorkerE2E(ThebeesE2E):
         return self.wait_for(lambda: next((p for p in self.posts() if p["from"] == "w1" and text in p["body"]), None))
 
     def test_silent_seat_is_killed_reported_once_and_the_worker_takes_the_next_message(self):
-        p = self.start_worker(THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="5")
+        p = self.start_worker(THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="1")
         self.thebees("send", "--from", "coord", "--to", "w1", "SLEEP now")
         body = self.system_post()["body"]
         self.assertIn("exited 124", body)
-        self.assertIn("printed nothing for 5s (THEBEES_SEAT_TIMEOUT)", body)
+        self.assertIn("printed nothing for 1s (THEBEES_SEAT_TIMEOUT)", body)
         self.wait_for(lambda: not pid_alive(self.seat_calls()[0]["pid"]))
         self.thebees("send", "--from", "coord", "--to", "w1", "second message")
         self.wait_for(lambda: any(p["body"] == "ack" for p in self.posts()))
@@ -552,13 +552,13 @@ class ThebeesWorkerE2E(ThebeesE2E):
         self.assertEqual(len(self.system_posts()), 1)
 
     def test_a_seat_that_keeps_printing_outlives_the_limit(self):
-        self.start_worker(THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="4")
+        self.start_worker(THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="0.8")
         self.thebees("send", "--from", "coord", "--to", "w1", "STEADY")
         self.reply_containing("steady work finished")
         self.assertEqual(self.system_posts(), [])
 
     def test_stderr_alone_counts_as_activity(self):
-        self.start_worker(THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="4")
+        self.start_worker(THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="0.8")
         self.thebees("send", "--from", "coord", "--to", "w1", "CHATTER")
         self.reply_containing("steady work finished")
         self.assertEqual(self.system_posts(), [])
@@ -641,7 +641,16 @@ class ThebeesWorkerE2E(ThebeesE2E):
         self.assertNotIn("was cut off", self.seat_calls()[2]["prompt"])
 
     def test_a_seat_that_ignores_termination_is_killed(self):
-        p = self.start_worker(THEBEES_SEAT_TIMEOUT="0")
+        self.join_coordinator()
+        self.thebees("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "cmd")
+        p = subprocess.Popen(
+            [sys.executable, "-c",
+             "from thebees import cli, worker; worker.STOP_GRACE_SECS = 0.4; raise SystemExit(cli.main())",
+             "--url", URL, "--room", self.room, "worker", "w1", "cmd"],
+            env=dict(self.env, THEBEES_SEAT_TIMEOUT="0"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.procs.append(p)
         self.thebees("send", "--from", "coord", "--to", "w1", "STUBBORN SLEEP")
         pid = self.wait_for(lambda: self.seat_calls() and self.seat_calls()[0]["pid"])
         p.send_signal(signal.SIGTERM)
@@ -649,7 +658,7 @@ class ThebeesWorkerE2E(ThebeesE2E):
         self.wait_for(lambda: not pid_alive(pid))
 
     def test_an_idle_kill_takes_the_seats_children_too(self):
-        self.start_worker(THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="3")
+        self.start_worker(THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="1")
         self.thebees("send", "--from", "coord", "--to", "w1", "CHILD then SLEEP")
         child = self.child_pid()
         self.system_post()
@@ -717,7 +726,7 @@ class ThebeesWorkerE2E(ThebeesE2E):
         self.start_worker("w2", FAKE_NO_POST="1")
         self.thebees("send", "--from", "w2", "--to", "w1", "are you done?")
         self.wait_for(lambda: len(self.seat_calls()) >= 2)
-        time.sleep(3)
+        time.sleep(0.6)
         self.assertEqual(len(self.seat_calls()), 2)
         replies = [(p["from"], p["to"], p["kind"]) for p in self.posts() if p["from"] in ("w1", "w2")][-2:]
         self.assertEqual([k for _, _, k in replies], ["auto", "echo"])
