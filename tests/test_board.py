@@ -19,6 +19,12 @@ from thebees import board, store
 from thebees.pixels import QUADRANTS
 from thebees.settings import Settings
 
+try:
+    from tests.fast_textual import install as _install_fast_textual
+except ModuleNotFoundError:
+    from fast_textual import install as _install_fast_textual
+_install_fast_textual()
+
 ROOM = "thebees-test"
 SIZE = (120, 50)
 BASE_MS = int(time.time() * 1000) - 600_000
@@ -40,7 +46,7 @@ async def settle(pilot, predicate, timeout=5):
     while time.time() < deadline:
         if predicate():
             return
-        await pilot.pause(0.05)
+        await pilot.pause(0.005)
     raise AssertionError("timed out waiting")
 
 
@@ -1008,8 +1014,7 @@ class MouseTests(BoardCase):
             self.assertEqual(app.state.member_name(), app.state.active()[3])
 
     async def settle(self, pilot):
-        for _ in range(4):
-            await pilot.pause()
+        await pilot.pause()
 
     async def test_tall_screen_shows_every_member_and_sizes_the_message_to_its_text(self):
         self.add_workers("w2", "w3", "w4", "w5")
@@ -1082,20 +1087,22 @@ class MouseTests(BoardCase):
     async def test_tiny_terminals_keep_the_board_running(self):
         self.add_workers(*(f"w{i}" for i in range(2, 9)))
         for view in ("cards", "hive"):
-            for key in (None, "m", "l", "z"):
-                app = board.ThebeesBoard(self.r, ROOM, interval=0, settings=Settings(view=view))
-                async with app.run_test(size=SIZE) as pilot:
-                    await self.load(app, pilot)
+            app = board.ThebeesBoard(self.r, ROOM, interval=0, settings=Settings(view=view))
+            async with app.run_test(size=SIZE) as pilot:
+                await self.load(app, pilot)
+                for key, reset in ((None, None), ("m", "escape"), ("l", "l"), ("z", "z")):
                     if key:
                         await pilot.press(key)
                     for size in ((300, 8), (80, 7), (40, 6), (80, 4), (20, 3)):
                         with self.subTest(view=view, key=key, size=size):
                             await pilot.resize_terminal(*size)
-                            await self.settle(pilot)
+                            await pilot.pause()
                             self.assertEqual(app.size, size)
                     await pilot.resize_terminal(*SIZE)
-                    await self.settle(pilot)
+                    await pilot.pause()
                     self.assert_panes_above_footer(app)
+                    if reset:
+                        await pilot.press(reset)
 
     async def test_seeded_resizes_keep_every_drawn_pane_in_sync(self):
         now = time.time()

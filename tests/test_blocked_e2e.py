@@ -14,6 +14,7 @@ from unittest import mock
 
 from thebees import blocks, store
 from tests.fake_blocked_seat import CREDITS, RESET, STALE
+from tests.inproc_cli import run_cli_inproc
 from tests.test_worker_e2e import ThebeesE2E, URL, redis_up
 
 
@@ -26,7 +27,7 @@ class BlockedRoom(ThebeesE2E):
         self.marks = Path(self.env["THEBEES_STATE_DIR"]) / "blocked"
         self.env.pop("THEBEES_BLOCK_PROBE_SECS", None)
         # Blocked turns must not sit through the default 3s quiet window.
-        self.env.update(THEBEES_COORDINATOR="coord", THEBEES_WAIT_SECS="0.25", THEBEES_COALESCE_SECS="0")
+        self.env.update(THEBEES_COORDINATOR="coord", THEBEES_WAIT_SECS="0.05", THEBEES_COALESCE_SECS="0")
         self.mode("clean")
         launcher = [sys.executable, str(Path(__file__).with_name("fake_blocked_seat.py")), self.tmp]
         for kind in ("codex", "omp"):
@@ -70,7 +71,8 @@ class BlockedRoom(ThebeesE2E):
         return command + (["--room", self.room] if room else []) + list(args)
 
     def run_cli(self, *args, room=True, check=True, stdin=None):
-        result = subprocess.run(self.cli(*args, room=room), input=stdin, capture_output=True, text=True, env=self.env, timeout=10)
+        argv = ["--url", URL] + (["--room", self.room] if room else []) + list(args)
+        result = run_cli_inproc(argv, stdin=stdin, env=self.env, timeout=10)
         if check:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
@@ -128,11 +130,8 @@ class BlockedRoom(ThebeesE2E):
         return proc, post["body"]
 
     def two_wait_slices(self):
-        key = store.k_presence(self.room, "w1")
-        stamp = self.r.get(key)
-        self.wait_for(lambda: self.r.get(key) not in (None, stamp))
-        stamp = self.r.get(key)
-        self.wait_for(lambda: self.r.get(key) not in (None, stamp))
+        self.refresh_cycle()
+        self.refresh_cycle()
 
     def refresh_cycle(self, agent="w1"):
         key = store.k_presence(self.room, agent)
@@ -574,7 +573,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_nested_app_server_event_does_not_abort_the_probe(self):
         self.account_mode("deep")
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="2")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25")
         path, = self.mark_files()
         before = json.loads(path.read_text())
         self.wait_for(lambda: json.loads(path.read_text())["next_probe_at"] > before["next_probe_at"])
@@ -585,7 +584,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_unexpected_account_check_failure_uses_the_queued_turn(self):
         patch = "worker.read_codex_usage = lambda *args: (_ for _ in ()).throw(RuntimeError('account check exploded'))"
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="1", worker_patch=patch)
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25", worker_patch=patch)
         self.mode("success", "w1")
         self.wait_for(lambda: self.own_posts(kind="auto"))
         self.assertEqual(self.mark_files(), [])
@@ -597,9 +596,9 @@ class BillingWorkerE2E(BlockedRoom):
         seat["launcher"] = ["env", "THEBEES_FAKE_PROFILE=account-a", *seat["launcher"]]
         self.write_config()
         self.account_mode("depleted")
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.8")
         path, = self.mark_files()
-        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 2)
+        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 1.6)
         self.assertEqual(len(self.seat_calls()), 1)
         self.assertEqual(self.member()["state"], "blocked")
 
@@ -607,7 +606,7 @@ class BillingWorkerE2E(BlockedRoom):
         before = json.loads(path.read_text())
         self.wait_for(lambda: json.loads(path.read_text())["next_probe_at"] > before["next_probe_at"])
         self.assertEqual(len(self.seat_calls()), 1)
-        self.assertEqual(json.loads(path.read_text())["delay"], 2)
+        self.assertEqual(json.loads(path.read_text())["delay"], 1.6)
 
         self.account_mode("ready")
         self.mode("success", "w1")
@@ -621,7 +620,7 @@ class BillingWorkerE2E(BlockedRoom):
 
     def test_ambiguous_codex_account_status_uses_the_queued_turn(self):
         self.account_mode("malformed")
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25")
         self.mode("success", "w1")
         self.resumed()
         self.wait_for(lambda: self.own_posts(kind="auto"))
@@ -637,7 +636,7 @@ class BillingWorkerE2E(BlockedRoom):
         seat = self.cfg["seats"]["claude-code"]
         seat["launcher"] = ["env", "ANTHROPIC_API_KEY=fake", *seat["launcher"]]
         self.write_config()
-        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="1")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.25")
         self.mode("success", "w1")
         self.wait_for(lambda: self.own_posts(kind="auto"))
         self.assertEqual(self.account_checks(), [])
@@ -678,7 +677,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertTrue(all(call["cwd"] == str(self.worktree.resolve()) for call in self.seat_calls()))
 
     def test_nonfatal_retry_clears_mark_and_commits_queued_posts(self):
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25")
         self.mode("runtime", "w1")
         queued = self.send("process this once")
         self.wait_for(lambda: self.cursor() == queued or (
@@ -689,7 +688,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertIn("process this once", self.seat_calls()[-1]["prompt"])
 
     def test_fatal_retries_double_delay_up_to_the_cap(self):
-        self.env["THEBEES_BLOCK_PROBE_SECS"] = "1"
+        self.env["THEBEES_BLOCK_PROBE_SECS"] = "0.5"
         proc, body = self.blocked()
         failure_id = self.member()["failure_id"]
         self.assertRegex(body.lower(), r"(?:next )?retry.*(?:\d|utc)")
@@ -697,11 +696,11 @@ class BillingWorkerE2E(BlockedRoom):
         self.mode("clean", "w1")
         self.wait_for(lambda: len(self.seat_calls()) >= 4, timeout=11)
         initial, first, second, third = [call["at"] for call in self.seat_calls()[:4]]
-        self.assertGreaterEqual(first - initial, 0.9)
-        self.assertGreaterEqual(second - first, 1.8)
-        self.assertGreaterEqual(third - second, 3.8)
+        self.assertGreaterEqual(first - initial, 0.4)
+        self.assertGreaterEqual(second - first, 0.85)
+        self.assertGreaterEqual(third - second, 1.8)
         path, = self.mark_files()
-        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 8)
+        self.wait_for(lambda: json.loads(path.read_text())["delay"] == 4)
         capped = json.loads(path.read_text())
         now = time.time()
         capped.update(delay=500, created_at=now - 1, next_probe_at=now - 0.1)
@@ -722,7 +721,7 @@ class BillingWorkerE2E(BlockedRoom):
     def test_unsaved_mark_retries_queued_work(self):
         self.marks.parent.mkdir()
         self.marks.write_text("block mark directory is unwritable")
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25")
         self.mode("success", "w1")
         self.resumed()
         self.wait_for(lambda: self.own_posts(kind="auto"))
@@ -767,7 +766,7 @@ class BillingWorkerE2E(BlockedRoom):
     def test_unsaved_mark_uses_monotonic_retry_time(self):
         self.marks.parent.mkdir()
         self.marks.write_text("block mark directory is unwritable")
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="1", clock_step=True)
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25", clock_step=True)
         (self.root / "clock-step").touch()
         self.account_mode("ready")
         self.mode("success", "w1")
@@ -805,7 +804,7 @@ class BillingWorkerE2E(BlockedRoom):
         self.assertIn("finish the assigned work", turns[-1]["prompt"])
 
     def test_retry_that_finds_a_different_fatal_error_waits_for_its_due_time(self):
-        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="4")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.8")
         first = self.member()["failure_id"]
         self.run_cli("poll", "--as", "coord")
         self.mode("claude-billing", "w1")
@@ -863,7 +862,7 @@ worker.Worker.set_state = guarded
     def test_an_unsaved_block_stays_stalled_until_a_nonfatal_turn(self):
         self.marks.parent.mkdir()
         self.marks.write_text("block mark directory is unwritable")
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25")
         self.wait_for(lambda: len(self.seat_calls()) == 2)
         self.refresh_cycle()
         self.assertFalse(any(post["topic"] == store.SEAT_RECOVERY_TOPIC for post in self.own_posts()))
@@ -891,7 +890,7 @@ worker.Worker.set_state = guarded
             self.marks.chmod(0o700)
 
     def test_cannot_unlink_an_active_mark_does_not_reblock_a_recovered_worker(self):
-        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="4")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="2.5")
         path, = self.mark_files()
         path.with_suffix(".retry.lock").touch()
         self.marks.chmod(0o500)
@@ -911,7 +910,7 @@ worker.Worker.set_state = guarded
         now = time.time()
         auth = json.loads(auth_path.read_text())
         auth.update(next_probe_at=now - 0.1, created_at=now - 2, delay=8)
-        pool = dict(auth, code="billing", reason=CREDITS, next_probe_at=now + 1.5)
+        pool = dict(auth, code="billing", reason=CREDITS, next_probe_at=now + 0.5)
         pool_path = auth_path.parent / "pool-claude-sigint.json"
         pool_path.write_text(json.dumps(pool))
         auth_path.write_text(json.dumps(auth))
@@ -930,19 +929,22 @@ worker.Worker.set_state = guarded
     def test_redis_error_in_seat_preparation_preserves_blocked_posts_until_launch(self):
         fault = self.root / "redis-in-seat"
         attempted = self.root / "redis-attempted"
+        fault.touch()
         patch = f"""import redis
 from pathlib import Path
 original = worker.Worker.has_earlier_turns
+calls = 0
 def earlier(self):
-    if Path({str(fault)!r}).exists():
+    global calls
+    calls += 1
+    if calls > 1 and Path({str(fault)!r}).exists():
         Path({str(attempted)!r}).touch()
         raise redis.ConnectionError('injected Redis error in seat preparation')
     return original(self)
 worker.Worker.has_earlier_turns = earlier
 """
-        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.5", worker_patch=f"exec({patch!r})")
         first = self.r.xrange(store.k_stream(self.room))[0][0]
-        fault.touch()
         self.wait_for(attempted.exists)
         self.refresh_cycle()
         self.assertEqual(len(self.seat_calls()), 1)
@@ -964,7 +966,7 @@ def guarded(self, state, doing=None):
     return original(self, state, doing)
 worker.Worker.set_state = guarded
 """
-        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.3", worker_patch=f"exec({patch!r})")
         first = self.r.xrange(store.k_stream(self.room))[0][0]
         def errors():
             return [p for p in self.own_posts(kind="system") if "injected retry preflight error" in p["body"]]
@@ -978,19 +980,23 @@ worker.Worker.set_state = guarded
     def test_blocked_retry_preserves_queued_posts_on_preflight_redis_errors(self):
         fault = self.root / "redis-fault"
         attempted = self.root / "redis-attempted"
+        fault.touch()
         patch = f"""import redis
 from pathlib import Path
 original = worker.Worker.set_state
+starts = 0
 def guarded(self, state, doing=None):
-    if state == 'working' and Path({str(fault)!r}).exists():
-        Path({str(attempted)!r}).touch()
-        raise redis.ConnectionError('injected disconnect before retry ran')
+    global starts
+    if state == 'working':
+        starts += 1
+        if starts > 1 and Path({str(fault)!r}).exists():
+            Path({str(attempted)!r}).touch()
+            raise redis.ConnectionError('injected disconnect before retry ran')
     return original(self, state, doing)
 worker.Worker.set_state = guarded
 """
-        proc, _ = self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="3", worker_patch=f"exec({patch!r})")
+        proc, _ = self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.6", worker_patch=f"exec({patch!r})")
         first = self.r.xrange(store.k_stream(self.room))[0][0]
-        fault.touch()
         self.wait_for(attempted.exists)
         self.two_wait_slices()
         self.assertIsNone(proc.poll())
@@ -1026,7 +1032,7 @@ worker.Worker.wake = wake
 worker.Worker.stream_head = head
 worker.Worker.report_wake_error = report
 """
-        proc, _ = self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="2", worker_patch=f"exec({patch!r})")
+        proc, _ = self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.6", worker_patch=f"exec({patch!r})")
         self.mode("success", "w1")
         self.wait_for(attempted.exists)
         self.wait_for(lambda: proc.poll() is not None or self.own_posts(kind="auto"))
@@ -1040,7 +1046,7 @@ worker.Worker.report_wake_error = report
             for model, score in (("cheap", 55), ("expensive", 56))
         ]
         self.write_config()
-        self.blocked("claude-billing", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="1")
+        self.blocked("claude-billing", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.25")
         self.mode("success", "w1")
         self.wait_for(lambda: self.own_posts(kind="auto"))
         self.assertEqual(len(self.seat_calls()), 2)
@@ -1050,7 +1056,7 @@ worker.Worker.report_wake_error = report
         self.assertEqual(attempt["cwd"], str(self.worktree.resolve()))
 
     def test_unsearchable_mark_directory_does_not_crash_worker(self):
-        self.blocked(THEBEES_BLOCK_PROBE_SECS="1")
+        self.blocked(THEBEES_BLOCK_PROBE_SECS="0.25")
         self.marks.chmod(0o500)
         try:
             self.mode("runtime", "w1")
@@ -1210,7 +1216,7 @@ worker.Worker.report_wake_error = report
         for agent, seat, account in (("w1", "billing-a", "ready"), ("w2", "billing-b", "error")):
             with self.subTest(account=account):
                 depleted(time.time() - 30)
-                self.blocked(agent=agent, seat=seat, THEBEES_BLOCK_PROBE_SECS="2")
+                self.blocked(agent=agent, seat=seat, THEBEES_BLOCK_PROBE_SECS="0.25")
                 reading = meter(seat)
                 self.assertEqual(reading["score"], "throttled")
                 self.assertIn(f"blocked: {CREDITS}", reading["note"])
@@ -1299,7 +1305,7 @@ worker.Worker.report_wake_error = report
             path.unlink()
             self.assertEqual(len(self.seat_calls()), 1)
             with self.assertRaises(subprocess.TimeoutExpired):
-                worker.wait(timeout=4)
+                worker.wait(timeout=0.5)
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
@@ -1351,9 +1357,9 @@ class StalledRoomE2E(BlockedRoom):
         rows = json.loads(self.run_cli("--json", "rooms", room=False).stdout)
         return next(row for row in rows if row["room"] == self.room)
 
-    def start_watchers(self):
-        self.launch(rejoin=False)
-        self.launch("w2", "billing-b", rejoin=False)
+    def start_watchers(self, **launch_kw):
+        self.launch(rejoin=False, **launch_kw)
+        self.launch("w2", "billing-b", rejoin=False, **launch_kw)
 
     def test_old_episode_with_missing_coordinator_alerts_once_and_rooms_show_stalled(self):
         self.seed_episode()
@@ -1514,7 +1520,7 @@ class StalledRoomE2E(BlockedRoom):
                     self.write_config()
                     self.run_cli("join", "--as", "coord", "--role", "coordinator")
                     self.seed_episode()
-                    self.start_watchers()
+                    self.start_watchers(worker_patch="worker.STALL_ALERT_TIMEOUT = 0.5" if mode == "timeout" else None)
                     self.assertTrue(self.room_row().get("stalled", False))
                     failures = lambda: [
                         p for p in self.posts() if p["kind"] == "system" and "alert" in p["body"].lower()

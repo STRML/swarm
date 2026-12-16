@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 from thebees import store
 try:
+    from tests.inproc_cli import run_cli_inproc
     from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
+    from inproc_cli import run_cli_inproc
     from test_worker_e2e import URL, ThebeesE2E, redis_up
 
 DEADLINE = 20  # seconds; only a broken CLI ever gets near it
@@ -61,11 +63,9 @@ class CliE2E(ThebeesE2E):
     # -- process helpers ----------------------------------------------------
 
     def cli(self, *argv, stdin="", **env):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", *argv],
-            input=stdin,
-            capture_output=True,
-            encoding="utf-8",
+        return run_cli_inproc(
+            argv,
+            stdin=stdin,
             env={**self.env, **env},
             timeout=DEADLINE,
         )
@@ -402,15 +402,17 @@ class PollWaitE2E(CliE2E):
                 ("--topic", "api", "--reply-to", parent),
             ),
         }
+        waiters = []
         for name, (filters, miss, hit) in cases.items():
+            agent = "w-" + name.replace(",", "").replace(" ", "-")
+            self.join(agent)
+            waiters.append((name, agent, miss, hit, self.start("--json", "wait", "--as", agent, "--timeout", "60", *filters)))
+        for name, agent, miss, hit, waiter in waiters:
             with self.subTest(name):
-                agent = "w-" + name.replace(",", "").replace(" ", "-")
-                self.join(agent)
-                waiter = self.start("--json", "wait", "--as", agent, "--timeout", "60", *filters)
-                skipped = self.send("miss", *miss)
-                self.wait_until(lambda: self.cursor(agent) == skipped, "wait to read past the filtered post")
+                skipped = self.send("miss", "--to", agent, *miss)
+                self.wait_until(lambda a=agent, s=skipped: self.cursor(a) == s, "wait to read past the filtered post")
                 self.assertIsNone(waiter.poll(), "wait returned for a filtered post")
-                wanted = self.send("hit", *hit)
+                wanted = self.send("hit", "--to", agent, *hit)
                 rc, out = self.finish(waiter)
                 self.assertEqual(rc, 0)
                 self.assertEqual([json.loads(line)["id"] for line in out.splitlines()], [wanted])
@@ -629,10 +631,11 @@ class InspectE2E(CliE2E):
 
     def test_a_long_wait_keeps_the_agent_present(self):
         self.join("w1")
-        self.start("wait", "--as", "w1", "--timeout", "15")
         key = store.k_presence(self.room, "w1")
-        time.sleep(2)  # past the touch that starts the wait
-        self.r.delete(key)  # what TTL expiry does
+        self.r.delete(key)
+        self.start("wait", "--as", "w1", "--timeout", "15")
+        self.wait_for(lambda: self.r.exists(key), timeout=5)  # waiter started and touched presence
+        self.r.delete(key)  # simulate TTL expiry mid-wait
         self.wait_for(lambda: self.r.exists(key), timeout=5)
 
     def test_the_redis_url_goes_before_the_verb(self):
@@ -868,6 +871,16 @@ print(json.dumps({"decision": "prompt" if args[args.index("thebees") + 1] == "ta
         res = self.cli("--url", URL, "send", "--from", "a", "defaulted")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual([m["body"] for m in self.stored()], ["defaulted"])
+
+    def test_real_subprocess_cli_entrypoint_smoke(self):
+        """Keep real `python -m thebees` process invocation covered end-to-end."""
+        res = subprocess.run(
+            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "--json", "send", "--from", "a", "subproc-smoke"],
+            input="", capture_output=True, encoding="utf-8", env=self.env, timeout=DEADLINE,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["room"], self.room)
+        self.assertEqual([m["body"] for m in self.stored()], ["subproc-smoke"])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Unified `thebees` CLI: durable agent rooms, multi-harness orchestration, and live TUI board."""
 import argparse
 import codecs
+import importlib
 import json
 import math
 import os
@@ -12,9 +13,32 @@ import time
 from collections import deque
 from pathlib import Path
 
-from thebees import __version__, blocks, codex_rule, local, rates, ratings, session_model, store
-from thebees import config as thebees_config
+from thebees import __version__, store
 from thebees.settings import VIEWS
+
+_LAZY_SUBMODULES = {
+    "blocks": "thebees.blocks",
+    "codex_rule": "thebees.codex_rule",
+    "local": "thebees.local",
+    "rates": "thebees.rates",
+    "ratings": "thebees.ratings",
+    "session_model": "thebees.session_model",
+    "thebees_config": "thebees.config",
+}
+
+
+def _lazy(name):
+    mod = globals().get(name)
+    if mod is None:
+        mod = importlib.import_module(_LAZY_SUBMODULES[name])
+        globals()[name] = mod
+    return mod
+
+
+def __getattr__(name):
+    if name in _LAZY_SUBMODULES:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 DONE_SUMMARY = "thebees finished."
 FOLLOW_POLL_SECONDS = 0.1
@@ -100,6 +124,7 @@ def _send_lint(to, kind, body):
 
 
 def cmd_send(r, args):
+    session_model = _lazy("session_model")
     body_file = getattr(args, "body_file", None)
     try:
         body = _read_body(args.body) if body_file is None else _read_body_file(body_file)
@@ -175,6 +200,7 @@ def cmd_send(r, args):
 
 
 def cmd_done(r, args):
+    session_model = _lazy("session_model")
     body = _read_body(args.body)
     if not body and args.body is not None:
         print("thebees done: empty body", file=sys.stderr)
@@ -244,6 +270,7 @@ def _report_delivery(messages, as_json, empty_text):
 
 
 def cmd_poll(r, args):
+    session_model = _lazy("session_model")
     store.touch_presence(r, args.room, args.as_agent)
     session_model.sync_caller_session(r, args.room, args.as_agent)
     return _report_delivery(_read_and_advance(r, args), args.json, "(no new messages)")
@@ -308,6 +335,7 @@ def cmd_wait(r, args):
     WAIT_MAX_BYTES so a cc-only reader cannot dump an unbounded backlog on wake.
     """
     room, agent = args.room, args.as_agent
+    session_model = _lazy("session_model")
     session_model.sync_caller_session(r, room, agent)
     cursor_key = store.k_cursor(room, agent)
     scan = r.get(cursor_key) or "0-0"
@@ -543,6 +571,7 @@ def cmd_prune(r, args):
 
 
 def cmd_join(r, args):
+    session_model = _lazy("session_model")
     room, agent = args.room, args.as_agent
     metadata = {field: getattr(args, field) for field in store.MEMBER_FIELDS}
     member_key = store.k_member(room, agent)
@@ -578,6 +607,7 @@ def cmd_join(r, args):
 
 
 def cmd_state(r, args):
+    session_model = _lazy("session_model")
     state = getattr(args, "state", None)
     doing = getattr(args, "doing", None)
     model = getattr(args, "model", None)
@@ -607,6 +637,7 @@ def cmd_state(r, args):
 
 
 def cmd_verify(r, args):
+    thebees_config = _lazy("thebees_config")
     key = store.k_member(args.room, args.agent)
     if not r.exists(key):
         print(f"thebees verify: no member '{args.agent}' in room={args.room}", file=sys.stderr)
@@ -641,6 +672,7 @@ def cmd_verify(r, args):
 
 
 def cmd_verdicts(r, args):
+    thebees_config = _lazy("thebees_config")
     archive = getattr(args, "archive", None)
     if archive and not r.exists(store.archive_stream(archive)):
         sys.stderr.write(f"thebees verdicts: no archive {store.terminal_line(archive)}\n")
@@ -717,6 +749,7 @@ def cmd_title(r, args):
 
 
 def cmd_roster(r, args):
+    thebees_config = _lazy("thebees_config")
     archive = getattr(args, "archive", None)
     if archive:
         if not r.exists(store.archive_stream(archive)):
@@ -833,6 +866,7 @@ def cmd_stats(r, args):
 
 
 def cmd_rooms(r, args):
+    thebees_config = _lazy("thebees_config")
     if args.archived:
         rows = store.list_archived(r)
         columns = ("archive_id", "title", "messages", "archived", "expires")
@@ -1146,6 +1180,8 @@ def seat_binary(seat_cfg):
 
 
 def cmd_unblock(args):
+    blocks = _lazy("blocks")
+    thebees_config = _lazy("thebees_config")
     cfg = thebees_config.load()
     seat = thebees_config.seat(cfg, args.seat)
     removed = []
@@ -1170,6 +1206,10 @@ def cmd_unblock(args):
 
 
 def cmd_doctor(args):
+    blocks = _lazy("blocks")
+    codex_rule = _lazy("codex_rule")
+    local = _lazy("local")
+    thebees_config = _lazy("thebees_config")
     report = {
         "redis": {"url": args.url, "ok": False},
         "config": {"path": thebees_config.config_path(), "exists": False, "ok": False},
@@ -1252,6 +1292,7 @@ def cmd_doctor(args):
 
 def resolved_model(cfg, entry):
     """A config model's id with its `*` filled in, or as written when the catalog cannot fill it."""
+    thebees_config = _lazy("thebees_config")
     seats = entry.get("seats") or [None]
     try:
         return thebees_config.resolve_model(cfg, seats[0], entry["model"])
@@ -1260,6 +1301,9 @@ def resolved_model(cfg, entry):
 
 
 def rate_rows(cfg, role):
+    rates = _lazy("rates")
+    ratings = _lazy("ratings")
+    thebees_config = _lazy("thebees_config")
     band = thebees_config.role_band(cfg, role) if role else None
     local_roles = set((cfg.get("local") or {}).get("roles") or ())
     rows = []
@@ -1287,6 +1331,8 @@ def rate_rows(cfg, role):
 
 
 def rate_row(cfg, found, model, effort, index, seats, local, cost_scale=None, roles=None):
+    rates = _lazy("rates")
+    ratings = _lazy("ratings")
     rate = rates.Rate(0, 0, 0) if local else rates.lookup(model, cfg["rates"])
     rating = ratings.lookup(found, model, effort)
     task_usd = 0 if local else rating and rating.task_usd
@@ -1329,6 +1375,9 @@ def cell(value, form="{:g}", missing="-"):
 
 
 def cmd_rates(args):
+    rates = _lazy("rates")
+    ratings = _lazy("ratings")
+    thebees_config = _lazy("thebees_config")
     found, rows = rate_rows(thebees_config.load(), args.role)
     rows.sort(key=cheapest_first)
     if args.json:
@@ -1508,7 +1557,7 @@ def build_parser():
 
     command("unblock", "remove the seat and quota pool block marks").add_argument("seat")
     options = command("local", "show or set the room's local inference mode: prefer, only or off")
-    options.add_argument("mode", nargs="?", choices=(*local.MODES, "off"), help="omit to show the mode, seats and free slots")
+    options.add_argument("mode", nargs="?", choices=("prefer", "only", "off"), help="omit to show the mode, seats and free slots")
 
     options = command("headroom", "show each seat's spare quota, refresh live caches, wrap a status line (tee) or detect local servers")
     options.add_argument(
@@ -1677,7 +1726,7 @@ DISPATCH = {
     "verdicts": cmd_verdicts,
     "title": cmd_title,
     "roster": cmd_roster,
-    "local": local.cmd_local,
+    "local": lambda r, args: _lazy("local").cmd_local(r, args),
 }
 
 
@@ -1724,7 +1773,7 @@ def _uses_room(args):
 
 
 def _worker_scope_error(args):
-    if args.worker_agent is None or args.cmd not in codex_rule.VERBS:
+    if args.worker_agent is None or args.cmd not in _lazy("codex_rule").VERBS:
         return None
     if not args.room_given and not os.environ.get("THEBEES_ROOM"):
         return "workers need --room or THEBEES_ROOM"
@@ -1763,7 +1812,7 @@ def main(argv=None):
 
     if args.cmd == "ratings":
         from thebees import ratings_fetch
-        return ratings_fetch.run(thebees_config.load())
+        return ratings_fetch.run(_lazy("thebees_config").load())
     if args.cmd == "lenses":
         from thebees import lenses
         return lenses.cmd_lenses(args)

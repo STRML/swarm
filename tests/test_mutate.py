@@ -1,4 +1,5 @@
 import ast
+import atexit
 import contextlib
 import errno
 import io
@@ -6,6 +7,7 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -84,24 +86,52 @@ def _read(root, rel):
         return handle.read()
 
 
+_MUTATE_REPO_CACHE = {}
+_MUTATE_BASE_TPL = None
+_SYSTEM_TMP = tempfile.gettempdir()
+
+
 def _make_repo(tmp, base_files, feature_files, commit=True, init_args=()):
     """A repo whose `main` holds base_files and whose `feat` branch adds feature_files."""
+    global _MUTATE_BASE_TPL
     repo = os.path.join(tmp, "repo")
-    os.makedirs(repo)
-    _git(repo, "init", "-b", "main", *init_args)
-    _git(repo, "config", "user.email", "test@example.com")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "config", "commit.gpgsign", "false")
-    for rel, text in base_files.items():
-        _write(repo, rel, text)
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-m", "base")
-    _git(repo, "checkout", "-b", "feat")
-    for rel, text in feature_files.items():
-        _write(repo, rel, text)
-    if commit:
-        _git(repo, "add", "-A")
-        _git(repo, "commit", "-m", "feature")
+    key = (tuple(sorted(base_files.items())), tuple(sorted(feature_files.items())), bool(commit), tuple(init_args))
+    cached = _MUTATE_REPO_CACHE.get(key)
+    if cached is None:
+        tpl_root = tempfile.mkdtemp(prefix="thebees-mut-tpl-", dir=_SYSTEM_TMP)
+        atexit.register(shutil.rmtree, tpl_root, True)
+        tpl_repo = os.path.join(tpl_root, "repo")
+        if not init_args:
+            if _MUTATE_BASE_TPL is None:
+                base_root = tempfile.mkdtemp(prefix="thebees-mut-base-", dir=_SYSTEM_TMP)
+                atexit.register(shutil.rmtree, base_root, True)
+                base_repo = os.path.join(base_root, "repo")
+                os.makedirs(base_repo)
+                _git(base_repo, "init", "-b", "main")
+                _git(base_repo, "config", "user.email", "test@example.com")
+                _git(base_repo, "config", "user.name", "Test")
+                _git(base_repo, "config", "commit.gpgsign", "false")
+                _MUTATE_BASE_TPL = base_repo
+            shutil.copytree(_MUTATE_BASE_TPL, tpl_repo)
+        else:
+            os.makedirs(tpl_repo)
+            _git(tpl_repo, "init", "-b", "main", *init_args)
+            _git(tpl_repo, "config", "user.email", "test@example.com")
+            _git(tpl_repo, "config", "user.name", "Test")
+            _git(tpl_repo, "config", "commit.gpgsign", "false")
+        for rel, text in base_files.items():
+            _write(tpl_repo, rel, text)
+        _git(tpl_repo, "add", "-A")
+        _git(tpl_repo, "commit", "-m", "base")
+        _git(tpl_repo, "checkout", "-b", "feat")
+        for rel, text in feature_files.items():
+            _write(tpl_repo, rel, text)
+        if commit:
+            _git(tpl_repo, "add", "-A")
+            _git(tpl_repo, "commit", "-m", "feature")
+        _MUTATE_REPO_CACHE[key] = tpl_repo
+        cached = tpl_repo
+    shutil.copytree(cached, repo)
     return repo
 
 
@@ -1114,7 +1144,7 @@ class ProcessGroupTest(ScratchCase):
         )
         before = _snapshot(repo)
         started = time.monotonic()
-        code, report = self.run_mutations(repo, [sys.executable, "tests/check.py", pids], timeout=4.0)
+        code, report = self.run_mutations(repo, [sys.executable, "tests/check.py", pids], timeout=0.5)
         elapsed = time.monotonic() - started
         self.assertEqual(_snapshot(repo), before)
         self.assertLess(elapsed, 60.0)

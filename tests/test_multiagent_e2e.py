@@ -1,7 +1,5 @@
 """Exercise multi-agent workflows through the CLI and a shared Redis DB 15."""
 import json
-import subprocess
-import sys
 import unittest
 from decimal import Decimal
 
@@ -10,8 +8,10 @@ from redis.connection import parse_url
 from thebees import store
 
 try:
+    from tests.inproc_cli import run_cli_inproc
     from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
+    from inproc_cli import run_cli_inproc
     from test_worker_e2e import URL, ThebeesE2E, redis_up
 
 
@@ -42,13 +42,7 @@ class MultiAgentE2E(ThebeesE2E):
 
     def cli(self, *args, prefix=None, expected=0):
         env = self.env if prefix is None else dict(self.env, THEBEES_KEY_PREFIX=prefix)
-        result = subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, *args],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=10,
-        )
+        result = run_cli_inproc(("--url", URL, *args), env=env, timeout=10)
         self.assertEqual(result.returncode, expected, f"{args}: {result.stdout}{result.stderr}")
         return result
 

@@ -20,10 +20,12 @@ from thebees import headroom
 
 try:
     from tests.e2e_isolation import isolate_redis_keys
+    from tests.inproc_cli import run_cli_inproc
     from tests.probe_server import ProbeServer
     from tests.test_worker_e2e import SRC, URL, wait_gone
 except ModuleNotFoundError:
     from e2e_isolation import isolate_redis_keys
+    from inproc_cli import run_cli_inproc
     from probe_server import ProbeServer
     from test_worker_e2e import SRC, URL, wait_gone
 
@@ -192,9 +194,11 @@ class CliCase(unittest.TestCase):
         return path
 
     def thebees(self, *args, stdin=None, env=None):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", *args], input=stdin, capture_output=True, text=True,
-            env={**self.env, **(env or {})}, timeout=60,
+        return run_cli_inproc(
+            args,
+            stdin=stdin,
+            env={**self.env, **(env or {})},
+            timeout=60,
         )
 
     def seats(self):
@@ -642,7 +646,7 @@ class AgyMeterTest(CliCase):
     def test_a_hung_agy_is_remembered_so_the_next_seat_and_the_next_run_do_not_wait(self):
         agy = self.fake_agy("exec sleep 30")
         self.use(f"seats:\n  one: {{kind: agy, command: ['{agy}']}}\n  two: {{kind: agy, command: ['{agy}']}}\n" + SECTION)
-        self.inproc(AGY_TIMEOUT=5)
+        self.inproc(AGY_TIMEOUT=0.5)
         started = time.monotonic()
         readings = headroom.read_clouds(self.cfg(), time.time())
         first = time.monotonic() - started
@@ -668,7 +672,7 @@ class AgyMeterTest(CliCase):
         quota = self.script("quota.tsv", self.quota(), executable=False)
         good = self.script("agy-good", f"#!/bin/sh\ncat {quota}\n")
         self.use(f"seats:\n  hung: {{kind: agy, command: ['{hung}']}}\n  good: {{kind: agy, command: ['{good}']}}\n" + SECTION)
-        self.inproc(AGY_TIMEOUT=30, METER_DEADLINE=10)
+        self.inproc(AGY_TIMEOUT=5, METER_DEADLINE=0.5)
         started = time.monotonic()
         readings = headroom.read_clouds(self.cfg(), time.time())
         self.assertLess(time.monotonic() - started, 15)
@@ -680,7 +684,7 @@ class AgyMeterTest(CliCase):
     def test_a_meter_that_misses_the_deadline_leaves_no_process_and_no_folder_behind(self):
         hung, pids, cwds = self.hung_agy("agy-hung")
         self.use(self.config(hung))
-        self.inproc(AGY_TIMEOUT=30, METER_DEADLINE=10)
+        self.inproc(AGY_TIMEOUT=5, METER_DEADLINE=0.5)
         result = {}
 
         def read():
@@ -859,7 +863,7 @@ class CommandMeterTest(CliCase):
         self.use(
             "seats:\n" + self.seat("slow", "import time; time.sleep(6); print(1)") + self.seat("quick", "print(7)") + SECTION
         )
-        self.inproc(METER_DEADLINE=1)
+        self.inproc(METER_DEADLINE=0.4)
         started = time.monotonic()
         readings = headroom.read_clouds(self.cfg(), time.time())
         self.assertLess(time.monotonic() - started, 3)
@@ -870,7 +874,7 @@ class CommandMeterTest(CliCase):
     def test_a_meter_that_leaves_a_child_holding_its_output_cannot_outlive_its_timeout(self):
         body = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); print(2)"
         self.use("seats:\n" + self.seat("sticky", "import time; time.sleep(20)") + self.seat("good", body) + SECTION)
-        self.inproc(COMMAND_TIMEOUT=1)
+        self.inproc(COMMAND_TIMEOUT=0.4)
         started = time.monotonic()
         readings = headroom.read_clouds(self.cfg(), time.time())
         self.assertLess(time.monotonic() - started, 4)
@@ -1139,7 +1143,11 @@ class DetectTest(CliCase):
         self.addCleanup(server.stop)
         junk = ProbeServer(body=b"<html>")
         self.addCleanup(junk.stop)
-        found = headroom.detect_servers([("Missing", server.server_address[1]), ("Junk", junk.server_address[1]), ("Closed", 9)])
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            closed_port = sock.getsockname()[1]
+        found = headroom.detect_servers([("Missing", server.server_address[1]), ("Junk", junk.server_address[1]), ("Closed", closed_port)])
         self.assertEqual([entry["up"] for entry in found], [False, False, False])
         self.assertEqual([entry["models"] for entry in found], [[], [], []])
 
@@ -1154,12 +1162,14 @@ class DetectTest(CliCase):
         self.assertEqual(target.hits, 0)
 
     def test_servers_are_asked_together_with_one_second_timeouts(self):
-        slow = [ProbeServer(delay=3) for _ in range(4)]
+        self.assertEqual(headroom.DETECT_TIMEOUT, 1)
+        slow = [ProbeServer(delay=1.5) for _ in range(4)]
         for server in slow:
             self.addCleanup(server.stop)
+        self.inproc(DETECT_TIMEOUT=0.25)
         started = time.monotonic()
         found = headroom.detect_servers([(f"slow{n}", s.server_address[1]) for n, s in enumerate(slow)])
-        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertLess(time.monotonic() - started, 1.0)
         self.assertFalse(any(entry["up"] for entry in found))
 
     def test_the_usual_ports_are_the_ones_the_brief_names(self):

@@ -208,13 +208,19 @@ class CoordinatorModelSyncE2E(ThebeesE2E):
         return {**self.env, "CLAUDECODE": "1"}
 
     def _run(self, *args, env=None, rc=0):
-        import subprocess
-        import sys
-        res = subprocess.run(
-            [sys.executable, "-m", "thebees", *args],
-            env=self.env if env is None else env,
-            text=True, capture_output=True, timeout=20,
-        )
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        real_ancestors = session_model.ancestor_pids
+
+        def _child_ancestors(start_pid=None):
+            if start_pid is None:
+                yield os.getpid()
+            yield from real_ancestors(start_pid)
+
+        with mock.patch.object(session_model, "ancestor_pids", side_effect=_child_ancestors):
+            res = run_cli_inproc(args, env=self.env if env is None else env, timeout=20)
         if rc is not None:
             self.assertEqual(res.returncode, rc, f"args={args}\nstdout={res.stdout}\nstderr={res.stderr}")
         return res

@@ -253,7 +253,7 @@ class TestQueensCLI(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.hub = _MockHubState()
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.hub))
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -626,7 +626,7 @@ class TestQueensCLI(unittest.TestCase):
                 self.wfile.write(b"{}")
 
         trap = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrapHandler)
-        t = threading.Thread(target=trap.serve_forever, daemon=True)
+        t = threading.Thread(target=trap.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         self.addCleanup(trap.server_close)
         self.addCleanup(trap.shutdown)

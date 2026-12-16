@@ -23,8 +23,6 @@ import uuid
 from types import SimpleNamespace
 from typing import NamedTuple
 
-import redis
-
 from thebees import config as thebees_config
 from thebees import lenses, panel, spawn, store
 
@@ -581,7 +579,7 @@ def _write_state(r, room, track, state):
             pipe.hset(meta_key, field, payload)
             pipe.execute()
             return
-        except redis.WatchError:
+        except store.redis_errors("WatchError"):
             target = store.moved_to(r, target)
             continue
         finally:
@@ -822,7 +820,7 @@ def _mutate_handoff(r, room, field, value):
                 pipe.hset(meta_key, field, value)
             pipe.execute()
             return
-        except redis.WatchError:
+        except store.redis_errors("WatchError"):
             target = store.moved_to(r, target)
             continue
         finally:
@@ -984,7 +982,7 @@ def _drop_sha_wts(r, room, track, removed, *, allow_head=False):
             pipe.hset(meta_key, field, json.dumps(current, sort_keys=True))
             pipe.execute()
             return
-        except redis.WatchError:
+        except store.redis_errors("WatchError"):
             target = store.moved_to(r, target)
             continue
         finally:

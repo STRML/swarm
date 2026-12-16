@@ -15,12 +15,16 @@ except ImportError:  # pragma: no cover
 from thebees import board, store
 try:
     from tests.e2e_isolation import isolate_redis_keys
+    from tests.fast_textual import install as _install_fast_textual
     from tests.test_board import ROOM, SIZE
     from tests.test_worker_e2e import URL, redis_up
 except ModuleNotFoundError:
     from e2e_isolation import isolate_redis_keys
+    from fast_textual import install as _install_fast_textual
     from test_board import ROOM, SIZE
     from test_worker_e2e import URL, redis_up
+
+_install_fast_textual()
 
 HOUR_MS = 3_600_000
 
@@ -42,10 +46,12 @@ def cell_text(app):
 
 async def settle(pilot, predicate, timeout=5):
     deadline = time.time() + timeout
+    spins = 0
     while time.time() < deadline:
         if predicate():
             return
-        await pilot.pause(0.05)
+        await pilot.pause(None if spins < 3 else 0.003)
+        spins += 1
     raise AssertionError("timed out waiting")
 
 
@@ -60,11 +66,12 @@ class HiddenPickerTests(unittest.IsolatedAsyncioTestCase):
         app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0.05, board_interval=0)
         with mock.patch.object(store, "list_rooms", wraps=store.list_rooms) as listed:
             async with app.run_test(size=SIZE) as pilot:
-                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
-                await pilot.pause(0.3)
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.loaded)
+                await pilot.pause(0.2)
                 picker = app.screen_stack[0]
+                await settle(pilot, lambda: not picker.polling)
                 calls, frame = listed.call_count, picker.radar_frame
-                await pilot.pause(1.0)
+                await pilot.pause(0.25)
                 self.assertEqual((listed.call_count, picker.radar_frame), (calls, frame))
                 app.show_picker()
                 await settle(pilot, lambda: listed.call_count > calls and picker.radar_frame != frame)
@@ -75,7 +82,7 @@ class HiddenPickerTests(unittest.IsolatedAsyncioTestCase):
         app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=60, board_interval=0)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen))
-            await pilot.pause(0.3)
+            await pilot.pause(0.05)
             app.show_picker()
             await settle(pilot, lambda: app.screen_stack[0].active_table().row_count == 1, timeout=1)
 
@@ -248,22 +255,26 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.screen.state.selected_post().body, "new unread")
 
                 await pilot.press("b")
+                await settle(pilot, lambda: isinstance(app.screen, board.PickerScreen))
                 app.open_room(archive_id=aid)
-                await pilot.pause()
+                await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.archive_id == aid)
                 archived = app.screen
                 await pilot.press("left_square_bracket", "right_square_bracket")
                 self.assertIs(app.screen, archived)
-                await pilot.press("r", "escape")
-                self.assertIs(app.screen, archived)
                 await pilot.press("r")
-                await settle(pilot, lambda: app.screen.query_one("#switch-rooms").row_count == 2)
+                await settle(pilot, lambda: bool(app.screen.query("#switch-rooms")))
+                await pilot.press("escape")
+                await settle(pilot, lambda: app.screen is archived)
+                await pilot.press("r")
+                await settle(pilot, lambda: bool(app.screen.query("#switch-rooms"))
+                             and app.screen.query_one("#switch-rooms").row_count == 2)
                 await pilot.press("down", "enter")
                 await settle(pilot, lambda: isinstance(app.screen, board.BoardScreen) and app.screen.state.room == "thebees-new")
 
     async def test_switching_through_fifty_rooms_only_polls_the_current_board(self):
         for index in range(48):
             seed(self.r, f"room-{index}", age_ms=(index + 1) * 61_000, count=1)
-        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0, board_interval=0.05)
+        app = board.ThebeesApp(self.r, room="thebees-new", picker_interval=0, board_interval=0.02)
         order = [row["room"] for row in store.list_rooms(self.r)]
         with mock.patch.object(board, "fetch", wraps=board.fetch) as fetch:
             async with app.run_test(size=(80, 28)) as pilot:
@@ -509,7 +520,11 @@ class PickerDisplayTests(unittest.IsolatedAsyncioTestCase):
             await settle(pilot, lambda: "headline 29" in preview.content.plain)
             for height in (24, 55, 80):
                 await pilot.resize_terminal(80, height)
-                await settle(pilot, lambda: len(preview.content.plain.splitlines()) == preview.content_size.height)
+                await settle(
+                    pilot,
+                    lambda h=height: abs(app.query_one("#preview-sec").size.height - h * 0.4) <= 1
+                    and len(preview.content.plain.splitlines()) == preview.content_size.height,
+                )
                 rows = preview.content.plain.splitlines()
                 self.assertEqual(rows[-3:], ["headline 29", "second", "third"])
                 headline = preview.content.plain.index("headline 29")
@@ -571,7 +586,7 @@ class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=SIZE) as pilot:
             await self.select(app, pilot, room)
             await pilot.press("a")
-            await pilot.pause()
+            await settle(pilot, lambda: app.pending_archive == room and app.pending is None and not app.picker.polling)
             self.assertEqual(self.r.exists(store.k_stream(room)), 1)
             self.assertEqual(app.pending_archive, room)
             self.assertIn("press a again", app.query_one("#status").content.plain)

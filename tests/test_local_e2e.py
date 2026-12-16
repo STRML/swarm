@@ -16,9 +16,11 @@ from unittest import mock
 from thebees import local, spawn, store
 
 try:
+    from tests.inproc_cli import run_cli_inproc
     from tests.probe_server import ProbeServer, closed_port_url
     from tests.test_worker_e2e import URL, ThebeesE2E, redis_up
 except ModuleNotFoundError:
+    from inproc_cli import run_cli_inproc
     from probe_server import ProbeServer, closed_port_url
     from test_worker_e2e import URL, ThebeesE2E, redis_up
 
@@ -75,10 +77,7 @@ class LocalE2E(ThebeesE2E):
 
     def run_thebees(self, *args, room=None, timeout=60):
         argv = ["--url", URL, "--room", room or self.room, *args]
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", *argv],
-            capture_output=True, text=True, env=self.env, timeout=timeout,
-        )
+        return run_cli_inproc(argv, env=self.env, timeout=timeout)
 
     def spawn(self, *args, room=None):
         return self.run_thebees("spawn", *args, room=room)
@@ -111,18 +110,19 @@ class LocalE2E(ThebeesE2E):
             (dict(), True, ""),
             (dict(status=500), False, "HTTP 500"),
             (dict(refused=True), False, "refused"),
-            (dict(delay=4), False, "timed out"),
+            (dict(delay=0.8), False, "timed out"),
         )
-        for options, up, reason in cases:
-            with self.subTest(options=options):
-                self.server.status = options.get("status", 200)
-                self.server.delay = options.get("delay", 0)
-                self.use(self.config(probe=closed_port_url() if options.get("refused") else None))
-                row = self.seat_row()
-                self.assertEqual(row["up"], up)
-                self.assertIn(reason, row["reason"])
-                self.assertEqual(row["score"], 100.0 if up else None)
-        text = self.run_thebees("local").stdout
+        with mock.patch.object(local, "PROBE_TIMEOUT", 0.2):
+            for options, up, reason in cases:
+                with self.subTest(options=options):
+                    self.server.status = options.get("status", 200)
+                    self.server.delay = options.get("delay", 0)
+                    self.use(self.config(probe=closed_port_url() if options.get("refused") else None))
+                    row = self.seat_row()
+                    self.assertEqual(row["up"], up)
+                    self.assertIn(reason, row["reason"])
+                    self.assertEqual(row["score"], 100.0 if up else None)
+            text = self.run_thebees("local").stdout
         self.assertIn("gpu", text)
         self.assertIn("timed out", text)
 
@@ -374,7 +374,7 @@ class LocalE2E(ThebeesE2E):
         results = []
         thread = threading.Thread(target=lambda: results.append(self.run_in_process(harness="cloud")))
         thread.start()
-        time.sleep(0.5)
+        time.sleep(0.1)
         self.run_thebees("local", "only")
         lock.release()
         thread.join(30)
@@ -475,9 +475,9 @@ class LocalE2E(ThebeesE2E):
     # ---- worker start-up ------------------------------------------------------------------------
 
     def run_worker(self, agent, seat, *args):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "worker", agent, seat, *args],
-            capture_output=True, text=True, env=self.env, timeout=30,
+        return run_cli_inproc(
+            ("--url", URL, "--room", self.room, "worker", agent, seat, *args),
+            env=self.env, timeout=30,
         )
 
     def test_a_worker_refuses_to_start_a_cloud_seat_in_an_only_room(self):
@@ -517,9 +517,9 @@ class LocalE2E(ThebeesE2E):
 
     def test_setting_a_mode_needs_an_explicit_room(self):
         self.use(self.config())
-        res = subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "local", "only"],
-            capture_output=True, text=True, env=dict(self.env, THEBEES_ROOM=self.room), timeout=30,
+        res = run_cli_inproc(
+            ("--url", URL, "local", "only"),
+            env=dict(self.env, THEBEES_ROOM=self.room), timeout=30,
         )
         self.assertEqual(res.returncode, 2)
         self.assertIn("--room", res.stderr)

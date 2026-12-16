@@ -45,10 +45,11 @@ class RoomDotE2E(CliE2E):
         return path
 
     def at(self, cwd, *argv, rc=0, **env):
-        res = subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, *argv],
-            cwd=cwd, input="", capture_output=True, text=True, env={**self.env, **env}, timeout=DEADLINE,
-        )
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        res = run_cli_inproc(("--url", URL, *argv), cwd=cwd, stdin="", env={**self.env, **env}, timeout=DEADLINE)
         self.assertEqual(res.returncode, rc, f"thebees {' '.join(argv)}\n{res.stdout}{res.stderr}")
         return res
 

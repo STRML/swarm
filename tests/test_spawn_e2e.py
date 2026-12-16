@@ -35,10 +35,12 @@ class ThebeesSpawnE2E(ThebeesE2E):
             with open(path, "w") as f:
                 f.write(config)
             env["THEBEES_CONFIG"] = path
-        res = subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, "spawn", *args],
-            capture_output=True,
-            text=True,
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        res = run_cli_inproc(
+            ("--url", URL, "--room", self.room, "spawn", *args),
             env=env,
             timeout=30,
         )

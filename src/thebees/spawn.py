@@ -18,8 +18,6 @@ import tempfile
 import time
 from types import SimpleNamespace
 
-import redis
-
 from thebees import config as thebees_config
 from thebees import blocks, lenses, local, session_model, store
 from thebees import headroom as thebees_headroom
@@ -227,7 +225,7 @@ def held(r, key, deadline, label):
     try:
         yield
     finally:
-        with contextlib.suppress(redis.exceptions.LockError):
+        with contextlib.suppress(*store.redis_errors("LockError")):
             lock.release()
 
 

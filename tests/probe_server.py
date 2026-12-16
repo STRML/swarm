@@ -32,7 +32,7 @@ class ProbeServer(http.server.ThreadingHTTPServer):
         self.hits = 0
         self.body = body
         self.location = None
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     @property
     def url(self):

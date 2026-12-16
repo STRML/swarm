@@ -31,12 +31,11 @@ class RoomsE2E(ThebeesE2E):
         super().tearDown()
 
     def cli(self, *args, **env):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, *args],
-            capture_output=True,
-            text=True,
-            env=dict(self.env, **env),
-        )
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        return run_cli_inproc(("--url", URL, *args), env=dict(self.env, **env))
 
     def other_room(self, suffix="b"):
         room = f"{self.room}-{suffix}"

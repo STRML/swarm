@@ -63,13 +63,26 @@ def commit(repo, message, **files):
     return git(repo, "rev-parse", "HEAD")
 
 
+_TEMPLATE_INIT_REPO = None
+_SYSTEM_TMP = tempfile.gettempdir()
+
+
 def init_repo(repo):
-    os.makedirs(repo)
-    git(repo, "init", "-q", "-b", "main")
-    git(repo, "config", "user.email", "test@example.com")
-    git(repo, "config", "user.name", "Test")
-    base = commit(repo, "init", **{"src/app.py": "x = 1\n", "src/util.py": "y = 1\n", "RULES.txt": "keep x\n"})
-    git(repo, "checkout", "-q", "-b", "feat")
+    global _TEMPLATE_INIT_REPO
+    if _TEMPLATE_INIT_REPO is None:
+        import atexit
+        tpl = tempfile.mkdtemp(prefix="thebees-panel-tpl-", dir=_SYSTEM_TMP)
+        atexit.register(shutil.rmtree, tpl, True)
+        tpl_repo = os.path.join(tpl, "repo")
+        os.makedirs(tpl_repo)
+        git(tpl_repo, "init", "-q", "-b", "main")
+        git(tpl_repo, "config", "user.email", "test@example.com")
+        git(tpl_repo, "config", "user.name", "Test")
+        base = commit(tpl_repo, "init", **{"src/app.py": "x = 1\n", "src/util.py": "y = 1\n", "RULES.txt": "keep x\n"})
+        git(tpl_repo, "checkout", "-q", "-b", "feat")
+        _TEMPLATE_INIT_REPO = (tpl_repo, base)
+    tpl_repo, base = _TEMPLATE_INIT_REPO
+    shutil.copytree(tpl_repo, repo)
     return base
 
 

@@ -267,19 +267,20 @@ class ReplayAcceptance(unittest.TestCase):
         self.assertEqual(self.replay("--min-cut", "0.6").returncode, 1)
 
 
-class WorkerHoldE2E(test_token_savings.TokenSavingsE2E):
+@unittest.skipUnless(test_token_savings.redis_up(), "local Redis not reachable")
+class WorkerHoldE2E(test_token_savings.TokenSavingsE2EBase, unittest.TestCase):
     """A spawned worker: held posts start no turn and arrive, marked, with the next real wake."""
 
     def ready(self):
         self.use_config("coalesce_seconds: 0\nseats:\n  cmd: {kind: cmd}\n")
-        self.start_worker()
+        self.start_worker(THEBEES_WAIT_SECS="0.05")
         self.wait_for(lambda: self.member().get("state") == "waiting")
 
     def test_cc_and_fyi_posts_start_no_turn_and_ride_along_with_the_next_one(self):
         self.ready()
         self.thebees("send", "--from", "coord", "--to", "coord", "--cc", "w1", "cc-note")
         self.thebees("send", "--from", "coord", "--to", "w1", "--kind", "fyi", "fyi-note")
-        time.sleep(1.5)
+        time.sleep(0.3)
         self.assertEqual(self.seat_calls(), [])
         self.thebees("send", "--from", "coord", "--to", "w1", "real-work")
         self.wait_for(lambda: self.member().get("turns") == "1" and self.member().get("state") == "waiting")
@@ -303,7 +304,7 @@ class WorkerHoldE2E(test_token_savings.TokenSavingsE2E):
     def test_a_held_post_stays_unread_until_the_wake_hands_it_over(self):
         self.ready()
         self.thebees("send", "--from", "coord", "--to", "w1", "--kind", "fyi", "fyi-note")
-        time.sleep(1.5)
+        time.sleep(0.3)
         inbox = self.thebees("--json", "inbox", "--as", "w1")
         self.assertIn("fyi-note", inbox.stdout)
 

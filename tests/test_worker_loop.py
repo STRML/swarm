@@ -385,9 +385,14 @@ class WorkerLoopE2E(unittest.TestCase):
         return read_text(path).splitlines() if os.path.exists(path) else []
 
     def thebees(self, *args, timeout=20):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
-            capture_output=True, text=True, env=self.env, timeout=timeout,
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        return run_cli_inproc(
+            ("--url", URL, "--room", self.room, *args),
+            env=self.env,
+            timeout=timeout,
         )
 
     def start_worker(self, agent="w1", harness="cmd", **extra_env):
@@ -445,7 +450,7 @@ class WorkerLoopE2E(unittest.TestCase):
         _, c_calls = self.fake_claude("claude-test")
         _, x_calls = self.fake_codex("codex-test")
         self.use_config(
-            "headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0.02}\n"
+            "headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 0.008}\n"
             "seats:\n"
             "  c: {kind: claude, launcher: [claude-test]}\n"
             "  x: {kind: codex, launcher: [codex-test]}\n"
@@ -475,7 +480,7 @@ class WorkerLoopE2E(unittest.TestCase):
             if counts != (c_after, x_after):
                 c_after, x_after = counts
                 settled = time.monotonic()
-            elif time.monotonic() - settled >= 1.5:
+            elif time.monotonic() - settled >= 0.7:
                 quiet = True
                 break
             time.sleep(0.05)
@@ -587,7 +592,7 @@ class WorkerLoopE2E(unittest.TestCase):
 
     def test_many_workers_make_one_read_per_account_per_cadence(self):
         rep = self.script("c-rep.txt", self.claude_report(), executable=False)
-        _, c_calls = self.fake_claude("claude-shared", body=f'sleep 0.4\ncat "{rep}"\n')
+        _, c_calls = self.fake_claude("claude-shared", body=f'sleep 0.15\ncat "{rep}"\n')
         live = {
             "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": int(time.time() + 3600)},
             "secondary": {"usedPercent": 35, "windowDurationMins": 10080, "resetsAt": int(time.time() + 3 * DAY)},
@@ -596,7 +601,7 @@ class WorkerLoopE2E(unittest.TestCase):
         }
         reply = json.dumps({"id": 2, "result": {"rateLimits": live}})
         codex_body = (
-            'sleep 0.4\n'
+            'sleep 0.15\n'
             'while IFS= read -r line; do\n'
             '  case "$line" in\n'
             '    *\'"id": 1\'*) echo \'{"id":1,"result":{}}\' ;;\n'
@@ -607,7 +612,7 @@ class WorkerLoopE2E(unittest.TestCase):
         _, x_calls = self.fake_codex("codex-shared", body=codex_body)
         week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
         quota = self.script("a-quota.tsv", f"Gemini Models\tWeekly Limit Remaining\t70%\t{week}\n", executable=False)
-        agy_path, a_calls = self.fake_agy("agy-shared", body=f'sleep 0.4\ncat "{quota}"\n')
+        agy_path, a_calls = self.fake_agy("agy-shared", body=f'sleep 0.15\ncat "{quota}"\n')
         self.use_config(
             "headroom: {daily_pct: 14, floor_pct: 5, refresh_minutes: 1}\n"
             "seats:\n"
@@ -617,17 +622,17 @@ class WorkerLoopE2E(unittest.TestCase):
             "  cmd: {kind: cmd}\n"
         )
         agents = ("w1", "w2", "w3", "w4")
-        # A long enough turn that the background refresh thread always gets to run on a loaded machine.
+        gate = os.path.join(self.tmp, "release-many")
         for agent in agents:
-            self.start_worker(agent=agent, FAKE_SLEEP="3.0")
+            self.start_worker(agent=agent, FAKE_GATE=gate)
         for agent in agents:
             self.wait_for(lambda a=agent: self.member(a).get("state") == "waiting", timeout=10)
-        self.thebees("send", "--from", "coord", "--to", "all", "SLEEP_SHORT")
-        for agent in agents:
-            self.wait_for(lambda a=agent: self.member(a).get("turns") == "1", timeout=15)
-        # Workers finish their turns at different times; wait for the one shared live read per account.
+        self.thebees("send", "--from", "coord", "--to", "all", "GATED_SLEEP")
         for calls in (c_calls, x_calls, a_calls):
             self.wait_for(lambda calls=calls: len(self.calls(calls)) >= 1, timeout=10)
+        open(gate, "w").close()
+        for agent in agents:
+            self.wait_for(lambda a=agent: self.member(a).get("turns") == "1", timeout=15)
         self.assertEqual(len(self.calls(c_calls)), 1, f"claude calls: {self.calls(c_calls)}")
         self.assertEqual(len(self.calls(x_calls)), 1, f"codex calls: {self.calls(x_calls)}")
         self.assertEqual(len(self.calls(a_calls)), 1, f"agy calls: {self.calls(a_calls)}")

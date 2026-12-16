@@ -264,7 +264,8 @@ class RoomRollE2E(CliE2E):
         self.assertFalse(self.r.exists(store.k_cursor(self.room, "lurker")))
 
 
-class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2E):
+@unittest.skipUnless(test_token_savings.redis_up(), "local Redis not reachable")
+class WorkerFollowsRollE2E(test_token_savings.TokenSavingsE2EBase, unittest.TestCase):
     def test_a_running_worker_moves_to_the_new_room_without_rejoining(self):
         new = self.room + "-2"
         self.addCleanup(lambda: [self.r.delete(k) for k in self.r.scan_iter(match=f"*{self.room}*")])

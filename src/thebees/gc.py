@@ -30,8 +30,6 @@ import time
 
 from typing import NamedTuple
 
-import redis
-
 from thebees import build_cache, config as thebees_config, panel, panel_cmd, spawn, store
 
 DEFAULT_MAX_AGE_DAYS = build_cache.DEFAULT_MAX_AGE_DAYS
@@ -454,7 +452,7 @@ def _prune_redis_sha_wt(r, room, wt_path):
                 pipe.hset(cur_meta, field, json.dumps(current, sort_keys=True))
                 pipe.execute()
                 break
-            except redis.WatchError:
+            except store.redis_errors("WatchError"):
                 try:
                     cur_room = store.moved_to(r, cur_room)
                 except Exception:  # noqa: BLE001

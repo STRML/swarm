@@ -228,9 +228,14 @@ class FailoverE2E(unittest.TestCase):
         return cfg
 
     def thebees(self, *args, env=None, timeout=20):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
-            capture_output=True, text=True, env={**self.env, **(env or {})}, timeout=timeout,
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        return run_cli_inproc(
+            ("--url", URL, "--room", self.room, *args),
+            env={**self.env, **(env or {})},
+            timeout=timeout,
         )
 
     def spawn_ok(self, *args):

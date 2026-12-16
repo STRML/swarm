@@ -273,10 +273,10 @@ class DrawingTests(unittest.TestCase):
             for name in st.members:
                 st.members[name]["verified"] = "x"
             scene = hive.build(st, 118, 44)
-            frames = {str(scene.frame(st, 1_700_000_000 + i * 1.9)) for i in range(300)}
+            frames = {tuple(tuple(row) for row in scene.frame(st, 1_700_000_000 + i * 1.9)) for i in range(300)}
             self.assertEqual(len(frames), 1, state)
             cards = {
-                tuple(t.plain + str(t.spans) for t in board.avatar_lines(st, "m00", 5, now=1_700_000_000 + i * 1.9))
+                tuple((t.plain, tuple(t.spans)) for t in board.avatar_lines(st, "m00", 5, now=1_700_000_000 + i * 1.9))
                 for i in range(300)
             }
             self.assertEqual(len(cards), 1, state)

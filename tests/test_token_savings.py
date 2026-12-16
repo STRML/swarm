@@ -185,7 +185,7 @@ CLAUDE_COLD_SEAT = textwrap.dedent("""\
 """)
 
 OMP_COLD_SEAT = textwrap.dedent("""\
-    import json, os, subprocess, sys
+    import json, os, sys
     argv = sys.argv[1:]
     resumed = "-c" in argv
     session_dir = argv[argv.index("--session-dir") + 1]
@@ -196,11 +196,16 @@ OMP_COLD_SEAT = textwrap.dedent("""\
     log = os.environ["FAKE_LOG"]
     with open(log, "a") as f:
         f.write(json.dumps({"resumed": resumed, "argv": argv, "prompt": prompt}) + "\\n")
-    subprocess.run([
-        sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
-        "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
-        "--to", "coord", "omp progress",
-    ], check=True, capture_output=True, timeout=10)
+    import contextlib, io
+    from thebees import cli as _thebees_cli
+    with contextlib.redirect_stdout(io.StringIO()):
+        _rc = _thebees_cli.main([
+            "--url", os.environ["THEBEES_REDIS_URL"],
+            "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
+            "--to", "coord", "omp progress",
+        ])
+    if _rc:
+        sys.exit(_rc)
     peak = int(os.environ.get("FAKE_PEAK_CONTEXT", "200000"))
     print(json.dumps({"type": "turn_end", "message": {
         "role": "assistant", "content": [{"type": "text", "text": "ok"}],
@@ -209,23 +214,27 @@ OMP_COLD_SEAT = textwrap.dedent("""\
 """)
 
 SIMPLE_CMD_SEAT = textwrap.dedent("""\
-    import json, os, subprocess, sys
+    import json, os, sys
     prompt = sys.stdin.read()
     log = os.environ["FAKE_LOG"]
     with open(log, "a") as f:
         f.write(json.dumps({"session": os.environ.get("THEBEES_SESSION", ""), "prompt": prompt, "pid": os.getpid()}) + "\\n")
-    subprocess.run([
-        sys.executable, "-m", "thebees", "--url", os.environ["THEBEES_REDIS_URL"],
-        "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
-        "--to", "coord", "ack",
-    ], check=True, capture_output=True, timeout=10)
+    import contextlib, io
+    from thebees import cli as _thebees_cli
+    with contextlib.redirect_stdout(io.StringIO()):
+        _rc = _thebees_cli.main([
+            "--url", os.environ["THEBEES_REDIS_URL"],
+            "--room", os.environ["THEBEES_ROOM"], "send", "--from", os.environ["THEBEES_AGENT"],
+            "--to", "coord", "ack",
+        ])
+    if _rc:
+        sys.exit(_rc)
     print(json.dumps({"type": "result", "session_id": "sess-1", "usage": {"input_tokens": 10, "output_tokens": 5}}))
 """)
 
 
-@unittest.skipUnless(redis_up(), "local Redis not reachable")
-class TokenSavingsE2E(unittest.TestCase):
-    """Items 1, 2, 3, 4 E2E on Redis db 15 with isolated scratch dirs; cleans up only its own keys."""
+class TokenSavingsE2EBase:
+    """Shared Redis E2E fixture for worker lifecycle tests (mixin: no test_* methods)."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -257,8 +266,8 @@ class TokenSavingsE2E(unittest.TestCase):
             "THEBEES_REDIS_URL": URL,
             "THEBEES_ROOM": self.room,
             "THEBEES_COORDINATOR": "coord",
-            "THEBEES_WAIT_SECS": "0.5",
-            "THEBEES_HEARTBEAT_SECS": "0.2",
+            "THEBEES_WAIT_SECS": "0.05",
+            "THEBEES_HEARTBEAT_SECS": "0.05",
             # Fast wakes by default; the four coalescing tests below opt back into their configured window.
             "THEBEES_COALESCE_SECS": "0",
             "THEBEES_SEAT_CMD": f"{sys.executable} {self.cmd_seat}",
@@ -289,7 +298,7 @@ class TokenSavingsE2E(unittest.TestCase):
                     os.kill(pid, 0)
                 except ProcessLookupError:
                     break
-                time.sleep(0.05)
+                time.sleep(0.01)
             else:
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -313,9 +322,14 @@ class TokenSavingsE2E(unittest.TestCase):
             f.write(text)
 
     def thebees(self, *args, env=None, timeout=20):
-        return subprocess.run(
-            [sys.executable, "-m", "thebees", "--url", URL, "--room", self.room, *args],
-            capture_output=True, text=True, env={**self.env, **(env or {})}, timeout=timeout,
+        try:
+            from tests.inproc_cli import run_cli_inproc
+        except ModuleNotFoundError:
+            from inproc_cli import run_cli_inproc
+        return run_cli_inproc(
+            ("--url", URL, "--room", self.room, *args),
+            env={**self.env, **(env or {})},
+            timeout=timeout,
         )
 
     def start_worker(self, agent="w1", harness="cmd", **extra_env):
@@ -335,7 +349,7 @@ class TokenSavingsE2E(unittest.TestCase):
             value = predicate()
             if value:
                 return value
-            time.sleep(0.05)
+            time.sleep(0.01)
         self.fail("timed out waiting")
 
     def member(self, agent="w1"):
@@ -345,6 +359,11 @@ class TokenSavingsE2E(unittest.TestCase):
         if not os.path.exists(self.log):
             return []
         return [json.loads(line) for line in read_text(self.log).splitlines() if line.strip()]
+
+
+@unittest.skipUnless(redis_up(), "local Redis not reachable")
+class TokenSavingsE2E(TokenSavingsE2EBase, unittest.TestCase):
+    """Items 1, 2, 3, 4 E2E on Redis db 15 with isolated scratch dirs; cleans up only its own keys."""
 
     # ---- Item 1: Cold resumes ----
 
@@ -759,20 +778,21 @@ class TokenSavingsE2E(unittest.TestCase):
         self.assertNotIn("unrelated", calls[0]["prompt"])
 
     def test_coalesce_caps_total_wait_at_max_seconds(self):
-        self.use_config("coalesce_seconds: 0.5\nseats:\n  cmd: {kind: cmd}\n")
+        self.use_config("coalesce_seconds: 0.3\nseats:\n  cmd: {kind: cmd}\n")
         self.env.pop("THEBEES_COALESCE_SECS", None)  # the window must come from coalesce_seconds in the config
-        self.start_worker(THEBEES_COALESCE_MAX_SECS="1.0")
+        self.start_worker(THEBEES_COALESCE_MAX_SECS="0.6")
         self.wait_for(lambda: self.member().get("state") == "waiting")
         t0 = time.monotonic()
-        # Keep writing every 0.2s for 4s. The 0.5s quiet window never closes while the drip runs, so only the
-        # 1.0s cap can wake the worker before the drip ends.
+        # Keep writing every 0.1s; the 0.3s quiet window never closes while the drip runs, so only the
+        # 0.6s cap can wake the worker before the drip ends.
         stream = store.k_stream(self.room)
         woke_at = None
-        for i in range(20):
+        for i in range(30):
             self.r.xadd(stream, store.make_fields("coord", "w1", f"drip-{i}"))
-            time.sleep(0.2)
-            if woke_at is None and self.seat_calls():
+            time.sleep(0.1)
+            if self.seat_calls():
                 woke_at = time.monotonic() - t0
+                break
         self.assertIsNotNone(woke_at, "the worker waited out the whole drip: the coalesce cap never fired")
         self.assertLess(woke_at, 3.0)
         first = self.seat_calls()[0]["prompt"]

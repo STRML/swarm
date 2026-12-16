@@ -17,8 +17,6 @@ import sys
 import tempfile
 import time
 
-import redis
-
 from thebees import blocks, headroom, isolate, lenses, local, review_gate, spawn, store, worker
 from thebees import config as thebees_config
 
@@ -327,7 +325,7 @@ def cmd_run(args) -> int:
 
     try:
         chosen = _pick_seat(cfg, args, role, needs_tools=needs_tools, lens_label=lens_label)
-    except (ValueError, KeyError, OSError, redis.RedisError, local.Refused, SystemExit) as exc:
+    except (ValueError, KeyError, OSError, *store.redis_errors("RedisError"), local.Refused, SystemExit) as exc:
         sys.stderr.write(f"thebees run: cannot pick seat: {exc}\n")
         return 2
 
