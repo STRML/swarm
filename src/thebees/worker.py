@@ -32,7 +32,7 @@ import redis
 
 from thebees import config as thebees_config
 from thebees import spawn as thebees_spawn
-from thebees import blocks, build_cache, headroom, isolate, local, panel, rates, store, usage_live
+from thebees import blocks, build_cache, headroom, isolate, local, panel, rates, store, transcript, usage_live
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -896,7 +896,14 @@ class Worker:
         with open(paths["stdin"], "w") as f:
             f.write(stdin or "")
         done = threading.Event()
-        watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done), daemon=True)
+        seat_kind = (getattr(self, "seat", None) or {}).get("kind") or "cmd"
+        seat_label = getattr(self, "harness", None) or seat_kind
+        model_label = getattr(self, "model", None) or "-"
+        tailer = transcript.TranscriptTailer(paths["stdout"], paths["stderr"], seat_kind)
+        with contextlib.suppress(Exception):
+            tailer.emit(f"── turn start: {seat_label} {model_label} ──")
+        started = time.monotonic()
+        watcher = threading.Thread(target=self.watch_model, args=(paths["stdout"], done, tailer), daemon=True)
         with open(paths["stdin"]) as sin, open(paths["stdout"], "w") as sout, open(paths["stderr"], "w") as serr:
             proc = None
             idle = False
@@ -922,6 +929,11 @@ class Worker:
                 done.set()
                 if watcher.is_alive():
                     watcher.join()
+                with contextlib.suppress(Exception):
+                    tailer.drain(final=True)
+                    elapsed = time.monotonic() - started
+                    exit_code = IDLE_EXIT if (idle and killed) else (proc.returncode if proc else -1)
+                    tailer.emit(f"── turn end: exit={exit_code} ({elapsed:.1f}s) ──")
         stdout, stderr = read_text(paths["stdout"]), read_text(paths["stderr"])
         self.record_model(paths["stdout"])
         if idle and killed:
@@ -1010,11 +1022,18 @@ class Worker:
             elif limit > 0 and now - last_output >= limit:
                 return proc.poll() is None
 
-    def watch_model(self, out_path, done):
-        delay = MODEL_POLL_SECS
-        while not done.wait(delay):
-            if self.record_model(out_path):
-                delay = MODEL_RECHECK_SECS
+    def watch_model(self, out_path, done, tailer=None):
+        model_every = MODEL_POLL_SECS
+        next_model_check = 0.0
+        while not done.wait(MODEL_POLL_SECS):
+            if tailer is not None:
+                with contextlib.suppress(Exception):
+                    tailer.drain()
+            now = time.monotonic()
+            if now >= next_model_check:
+                if self.record_model(out_path):
+                    model_every = MODEL_RECHECK_SECS
+                next_model_check = now + model_every
 
     def codex_home(self):
         return isolate.codex_home(self) if isolated(self.seat) and self.seat["kind"] == "codex" else thebees_config.codex_home()
@@ -2464,12 +2483,12 @@ def agy_seat(w, prompt, sid):
         ]
         return argv, None, base_env(w, sid)
     r = getattr(w, "r", None)
-    no_snapshot = bool(r and r.hget(store.k_member(w.room, w.agent), "no_snapshot") == "1")
+    no_snapshot = bool(getattr(w, "no_snapshot", False) or (r and r.hget(store.k_member(w.room, w.agent), "no_snapshot") == "1"))
     note = AGY_PLAN_NOTE if no_snapshot else AGY_NOTE
     sys_prompt = w.system_prompt()
     base_parts = [sys_prompt, note, prompt]
     base_text = "\n\n".join(base_parts)
-    snapshot = "" if no_snapshot else workspace_snapshot(w.workspace)
+    snapshot = "" if no_snapshot else workspace_snapshot(w.workspace, base_ref=getattr(w, "base", None))
     if snapshot:
         base_bytes = len(base_text.replace("\x00", "?").encode("utf-8"))
         snap_budget = max_text_bytes - base_bytes - 2
@@ -2526,29 +2545,29 @@ def git(workspace, *args):
     return res.stdout if res.returncode == 0 else None
 
 
-def snapshot_base(workspace):
-    """Commit the member's work starts from: THEBEES_BASE, else merge-base with the first ref that resolves."""
+def snapshot_base(workspace, base_ref=None):
+    """Commit the member's work starts from: `base_ref`, THEBEES_BASE, else merge-base with the first ref that resolves."""
     head = (git(workspace, "rev-parse", "HEAD") or "").strip()
-    for ref in filter(None, (os.environ.get("THEBEES_BASE"),) + BASE_CANDIDATES):
+    for ref in filter(None, (base_ref, os.environ.get("THEBEES_BASE"), *BASE_CANDIDATES)):
         base = (git(workspace, "merge-base", "HEAD", ref) or "").strip()
         if base and base != head:
             return base
     return None
 
 
-def committed_work(workspace):
-    base = snapshot_base(workspace)
+def committed_work(workspace, base_ref=None):
+    base = snapshot_base(workspace, base_ref=base_ref)
     if base:
         return f"----- commits since {base[:12]} -----\n" + (git(workspace, "log", "-p", "--reverse", f"{base}..HEAD") or "")
     shown = git(workspace, "show", "HEAD")
     return f"----- last commit -----\n{shown}" if shown else ""
 
 
-def workspace_snapshot(workspace):
+def workspace_snapshot(workspace, base_ref=None):
     """Committed work since base, uncommitted diff, and untracked files, capped at SNAPSHOT_LIMIT bytes."""
     if not workspace or not os.path.isdir(workspace):
         return ""
-    parts = [f"===== workspace {workspace} =====", committed_work(workspace)]
+    parts = [f"===== workspace {workspace} =====", committed_work(workspace, base_ref=base_ref)]
     diff = git(workspace, "diff", "HEAD")
     if diff:
         parts.append("----- uncommitted (git diff HEAD) -----\n" + diff)
