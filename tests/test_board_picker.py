@@ -585,7 +585,7 @@ class PickerWritesE2E(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=SIZE) as pilot:
             await self.select(app, pilot, room)
             await pilot.press("a")
-            await settle(pilot, lambda: app.pending_archive == room and app.pending is None)
+            await settle(pilot, lambda: app.pending_archive == room and app.pending is None and not app.picker.polling)
             self.assertEqual(self.r.exists(store.k_stream(room)), 1)
             self.assertEqual(app.pending_archive, room)
             self.assertIn("press a again", app.query_one("#status").content.plain)

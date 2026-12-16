@@ -373,14 +373,14 @@ HANGING_CODEX = textwrap.dedent("""\
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")
 class TimedOutCodexE2E(ThebeesE2E):
-    def start_codex(self, source):
+    def start_codex(self, source, seat_timeout="10"):
         seat = os.path.join(self.tmp, "codex")
         with open(seat, "w") as f:
             f.write(f"#!{sys.executable}\n" + source)
         os.chmod(seat, 0o755)
         with open(self.env["THEBEES_CONFIG"], "w") as f:
             json.dump({"seats": {"fake": {"kind": "codex", "launcher": [seat], "models": {}}}}, f)
-        env = dict(self.env, THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT="1", PATH=self.tmp + os.pathsep + os.environ["PATH"])
+        env = dict(self.env, THEBEES_COORDINATOR="coord", THEBEES_SEAT_TIMEOUT=seat_timeout, PATH=self.tmp + os.pathsep + os.environ["PATH"])
         self.join_coordinator()
         self.thebees("join", "--as", "w1", "--replay", "--role", "worker", "--harness", "fake")
         self.procs.append(subprocess.Popen(
@@ -389,7 +389,7 @@ class TimedOutCodexE2E(ThebeesE2E):
         ))
 
     def test_a_first_turn_that_times_out_still_resumes_its_thread(self):
-        self.start_codex(HANGING_CODEX)
+        self.start_codex(HANGING_CODEX, seat_timeout="1")
         self.thebees("send", "--from", "coord", "--to", "w1", "HANG")
         self.wait_for(lambda: any(p.get("kind") == "system" for p in self.posts()))
         self.thebees("send", "--from", "coord", "--to", "w1", "carry on")
