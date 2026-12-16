@@ -929,19 +929,22 @@ worker.Worker.set_state = guarded
     def test_redis_error_in_seat_preparation_preserves_blocked_posts_until_launch(self):
         fault = self.root / "redis-in-seat"
         attempted = self.root / "redis-attempted"
+        fault.touch()
         patch = f"""import redis
 from pathlib import Path
 original = worker.Worker.has_earlier_turns
+calls = 0
 def earlier(self):
-    if Path({str(fault)!r}).exists():
+    global calls
+    calls += 1
+    if calls > 1 and Path({str(fault)!r}).exists():
         Path({str(attempted)!r}).touch()
         raise redis.ConnectionError('injected Redis error in seat preparation')
     return original(self)
 worker.Worker.has_earlier_turns = earlier
 """
-        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.3", worker_patch=f"exec({patch!r})")
+        self.blocked("claude-auth", seat="claude-code", THEBEES_BLOCK_PROBE_SECS="0.5", worker_patch=f"exec({patch!r})")
         first = self.r.xrange(store.k_stream(self.room))[0][0]
-        fault.touch()
         self.wait_for(attempted.exists)
         self.refresh_cycle()
         self.assertEqual(len(self.seat_calls()), 1)
