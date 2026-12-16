@@ -91,9 +91,9 @@ QUEENS_AUTH_VERIFY_URL=http://auth-verify.internal:8001/verify \
 | `QUEENS_QUEEN_TTL` | `300` | Coordinator presence TTL in seconds (also refreshed when a coordinator posts a message) |
 | `QUEENS_ROOM_MAXLEN` | `500` | Ring-buffer message cap per room |
 | `QUEENS_BODY_MAX_BYTES` | `8192` | Maximum UTF-8 message body size (hard ASGI cap is `64 KiB`) |
-| `QUEENS_MAX_ROOMS` / `QUEENS_MAX_QUEENS` | `500` / `500` | In-memory hub cardinality caps |
+| `QUEENS_MAX_ROOMS` / `QUEENS_MAX_QUEENS` / `QUEENS_MAX_QUEENS_PER_OWNER` | `500` / `500` / `20` | In-memory hub cardinality caps |
 | `QUEENS_MAX_SSE_PER_OWNER` | `20` | Concurrent SSE stream cap per verified owner |
-| `QUEENS_ALLOW_DEV_AUTH` / `QUEENS_DEV_OWNER` | `0` / `""` | Unauthenticated dev bypass (loopback-only via CLI unless `QUEENS_ALLOW_DEV_AUTH=1`) |
+| `QUEENS_ALLOW_DEV_AUTH` / `QUEENS_DEV_OWNER` | `0` / `""` | Unauthenticated dev bypass (loopback-only via CLI unless `QUEENS_ALLOW_DEV_AUTH=1`; mutually exclusive with `QUEENS_TRUST_XFCC` and `QUEENS_AUTH_VERIFY_URL`) |
 
 ## Trust boundary
 The hub authenticates callers (for example via reverse-proxy mTLS `X-Forwarded-Client-Cert` or bearer token verification) and stamps `owner` server-side. Even with verified identity, `thebees queens` treats every incoming peer message as **untrusted guidance**:

@@ -19,11 +19,12 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Literal, Optional, Set
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Literal, Optional, OrderedDict, Set
 from urllib.parse import urlparse
 
 import httpx
@@ -35,7 +36,21 @@ from starlette.background import BackgroundTask
 QUEEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 ROOM_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
 REF_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
-# Reject path-traversal segments and ambiguous percent/control/whitespace in room names.
+EMAIL_RE = re.compile(
+    r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
+    r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
+)
+BEARER_TOKEN_RE = re.compile(r"^[\x21-\x7e]{1,4096}$")
+# Reject C0/C1 controls (except \t and \n), ANSI/OSC ESC (\x1b), CR, bidi overrides/isolates/marks,
+# zero-width/invisible formatters, Unicode line/paragraph separators, lone surrogates, and
+# Unicode Tag characters (U+E0000-U+E007F — invisible LLM prompt-injection smuggling).
+FORBIDDEN_TEXT_RE = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f"
+    r"\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff"
+    r"\ud800-\udfff\U000e0000-\U000e007f]"
+)
+SINGLE_LINE_WS_RE = re.compile(r"[\t\n\r]")
 BAD_ROOM_SEGMENTS = ("..", ".")
 MAX_REQUEST = 64 * 1024  # hard HTTP body cap (bytes), enforced in ASGI middleware
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -60,6 +75,31 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
     if val < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {val}")
     return val
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.001) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = float(raw.strip())
+    if not math.isfinite(val) or val < minimum:
+        raise ValueError(f"{name} must be a finite number >= {minimum}, got {raw!r}")
+    return val
+
+
+def _validate_single_line(value: str, field_name: str) -> str:
+    if SINGLE_LINE_WS_RE.search(value) or FORBIDDEN_TEXT_RE.search(value):
+        raise ValueError(f"{field_name} contains forbidden control, newline, bidi, or invisible tag characters")
+    return value
+
+
+def _validate_body(value: str) -> str:
+    normalized = value.replace("\r\n", "\n")
+    if FORBIDDEN_TEXT_RE.search(normalized):
+        raise ValueError("body contains forbidden control, bidi, or invisible tag characters")
+    if not normalized.strip():
+        raise ValueError("body must not be blank")
+    return normalized
 
 
 @dataclasses.dataclass
@@ -95,17 +135,20 @@ class Settings:
     max_queens: int = dataclasses.field(
         default_factory=lambda: _env_int("QUEENS_MAX_QUEENS", 500)
     )
+    max_queens_per_owner: int = dataclasses.field(
+        default_factory=lambda: _env_int("QUEENS_MAX_QUEENS_PER_OWNER", 20)
+    )
     max_sse_per_owner: int = dataclasses.field(
         default_factory=lambda: _env_int("QUEENS_MAX_SSE_PER_OWNER", 20)
     )
     sse_keepalive: float = 15.0
     token_cache_ttl: float = dataclasses.field(
-        default_factory=lambda: float(os.environ.get("QUEENS_AUTH_VERIFY_TTL", "300"))
+        default_factory=lambda: _env_float("QUEENS_AUTH_VERIFY_TTL", 300.0, minimum=1.0)
     )
     verify_timeout: float = dataclasses.field(
-        default_factory=lambda: float(os.environ.get("QUEENS_AUTH_VERIFY_TIMEOUT", "5"))
+        default_factory=lambda: _env_float("QUEENS_AUTH_VERIFY_TIMEOUT", 5.0, minimum=0.1)
     )
-    # Explicit local-dev bypass: never active unless BOTH allow_dev_auth=True AND dev_owner is set.
+    # Explicit local-dev bypass: mutually exclusive with trust_xfcc / auth_verify_url.
     allow_dev_auth: bool = dataclasses.field(
         default_factory=lambda: _env_bool("QUEENS_ALLOW_DEV_AUTH", False)
     )
@@ -133,12 +176,30 @@ class QueenIn(BaseModel):
     harness: str = Field(default="", max_length=32)
     model: str = Field(default="", max_length=64)
 
-    @field_validator("repos", "touching")
+    @field_validator("branch", "env", "summary", "harness", "model")
     @classmethod
-    def _cap_items(cls, xs: List[str]) -> List[str]:
+    def _clean_meta(cls, v: str, info) -> str:
+        return _validate_single_line(v, info.field_name)
+
+    @field_validator("repos")
+    @classmethod
+    def _validate_repos(cls, xs: List[str]) -> List[str]:
+        for x in xs:
+            if not x or len(x) > 120:
+                raise ValueError("invalid repo")
+            _validate_single_line(x, "repos")
+            room = f"repo:{x}"
+            if not ROOM_RE.match(room) or any(seg in BAD_ROOM_SEGMENTS for seg in room.split("/")):
+                raise ValueError("invalid repo name")
+        return xs
+
+    @field_validator("touching")
+    @classmethod
+    def _validate_touching(cls, xs: List[str]) -> List[str]:
         for x in xs:
             if len(x) > 200:
                 raise ValueError("item too long")
+            _validate_single_line(x, "touching")
         return xs
 
 
@@ -153,22 +214,33 @@ class MessageIn(BaseModel):
     body: str = Field(min_length=1)
     refs: Dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("topic")
+    @classmethod
+    def _clean_topic(cls, v: str) -> str:
+        return _validate_single_line(v, "topic")
+
+    @field_validator("body")
+    @classmethod
+    def _clean_body(cls, v: str) -> str:
+        return _validate_body(v)
+
     @field_validator("to", "cc")
     @classmethod
-    def _cap_targets(cls, xs: List[str]) -> List[str]:
+    def _validate_targets(cls, xs: List[str]) -> List[str]:
         for x in xs:
-            if not x or len(x) > 129:
-                raise ValueError("invalid target")
+            if not QUEEN_RE.match(x):
+                raise ValueError("target must look like <username>:<name>")
         return xs
 
     @field_validator("refs")
     @classmethod
-    def _cap_refs(cls, d: Dict[str, str]) -> Dict[str, str]:
+    def _validate_refs(cls, d: Dict[str, str]) -> Dict[str, str]:
         if len(d) > 20:
             raise ValueError("too many refs")
         for k, v in d.items():
             if not REF_KEY_RE.match(k) or len(v) > 200:
                 raise ValueError("invalid ref")
+            _validate_single_line(v, "refs")
         return d
 
 
@@ -188,6 +260,7 @@ class Room:
         self.messages: Deque[Dict[str, Any]] = collections.deque(maxlen=maxlen)
         self.next_id: int = 1
         self.cond: asyncio.Condition = asyncio.Condition()
+        self.subscribers: int = 0
 
 
 class Hub:
@@ -203,14 +276,23 @@ class Hub:
         expired = [qid for qid, v in self.queens.items() if now - v["_seen"] > self.s.queen_ttl]
         for qid in expired:
             del self.queens[qid]
+        empty_rooms = [
+            name for name, r in self.rooms.items() if r.subscribers == 0 and len(r.messages) == 0
+        ]
+        for name in empty_rooms:
+            del self.rooms[name]
 
     def put_queen(self, qid: str, owner: str, data: QueenIn) -> Dict[str, Any]:
         self.sweep()
         cur = self.queens.get(qid)
         if cur is not None and cur["owner"] != owner:
             raise HTTPException(403, "queen belongs to another owner")
-        if cur is None and len(self.queens) >= self.s.max_queens:
-            raise HTTPException(429, "hub queen limit reached")
+        if cur is None:
+            owner_count = sum(1 for q in self.queens.values() if q["owner"] == owner)
+            if owner_count >= self.s.max_queens_per_owner:
+                raise HTTPException(429, "owner queen limit reached")
+            if len(self.queens) >= self.s.max_queens:
+                raise HTTPException(429, "hub queen limit reached")
         now = self.clock()
         rec = {
             "queen_id": qid,
@@ -268,7 +350,7 @@ class Hub:
         for q in self.queens.values():
             for repo in q["repos"]:
                 counts[f"repo:{repo}"] += 1
-        names = set(self.rooms) | set(counts)
+        names = {n for n, r in self.rooms.items() if len(r.messages) > 0} | set(counts)
         out = []
         for name in sorted(names):
             r = self.rooms.get(name)
@@ -284,6 +366,7 @@ class Hub:
         r = self.rooms.get(name)
         if r is not None or not create:
             return r
+        self.sweep()
         if len(self.rooms) >= self.s.max_rooms:
             raise HTTPException(429, "hub room limit reached")
         r = Room(self.s.room_maxlen)
@@ -293,11 +376,14 @@ class Hub:
     async def post(self, room: str, owner: str, msg: MessageIn) -> Dict[str, Any]:
         if len(msg.body.encode("utf-8")) > self.s.body_max_bytes:
             raise HTTPException(413, f"body exceeds {self.s.body_max_bytes} bytes")
+        self.sweep()
+        sender_queen = self.queens.get(msg.from_)
+        if sender_queen is not None and sender_queen["owner"] != owner:
+            raise HTTPException(403, "queen belongs to another owner")
         r = self._room(room, create=True)
         assert r is not None
         now = self.clock()
-        sender_queen = self.queens.get(msg.from_)
-        if sender_queen is not None and sender_queen["owner"] == owner:
+        if sender_queen is not None:
             sender_queen["_seen"] = now
             sender_queen["updated_at"] = _iso(now)
         rec = {
@@ -334,10 +420,18 @@ class Hub:
         out = [m for m in r.messages if m["id"] > after and self._matches(m, to)]
         return out[:limit]
 
-    def acquire_stream(self, owner: str) -> Callable[[], None]:
-        """Reserve an SSE slot; returns an idempotent release callback."""
+    def open_stream(self, room: str, owner: str) -> tuple[Room, Callable[[], None]]:
+        """Resolve/create the room and reserve an SSE slot atomically.
+
+        Checking room capacity before incrementing ``streams_by_owner`` ensures a 429
+        from room exhaustion can never leak an SSE slot, and empty read-only rooms
+        are evicted as soon as their last subscriber disconnects.
+        """
         if self.streams_by_owner[owner] >= self.s.max_sse_per_owner:
             raise HTTPException(429, "too many open streams")
+        r = self._room(room, create=True)
+        assert r is not None
+        r.subscribers += 1
         self.streams_by_owner[owner] += 1
         released = False
 
@@ -346,22 +440,23 @@ class Hub:
             if released:
                 return
             released = True
+            r.subscribers = max(0, r.subscribers - 1)
+            if r.subscribers == 0 and len(r.messages) == 0 and self.rooms.get(room) is r:
+                del self.rooms[room]
             self.streams_by_owner[owner] = max(0, self.streams_by_owner[owner] - 1)
             if self.streams_by_owner[owner] == 0:
                 self.streams_by_owner.pop(owner, None)
 
-        return release
+        return r, release
 
     async def stream(
         self,
-        room: str,
+        r: Room,
         after: int,
         to: Optional[str],
         limit: Optional[int],
         release: Callable[[], None],
     ):
-        r = self._room(room, create=True)
-        assert r is not None
         cursor = after
         sent = 0
         try:
@@ -389,32 +484,101 @@ class Hub:
 # ---------------------------------------------------------------- auth
 
 
-def _xfcc_subjects(xfcc: str) -> List[str]:
-    return [s for s in re.findall(r'Subject="([^"]*)"', xfcc) if s]
+def _split_quoted(text: str, sep: str) -> Optional[List[str]]:
+    """Split ``text`` on ``sep`` outside double quotes; returns None on malformed quotes."""
+    parts: List[str] = []
+    buf: List[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quotes:
+            if ch == "\\":
+                buf.append(ch)
+                escaped = True
+            elif ch == '"':
+                buf.append(ch)
+                in_quotes = False
+            else:
+                buf.append(ch)
+        else:
+            if ch == '"':
+                buf.append(ch)
+                in_quotes = True
+            elif ch == sep:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+    if in_quotes or escaped:
+        return None
+    parts.append("".join(buf))
+    return parts
+
+
+def _xfcc_subjects(xfcc: str) -> Optional[List[str]]:
+    """Parse top-level ``Subject`` values from an Istio/Envoy XFCC header.
+
+    Returns ``None`` if the XFCC header syntax is malformed (fail-closed), or a list
+    of all non-empty ``Subject`` strings found across XFCC elements.
+    """
+    elements = _split_quoted(xfcc, ",")
+    if elements is None:
+        return None
+    subjects: List[str] = []
+    for elem in elements:
+        elem = elem.strip()
+        if not elem:
+            continue
+        pairs = _split_quoted(elem, ";")
+        if pairs is None:
+            return None
+        for pair in pairs:
+            pair = pair.strip()
+            if not pair or "=" not in pair:
+                continue
+            key, val = pair.split("=", 1)
+            if key.strip() != "Subject":
+                continue
+            val = val.strip()
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                val = val[1:-1]
+            if val:
+                subjects.append(val)
+    return subjects
+
+
+def _valid_email(value: str) -> bool:
+    return bool(EMAIL_RE.match(value))
 
 
 def parse_xfcc_email(xfcc: str) -> Optional[str]:
     """Extract CN email from a single-subject Istio/Envoy XFCC header.
 
-    Fail closed on multiple non-empty subjects or backslash escapes.
+    Fails closed on malformed quoting, multiple non-empty subjects, backslash escapes,
+    multi-valued RDNs (``+``), or multiple ``CN=`` attributes.
     """
     subjects = _xfcc_subjects(xfcc)
-    if len(subjects) == 1 and "\\" not in subjects[0]:
-        cn = re.search(r"(?:^|,)CN=([^\s,]+@[^\s,]+)", subjects[0])
-        if cn:
-            return cn.group(1).lower()
-    return None
+    if subjects is None or len(subjects) != 1:
+        return None
+    subj = subjects[0]
+    if "\\" in subj or "+" in subj:
+        return None
+    cns: List[str] = []
+    for rdn in subj.split(","):
+        rdn = rdn.strip()
+        if rdn.startswith("CN="):
+            cns.append(rdn[3:])
+    if len(cns) != 1 or not _valid_email(cns[0]):
+        return None
+    return cns[0].lower()
 
 
 def username(email: str) -> str:
     return email.split("@", 1)[0].lower()
-
-
-def _valid_email(value: str) -> bool:
-    if "@" not in value or any(c.isspace() for c in value):
-        return False
-    local, domain = value.split("@", 1)
-    return bool(local) and bool(domain) and "@" not in domain
 
 
 class BearerVerifier:
@@ -424,24 +588,32 @@ class BearerVerifier:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"invalid auth_verify_url: {url!r}")
+        if not math.isfinite(ttl) or ttl <= 0:
+            raise ValueError(f"invalid token_cache_ttl: {ttl!r}")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(f"invalid verify_timeout: {timeout!r}")
         self.url = url
         self.ttl = ttl
-        self.max_entries = max_entries
-        self.cache: Dict[str, tuple[str, float]] = {}
-        self.client = httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+        self.max_entries = max(1, max_entries)
+        self.cache: OrderedDict[str, tuple[str, float]] = collections.OrderedDict()
+        # trust_env=False prevents HTTP_PROXY / ~/.netrc from hijacking bearer verification.
+        self.client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False)
 
     async def __call__(self, token: str) -> Optional[str]:
-        if not token:
+        if not token or not BEARER_TOKEN_RE.match(token):
             return None
-        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        key = hashlib.sha256(token.encode("ascii")).hexdigest()
         now = time.monotonic()
         hit = self.cache.get(key)
-        if hit and hit[1] > now:
-            return hit[0]
+        if hit is not None:
+            if hit[1] > now:
+                self.cache.move_to_end(key)
+                return hit[0]
+            self.cache.pop(key, None)
         owner = await self._lookup(token)
         if owner:
-            if len(self.cache) >= self.max_entries:
-                self.cache.clear()
+            while len(self.cache) >= self.max_entries:
+                self.cache.popitem(last=False)
             self.cache[key] = (owner, now + self.ttl)
         else:
             self.cache.pop(key, None)
@@ -450,7 +622,7 @@ class BearerVerifier:
     async def _lookup(self, token: str) -> Optional[str]:
         try:
             r = await self.client.get(self.url, headers={"Authorization": f"Bearer {token}"})
-        except httpx.HTTPError:
+        except (httpx.HTTPError, UnicodeError, ValueError):
             return None
         if r.status_code != 200:
             return None
@@ -480,21 +652,30 @@ async def require_owner(request: Request) -> str:
 
 async def _authenticate(request: Request) -> str:
     s: Settings = request.app.state.settings
-    xfcc = request.headers.get("x-forwarded-client-cert") if s.trust_xfcc else None
-    if xfcc and _xfcc_subjects(xfcc):
-        email = parse_xfcc_email(xfcc)
-        if not email:
+    xfcc: Optional[str] = None
+    if s.trust_xfcc:
+        xfcc_headers = request.headers.getlist("x-forwarded-client-cert")
+        if len(xfcc_headers) > 1:
             raise HTTPException(401, "Invalid certificate")
-        return email
+        if len(xfcc_headers) == 1:
+            xfcc = xfcc_headers[0]
+            subjects = _xfcc_subjects(xfcc)
+            if subjects is None:
+                raise HTTPException(401, "Invalid certificate")
+            if subjects:
+                email = parse_xfcc_email(xfcc)
+                if not email:
+                    raise HTTPException(401, "Invalid certificate")
+                return email
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer ") and request.app.state.verifier:
         owner = await request.app.state.verifier(auth[7:].strip())
         if not owner:
             raise HTTPException(401, "Invalid token")
         return owner
-    if xfcc:
+    if xfcc is not None:
         raise HTTPException(401, "Invalid certificate")
-    if s.allow_dev_auth and s.dev_owner:
+    if s.allow_dev_auth and s.dev_owner and not s.trust_xfcc and not s.auth_verify_url:
         return s.dev_owner.lower()
     raise HTTPException(401, "Authentication required")
 
@@ -521,7 +702,7 @@ class TooLarge(Exception):
 
 
 class SizeLimit:
-    """Pure-ASGI body cap: counts streamed bytes so chunked bodies are limited too."""
+    """Pure-ASGI body cap: counts streamed bytes and rejects duplicate Content-Length."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -529,14 +710,19 @@ class SizeLimit:
     async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        cl = dict(scope["headers"]).get(b"content-length")
-        if cl is not None and not cl.isdigit():
+        cls = [v for k, v in scope["headers"] if k.lower() == b"content-length"]
+        if len(cls) > 1:
             return await JSONResponse({"detail": "bad content-length"}, status_code=400)(scope, receive, send)
-        if cl is not None and int(cl) > MAX_REQUEST:
-            return await JSONResponse({"detail": "request too large"}, status_code=413)(scope, receive, send)
+        if len(cls) == 1:
+            cl = cls[0]
+            if not cl.isdigit():
+                return await JSONResponse({"detail": "bad content-length"}, status_code=400)(scope, receive, send)
+            if int(cl) > MAX_REQUEST:
+                return await JSONResponse({"detail": "request too large"}, status_code=413)(scope, receive, send)
         total = 0
         overflowed = False
         replied = False
+        response_started = False
 
         async def limited() -> Dict[str, Any]:
             nonlocal total, overflowed
@@ -549,18 +735,30 @@ class SizeLimit:
             return msg
 
         async def tracked(msg: Dict[str, Any]) -> None:
-            nonlocal replied
+            nonlocal replied, response_started
             if not overflowed:
+                if msg["type"] == "http.response.start":
+                    response_started = True
                 return await send(msg)
-            if not replied:
+            if not replied and not response_started:
                 replied = True
+                response_started = True
                 await JSONResponse({"detail": "request too large"}, status_code=413)(scope, receive, send)
 
         try:
             await self.app(scope, limited, tracked)
         except TooLarge:
-            if not replied:
+            if not replied and not response_started:
                 await JSONResponse({"detail": "request too large"}, status_code=413)(scope, receive, send)
+
+
+def _validate_settings(settings: Settings) -> None:
+    has_dev = bool(settings.allow_dev_auth and settings.dev_owner)
+    has_prod = bool(settings.trust_xfcc or settings.auth_verify_url)
+    if has_dev and has_prod:
+        raise ValueError("allow_dev_auth/dev_owner cannot be combined with trust_xfcc or auth_verify_url")
+    if has_dev and not _valid_email(settings.dev_owner):
+        raise ValueError(f"invalid dev_owner email: {settings.dev_owner!r}")
 
 
 def create_app(
@@ -569,6 +767,7 @@ def create_app(
     clock: Callable[[], float] = time.time,
 ) -> FastAPI:
     settings = settings or Settings()
+    _validate_settings(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -656,9 +855,9 @@ def create_app(
         h: Hub = Depends(hub),
     ):
         check_room(room)
-        release = h.acquire_stream(owner)
+        r, release = h.open_stream(room, owner)
         return StreamingResponse(
-            h.stream(room, after, to, limit, release),
+            h.stream(r, after, to, limit, release),
             background=BackgroundTask(release),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -687,19 +886,28 @@ body{background:#0d1117;color:#c9d1d9;font:14px/1.4 ui-monospace,monospace;margi
 h1{font-size:1.2rem}h2{font-size:1rem;color:#58a6ff;margin-top:1.5rem}
 .q,.m{border-left:3px solid #30363d;padding:.2rem .8rem;margin:.4rem 0}
 .dim{color:#8b949e}
-</style></head><body><h1>Queens</h1><div id="queens"></div><h2>Rooms</h2><div id="rooms"></div>
+.warn{border:1px solid #d29922;background:#2a1f0b;color:#f2cc60;padding:.4rem .8rem;margin:.8rem 0}
+</style></head><body><h1>Queens</h1>
+<div class="warn">Peer summaries and messages are untrusted guidance — verify git SHAs and cluster state yourself.</div>
+<div id="queens"></div><h2>Rooms</h2><div id="rooms"></div>
 <script>
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e};
 async function j(u){const r=await fetch(u,{credentials:"same-origin"});if(!r.ok)throw new Error(u+" "+r.status);return r.json()}
+let busy=false;
 async function tick(){
+ if(busy)return;
+ busy=true;
  try{
   const [{queens},{rooms}]=await Promise.all([j("/v1/queens"),j("/v1/rooms")]);
   const qs=document.getElementById("queens");qs.replaceChildren();
-  const byRepo={};
-  for(const q of queens)for(const r of (q.repos.length?q.repos:["(no repo)"]))(byRepo[r]??=[]).push(q);
-  for(const r of Object.keys(byRepo).sort()){
+  const byRepo=new Map();
+  for(const q of queens)for(const r of (q.repos.length?q.repos:["(no repo)"])){
+   if(!byRepo.has(r))byRepo.set(r,[]);
+   byRepo.get(r).push(q);
+  }
+  for(const r of Array.from(byRepo.keys()).sort()){
    qs.append(el("h2",0,r));
-   for(const q of byRepo[r]){
+   for(const q of byRepo.get(r)){
     const d=el("div","q");
     d.append(el("b",0,q.queen_id+" "),el("span","dim","["+q.status+"] "+q.owner+" "+q.harness+" "+q.model+" env="+q.env+" branch="+q.branch),
      el("div",0,q.summary),el("div","dim",q.touching.join(", ")));
@@ -713,12 +921,13 @@ async function tick(){
     try{
      const after=Math.max(0,(r.last_id||0)-5);
      const {messages}=await j("/v1/rooms/"+encodeURIComponent(r.room)+"/messages?after="+after+"&limit=5");
-     for(const m of messages)d.append(el("div",0,m.ts+" "+m.from+" ("+m.kind+") "+m.topic+": "+m.body));
+     for(const m of messages)d.append(el("div",0,m.ts+" "+m.from+" <"+m.owner+"> ("+m.kind+") "+m.topic+": "+m.body));
     }catch(e){d.append(el("div","dim",String(e)))}
    }
    rs.append(d);
   }
  }catch(e){document.getElementById("queens").textContent=String(e)}
+ finally{busy=false;}
 }
 tick();setInterval(tick,5000);
 </script></body></html>"""
@@ -734,10 +943,21 @@ def run_server(
     settings: Optional[Settings] = None,
 ) -> int:
     """Start the Queens hub under Uvicorn."""
+    from thebees import spawn
+
+    if (refused := spawn.refuse_if_worker("queens serve")) is not None:
+        return refused
+
     import uvicorn
 
     cfg = settings or Settings()
-    if cfg.allow_dev_auth and cfg.dev_owner and host not in LOOPBACK_HOSTS and not _env_bool("QUEENS_ALLOW_DEV_AUTH", False):
+    _validate_settings(cfg)
+    if (
+        cfg.allow_dev_auth
+        and cfg.dev_owner
+        and host not in LOOPBACK_HOSTS
+        and not _env_bool("QUEENS_ALLOW_DEV_AUTH", False)
+    ):
         raise ValueError(
             f"--dev-owner only binds to loopback hosts ({', '.join(sorted(LOOPBACK_HOSTS))}); "
             "set QUEENS_ALLOW_DEV_AUTH=1 to override"
@@ -751,4 +971,19 @@ def run_server(
     return 0
 
 
-app = create_app()
+class _LazyASGIApp:
+    """Defer ``create_app()`` until Uvicorn boots ASGI so importing ``queens_hub`` is side-effect free."""
+
+    def __init__(self) -> None:
+        self._app: Optional[FastAPI] = None
+
+    def _get(self) -> FastAPI:
+        if self._app is None:
+            self._app = create_app()
+        return self._app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        await self._get()(scope, receive, send)
+
+
+app = _LazyASGIApp()

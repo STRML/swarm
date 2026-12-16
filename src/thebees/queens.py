@@ -1218,20 +1218,21 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         sys.stderr.write(f"thebees queens serve: --port must be between 1 and 65535, got {port}\n")
         return 2
     try:
-        settings = queens_hub.Settings()
+        overrides: dict[str, object] = {}
         if args.allowed_domains is not None:
-            settings.allowed_domains = args.allowed_domains
+            overrides["allowed_domains"] = args.allowed_domains
         if args.auth_verify_url is not None:
-            settings.auth_verify_url = args.auth_verify_url
+            overrides["auth_verify_url"] = args.auth_verify_url
         if args.trust_xfcc is not None:
-            settings.trust_xfcc = args.trust_xfcc
+            overrides["trust_xfcc"] = args.trust_xfcc
         if args.ttl is not None:
-            settings.queen_ttl = args.ttl
+            overrides["queen_ttl"] = args.ttl
         if args.room_maxlen is not None:
-            settings.room_maxlen = args.room_maxlen
+            overrides["room_maxlen"] = args.room_maxlen
         if args.dev_owner is not None:
-            settings.dev_owner = args.dev_owner
-            settings.allow_dev_auth = True
+            overrides["dev_owner"] = args.dev_owner
+            overrides["allow_dev_auth"] = True
+        settings = queens_hub.Settings(**overrides)
         return queens_hub.run_server(host=args.host, port=port, settings=settings)
     except ValueError as exc:
         sys.stderr.write(f"thebees queens serve: {exc}\n")
