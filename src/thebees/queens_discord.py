@@ -916,9 +916,12 @@ class DiscordClient:
 
         active_records: list[dict] = []
         active_authors: dict[str, set[str]] = {}
-        for (author_id, qid), (_, _, rec) in by_pair.items():
-            active_records.append(rec)
+        for (author_id, qid), _ in by_pair.items():
             active_authors.setdefault(qid, set()).add(author_id)
+        for (author_id, qid), (_, _, rec) in by_pair.items():
+            if len(active_authors[qid]) > 1:
+                rec = {**rec, "queen_id": f"{qid}@{author_id[-4:]}"}
+            active_records.append(rec)
 
         own_msg_ids: dict[str, list[str]] = {}
         for qid, items in own_cards.items():
@@ -934,18 +937,14 @@ class DiscordClient:
     def _put_queen(self, queen_id: str, payload: dict) -> dict:
         bot_id, owner = self._me()
         embed, fp8, png, norm = _build_presence_embed(queen_id, bot_id, payload)
-        _, active_authors, own_msg_ids = self._scan_presence(own_bot_id=bot_id)
-        holders = active_authors.get(queen_id, set())
-        other_holders = holders - {bot_id}
-        own_visible = own_msg_ids.get(queen_id, [])
-        if other_holders and not own_visible:
-            raise queens.QueensError(1, f"403 queen {queen_id!r} belongs to another owner", status=403)
-
         with self._presence_lock:
             cached_id = self._presence_msg_ids.get(queen_id)
+        _, _, own_msg_ids = self._scan_presence(own_bot_id=bot_id)
+        own_visible = own_msg_ids.get(queen_id, [])
         existing_id = own_visible[0] if own_visible else None
+
         if cached_id and not existing_id and SNOWFLAKE_RE.fullmatch(cached_id):
-            # Cached card scrolled out of the visible 100-message/pin window: remove it and re-post fresh
+            # Cached card is no longer in the scan window (deleted or scrolled off): try in-place cleanup then repost
             with contextlib.suppress(queens.QueensError):
                 self._discord_request("DELETE", f"/channels/{self.presence_channel_id}/messages/{cached_id}")
             with self._presence_lock:
@@ -1096,10 +1095,6 @@ class DiscordClient:
         body = str(payload.get("body") or "").replace("\r\n", "\n")
 
         embed, fp8, png = _build_message_embed(room, frm, bot_id, kind, to, cc, topic, refs, body)
-        _, active_authors, own_msg_ids = self._scan_presence(own_bot_id=bot_id)
-        other_holders = active_authors.get(frm, set()) - {bot_id}
-        if other_holders and not own_msg_ids.get(frm):
-            raise queens.QueensError(1, f"403 sender queen {frm!r} belongs to another owner", status=403)
 
         body_bytes, ctype = _encode_multipart(
             {"embeds": [embed], "allowed_mentions": _NO_MENTIONS},

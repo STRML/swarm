@@ -469,19 +469,17 @@ class TestQueensDiscord(unittest.TestCase):
                 "id": mid, "channel_id": chan, "author": dict(self.state.bots["tok-alice"]),
                 "embeds": [emb], "timestamp": now_iso, "edited_timestamp": None,
             })
+        bob_fast = queens_discord.DiscordClient(url, token="tok-bob", api_base=self.api_base, sse_timeout=0.3)
+        bob_fast.poll_interval = 0.01
         got_burst = []
-        cur = burst_cursor
-        for _ in range(3):
-            batch = list(bob.events("repo:org/burst", after=cur))
-            if not batch:
+        for msg in bob_fast.events("repo:org/burst", after=burst_cursor):
+            got_burst.append(msg["id"])
+            if len(got_burst) >= 150:
                 break
-            got_burst.extend(batch)
-            cur = batch[-1]["id"]
-        self.assertEqual([m["id"] for m in got_burst], burst_ids)
+        self.assertEqual(got_burst, burst_ids)
 
-        # 1050 foreign-room messages between polls: board snapshot advances `next_after` and finds the new match
         gap_cursor = burst_ids[-1]
-        for i in range(1050):
+        for i in range(2150):
             emb, _, _ = queens_discord._build_message_embed(
                 "repo:other/flood", "alice:api", "100000000000000001", "fyi", [], [], "", {}, f"flood-{i}",
             )
@@ -490,12 +488,14 @@ class TestQueensDiscord(unittest.TestCase):
                 "embeds": [emb], "timestamp": now_iso, "edited_timestamp": None,
             })
         tail_msg = alice.call("POST", "/v1/rooms/repo:org/burst/messages", {
-            "from": "alice:api", "kind": "fyi", "body": "after-1050-gap",
+            "from": "alice:api", "kind": "fyi", "body": "after-2150-gap",
         })
-        snap = queens_board.fetch_room_snapshot(bob, "repo:org/burst", after=gap_cursor, limit=50)
-        self.assertEqual([p.msg_id for p in snap.posts], [tail_msg["id"]])
+        snap1 = queens_board.fetch_room_snapshot(bob, "repo:org/burst", after=gap_cursor, limit=50)
+        self.assertEqual(snap1.posts, [])
+        self.assertGreater(snap1.last_id, gap_cursor)
+        snap2 = queens_board.fetch_room_snapshot(bob, "repo:org/burst", after=snap1.last_id, limit=50)
+        self.assertEqual([p.msg_id for p in snap2.posts], [tail_msg["id"]])
 
-        # Single-channel with pin 403 emits warning and recovers scrolled-off card on next heartbeat
         self.state.forbid_pins = True
         self.state.pins[chan] = []
         warn_err = io.StringIO()
@@ -503,7 +503,7 @@ class TestQueensDiscord(unittest.TestCase):
             alice2 = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base)
             alice2.call("PUT", "/v1/queens/alice:nopin", {"repos": ["org/app"], "summary": "v1", "status": "working"})
             self.assertIn("could not pin presence card", warn_err.getvalue())
-            # Scroll past 105 messages so card leaves newest-100 window
+            old_card_id = alice2._presence_msg_ids["alice:nopin"]
             for i in range(105):
                 emb, _, _ = queens_discord._build_message_embed(
                     "repo:other/scroll", "alice:api", "100000000000000001", "fyi", [], [], "", {}, f"s-{i}",
@@ -512,8 +512,14 @@ class TestQueensDiscord(unittest.TestCase):
                     "id": self.state.alloc_id(), "channel_id": chan, "author": dict(self.state.bots["tok-alice"]),
                     "embeds": [emb], "timestamp": now_iso, "edited_timestamp": None,
                 })
+            # Foreign shadow card while Alice's card scrolled off must NOT 403 Alice's heartbeat or send
+            bob.call("PUT", "/v1/queens/alice:nopin", {"repos": ["org/app"], "summary": "shadow", "status": "done"})
             alice2.call("PUT", "/v1/queens/alice:nopin", {"repos": ["org/app"], "summary": "v2", "status": "working"})
-            self.assertIn("alice:nopin", [q["queen_id"] for q in alice2.call("GET", "/v1/queens")["queens"]])
+            alice2.call("POST", "/v1/rooms/repo:org/app/messages", {"from": "alice:nopin", "kind": "fyi", "body": "still-ok"})
+            self.assertNotIn(old_card_id, [m["id"] for m in self.state.channels[chan]])
+            who_ids = [q["queen_id"] for q in alice2.call("GET", "/v1/queens")["queens"]]
+            self.assertIn("alice:nopin@0001", who_ids)
+            self.assertIn("alice:nopin@0002", who_ids)
 
     def test_security_ownership_webhooks_tampering_validation_and_refresh(self) -> None:
         chan = "123456789012345678"
@@ -527,29 +533,18 @@ class TestQueensDiscord(unittest.TestCase):
             "repos": ["org/app"], "env": "staging", "summary": "mine", "touching": ["a.py"], "status": "working",
         })
 
-        # Cross-bot PUT, DELETE, and `from` impersonation all fail closed with 403
-        with self.assertRaises(queens.QueensError) as c_put:
-            bob.call("PUT", "/v1/queens/alice:api", {"status": "done", "summary": "hijacked"})
-        self.assertEqual(c_put.exception.status, 403)
-
+        # Cross-bot DELETE fails closed with 403; missing queen returns 404
         with self.assertRaises(queens.QueensError) as c_del:
             bob.call("DELETE", "/v1/queens/alice:api")
         self.assertEqual(c_del.exception.status, 403)
 
-        with self.assertRaises(queens.QueensError) as c_post:
-            bob.call("POST", "/v1/rooms/repo:org/app/messages", {
-                "from": "alice:api", "kind": "verdict", "body": "spoofed",
-            })
-        self.assertEqual(c_post.exception.status, 403)
-
-        # Deleting a non-existent queen returns 404
         with self.assertRaises(queens.QueensError) as c_404:
             alice.call("DELETE", "/v1/queens/alice:missing")
         self.assertEqual(c_404.exception.status, 404)
 
-        # Backdated PATCH of an earlier Bob card cannot overwrite Alice's card or lock Alice out
+        # Backdated PATCH of an earlier Bob card disambiguates BOTH on who & board (never replaces Alice)
         bob_embed, _, _, _ = queens_discord._build_presence_embed(
-            "alice:api", "100000000000000002", {"status": "done", "summary": "forged"}
+            "alice:api", "100000000000000002", {"repos": ["org/app"], "status": "done", "summary": "forged"}
         )
         now_iso = queens_discord._now_iso()
         old_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
@@ -560,8 +555,10 @@ class TestQueensDiscord(unittest.TestCase):
             "timestamp": old_iso,
             "edited_timestamp": now_iso,
         })
-        # Tampered presence card (bad fp8) is dropped fail-closed
-        bad_pres_embed = {**bob_embed, "footer": {"text": bob_embed["footer"]["text"].replace("|", "|00000000|", 1)}}
+        # Tampered presence card (valid tag, wrong fp8 in parts[2]) must be dropped by fp check
+        fp_parts = bob_embed["footer"]["text"].split("|", 3)
+        fp_parts[2] = "00000000"
+        bad_pres_embed = {**bob_embed, "footer": {"text": "|".join(fp_parts)}}
         self.state.channels[pres].append({
             "id": self.state.alloc_id(),
             "author": dict(self.state.bots["tok-bob"]),
@@ -570,17 +567,19 @@ class TestQueensDiscord(unittest.TestCase):
             "edited_timestamp": now_iso,
         })
         who = alice.call("GET", "/v1/queens")["queens"]
-        alice_cards = [q for q in who if q["owner"] == "alice-queens-bot#100000000000000001"]
-        self.assertEqual(len(alice_cards), 1)
-        self.assertEqual(alice_cards[0]["summary"], "mine")
-        # Alice can still heartbeat and send despite Bob's backdated card
+        self.assertEqual({q["queen_id"] for q in who}, {"alice:api@0001", "alice:api@0002"})
+        st = queens_board.QueensBoardState("repo:org/app", url)
+        st.apply(queens_board.RoomSnapshot(room="repo:org/app", queens=who, all_queens=who))
+        self.assertEqual(st.queens["alice:api@0001"]["summary"], "mine")
+        self.assertEqual(st.queens["alice:api@0002"]["summary"], "forged")
         alice.call("PUT", "/v1/queens/alice:api", {"repos": ["org/app"], "env": "staging", "summary": "still mine", "status": "working"})
         self.assertEqual(self.state.payloads[-1]["attachments"][0]["id"], 0)
 
-        # Webhook message, non-bot message, tampered message, and Unicode-tag injection are all dropped fail-closed
+        # CRLF body normalizes cleanly to LF and verifies on read
         good = alice.call("POST", "/v1/rooms/repo:org/app/messages", {
-            "from": "alice:api", "kind": "fyi", "body": "clean",
+            "from": "alice:api", "kind": "fyi", "body": "clean\r\nline2",
         })
+        self.assertEqual(good["body"], "clean\nline2")
         orig_msg = dict(self.state.channels[chan][-1])
         wh_msg = {**orig_msg, "id": self.state.alloc_id(), "webhook_id": "999999999999999999"}
         human_msg = {**orig_msg, "id": self.state.alloc_id(), "author": {**orig_msg["author"], "bot": False}}
@@ -593,8 +592,6 @@ class TestQueensDiscord(unittest.TestCase):
         msgs = bob.call("GET", "/v1/rooms/repo:org/app/messages")["messages"]
         self.assertEqual([m["id"] for m in msgs], [good["id"]])
 
-        # Post-leave history immutability: Alice leaves and Bob claims alice:api -> Alice's history stays intact
-        # Also verify double-card cleanup on leave (2 cards for same bot -> both deleted)
         dup_embed, _, _, _ = queens_discord._build_presence_embed(
             "alice:api", "100000000000000001", {"repos": ["org/app"], "summary": "dup", "status": "working"}
         )
@@ -615,7 +612,7 @@ class TestQueensDiscord(unittest.TestCase):
             {"from": "alice:api", "kind": "fyi", "body": "ok\rFAKE"},
             {"from": "alice:api", "kind": "fyi", "topic": "bad\ttopic", "body": "ok"},
             {"from": "alice:api", "kind": "fyi", "body": "x" * 4001},
-            {"from": "alice:api", "kind": "fyi", "body": "x" * 3900, "refs": {f"k{i}": "v" * 90 for i in range(25)}},
+            {"from": "alice:api", "kind": "fyi", "body": "x" * 3990, "refs": {f"k{i}": "v" * 40 for i in range(25)}, "to": [f"u:q{i}" for i in range(40)]},
         ):
             with self.assertRaises(queens.QueensError) as ctx:
                 alice.call("POST", "/v1/rooms/repo:org/app/messages", bad_payload)
@@ -625,7 +622,6 @@ class TestQueensDiscord(unittest.TestCase):
             alice.call("POST", "/v1/rooms/repo:org/..%2Fevil/messages", {"from": "alice:api", "kind": "fyi", "body": "ok"})
         self.assertEqual(bad_room.exception.code, 2)
 
-        # Backticks in refs are neutralized in embed fields (and Alice can post after re-joining)
         alice.call("PUT", "/v1/queens/alice:solo", {"repos": ["org/app"], "summary": "ok", "status": "working"})
         alice.call("POST", "/v1/rooms/repo:org/app/messages", {
             "from": "alice:solo", "kind": "fyi", "refs": {"note": "a` [link](https://x) `b"}, "body": "safe",
@@ -633,9 +629,16 @@ class TestQueensDiscord(unittest.TestCase):
         refs_field = self.state.channels[chan][-1]["embeds"][0]["fields"][-1]["value"]
         self.assertEqual(refs_field.count("`"), 2)
 
-        # PATCH 404 falls back to POST creating a fresh card
-        self.state.channels[pres].clear()
-        alice.call("PUT", "/v1/queens/alice:solo", {"repos": ["org/app"], "summary": "recreated", "status": "working"})
+        # Direct PATCH 404 (card deleted between scan and PATCH) falls back to POST creating a fresh card
+        orig_scan = alice._scan_presence
+
+        def scan_then_delete(*, own_bot_id=""):
+            res = orig_scan(own_bot_id=own_bot_id)
+            self.state.channels[pres].clear()
+            return res
+
+        with mock.patch.object(alice, "_scan_presence", side_effect=scan_then_delete):
+            alice.call("PUT", "/v1/queens/alice:solo", {"repos": ["org/app"], "summary": "recreated", "status": "working"})
         self.assertEqual(len(self.state.channels[pres]), 1)
 
         # 401 refresh rotates token and clears cached bot identity
