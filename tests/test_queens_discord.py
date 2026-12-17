@@ -982,7 +982,7 @@ class TestQueensDiscord(unittest.TestCase):
             fresh_bob.call("POST", "/v1/rooms/task-race/messages", {"from": "bob:ui", "kind": "fyi", "body": "m3-bob-converged"})
         self.assertEqual(patch_paths, [])
         alice_race_tid = alice._room_threads["task-race"][0]
-        bob_race_tid = racer._room_threads["task-race"][0]
+        bob_race_tid = racer._room_threads["task-race"][2][-1]
         self.assertIn("m3-bob-converged", [m["embeds"][0]["description"] for m in self.state.channels[alice_race_tid]])
 
         fresh_bob._unwritable_threads.add(alice_race_tid)
@@ -1004,9 +1004,32 @@ class TestQueensDiscord(unittest.TestCase):
         same2._scan_room_threads = same_bot_race
         sm2 = same2.call("POST", "/v1/rooms/task-same/messages", {"from": "alice:b", "kind": "fyi", "body": "same-2"})
         same2._scan_room_threads = orig_same_scan
-        same2.call("POST", "/v1/rooms/task-same/messages", {"from": "alice:b", "kind": "fyi", "body": "same-3"})
-        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", "/v1/rooms/task-same/messages")["messages"]], ["same-1", "same-2", "same-3"])
-        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", f"/v1/rooms/task-same/messages?after={sm2['id']}")["messages"]], ["same-3"])
+        sm3 = same2.call("POST", "/v1/rooms/task-same/messages", {"from": "alice:b", "kind": "fyi", "body": "same-3"})
+        same1.call("POST", "/v1/rooms/task-same/messages", {"from": "alice:a", "kind": "fyi", "body": "same-4"})
+        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", "/v1/rooms/task-same/messages")["messages"]], ["same-1", "same-2", "same-3", "same-4"])
+        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", f"/v1/rooms/task-same/messages?after={sm2['id']}")["messages"]], ["same-3", "same-4"])
+        self.assertEqual([m["body"] for m in same2.call("GET", f"/v1/rooms/task-same/messages?after={sm3['id']}")["messages"]], ["same-4"])
+        self.assertEqual([m["body"] for m in same1.call("GET", f"/v1/rooms/task-same/messages?after={sm2['id']}")["messages"]], ["same-3", "same-4"])
+
+        mid_alice, mid_carol = mk("tok-alice"), mk("tok-bob")
+        mid_cur = int(self.state.alloc_id())
+        mid_carol.call("GET", f"/v1/rooms/task-mid/messages?after={mid_cur}")
+        orig_mid_req = mid_alice._discord_request
+        mid_seen: dict[str, object] = {}
+
+        def mid_spy(method, path, **kw):
+            if method == "POST" and path.endswith("/threads") and not mid_seen:
+                mid_seen["resp"] = mid_carol.call("GET", f"/v1/rooms/task-mid/messages?after={mid_cur}")
+            return orig_mid_req(method, path, **kw)
+
+        with mock.patch.object(mid_alice, "_discord_request", side_effect=mid_spy):
+            mid_alice.call("POST", "/v1/rooms/task-mid/messages", {"from": "alice:api", "kind": "fyi", "body": "mid-1"})
+        mid_next = mid_seen["resp"].get("next_after", mid_cur)
+        self.assertEqual(mid_seen["resp"]["messages"], [])
+        self.assertGreater(mid_next, mid_cur)
+        mid_alice.call("POST", "/v1/rooms/task-mid/messages", {"from": "alice:api", "kind": "fyi", "body": "mid-2"})
+        mid_got = mid_carol.call("GET", f"/v1/rooms/task-mid/messages?after={mid_next}")["messages"]
+        self.assertEqual([m["body"] for m in mid_got], ["mid-1", "mid-2"])
 
         # Starter validation: missing/mismatched thread, wrong parent_id, locked ordering, and per-room cap
         valid_emb, _, _ = queens_discord._build_room_starter_embed("task-cap", "100000000000000001", "alice:a", "fyi", "", "body", [])
