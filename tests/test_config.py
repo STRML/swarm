@@ -378,35 +378,65 @@ class HarnessBandTest(unittest.TestCase):
             CFG,
             seats={
                 **CFG["seats"],
+                "agy-gemini-explicit": {"kind": "agy", "writes": True, "meter": {"agy": "Gemini Models"}},
+                "agy-empty-pool": {"kind": "agy", "writes": True, "meter": {"agy": ""}},
+                "claude-non-agy": {"kind": "claude", "meter": {"agy": "Claude and GPT models"}},
                 "agy-claude-worker": {"kind": "agy", "writes": True, "meter": {"agy": "Claude and GPT models"}},
+                "agy-claude-roles": {"kind": "agy", "writes": True, "meter": {"agy": "Claude and GPT models"}},
                 "agy-claude-explicit": {
                     "kind": "agy",
                     "writes": True,
                     "model": "claude-sonnet-5-5-high",
+                    "effort": "high",
                     "meter": {"agy": "Claude and GPT models"},
                 },
             },
             models=[
                 *CFG["models"],
+                # Highest-index model listed FIRST so max(index) cannot degenerate to served[-1].
+                {"model": "claude-sonnet-5-5-high", "index": 41, "seats": ["agy-claude-worker", "agy-claude-roles"]},
                 {"model": "claude-sonnet-5-5-low", "index": 26, "seats": ["agy-claude-worker"]},
-                {"model": "claude-sonnet-5-5-high", "index": 41, "seats": ["agy-claude-worker"]},
+                {"model": "claude-opus-deep-only", "index": 60, "seats": ["agy-claude-roles"], "roles": ["deep"]},
+                {"model": "gemini-4-hydrogen-high", "index": 41, "seats": ["agy-gemini-explicit", "agy-empty-pool"]},
+                {"model": "claude-low", "index": 30, "seats": ["claude-non-agy"]},
             ],
             roles={**CFG["roles"], "verifier-lite": {"min": 48, "max": 57, "writes": False}},
         )
-        # No in-band model on agy-claude-worker for verifier-lite (48-57): must stay on Claude pool, never None/Gemini.
+        # No in-band model on agy-claude-worker for verifier-lite (48-57): must pick highest served Claude model.
         self.assertEqual(
             self.pick("agy-claude-worker", "verifier-lite", cfg=cfg),
             {"harness": "agy-claude-worker", "model": "claude-sonnet-5-5-high", "effort": None},
         )
-        # Explicit seat-level model default is also honored when out of band.
+        # Explicit seat-level model + effort default is honored when out of band.
         self.assertEqual(
             self.pick("agy-claude-explicit", "verifier-lite", cfg=cfg),
-            {"harness": "agy-claude-explicit", "model": "claude-sonnet-5-5-high", "effort": None},
+            {"harness": "agy-claude-explicit", "model": "claude-sonnet-5-5-high", "effort": "high"},
         )
-        # In-band selection still wins over fallback when a model fits the band.
+        # role_allowed preference applies to the non-default agy pool fallback too.
         self.assertEqual(
-            self.pick("agy-claude-worker", "simple", cfg=dict(cfg, roles={**cfg["roles"], "simple": {"min": 24, "max": 43}})),
-            {"harness": "agy-claude-worker", "model": "claude-sonnet-5-5-low", "effort": None},
+            self.pick("agy-claude-roles", "verifier-lite", cfg=cfg),
+            {"harness": "agy-claude-roles", "model": "claude-sonnet-5-5-high", "effort": None},
+        )
+        # Default Gemini pool (explicit or empty string) and non-agy seats stay None when out of band.
+        for harness in ("agy-gemini-explicit", "agy-empty-pool", "claude-non-agy"):
+            with self.subTest(harness=harness):
+                self.assertEqual(
+                    self.pick(harness, "verifier-lite", cfg=cfg),
+                    {"harness": harness, "model": None, "effort": None},
+                )
+        # Malformed model entries (seats: None, non-dict, missing index) never crash on an unconfigured role.
+        dirty = dict(
+            cfg,
+            models=[
+                "not-a-dict",
+                {"model": "bad-seats", "index": 50, "seats": None},
+                {"model": "no-index", "seats": ["agy-claude-worker"]},
+                {"model": "claude-sonnet-5-5-high", "index": 41, "seats": ["agy-claude-worker"]},
+            ],
+        )
+        self.assertEqual(
+            self.pick("agy-claude-worker", "no-such-role", cfg=dirty),
+            {"harness": "agy-claude-worker", "model": "claude-sonnet-5-5-high", "effort": None},
         )
 
 

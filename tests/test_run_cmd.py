@@ -144,8 +144,8 @@ class RunCmdTests(unittest.TestCase):
             "meter": {"agy": "Claude and GPT models"},
         }
         cfg["models"] = [
-            {"model": "claude-sonnet-5-5-low", "index": 26, "seats": ["agy-claude-worker"]},
             {"model": "claude-sonnet-5-5-high", "index": 41, "seats": ["agy-claude-worker"]},
+            {"model": "claude-sonnet-5-5-low", "index": 26, "seats": ["agy-claude-worker"]},
         ]
         buf = io.StringIO()
         args = self._parse("--dry-run", "--json", "--harness", "agy-claude-worker", "--role", "verifier", "--workspace", self.tmp.name, "audit")
@@ -156,6 +156,47 @@ class RunCmdTests(unittest.TestCase):
         self.assertEqual(data["model"], "claude-sonnet-5-5-high")
         self.assertIn("--model", data["argv"])
         self.assertEqual(data["argv"][data["argv"].index("--model") + 1], "claude-sonnet-5-5-high")
+
+    def test_named_codex_wildcard_model_resolves_and_explicit_model_does_not_leak_band_effort(self):
+        cfg = _sample_cfg()
+        cfg["models"] = [
+            {"model": "gpt-*-sol", "index": 52, "effort": "medium", "seats": ["codex"]},
+        ]
+        buf = io.StringIO()
+        args = self._parse("--dry-run", "--json", "--harness", "codex", "--role", "worker", "--workspace", self.tmp.name, "audit")
+        with (
+            mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg),
+            mock.patch("thebees.config.codex_catalog", return_value=["gpt-6.2-sol", "gpt-6.10-sol"]),
+            mock.patch("sys.stdout", buf),
+        ):
+            rc = run_cmd.cmd_run(args)
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["model"], "gpt-6.10-sol")
+        self.assertEqual(data["effort"], "medium")
+        self.assertEqual(data["argv"][data["argv"].index("-m") + 1], "gpt-6.10-sol")
+
+        # Explicit --model without --effort must not inherit effort from the in-band entry.
+        buf = io.StringIO()
+        args = self._parse(
+            "--dry-run", "--json", "--harness", "codex", "--model", "gpt-6.3-astra",
+            "--role", "worker", "--workspace", self.tmp.name, "audit",
+        )
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg), mock.patch("sys.stdout", buf):
+            rc = run_cmd.cmd_run(args)
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["model"], "gpt-6.3-astra")
+        self.assertEqual(data["effort"], "")
+        self.assertNotIn("-c", data["argv"])
+
+        # Missing Codex catalog fails cleanly with exit code 2.
+        args = self._parse("--dry-run", "--json", "--harness", "codex", "--role", "worker", "--workspace", self.tmp.name, "audit")
+        with (
+            mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg),
+            mock.patch("thebees.config.codex_catalog", side_effect=SystemExit("no catalog")),
+        ):
+            self.assertEqual(run_cmd.cmd_run(args), 2)
 
     def test_lens_rejects_writing_role_and_promotes_min_role(self):
         cfg = _sample_cfg()

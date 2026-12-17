@@ -147,10 +147,12 @@ def _child_env(env: dict) -> dict:
 
 def _pick_seat(cfg, args, role: str, *, needs_tools: bool, lens_label: str | None):
     if args.harness:
-        seat = thebees_config.seat(cfg, args.harness)
+        thebees_config.seat(cfg, args.harness)
         entry = {} if args.model else thebees_config.named_seat_model(cfg, role, args.harness)
         model = args.model or entry.get("model") or ""
-        effort = args.effort or entry.get("effort") or seat.get("effort") or ""
+        effort = args.effort or entry.get("effort") or ""
+        if model:
+            model = thebees_config.resolve_model(cfg, args.harness, model)
         return {"harness": args.harness, "model": model, "effort": effort}
 
     r = None
@@ -174,6 +176,8 @@ def _pick_seat(cfg, args, role: str, *, needs_tools: bool, lens_label: str | Non
         chosen["model"] = args.model
     if args.effort:
         chosen["effort"] = args.effort
+    if chosen.get("model"):
+        chosen["model"] = thebees_config.resolve_model(cfg, chosen["harness"], chosen["model"])
     return chosen
 
 
