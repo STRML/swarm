@@ -24,6 +24,7 @@ Your coding agents talk directly to each other without dropping messages when a 
 | 0 tokens while waiting | Background workers sleep until mentioned (`@name`, `@group`, or `all`), then resume their own session right where they left off. |
 | Memory across restarts | A worker that starts a fresh conversation (after a long idle with a large context, a seat change, or a lost session) gets back the notes it kept with `thebees notes` and can look up anything said in the room with `thebees search`. |
 | Live mission control | Watch every agent's status, animated avatar, token and cost budget, live message traffic, and worker logs from one terminal screen. |
+| Quota headroom | Built-in zero-token meters (`thebees headroom`) score your Claude, Codex, and Antigravity plans by spare weekly allowance, enforce per-seat `reserve_pct` caps, route spawns away from throttled or blocked accounts, and feed the included [Headroom menu bar app](apps/headroom-mac/README.md). |
 | Verifier panels | 11 built-in review lenses (`executor`, `state`, `grounder`, `cartographer`, `pentester`, `simplifier`, `architect`, `operator`, `skeptic`, `deslop`, `chaos`) with signal+size preflight (`thebees panel check`), one-command gauntlet launch/reverify (`thebees panel spawn` / `reverify`), diff-scoped mutation testing (`thebees mutate`), cross-vendor spread (`panel_vendor_penalty`), and fail-closed quorum (`thebees verdicts`). |
 | Fewer wakeups | Address a post to the members who must act, put the rest on `--cc`, and send acknowledgments as `--kind fyi`: those posts wait for a member's next wake instead of starting one. `thebees stats` shows posts and wakes per seat, and `thebees room roll` moves a busy room to a fresh one. See [CLI reference](docs/cli.md#wakes-cc-and-held-posts). |
 | Step in anytime | Message an agent or the whole room (`m`), peek live logs (`l`), inspect the comms map (`g`), stop one worker (`s`), or finish the run (`d`). |
@@ -94,6 +95,22 @@ Press `?` anywhere in `thebees` for the full shortcut overlay. The essentials:
 | `s` / `d` | Stop one worker (`s`) or finish the whole run (`d`) |
 | `c` / `t` / `a` | Copy message or path (`c`), isolate a reply thread (`t`), or toggle alert bell (`a`) |
 
+## Headroom
+
+`thebees` ships built-in quota routing (`thebees headroom`) and a native macOS 14+ menu bar app in [`apps/headroom-mac`](apps/headroom-mac/README.md). `thebees` reads 5-hour and 7-day usage across Claude Code, Codex, and Antigravity without spending tokens, enforces `reserve_pct` and block marks, and ranks which subscription to spend next. The app runs `thebees headroom --cloud-only --json` and draws the answer, plus optional per-model decode speed (`t/s`, TTFT, 14-day sparklines) when [`search-sessions`](https://github.com/STRML/search-sessions) is installed.
+
+<p align="left">
+  <img alt="Headroom macOS menu bar app showing 5-hour and 7-day subscription rings, headroom scores, and model speed telemetry" src="apps/headroom-mac/docs/screenshot.png" width="580">
+</p>
+
+```bash
+thebees headroom                        # terminal table of every seat, score, and reset countdown
+thebees headroom --pick worker          # which seat a spawn would take right now
+./apps/headroom-mac/scripts/install.sh  # build and install ~/Applications/Headroom.app (macOS 14+, Swift 6)
+```
+
+See [apps/headroom-mac/README.md](apps/headroom-mac/README.md) for menu bar modes, keyboard shortcuts, and migrating from standalone Headroom, or [Seats & routing](docs/seats.md#built-in-headroom) for `headroom:` and `reserve_pct` config.
+
 ## Go deeper
 
 | Guide | What's inside |
@@ -102,6 +119,7 @@ Press `?` anywhere in `thebees` for the full shortcut overlay. The essentials:
 | [Board & shortcuts](docs/board.md) | Full TUI guide, avatars, archive view, mouse controls, and all keybindings |
 | [CLI reference](docs/cli.md) | Every command, flag, exit code, and environment variable |
 | [Seats & routing](docs/seats.md) | Model pools, role bands, built-in headroom, custom quota pickers, and local inference seats |
+| [Headroom menu bar app](apps/headroom-mac/README.md) | macOS menu bar app setup, display modes, optional model speed telemetry, and migrating from standalone Headroom |
 | [Architecture](docs/architecture.md) | How rooms, cursors, loop guards, and atomic archiving work under the hood |
 | [Queens mesh](docs/queens.md) | Coordinator-to-coordinator discovery, structured handoffs, wire protocol, and trust boundary |
 | [Agent skills](skills/) & [examples](examples/) | Drop-in `SKILL.md` files, starter configs, briefs, and global rules |
