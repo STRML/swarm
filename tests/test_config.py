@@ -373,6 +373,42 @@ class HarnessBandTest(unittest.TestCase):
             with self.subTest(harness=harness, role=role):
                 self.assertEqual(self.pick(harness, role), {"harness": harness, "model": None, "effort": None})
 
+    def test_named_seat_model_uses_seat_default_or_non_default_agy_pool_fallback(self):
+        cfg = dict(
+            CFG,
+            seats={
+                **CFG["seats"],
+                "agy-claude-worker": {"kind": "agy", "writes": True, "meter": {"agy": "Claude and GPT models"}},
+                "agy-claude-explicit": {
+                    "kind": "agy",
+                    "writes": True,
+                    "model": "claude-sonnet-5-5-high",
+                    "meter": {"agy": "Claude and GPT models"},
+                },
+            },
+            models=[
+                *CFG["models"],
+                {"model": "claude-sonnet-5-5-low", "index": 26, "seats": ["agy-claude-worker"]},
+                {"model": "claude-sonnet-5-5-high", "index": 41, "seats": ["agy-claude-worker"]},
+            ],
+            roles={**CFG["roles"], "verifier-lite": {"min": 48, "max": 57, "writes": False}},
+        )
+        # No in-band model on agy-claude-worker for verifier-lite (48-57): must stay on Claude pool, never None/Gemini.
+        self.assertEqual(
+            self.pick("agy-claude-worker", "verifier-lite", cfg=cfg),
+            {"harness": "agy-claude-worker", "model": "claude-sonnet-5-5-high", "effort": None},
+        )
+        # Explicit seat-level model default is also honored when out of band.
+        self.assertEqual(
+            self.pick("agy-claude-explicit", "verifier-lite", cfg=cfg),
+            {"harness": "agy-claude-explicit", "model": "claude-sonnet-5-5-high", "effort": None},
+        )
+        # In-band selection still wins over fallback when a model fits the band.
+        self.assertEqual(
+            self.pick("agy-claude-worker", "simple", cfg=dict(cfg, roles={**cfg["roles"], "simple": {"min": 24, "max": 43}})),
+            {"harness": "agy-claude-worker", "model": "claude-sonnet-5-5-low", "effort": None},
+        )
+
 
 class SpreadTest(unittest.TestCase):
     def cfg(self, **seats):

@@ -135,6 +135,28 @@ class RunCmdTests(unittest.TestCase):
         self.assertEqual(data["model"], "claude-fable-5-2")
         self.assertTrue(data["readonly"])
 
+    def test_named_non_default_agy_pool_harness_never_falls_back_to_empty_model(self):
+        cfg = _sample_cfg()
+        cfg["seats"]["agy-claude-worker"] = {
+            "kind": "agy",
+            "writes": True,
+            "command": ["agy"],
+            "meter": {"agy": "Claude and GPT models"},
+        }
+        cfg["models"] = [
+            {"model": "claude-sonnet-5-5-low", "index": 26, "seats": ["agy-claude-worker"]},
+            {"model": "claude-sonnet-5-5-high", "index": 41, "seats": ["agy-claude-worker"]},
+        ]
+        buf = io.StringIO()
+        args = self._parse("--dry-run", "--json", "--harness", "agy-claude-worker", "--role", "verifier", "--workspace", self.tmp.name, "audit")
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg), mock.patch("sys.stdout", buf):
+            rc = run_cmd.cmd_run(args)
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["model"], "claude-sonnet-5-5-high")
+        self.assertIn("--model", data["argv"])
+        self.assertEqual(data["argv"][data["argv"].index("--model") + 1], "claude-sonnet-5-5-high")
+
     def test_lens_rejects_writing_role_and_promotes_min_role(self):
         cfg = _sample_cfg()
         args = self._parse("--dry-run", "--role", "worker", "--lens", "deslop", "--workspace", self.tmp.name)

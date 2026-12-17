@@ -1192,6 +1192,38 @@ def band_model(cfg, role, seat_name):
     return min(allowed or served, key=lambda m: m["index"], default={})
 
 
+def named_seat_model(cfg, role, seat_name):
+    """Model entry for an explicitly named `--harness` when `--model` was omitted.
+
+    Prefers `band_model`; when no model on the seat falls in the role's band, falls back to the
+    seat's own `model:` default, or — for an `agy` seat metered on a non-default pool such as
+    `Claude and GPT models` — the highest-scored model that seat serves, so omitting `--model`
+    never silently drops back to agy's default Gemini pool.
+    """
+    entry = band_model(cfg, role, seat_name)
+    if entry:
+        return entry
+    seat_cfg = (cfg.get("seats") or {}).get(seat_name) or {}
+    seat_model = seat_cfg.get("model")
+    if isinstance(seat_model, str) and seat_model.strip():
+        out = {"model": seat_model.strip()}
+        seat_effort = seat_cfg.get("effort")
+        if isinstance(seat_effort, str) and seat_effort.strip():
+            out["effort"] = seat_effort.strip()
+        return out
+    meter = seat_cfg.get("meter")
+    if (
+        seat_cfg.get("kind") == "agy"
+        and isinstance(meter, dict)
+        and isinstance(meter.get("agy"), str)
+        and meter["agy"] != "Gemini Models"
+    ):
+        served = [m for m in cfg.get("models") or () if seat_name in m.get("seats", ())]
+        if served:
+            return max(served, key=lambda m: m["index"])
+    return {}
+
+
 def seat(cfg, name):
     if name not in cfg["seats"]:
         raise SystemExit(
