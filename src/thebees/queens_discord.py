@@ -4,7 +4,7 @@ Implements the same 7-route `call()` + `events()` interface as `queens.Client` s
 `thebees queens` subcommand and `thebees queens board` work directly over a Discord channel.
 
 URL format:
-    discord://<channel_id>[?presence=<presence_channel_id>&ttl=<seconds>&poll=<seconds>&pin=1]
+    discord://<channel_id>[?presence=<presence_channel_id>&ttl=<seconds>&poll=<seconds>&threads=1&pin=0]
 """
 from __future__ import annotations
 
@@ -48,11 +48,18 @@ ALLOWED_STATUSES = frozenset({"working", "waiting", "blocked", "done"})
 ENVELOPE_PREFIX = "thebees:v1|"
 MSG_FOOTER_V2_RE = re.compile(r"^([A-Za-z0-9._:/-]+) · (fyi|question|handoff|lock|verdict) · fp:([0-9a-f]{8})\Z")
 QUEEN_FOOTER_V2_RE = re.compile(r"^thebees queen · fp:([0-9a-f]{8})\Z")
+ROOM_STARTER_FOOTER_RE = re.compile(r"^thebees room · ([A-Za-z0-9._:/-]+) · fp:([0-9a-f]{8})\Z")
 QUEEN_AUTHOR_V2_RE = re.compile(r"^[●◐✖✓] ([A-Za-z0-9._-]+:[A-Za-z0-9._-]{1,64}) · (working|waiting|blocked|done)\Z")
 REF_LINE_V2_RE = re.compile(r"^`([A-Za-z0-9._-]{1,32})`: (.*)\Z")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
 MAX_DISCORD_TITLE = 256
 MAX_DISCORD_TABLE_WIDTH = 64
+MAX_ROOM_STARTER_PREVIEW = 1500
+MAX_ROOM_STARTERS = 4
+MAX_PENDING_STARTERS = 16
+MAX_PENDING_POLLS = 15
+MAX_STARTER_SCAN_PAGES = 20
+THREAD_AUTO_ARCHIVE_MINUTES = 1440
 DEFAULT_TTL = 300
 MIN_TTL = 30
 MAX_TTL = 86400
@@ -86,7 +93,7 @@ STATUS_DOTS = {
     "blocked": "✖",
     "done": "✓",
 }
-_ALLOWED_QUERY_KEYS = frozenset({"presence", "ttl", "poll", "pin"})
+_ALLOWED_QUERY_KEYS = frozenset({"presence", "ttl", "poll", "pin", "threads"})
 _NO_MENTIONS = {"parse": []}
 
 
@@ -111,6 +118,7 @@ def parse_discord_url(url: str) -> dict:
     ttl = DEFAULT_TTL
     poll = DEFAULT_POLL
     pin = False
+    threads = True
     seen_keys: set[str] = set()
     if parsed.query:
         for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
@@ -141,6 +149,10 @@ def parse_discord_url(url: str) -> dict:
                 if value not in ("0", "1", "true", "false"):
                     raise ValueError(f"discord:// pin must be 0 or 1, got {value!r}")
                 pin = value in ("1", "true")
+            elif key == "threads":
+                if value not in ("0", "1", "true", "false"):
+                    raise ValueError(f"discord:// threads must be 0 or 1, got {value!r}")
+                threads = value in ("1", "true")
 
     params = []
     if presence_id != channel_id:
@@ -151,6 +163,8 @@ def parse_discord_url(url: str) -> dict:
         params.append(("poll", f"{poll:g}"))
     if pin:
         params.append(("pin", "1"))
+    if not threads:
+        params.append(("threads", "0"))
     canonical = f"discord://{channel_id}"
     if params:
         canonical += "?" + urllib.parse.urlencode(params)
@@ -161,6 +175,7 @@ def parse_discord_url(url: str) -> dict:
         "ttl": ttl,
         "poll": poll,
         "pin": pin,
+        "threads": threads,
     }
 
 
@@ -799,6 +814,98 @@ def _parse_v2_queen_embed(discord_msg: dict) -> tuple[str, dict, dict] | None:
     return None
 
 
+def _clamp_preview(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    suffix = "\n```…"
+    cut = text[: max(1, limit - 1)].rstrip()
+    if cut.count("```") % 2 == 1:
+        shorter = text[: max(1, limit - len(suffix))].rstrip()
+        if shorter.count("```") % 2 == 1:
+            return shorter + suffix
+        return shorter + "…"
+    return cut + "…"
+
+
+def _build_room_starter_embed(
+    room: str, author_id: str, frm: str, kind: str, topic: str, formatted_body: str, to: list[str]
+) -> tuple[dict, str, bytes]:
+    """Build the top-level Room Starter Card in the parent channel whose attached thread holds all room updates."""
+    fp16 = canonical_fingerprint("room", {"r": room, "a": author_id})
+    fp8 = fp16[:8]
+    fields: list[dict] = [
+        {"name": "Latest from", "value": _clamp(_wrap_pill(frm), 1024), "inline": True},
+        {"name": "Kind", "value": _wrap_pill(kind), "inline": True},
+    ]
+    if to:
+        fields.append({"name": "To", "value": _clamp(", ".join(_wrap_pill(x) for x in to), 1024), "inline": True})
+    embed: dict = {
+        "author": {"name": _clamp(f"🧵 {room}", 256), "icon_url": f"attachment://fp-{fp8}.png"},
+        "description": _clamp_preview(formatted_body, MAX_ROOM_STARTER_PREVIEW),
+        "color": KIND_COLORS.get(kind, 0x58A6FF),
+        "fields": fields,
+        "timestamp": _now_iso(),
+        "footer": {"text": f"thebees room · {room} · fp:{fp8}"},
+    }
+    if topic:
+        embed["title"] = _clamp(topic, MAX_DISCORD_TITLE)
+    png = render_fingerprint_png(room, fp16, is_presence=True)
+    return embed, fp8, png
+
+
+def _room_starter_room(discord_msg: dict, author_id: str) -> str | None:
+    """Return the verified room name from a Room Starter Card embed, or None."""
+    embeds = discord_msg.get("embeds")
+    if not isinstance(embeds, list):
+        return None
+    for embed in embeds:
+        if not isinstance(embed, dict):
+            continue
+        etype = embed.get("type")
+        if etype is not None and etype != "rich":
+            continue
+        footer = embed.get("footer")
+        if not isinstance(footer, dict):
+            continue
+        m = ROOM_STARTER_FOOTER_RE.fullmatch(footer.get("text") or "")
+        if not m:
+            continue
+        room, fp8 = m.group(1), m.group(2)
+        if not _valid_room(room):
+            continue
+        expected_fp = canonical_fingerprint("room", {"r": room, "a": author_id})[:8]
+        if fp8 != expected_fp:
+            continue
+        return room
+    return None
+
+
+def _parse_discord_room_starter(discord_msg: dict, channel_id: str) -> tuple[str, str, str, bool] | None:
+    """Parse and fail-closed verify a Discord bot Room Starter Card with an attached thread.
+
+    Returns `(room, starter_msg_id, author_id, is_locked)` or None.
+    """
+    verified = _verified_bot_author(discord_msg)
+    if verified is None:
+        return None
+    author_id, _ = verified
+    msg_id = discord_msg.get("id")
+    if not isinstance(msg_id, str) or not SNOWFLAKE_RE.fullmatch(msg_id):
+        return None
+    tinfo = discord_msg.get("thread")
+    if not isinstance(tinfo, dict) or tinfo.get("id") != msg_id:
+        return None
+    parent_id = tinfo.get("parent_id")
+    if parent_id is not None and parent_id != channel_id:
+        return None
+    tmeta = tinfo.get("thread_metadata")
+    is_locked = bool(tmeta.get("locked")) if isinstance(tmeta, dict) else bool(tinfo.get("locked"))
+    room = _room_starter_room(discord_msg, author_id)
+    if room is None:
+        return None
+    return room, msg_id, author_id, is_locked
+
+
 def _parse_discord_message(discord_msg: dict) -> tuple[str, dict] | None:
     """Parse and fail-closed verify a Discord bot message (v2 clean embed or legacy v1 footer)."""
     verified = _verified_bot_author(discord_msg)
@@ -932,6 +1039,7 @@ class DiscordClient:
         self.ttl = spec["ttl"]
         self.poll_interval = spec["poll"]
         self.pin_presence = spec["pin"]
+        self.use_threads = spec["threads"]
         self.token = queens._validate_token(token, "Discord bot token")
         self._token_refresher = token_refresher
         self._token_lock = threading.Lock()
@@ -945,8 +1053,17 @@ class DiscordClient:
         self._opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=self.ctx))
         self._presence_msg_ids: dict[str, str] = {}
         self._presence_lock = threading.Lock()
+        self._room_threads: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+        self._can_create_threads = self.use_threads
+        self._unwritable_threads: set[str] = set()
+        self._parent_watermark = 0
+        self._pending_starters: dict[str, tuple[str, int]] = {}
+        self._room_lock = threading.Lock()
+        self._room_create_lock = threading.Lock()
+        self._room_scan_lock = threading.Lock()
         self._bot_user: dict[str, str] | None = None
         self._pin_warned = False
+        self._thread_warned = False
 
     def _me(self) -> tuple[str, str]:
         """Return validated `(bot_user_id, canonical_owner)` from Discord `/users/@me`."""
@@ -1055,10 +1172,14 @@ class DiscordClient:
                 ) from exc
         raise AssertionError("unreachable")
 
-    def _fetch_channel_messages(self, channel_id: str, *, after: int = 0, limit: int = 100) -> list[dict]:
+    def _fetch_channel_messages(
+        self, channel_id: str, *, after: int = 0, before: int = 0, limit: int = 100
+    ) -> list[dict]:
         params: dict[str, object] = {"limit": max(1, min(limit, 100))}
         if after > 0:
             params["after"] = str(after)
+        elif before > 0:
+            params["before"] = str(before)
         query = urllib.parse.urlencode(params)
         data = self._discord_request("GET", f"/channels/{channel_id}/messages?{query}")
         if not isinstance(data, list):
@@ -1294,26 +1415,205 @@ class DiscordClient:
         out.sort(key=lambda r: (r["queen_id"], r["owner"]))
         return {"queens": out}
 
+    def _warn_threads_once(self, text: str) -> None:
+        with self._room_lock:
+            if self._thread_warned:
+                return
+            self._thread_warned = True
+        sys.stderr.write(f"thebees queens: {text}\n")
+
+    def _prune_room_thread(self, room: str, tid: str) -> None:
+        with self._room_lock:
+            cached = self._room_threads.get(room)
+            if cached is None:
+                return
+            remaining = tuple(x for x in cached[2] if x != tid)
+            if not remaining:
+                self._room_threads.pop(room, None)
+            elif cached[0] == tid:
+                self._room_threads[room] = (remaining[0], "", remaining)
+            else:
+                self._room_threads[room] = (cached[0], cached[1], remaining)
+
+    def _collect_room_starters(self, items: list[dict]) -> dict[str, list[tuple[str, str]]]:
+        """Extract verified Room Starter Cards from parent messages (oldest unlocked first, capped per room)."""
+        grouped: dict[str, list[tuple[bool, int, str, str]]] = {}
+        seen_ids: set[str] = set()
+        for item in items:
+            parsed = _parse_discord_room_starter(item, self.channel_id)
+            if parsed is None:
+                continue
+            room, starter_id, author_id, is_locked = parsed
+            if starter_id in seen_ids:
+                continue
+            seen_ids.add(starter_id)
+            grouped.setdefault(room, []).append((is_locked, int(starter_id), starter_id, author_id))
+        by_room: dict[str, list[tuple[str, str]]] = {}
+        for room, rows in grouped.items():
+            rows.sort(key=lambda row: (row[0], row[1]))
+            by_room[room] = [(row[2], row[3]) for row in rows[:MAX_ROOM_STARTERS]]
+        return by_room
+
+    def _extract_pending_starters(self, items: list[dict]) -> list[tuple[str, str]]:
+        pending: list[tuple[str, str]] = []
+        for item in items:
+            if item.get("thread") is not None:
+                continue
+            verified = _verified_bot_author(item)
+            if verified is None:
+                continue
+            mid = item.get("id")
+            if not isinstance(mid, str) or not SNOWFLAKE_RE.fullmatch(mid):
+                continue
+            room_name = _room_starter_room(item, verified[0])
+            if room_name:
+                pending.append((mid, room_name))
+        return pending
+
+    def _record_pending_locked(self, pending: list[tuple[str, str]]) -> None:
+        for sid, room_name in pending:
+            if sid not in self._pending_starters:
+                if len(self._pending_starters) >= MAX_PENDING_STARTERS:
+                    oldest_sid = min(self._pending_starters, key=int)
+                    if int(sid) <= int(oldest_sid):
+                        continue
+                    self._pending_starters.pop(oldest_sid, None)
+                self._pending_starters[sid] = (room_name, MAX_PENDING_POLLS)
+
+    def _merge_room_threads(self, raw_parent: list[dict], *, record_pending: bool = True) -> None:
+        """Merge newly discovered Room Starter Cards into the thread cache."""
+        if not raw_parent:
+            return
+        by_room = self._collect_room_starters(raw_parent)
+        pending = self._extract_pending_starters(raw_parent) if record_pending else []
+        with self._room_lock:
+            for room, starters in by_room.items():
+                for sid, _ in starters:
+                    self._pending_starters.pop(sid, None)
+                prev = self._room_threads.get(room)
+                if prev is None:
+                    self._room_threads[room] = (starters[0][0], starters[0][1], tuple(s[0] for s in starters))
+                else:
+                    prev_primary, prev_author, prev_ids = prev
+                    if int(starters[0][0]) < int(prev_primary):
+                        primary_id, primary_author = starters[0]
+                    else:
+                        primary_id, primary_author = prev_primary, prev_author
+                    merged_ids: list[str] = [primary_id]
+                    for sid in (*prev_ids, *(s[0] for s in starters)):
+                        if sid not in merged_ids and len(merged_ids) < MAX_ROOM_STARTERS:
+                            merged_ids.append(sid)
+                    self._room_threads[room] = (primary_id, primary_author, tuple(merged_ids))
+            self._record_pending_locked(pending)
+
+    def _recheck_pending_starters(self, room: str) -> None:
+        """Re-check in-flight starter cards for `room` whose thread creation may have finished since the last poll."""
+        with self._room_lock:
+            to_check = [sid for sid, (rname, _) in self._pending_starters.items() if rname == room]
+            for sid in to_check:
+                rname, rem = self._pending_starters[sid]
+                if rem <= 1:
+                    self._pending_starters.pop(sid, None)
+                else:
+                    self._pending_starters[sid] = (rname, rem - 1)
+        for sid in to_check:
+            batch = self._fetch_channel_messages(self.channel_id, after=max(0, int(sid) - 1), limit=20)
+            self._merge_room_threads(batch, record_pending=False)
+
+    def _scan_room_threads(
+        self, raw_parent: list[dict] | None = None
+    ) -> dict[str, list[tuple[str, str]]]:
+        """Scan parent channel for verified Room Starter Cards (oldest unlocked first, bounded per room)."""
+        if raw_parent is not None and len(raw_parent) < 100:
+            items = raw_parent
+        else:
+            items = []
+            before = 0
+            for _ in range(MAX_STARTER_SCAN_PAGES):
+                batch = self._fetch_channel_messages(self.channel_id, before=before, limit=100)
+                if not batch:
+                    break
+                items.extend(batch)
+                if len(batch) < 100:
+                    break
+                batch_ids = [
+                    int(it["id"]) for it in batch
+                    if isinstance(it.get("id"), str) and SNOWFLAKE_RE.fullmatch(it["id"])
+                ]
+                if not batch_ids:
+                    break
+                oldest = min(batch_ids)
+                if before > 0 and oldest >= before:
+                    break
+                before = oldest
+
+        max_id = max(
+            (int(it["id"]) for it in items if isinstance(it.get("id"), str) and SNOWFLAKE_RE.fullmatch(it["id"])),
+            default=0,
+        )
+        by_room = self._collect_room_starters(items)
+        pending = self._extract_pending_starters(items)
+        with self._room_lock:
+            if max_id > self._parent_watermark:
+                self._parent_watermark = max_id
+            for room, starters in by_room.items():
+                all_ids = tuple(s[0] for s in starters)
+                self._room_threads[room] = (starters[0][0], starters[0][1], all_ids)
+                for sid in all_ids:
+                    self._pending_starters.pop(sid, None)
+            self._record_pending_locked(pending)
+        return by_room
+
+    def _post_to_channel(self, channel_id: str, embed: dict, fp8: str, png: bytes) -> dict:
+        body_bytes, ctype = _encode_multipart(
+            {"embeds": [embed], "allowed_mentions": _NO_MENTIONS},
+            f"fp-{fp8}.png",
+            png,
+        )
+        return self._discord_request(
+            "POST",
+            f"/channels/{channel_id}/messages",
+            raw_body=body_bytes,
+            content_type=ctype,
+        )
+
     def _list_rooms(self) -> dict:
         active, _, _ = self._scan_presence()
         rooms: dict[str, dict] = {}
+
+        def entry_for(name: str) -> dict:
+            return rooms.setdefault(name, {"room": name, "queens": 0, "messages": 0, "last_id": 0})
+
         for rec in active:
             for rname in rec["rooms"]:
-                entry = rooms.setdefault(
-                    rname,
-                    {"room": rname, "queens": 0, "messages": 0, "last_id": 0},
-                )
-                entry["queens"] += 1
-        raw_msgs, _ = self._fetch_messages_after(self.channel_id, 0)
-        for item in raw_msgs:
+                entry_for(rname)["queens"] += 1
+
+        raw_parent, _ = self._fetch_messages_after(self.channel_id, 0)
+        if self.use_threads:
+            starters_by_room = self._scan_room_threads(raw_parent)
+            for rname, starters in starters_by_room.items():
+                entry = entry_for(rname)
+                for starter_id, _ in starters:
+                    try:
+                        tmsgs, _ = self._fetch_messages_after(starter_id, 0)
+                    except queens.QueensError as exc:
+                        if exc.status in (403, 404):
+                            self._prune_room_thread(rname, starter_id)
+                            continue
+                        raise
+                    for titem in tmsgs:
+                        tparsed = _parse_discord_message(titem)
+                        if tparsed is None or tparsed[1]["room"] != rname:
+                            continue
+                        entry["messages"] += 1
+                        if tparsed[1]["id"] > entry["last_id"]:
+                            entry["last_id"] = tparsed[1]["id"]
+        for item in raw_parent:
             parsed = _parse_discord_message(item)
             if parsed is None:
                 continue
             _, msg = parsed
-            entry = rooms.setdefault(
-                msg["room"],
-                {"room": msg["room"], "queens": 0, "messages": 0, "last_id": 0},
-            )
+            entry = entry_for(msg["room"])
             entry["messages"] += 1
             if msg["id"] > entry["last_id"]:
                 entry["last_id"] = msg["id"]
@@ -1332,17 +1632,118 @@ class DiscordClient:
 
         embed, fp8, png = _build_message_embed(room, frm, bot_id, kind, to, cc, topic, refs, body)
 
-        body_bytes, ctype = _encode_multipart(
-            {"embeds": [embed], "allowed_mentions": _NO_MENTIONS},
-            f"fp-{fp8}.png",
-            png,
-        )
-        resp = self._discord_request(
-            "POST",
-            f"/channels/{self.channel_id}/messages",
-            raw_body=body_bytes,
-            content_type=ctype,
-        )
+        target_channel = self.channel_id
+        starter_to_refresh: str | None = None
+        if self.use_threads:
+            with self._room_lock:
+                cached = self._room_threads.get(room)
+                unwritable = set(self._unwritable_threads)
+            if cached is None:
+                self._scan_room_threads()
+                with self._room_lock:
+                    cached = self._room_threads.get(room)
+
+            if cached is not None:
+                primary_id, primary_author, all_ids = cached
+                target_channel = next((tid for tid in all_ids if tid not in unwritable), self.channel_id)
+                if target_channel == primary_id and primary_author == bot_id:
+                    starter_to_refresh = target_channel
+            else:
+                with self._room_create_lock:
+                    with self._room_lock:
+                        cached_again = self._room_threads.get(room)
+                        unwritable = set(self._unwritable_threads)
+                        can_create = self._can_create_threads
+                    if cached_again is not None:
+                        primary_id, primary_author, all_ids = cached_again
+                        target_channel = next((tid for tid in all_ids if tid not in unwritable), self.channel_id)
+                        if target_channel == primary_id and primary_author == bot_id:
+                            starter_to_refresh = target_channel
+                    elif can_create:
+                        starter_embed, s_fp8, s_png = _build_room_starter_embed(
+                            room, bot_id, frm, kind, topic, embed["description"], to,
+                        )
+                        starter_resp = self._post_to_channel(self.channel_id, starter_embed, s_fp8, s_png)
+                        starter_id = starter_resp.get("id") if isinstance(starter_resp, dict) else None
+                        if isinstance(starter_id, str) and SNOWFLAKE_RE.fullmatch(starter_id):
+                            try:
+                                self._discord_request(
+                                    "POST",
+                                    f"/channels/{self.channel_id}/messages/{starter_id}/threads",
+                                    json_body={"name": _clamp(room, 100), "auto_archive_duration": THREAD_AUTO_ARCHIVE_MINUTES},
+                                )
+                            except queens.QueensError as exc:
+                                with contextlib.suppress(queens.QueensError):
+                                    self._discord_request("DELETE", f"/channels/{self.channel_id}/messages/{starter_id}")
+                                if exc.status in (400, 403):
+                                    with self._room_lock:
+                                        self._can_create_threads = False
+                                    self._warn_threads_once(
+                                        "could not create room thread (grant CREATE_PUBLIC_THREADS + SEND_MESSAGES_IN_THREADS or pass ?threads=0); falling back to flat channel"
+                                    )
+                                else:
+                                    raise
+                            else:
+                                with self._room_lock:
+                                    self._room_threads[room] = (starter_id, bot_id, (starter_id,))
+                                    if int(starter_id) > self._parent_watermark:
+                                        self._parent_watermark = int(starter_id)
+                                self._merge_room_threads(
+                                    self._fetch_channel_messages(self.channel_id, limit=25),
+                                )
+                                target_channel = starter_id
+
+        try:
+            resp = self._post_to_channel(target_channel, embed, fp8, png)
+        except queens.QueensError as exc:
+            if target_channel != self.channel_id and exc.status in (400, 403, 404):
+                if exc.status == 404:
+                    self._prune_room_thread(room, target_channel)
+                    with self._room_lock:
+                        self._unwritable_threads.add(target_channel)
+                    starter_to_refresh = None
+                    resp = self._post_to_channel(self.channel_id, embed, fp8, png)
+                else:
+                    # Auto-archived thread: try unarchiving once, then retry; fall back to flat channel on persistent 400/403
+                    with contextlib.suppress(queens.QueensError):
+                        self._discord_request("PATCH", f"/channels/{target_channel}", json_body={"archived": False})
+                    try:
+                        resp = self._post_to_channel(target_channel, embed, fp8, png)
+                    except queens.QueensError as retry_exc:
+                        if retry_exc.status in (400, 403):
+                            with self._room_lock:
+                                self._unwritable_threads.add(target_channel)
+                            starter_to_refresh = None
+                            self._warn_threads_once(
+                                "could not post in room thread (grant SEND_MESSAGES_IN_THREADS or unlock thread, or pass ?threads=0); falling back to flat channel"
+                            )
+                            resp = self._post_to_channel(self.channel_id, embed, fp8, png)
+                        else:
+                            raise
+            else:
+                raise
+
+        if starter_to_refresh is not None:
+            starter_embed, s_fp8, s_png = _build_room_starter_embed(
+                room, bot_id, frm, kind, topic, embed["description"], to,
+            )
+            patch_bytes, patch_ctype = _encode_multipart(
+                {
+                    "embeds": [starter_embed],
+                    "attachments": [{"id": 0, "filename": f"fp-{s_fp8}.png"}],
+                    "allowed_mentions": _NO_MENTIONS,
+                },
+                f"fp-{s_fp8}.png",
+                s_png,
+            )
+            with contextlib.suppress(queens.QueensError):
+                self._discord_request(
+                    "PATCH",
+                    f"/channels/{self.channel_id}/messages/{starter_to_refresh}",
+                    raw_body=patch_bytes,
+                    content_type=patch_ctype,
+                )
+
         raw_id = resp.get("id") if isinstance(resp, dict) else None
         if not isinstance(raw_id, str) or not SNOWFLAKE_RE.fullmatch(raw_id):
             raise queens.QueensError(1, "invalid Discord response: missing message snowflake id")
@@ -1367,9 +1768,51 @@ class DiscordClient:
                 limit = max(1, min(int(query["limit"][0]), 100))
         to_filter = (query.get("to") or [""])[0]
 
-        raw_msgs, high_id = self._fetch_messages_after(self.channel_id, after)
+        raw_parent, parent_high = self._fetch_messages_after(self.channel_id, after)
+        sources: list[str] = []
+        if self.use_threads:
+            if after == 0:
+                starters = self._scan_room_threads(raw_parent).get(room, [])
+                sources = [s[0] for s in starters]
+            else:
+                self._recheck_pending_starters(room)
+                self._merge_room_threads(raw_parent)
+                with self._room_lock:
+                    need_scan = after > self._parent_watermark
+                if need_scan:
+                    with self._room_scan_lock:
+                        with self._room_lock:
+                            still_needed = after > self._parent_watermark
+                        if still_needed:
+                            self._scan_room_threads()
+                with self._room_lock:
+                    if parent_high > self._parent_watermark:
+                        self._parent_watermark = parent_high
+                    cached = self._room_threads.get(room)
+                if cached is not None:
+                    sources = list(cached[2])
+
+        all_items: list[dict] = []
+        high_id = max(after, parent_high)
+        for tid in sources:
+            try:
+                tmsgs, th = self._fetch_messages_after(tid, after)
+            except queens.QueensError as exc:
+                if exc.status in (403, 404):
+                    self._prune_room_thread(room, tid)
+                    continue
+                raise
+            if th > high_id:
+                high_id = th
+            all_items.extend(tmsgs)
+
+        all_items.extend(raw_parent)
+        raw_by_id: dict[int, dict] = {}
+        for item in all_items:
+            raw_by_id.setdefault(int(item["id"]), item)
+
         matched = []
-        for item in raw_msgs:
+        for item in raw_by_id.values():
             parsed = _parse_discord_message(item)
             if parsed is None:
                 continue
