@@ -397,7 +397,7 @@ class RoomSnapshot:
     posts: list[QueenPost] = field(default_factory=list)
     last_id: int = 0
     rooms: list[dict] = field(default_factory=list)
-
+    reset: bool = False
 
 def _room_sort_key(r: dict) -> tuple[int, int, str]:
     return (-_safe_int(r.get("queens")), -_safe_int(r.get("last_id")), _field(r.get("room")))
@@ -424,10 +424,15 @@ def fetch_room_snapshot(client: queens.Client, room: str, after: int = 0, limit:
     rooms_list.sort(key=_room_sort_key)
 
     query_after = after
-    if query_after <= 0 and not getattr(client, "sparse_ids", False):
+    reset = False
+    if not getattr(client, "sparse_ids", False):
         room_meta = next((r for r in rooms_list if _raw_id(r.get("room")) == room), None)
         known_last = _safe_int(room_meta.get("last_id")) if room_meta else 0
-        if known_last > limit:
+        if query_after > 0 and room_meta is not None and known_last < query_after:
+            # Hub restarted and reset message IDs; resync from the beginning of the new window.
+            reset = True
+            query_after = known_last - limit if known_last > limit else 0
+        elif query_after <= 0 and known_last > limit:
             query_after = known_last - limit
 
     params: dict[str, object] = {"limit": limit}
@@ -448,6 +453,7 @@ def fetch_room_snapshot(client: queens.Client, room: str, after: int = 0, limit:
         posts=posts,
         last_id=new_last,
         rooms=rooms_list,
+        reset=reset,
     )
 
 
@@ -662,6 +668,11 @@ class QueensBoardState:
             self.rooms_order = [_raw_id(r.get("room")) for r in snap.rooms if _raw_id(r.get("room"))]
         if self.room and self.room not in self.rooms_order:
             self.rooms_order.append(self.room)
+        if snap.reset:
+            self.posts.clear()
+            self._post_ids.clear()
+            self.recent_posts.clear()
+            self.last_id = 0
         added: list[QueenPost] = []
         for p in snap.posts:
             if p.msg_id not in self._post_ids:

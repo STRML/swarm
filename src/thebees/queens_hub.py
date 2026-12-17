@@ -22,8 +22,11 @@ import json
 import math
 import os
 import re
+import sqlite3
+import threading
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Deque, Dict, List, Literal, Optional, OrderedDict, Set
 from urllib.parse import urlparse
 
@@ -150,6 +153,11 @@ class Settings:
     verify_timeout: float = dataclasses.field(
         default_factory=lambda: _env_float("QUEENS_AUTH_VERIFY_TIMEOUT", 5.0, minimum=0.1)
     )
+    # Optional SQLite file path for durable room history and strictly monotonic message IDs.
+    # Empty string keeps state in memory only.
+    db_path: str = dataclasses.field(
+        default_factory=lambda: os.environ.get("QUEENS_DB_PATH", "")
+    )
     # Explicit local-dev bypass: mutually exclusive with trust_xfcc / auth_verify_url.
     allow_dev_auth: bool = dataclasses.field(
         default_factory=lambda: _env_bool("QUEENS_ALLOW_DEV_AUTH", False)
@@ -157,7 +165,6 @@ class Settings:
     dev_owner: str = dataclasses.field(
         default_factory=lambda: os.environ.get("QUEENS_DEV_OWNER", "")
     )
-
     @property
     def domains(self) -> Set[str]:
         return {d.strip().lower() for d in self.allowed_domains.split(",") if d.strip()}
@@ -265,13 +272,122 @@ class Room:
         self.subscribers: int = 0
 
 
+class _SQLiteStore:
+    """WAL-mode SQLite persistence for room messages and durable monotonic next_id counters."""
+
+    def __init__(self, raw_path: str) -> None:
+        cleaned = raw_path.strip()
+        if not cleaned or cleaned == ":memory:" or cleaned.startswith("file:"):
+            raise ValueError(f"db_path must be a local file path, got {raw_path!r}")
+        path = Path(cleaned).expanduser()
+        if path.is_symlink() or path.is_dir():
+            raise ValueError(f"db_path must be a regular file, not a symlink or directory: {path}")
+        for suffix in ("-wal", "-shm", "-journal"):
+            if Path(f"{path}{suffix}").is_symlink():
+                raise ValueError(f"refusing symlink SQLite sidecar: {path}{suffix}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self._lock = threading.Lock()
+        existed = path.exists()
+        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        if not existed:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=FULL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS rooms (
+                    room TEXT PRIMARY KEY,
+                    next_id INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    room TEXT NOT NULL,
+                    id INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (room, id)
+                );
+                """
+            )
+            self._conn.commit()
+
+    def load_all(self, room_maxlen: int, max_rooms: int) -> Dict[str, Room]:
+        loaded: Dict[str, Room] = {}
+        with self._lock:
+            room_rows = self._conn.execute(
+                "SELECT room, next_id FROM rooms ORDER BY room ASC LIMIT ?",
+                (max_rooms,),
+            ).fetchall()
+            for room_name, next_id in room_rows:
+                if not isinstance(room_name, str) or not ROOM_RE.fullmatch(room_name):
+                    continue
+                if any(seg in BAD_ROOM_SEGMENTS for seg in room_name.split("/")):
+                    continue
+                r = Room(room_maxlen)
+                persisted_next = int(next_id) if isinstance(next_id, int) and next_id >= 1 else 1
+                msg_rows = self._conn.execute(
+                    "SELECT id, payload FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?",
+                    (room_name, room_maxlen),
+                ).fetchall()
+                max_seen_id = 0
+                for msg_id, payload in reversed(msg_rows):
+                    try:
+                        rec = json.loads(payload)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(rec, dict) and isinstance(msg_id, int) and msg_id >= 1:
+                        r.messages.append(rec)
+                        if msg_id > max_seen_id:
+                            max_seen_id = msg_id
+                r.next_id = max(persisted_next, max_seen_id + 1)
+                loaded[room_name] = r
+        return loaded
+
+    def append_message(self, room: str, rec: Dict[str, Any], next_id: int, room_maxlen: int) -> None:
+        payload = json.dumps(rec, separators=(",", ":"))
+        cutoff = rec["id"] - room_maxlen
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO rooms(room, next_id) VALUES (?, ?) "
+                    "ON CONFLICT(room) DO UPDATE SET next_id = MAX(rooms.next_id, excluded.next_id)",
+                    (room, next_id),
+                )
+                self._conn.execute(
+                    "INSERT INTO messages(room, id, payload) VALUES (?, ?, ?)",
+                    (room, rec["id"], payload),
+                )
+                if cutoff > 0:
+                    self._conn.execute(
+                        "DELETE FROM messages WHERE room = ? AND id <= ?",
+                        (room, cutoff),
+                    )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
 class Hub:
     def __init__(self, settings: Settings, clock: Callable[[], float] = time.time) -> None:
         self.s = settings
         self.clock = clock
         self.queens: Dict[str, Dict[str, Any]] = {}
-        self.rooms: Dict[str, Room] = {}
+        self._store: Optional[_SQLiteStore] = (
+            _SQLiteStore(settings.db_path) if settings.db_path.strip() else None
+        )
+        self.rooms: Dict[str, Room] = (
+            self._store.load_all(settings.room_maxlen, settings.max_rooms) if self._store else {}
+        )
         self.streams_by_owner: Dict[str, int] = collections.Counter()
+
+    def close(self) -> None:
+        if self._store is not None:
+            self._store.close()
 
     def sweep(self) -> None:
         now = self.clock()
@@ -279,11 +395,11 @@ class Hub:
         for qid in expired:
             del self.queens[qid]
         empty_rooms = [
-            name for name, r in self.rooms.items() if r.subscribers == 0 and len(r.messages) == 0
+            name for name, r in self.rooms.items()
+            if r.subscribers == 0 and len(r.messages) == 0 and r.next_id == 1
         ]
         for name in empty_rooms:
             del self.rooms[name]
-
     def put_queen(self, qid: str, owner: str, data: QueenIn) -> Dict[str, Any]:
         self.sweep()
         cur = self.queens.get(qid)
@@ -401,7 +517,10 @@ class Hub:
             "body": msg.body,
             "refs": msg.refs,
         }
-        r.next_id += 1
+        next_id = r.next_id + 1
+        if self._store is not None:
+            self._store.append_message(room, rec, next_id, self.s.room_maxlen)
+        r.next_id = next_id
         r.messages.append(rec)
         async with r.cond:
             r.cond.notify_all()
@@ -443,7 +562,7 @@ class Hub:
                 return
             released = True
             r.subscribers = max(0, r.subscribers - 1)
-            if r.subscribers == 0 and len(r.messages) == 0 and self.rooms.get(room) is r:
+            if r.subscribers == 0 and len(r.messages) == 0 and r.next_id == 1 and self.rooms.get(room) is r:
                 del self.rooms[room]
             self.streams_by_owner[owner] = max(0, self.streams_by_owner[owner] - 1)
             if self.streams_by_owner[owner] == 0:
@@ -791,9 +910,12 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        yield
-        if isinstance(app.state.verifier, BearerVerifier):
-            await app.state.verifier.client.aclose()
+        try:
+            yield
+        finally:
+            if isinstance(app.state.verifier, BearerVerifier):
+                await app.state.verifier.client.aclose()
+            app.state.hub.close()
 
     app = FastAPI(title="Queens", description="Coordinator-to-coordinator mesh", version="1.0.0", lifespan=lifespan)
     app.state.settings = settings

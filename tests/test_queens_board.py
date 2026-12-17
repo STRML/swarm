@@ -557,5 +557,24 @@ class QueensBoardPilotTests(unittest.IsolatedAsyncioTestCase):
                 self.client.call = orig_call
 
 
+    async def test_board_resyncs_when_ephemeral_hub_restarts_and_resets_ids(self):
+        for i in range(1, 6):
+            self.hub.seed_message("repo:org/app", frm="alice:api", body=f"old-{i}")
+        state = queens_board.QueensBoardState(room="repo:org/app", hub_url=self.client.url)
+        snap1 = queens_board.fetch_room_snapshot(self.client, "repo:org/app", after=0)
+        state.apply(snap1)
+        self.assertEqual(state.last_id, 7)
+        self.assertEqual([p.body for p in state.posts[-2:]], ["old-4", "old-5"])
+
+        self.hub.messages["repo:org/app"] = []
+        self.hub.next_id["repo:org/app"] = 0
+        self.hub.seed_message("repo:org/app", frm="bob:worker", body="after-restart-1")
+
+        snap2 = queens_board.fetch_room_snapshot(self.client, "repo:org/app", after=state.last_id)
+        self.assertTrue(snap2.reset)
+        state.apply(snap2)
+        self.assertEqual(state.last_id, 1)
+        self.assertEqual([p.body for p in state.posts], ["after-restart-1"])
+
 if __name__ == "__main__":
     unittest.main()

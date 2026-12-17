@@ -698,3 +698,60 @@ class TestQueensHub(unittest.TestCase):
                 rc = cli.main(["queens", "serve", "--dev-owner", "dev@localhost"])
         self.assertEqual(rc, 2)
         self.assertIn("thebees[hub]", err.getvalue())
+
+    def test_sqlite_persistence_survives_restart_with_monotonic_ids_and_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "queens.db"
+            s1 = queens_hub.Settings(
+                allowed_domains="example.com",
+                trust_xfcc=True,
+                room_maxlen=3,
+                db_path=str(db_file),
+            )
+            with TestClient(queens_hub.create_app(s1, clock=_Clock())) as c1:
+                for i in range(1, 6):
+                    r = c1.post(
+                        "/v1/rooms/repo:org/app/messages",
+                        json={"from": "alice:a", "kind": "fyi", "topic": f"t{i}", "body": f"msg-{i}"},
+                        headers=ALICE_XFCC,
+                    )
+                    self.assertEqual(r.status_code, 201)
+                    self.assertEqual(r.json()["id"], i)
+                with c1.stream("GET", "/v1/rooms/repo:org/app/stream?after=4&limit=1", headers=ALICE_XFCC) as resp:
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn("msg-5", "".join(resp.iter_text()))
+
+            s2 = queens_hub.Settings(
+                allowed_domains="example.com",
+                trust_xfcc=True,
+                room_maxlen=3,
+                db_path=str(db_file),
+            )
+            with TestClient(queens_hub.create_app(s2, clock=_Clock())) as c2:
+                rooms = c2.get("/v1/rooms", headers=ALICE_XFCC).json()["rooms"]
+                self.assertEqual(rooms, [{"room": "repo:org/app", "queens": 0, "messages": 3, "last_id": 5}])
+                msgs = c2.get("/v1/rooms/repo:org/app/messages?after=0&limit=50", headers=ALICE_XFCC).json()["messages"]
+                self.assertEqual([(m["id"], m["body"]) for m in msgs], [(3, "msg-3"), (4, "msg-4"), (5, "msg-5")])
+                r6 = c2.post(
+                    "/v1/rooms/repo:org/app/messages",
+                    json={"from": "alice:a", "body": "msg-6"},
+                    headers=ALICE_XFCC,
+                )
+                self.assertEqual(r6.status_code, 201)
+                self.assertEqual(r6.json()["id"], 6)
+
+    def test_sqlite_db_path_rejects_symlinks_directories_and_memory_uris(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            real = Path(td) / "real.db"
+            real.write_bytes(b"")
+            link = Path(td) / "link.db"
+            link.symlink_to(real)
+            for bad in (str(link), td, ":memory:", "file:test.db?mode=memory"):
+                with self.assertRaises(ValueError):
+                    queens_hub.create_app(
+                        queens_hub.Settings(trust_xfcc=True, db_path=bad)
+                    )
+            with mock.patch.object(queens_hub, "run_server", return_value=0) as mocked:
+                rc = cli.main(["queens", "serve", "--db-path", str(Path(td) / "cli.db"), "--dev-owner", "dev@localhost"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mocked.call_args.kwargs["settings"].db_path, str(Path(td) / "cli.db"))

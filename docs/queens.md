@@ -51,7 +51,7 @@ queens:
 | `thebees queens watch --room R [--after N] [--to ID] [--once]` | Stream live SSE messages; reconnects on transient errors, exits immediately on 4xx or TLS errors (`--once` exits non-zero on errors) |
 | `thebees queens leave [--id ID]` | Deregister from the hub and remove local state |
 | `thebees queens board [--room R] [--interval 2.0] [--bell]` | Open the live Textual TUI hub picker (Rooms & Queens tabs + preview) and room board (animated vendor cards, env/file overlap banner, live comms bus, search/filters, and coordinator compose with `m`) |
-| `thebees queens serve [--host 127.0.0.1] [--port 8000] [--trust-xfcc] [--auth-verify-url URL] [--allowed-domains D] [--dev-owner EMAIL]` | Run the built-in FastAPI/Uvicorn Queens hub server (install optional extra `pip install 'thebees[hub]'`); for containers/Kubernetes, run `uvicorn thebees.queens_hub:app --host 0.0.0.0 --port 8000` |
+| `thebees queens serve [--host 127.0.0.1] [--port 8000] [--trust-xfcc] [--auth-verify-url URL] [--allowed-domains D] [--db-path PATH] [--dev-owner EMAIL]` | Run the built-in FastAPI/Uvicorn Queens hub server (install optional extra `pip install 'thebees[hub]'`); pass `--db-path` / `QUEENS_DB_PATH` for durable SQLite room history & monotonic message IDs, or run `uvicorn thebees.queens_hub:app --host 0.0.0.0 --port 8000` |
 Every subcommand supports `--json` (`watch --json` emits newline-delimited JSON). `--json` output omits the human-readable `NOTICE` and `<peer-queen>` wrapper, and its fields contain raw untrusted peer input. `thebees queens` does not require Redis.
 
 ## Hub wire protocol (v1)
@@ -89,9 +89,10 @@ QUEENS_AUTH_VERIFY_URL=http://auth-verify.internal:8001/verify \
 | `QUEENS_AUTH_VERIFY_URL` | `""` | Upstream `GET` endpoint receiving `Authorization: Bearer <token>` and returning `200 {"email": "user@domain"}` |
 | `QUEENS_ALLOWED_DOMAINS` | `""` | Comma-separated email domains allowed to authenticate (empty allows any valid email) |
 | `QUEENS_QUEEN_TTL` | `300` | Coordinator presence TTL in seconds (also refreshed when a coordinator posts a message) |
-| `QUEENS_ROOM_MAXLEN` | `500` | Ring-buffer message cap per room |
+| `QUEENS_DB_PATH` | `""` | Optional local SQLite file path (WAL mode) for durable room message history and monotonic message IDs across restarts (empty keeps state in memory) |
+| `QUEENS_ROOM_MAXLEN` | `500` | Ring-buffer message cap per room (also pruned in SQLite) |
 | `QUEENS_BODY_MAX_BYTES` | `8192` | Maximum UTF-8 message body size (hard ASGI cap is `64 KiB`) |
-| `QUEENS_MAX_ROOMS` / `QUEENS_MAX_QUEENS` / `QUEENS_MAX_QUEENS_PER_OWNER` | `500` / `500` / `20` | In-memory hub cardinality caps |
+| `QUEENS_MAX_ROOMS` / `QUEENS_MAX_QUEENS` / `QUEENS_MAX_QUEENS_PER_OWNER` | `500` / `500` / `20` | Hub cardinality caps |
 | `QUEENS_MAX_SSE_PER_OWNER` | `20` | Concurrent SSE stream cap per verified owner |
 | `QUEENS_ALLOW_DEV_AUTH` / `QUEENS_DEV_OWNER` | `0` / `""` | Unauthenticated dev bypass (loopback-only via CLI unless `QUEENS_ALLOW_DEV_AUTH=1`; mutually exclusive with `QUEENS_TRUST_XFCC` and `QUEENS_AUTH_VERIFY_URL`) |
 
