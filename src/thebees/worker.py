@@ -1003,7 +1003,7 @@ class Worker:
         commit_session = save and (not rotating or bool(sid))
         if commit_session:
             self.save_session(sid)
-            if count_turn and parsed["peak_context"] is None and (sid or resumed):
+            if count_turn and parsed["peak_context"] is None and (sid or resumed) and hasattr(self, "probe_agy_context"):
                 probed = self.probe_agy_context(sid or resumed)
                 if probed is not None:
                     parsed["peak_context"] = probed
