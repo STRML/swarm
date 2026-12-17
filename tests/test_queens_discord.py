@@ -23,6 +23,7 @@ class _MockDiscordState:
             "tok-bob": {"id": "100000000000000002", "username": "bob-queens-bot", "bot": True},
         }
         self.channels: dict[str, list[dict]] = {}
+        self.threads: dict[str, dict] = {}
         self.pins: dict[str, list[str]] = {}
         self.uploads: list[tuple[str, bytes]] = []
         self.payloads: list[dict] = []
@@ -31,7 +32,8 @@ class _MockDiscordState:
         self.rate_limit_once = False
         self.fail_get_502_once = False
         self.forbid_pins = False
-        self.lock = threading.Lock()
+        self.forbid_threads = False
+        self.lock = threading.RLock()
 
     def alloc_id(self) -> str:
         with self.lock:
@@ -165,20 +167,51 @@ class _MockDiscordHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(429, {"message": "You are being rate limited.", "retry_after": 0.01})
                 return
         parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
+        if len(parts) == 5 and parts[0] == "channels" and parts[2] == "messages" and parts[4] == "threads":
+            cid, mid = parts[1], parts[3]
+            payload = self._read_body_payload()
+            with self.state.lock:
+                if self.state.forbid_threads:
+                    self._send_json(403, {"message": "Missing Permissions"})
+                    return
+                starter = next((m for m in self.state.channels.get(cid, []) if m["id"] == mid), None)
+                if starter is None:
+                    self._send_json(404, {"message": "Unknown Message"})
+                    return
+                thread_obj = {
+                    "id": mid,
+                    "parent_id": cid,
+                    "name": payload.get("name") or "room",
+                    "archived": False,
+                    "message_count": 0,
+                    "last_message_id": None,
+                }
+                self.state.threads[mid] = thread_obj
+                self.state.channels.setdefault(mid, [])
+                starter["thread"] = thread_obj
+            self._send_json(201, thread_obj)
+            return
         if len(parts) == 3 and parts[0] == "channels" and parts[2] == "messages":
             cid = parts[1]
             payload = self._read_body_payload()
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-            msg = {
-                "id": self.state.alloc_id(),
-                "channel_id": cid,
-                "author": dict(bot),
-                "embeds": payload.get("embeds") or [],
-                "timestamp": now_iso,
-                "edited_timestamp": None,
-            }
             with self.state.lock:
+                thread_obj = self.state.threads.get(cid)
+                if thread_obj is not None and thread_obj.get("archived"):
+                    self._send_json(400, {"code": 50083, "message": "Thread is archived"})
+                    return
+                msg = {
+                    "id": self.state.alloc_id(),
+                    "channel_id": cid,
+                    "author": dict(bot),
+                    "embeds": payload.get("embeds") or [],
+                    "timestamp": now_iso,
+                    "edited_timestamp": None,
+                }
                 self.state.channels.setdefault(cid, []).append(msg)
+                if thread_obj is not None:
+                    thread_obj["message_count"] += 1
+                    thread_obj["last_message_id"] = msg["id"]
             self._send_json(200, msg)
             return
         self._send_json(404, {"message": "Not Found"})
@@ -188,6 +221,18 @@ class _MockDiscordHandler(http.server.BaseHTTPRequestHandler):
         if bot is None:
             return
         parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "channels":
+            tid = parts[1]
+            payload = self._read_body_payload()
+            with self.state.lock:
+                thread_obj = self.state.threads.get(tid)
+                if thread_obj is None:
+                    self._send_json(404, {"message": "Unknown Channel"})
+                    return
+                if "archived" in payload:
+                    thread_obj["archived"] = bool(payload["archived"])
+            self._send_json(200, thread_obj)
+            return
         if len(parts) == 4 and parts[0] == "channels" and parts[2] == "messages":
             cid, mid = parts[1], parts[3]
             payload = self._read_body_payload()
@@ -282,6 +327,10 @@ class TestQueensDiscord(unittest.TestCase):
         self.assertEqual(ok["presence_channel_id"], "987654321098765432")
         self.assertEqual(ok["ttl"], 600)
         self.assertEqual(ok["poll"], 2.5)
+        self.assertTrue(ok["threads"])
+        flat = queens_discord.parse_discord_url("discord://123456789012345678?threads=0")
+        self.assertFalse(flat["threads"])
+        self.assertEqual(flat["url"], "discord://123456789012345678?threads=0")
         self.assertEqual(
             config.validate_queens_url("discord://123456789012345678"),
             "discord://123456789012345678",
@@ -299,6 +348,7 @@ class TestQueensDiscord(unittest.TestCase):
             "discord://123456789012345678?ttl=5",
             "discord://123456789012345678?poll=nan",
             "discord://123456789012345678?ttl=60&ttl=120",
+            "discord://123456789012345678?threads=2",
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
@@ -421,7 +471,7 @@ class TestQueensDiscord(unittest.TestCase):
 
     def test_pagination_past_100_non_matching_messages_and_single_channel_pin_durability(self) -> None:
         chan = "123456789012345678"
-        url = f"discord://{chan}?ttl=300&poll=1&pin=1"
+        url = f"discord://{chan}?ttl=300&poll=1&pin=1&threads=0"
         alice = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base, sse_timeout=0.05)
 
         alice.call("PUT", "/v1/queens/alice:api", {
@@ -573,12 +623,13 @@ class TestQueensDiscord(unittest.TestCase):
         alice.call("PUT", "/v1/queens/alice:api", {"repos": ["org/app"], "env": "staging", "summary": "still mine", "status": "working"})
         self.assertEqual(self.state.payloads[-1]["attachments"][0]["id"], 0)
 
-        # CRLF body normalizes cleanly to LF and verifies on read
+        # CRLF body normalizes cleanly to LF and verifies on read (inside room thread)
         good = alice.call("POST", "/v1/rooms/repo:org/app/messages", {
             "from": "alice:api", "kind": "fyi", "body": "clean\r\nline2",
         })
         self.assertEqual(good["body"], "clean\nline2")
-        orig_msg = dict(self.state.channels[chan][-1])
+        app_tid = next(iter(self.state.threads))
+        orig_msg = dict(self.state.channels[app_tid][-1])
         wh_msg = {**orig_msg, "id": self.state.alloc_id(), "webhook_id": "999999999999999999"}
         human_msg = {**orig_msg, "id": self.state.alloc_id(), "author": {**orig_msg["author"], "bot": False}}
         tampered = {
@@ -586,7 +637,15 @@ class TestQueensDiscord(unittest.TestCase):
             "id": self.state.alloc_id(),
             "embeds": [{**orig_msg["embeds"][0], "description": "TAMPERED"}],
         }
-        self.state.channels[chan].extend([wh_msg, human_msg, tampered])
+        self.state.channels[app_tid].extend([wh_msg, human_msg, tampered])
+        # Tampered room starter card in parent channel (bad fp8) must also be ignored
+        bad_starter = {
+            "id": self.state.alloc_id(),
+            "author": dict(self.state.bots["tok-bob"]),
+            "embeds": [{"footer": {"text": "thebees room · repo:org/app · fp:00000000"}, "description": "forged"}],
+            "timestamp": now_iso,
+        }
+        self.state.channels[chan].append(bad_starter)
         msgs = bob.call("GET", "/v1/rooms/repo:org/app/messages")["messages"]
         self.assertEqual([m["id"] for m in msgs], [good["id"]])
 
@@ -624,7 +683,7 @@ class TestQueensDiscord(unittest.TestCase):
         alice.call("POST", "/v1/rooms/repo:org/app/messages", {
             "from": "alice:solo", "kind": "fyi", "refs": {"note": "a` [link](https://x) `b"}, "body": "safe",
         })
-        refs_field = self.state.channels[chan][-1]["embeds"][0]["fields"][-1]["value"]
+        refs_field = self.state.channels[app_tid][-1]["embeds"][0]["fields"][-1]["value"]
         self.assertIn("`` a` [link](https://x) `b ``", refs_field)
         fetched = bob.call("GET", "/v1/rooms/repo:org/app/messages")["messages"]
         self.assertEqual(fetched[-1]["refs"]["note"], "a` [link](https://x) `b")
@@ -704,13 +763,21 @@ class TestQueensDiscord(unittest.TestCase):
         })
         self.assertIn("```\nArm   tok/s", m_narrow["body"])
         self.assertIn("**baseline_clean** — `baseline`", m_wide["body"])
-        msg_embed = self.state.channels[chan][-1]["embeds"][0]
+        thread_id = next(iter(self.state.threads))
+        msg_embed = self.state.channels[thread_id][-1]["embeds"][0]
         self.assertNotIn("{", msg_embed["footer"]["text"])
         self.assertEqual(msg_embed["author"]["name"], "alice:api")
         self.assertEqual(msg_embed["title"], "wide")
         self.assertNotIn("thumbnail", msg_embed)
 
-        # Legacy v1 JSON-footer messages still parse and verify cleanly alongside v2 embeds
+        # Starter card in parent channel shows the latest message preview and updates in place
+        starter_msg = next(m for m in self.state.channels[chan] if m["id"] == thread_id)
+        starter_embed = starter_msg["embeds"][0]
+        self.assertEqual(starter_embed["author"]["name"], "🧵 mlx-sushi")
+        self.assertEqual(starter_embed["title"], "wide")
+        self.assertIn("**baseline_clean** — `baseline`", starter_embed["description"])
+
+        # Legacy v1 JSON-footer messages in parent channel still backfill cleanly alongside room thread messages
         v1_body = "legacy v1 message"
         v1_meta = {"r": "mlx-sushi", "f": "alice:api", "k": "fyi", "to": [], "cc": [], "tp": "old", "rf": {}}
         v1_fp8 = queens_discord.canonical_fingerprint("msg", {**v1_meta, "a": "100000000000000001", "b": v1_body})[:8]
@@ -725,6 +792,62 @@ class TestQueensDiscord(unittest.TestCase):
         self.assertEqual([m["topic"] for m in msgs], ["narrow", "wide", "old"])
         self.assertEqual(msgs[0]["refs"], {"sha": "abc1234", "note": "k:v"})
         self.assertEqual(msgs[2]["body"], v1_body)
+
+    def test_room_threads_multibot_unarchive_and_403_fallback(self) -> None:
+        chan = "123456789012345678"
+        url = f"discord://{chan}?ttl=300&poll=1"
+        alice = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base)
+        bob = queens_discord.DiscordClient(url, token="tok-bob", api_base=self.api_base)
+
+        # Alice creates room `task-a` -> 1 starter card in parent channel + 1 thread with chronological posts
+        m1 = alice.call("POST", "/v1/rooms/task-a/messages", {
+            "from": "alice:api", "kind": "fyi", "topic": "step-1", "body": "initial baseline",
+        })
+        self.assertEqual(len(self.state.channels[chan]), 1)
+        self.assertEqual(len(self.state.threads), 1)
+        tid = next(iter(self.state.threads))
+        self.assertEqual(len(self.state.channels[tid]), 1)
+
+        # Bob posts into the SAME room thread without failing on starter-card PATCH ownership
+        m2 = bob.call("POST", "/v1/rooms/task-a/messages", {
+            "from": "bob:ui", "to": ["alice:api"], "kind": "handoff", "topic": "step-2", "body": "bob reply in thread",
+        })
+        self.assertEqual(len(self.state.channels[chan]), 1)
+        self.assertEqual(len(self.state.channels[tid]), 2)
+
+        # Simulate thread auto-archive -> Alice's next post unarchives transparently and refreshes starter card
+        self.state.threads[tid]["archived"] = True
+        m3 = alice.call("POST", "/v1/rooms/task-a/messages", {
+            "from": "alice:api", "kind": "fyi", "topic": "step-3", "body": "after unarchive",
+        })
+        self.assertFalse(self.state.threads[tid]["archived"])
+        self.assertEqual(len(self.state.channels[tid]), 3)
+        starter_embed = self.state.channels[chan][0]["embeds"][0]
+        self.assertEqual(starter_embed["title"], "step-3")
+        self.assertEqual(starter_embed["description"], "after unarchive")
+
+        # Both Alice and Bob read all 3 chronological messages in order, and `rooms` reports exact count
+        tail_bob = bob.call("GET", "/v1/rooms/task-a/messages")["messages"]
+        self.assertEqual([m["id"] for m in tail_bob], [m1["id"], m2["id"], m3["id"]])
+        rooms = bob.call("GET", "/v1/rooms")["rooms"]
+        self.assertEqual(rooms[0]["room"], "task-a")
+        self.assertEqual(rooms[0]["messages"], 3)
+
+        # 403 on thread creation falls back cleanly to flat parent channel and cleans up orphaned starter
+        chan2 = "223456789012345678"
+        self.state.forbid_threads = True
+        alice_no_perm = queens_discord.DiscordClient(f"discord://{chan2}?ttl=300&poll=1", token="tok-alice", api_base=self.api_base)
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            flat_m = alice_no_perm.call("POST", "/v1/rooms/task-b/messages", {
+                "from": "alice:api", "kind": "fyi", "body": "flat fallback",
+            })
+        self.assertIn("falling back to flat channel", err_buf.getvalue())
+        self.assertEqual(len(self.state.channels[chan2]), 1)
+        self.assertEqual(
+            [m["id"] for m in alice_no_perm.call("GET", "/v1/rooms/task-b/messages")["messages"]],
+            [flat_m["id"]],
+        )
 
 
 if __name__ == "__main__":
