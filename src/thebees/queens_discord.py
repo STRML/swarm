@@ -4,7 +4,7 @@ Implements the same 7-route `call()` + `events()` interface as `queens.Client` s
 `thebees queens` subcommand and `thebees queens board` work directly over a Discord channel.
 
 URL format:
-    discord://<channel_id>[?presence=<presence_channel_id>&ttl=<seconds>&poll=<seconds>]
+    discord://<channel_id>[?presence=<presence_channel_id>&ttl=<seconds>&poll=<seconds>&pin=1]
 """
 from __future__ import annotations
 
@@ -46,6 +46,13 @@ BAD_ROOM_SEGMENTS = frozenset({"", ".", ".."})
 ALLOWED_KINDS = frozenset(queens.KINDS)
 ALLOWED_STATUSES = frozenset({"working", "waiting", "blocked", "done"})
 ENVELOPE_PREFIX = "thebees:v1|"
+MSG_FOOTER_V2_RE = re.compile(r"^([A-Za-z0-9._:/-]+) · (fyi|question|handoff|lock|verdict) · fp:([0-9a-f]{8})\Z")
+QUEEN_FOOTER_V2_RE = re.compile(r"^thebees queen · fp:([0-9a-f]{8})\Z")
+QUEEN_AUTHOR_V2_RE = re.compile(r"^[●◐✖✓] ([A-Za-z0-9._-]+:[A-Za-z0-9._-]{1,64}) · (working|waiting|blocked|done)\Z")
+REF_LINE_V2_RE = re.compile(r"^`([A-Za-z0-9._-]{1,32})`: (.*)\Z")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
+MAX_DISCORD_TITLE = 256
+MAX_DISCORD_TABLE_WIDTH = 64
 DEFAULT_TTL = 300
 MIN_TTL = 30
 MAX_TTL = 86400
@@ -79,7 +86,7 @@ STATUS_DOTS = {
     "blocked": "✖",
     "done": "✓",
 }
-_ALLOWED_QUERY_KEYS = frozenset({"presence", "ttl", "poll"})
+_ALLOWED_QUERY_KEYS = frozenset({"presence", "ttl", "poll", "pin"})
 _NO_MENTIONS = {"parse": []}
 
 
@@ -103,6 +110,7 @@ def parse_discord_url(url: str) -> dict:
     presence_id = channel_id
     ttl = DEFAULT_TTL
     poll = DEFAULT_POLL
+    pin = False
     seen_keys: set[str] = set()
     if parsed.query:
         for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
@@ -129,6 +137,10 @@ def parse_discord_url(url: str) -> dict:
                     raise ValueError(f"discord:// poll must be a number, got {value!r}") from exc
                 if not math.isfinite(poll) or not (MIN_POLL <= poll <= MAX_POLL):
                     raise ValueError(f"discord:// poll must be between {MIN_POLL} and {MAX_POLL}, got {poll}")
+            elif key == "pin":
+                if value not in ("0", "1", "true", "false"):
+                    raise ValueError(f"discord:// pin must be 0 or 1, got {value!r}")
+                pin = value in ("1", "true")
 
     params = []
     if presence_id != channel_id:
@@ -137,6 +149,8 @@ def parse_discord_url(url: str) -> dict:
         params.append(("ttl", str(ttl)))
     if poll != DEFAULT_POLL:
         params.append(("poll", f"{poll:g}"))
+    if pin:
+        params.append(("pin", "1"))
     canonical = f"discord://{channel_id}"
     if params:
         canonical += "?" + urllib.parse.urlencode(params)
@@ -146,6 +160,7 @@ def parse_discord_url(url: str) -> dict:
         "presence_channel_id": presence_id,
         "ttl": ttl,
         "poll": poll,
+        "pin": pin,
     }
 
 
@@ -305,13 +320,114 @@ def _clamp(text: str, limit: int) -> str:
     return text[: max(limit - 1, 0)] + "…"
 
 
-def _code_span(text: str) -> str:
-    cleaned = text.replace("`", "'").replace("\r", " ").replace("\n", " ")
-    return f"`{cleaned}`"
+def _wrap_pill(text: str) -> str:
+    """Wrap `text` in a CommonMark code span so Markdown links/formatting cannot escape and round-trip is lossless."""
+    if not text:
+        return ""
+    runs = re.findall(r"`+", text)
+    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
+    if len(fence) > 1 or text.startswith(("`", " ")) or text.endswith(("`", " ")):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
+def _unwrap_pill(text: str) -> str:
+    s = text.strip()
+    m = re.match(r"^(`+)(.*)\1\Z", s)
+    if not m:
+        return s
+    fence, inner = m.group(1), m.group(2)
+    if len(fence) > 1 and len(inner) >= 2 and inner[0] == " " and inner[-1] == " ":
+        return inner[1:-1]
+    if len(fence) == 1 and len(inner) >= 2 and inner[0] == " " and inner[-1] == " " and inner.strip():
+        return inner[1:-1]
+    return inner
+
+
+def _split_pipe_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _render_table_for_discord(headers: list[str], rows: list[list[str]]) -> str:
+    ncols = len(headers)
+    norm_rows = [r[:ncols] + [""] * max(0, ncols - len(r)) for r in rows]
+    widths = [max(len(headers[c]), *(len(r[c]) for r in norm_rows)) for c in range(ncols)]
+    total_w = sum(widths) + 2 * (ncols - 1)
+    if total_w <= MAX_DISCORD_TABLE_WIDTH:
+        hdr_line = "  ".join(headers[c].ljust(widths[c]) for c in range(ncols)).rstrip()
+        sep_line = "  ".join("-" * widths[c] for c in range(ncols)).rstrip()
+        data_lines = [
+            "  ".join(r[c].ljust(widths[c]) for c in range(ncols)).rstrip()
+            for r in norm_rows
+        ]
+        return "\n".join(["```", hdr_line, sep_line, *data_lines, "```"])
+
+    # Wide multi-column tables wrap horribly in Discord; render each row as a crisp scannable block.
+    verdict_idx = ncols - 1 if ncols >= 3 and headers[-1].strip().lower() in ("verdict", "status", "result", "outcome") else None
+    out: list[str] = []
+    for r in norm_rows:
+        lead = f"**{r[0]}**" if r[0] else "**-**"
+        if verdict_idx is not None and r[verdict_idx]:
+            lead += f" — `{r[verdict_idx]}`"
+        details = []
+        for idx in range(1, ncols):
+            if idx == verdict_idx or not r[idx] or r[idx] in ("-", "—"):
+                continue
+            details.append(f"{headers[idx]}: `{r[idx]}`")
+        out.append(lead)
+        if details:
+            out.append("  " + " · ".join(details))
+    return "\n".join(out)
+
+
+def _format_discord_tables(body: str) -> str:
+    """Convert GFM pipe tables (which Discord does not render) into readable Discord formatting."""
+    if "|" not in body:
+        return body
+    lines = body.split("\n")
+    out: list[str] = []
+    in_fence = False
+    changed = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            i += 1
+            continue
+        if not in_fence and i + 2 < len(lines) and "|" in line and _TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_pipe_row(line)
+            sep_cols = _split_pipe_row(lines[i + 1])
+            if len(headers) >= 2 and len(sep_cols) == len(headers):
+                j = i + 2
+                rows: list[list[str]] = []
+                while j < len(lines) and "|" in lines[j] and lines[j].strip() and not lines[j].lstrip().startswith("```"):
+                    rows.append(_split_pipe_row(lines[j]))
+                    j += 1
+                if rows:
+                    out.append(_render_table_for_discord(headers, rows))
+                    changed = True
+                    i = j
+                    continue
+        out.append(line)
+        i += 1
+    if not changed:
+        return body
+    rendered = "\n".join(out)
+    return rendered if len(rendered) <= MAX_DISCORD_DESCRIPTION else body
 
 
 def _embed_char_count(embed: dict) -> int:
     total = len(embed.get("title") or "") + len(embed.get("description") or "")
+    author = embed.get("author")
+    if isinstance(author, dict):
+        total += len(author.get("name") or "")
     footer = embed.get("footer")
     if isinstance(footer, dict):
         total += len(footer.get("text") or "")
@@ -442,6 +558,8 @@ def _validate_message_fields(room: str, frm: str, kind: str, to: list[str], cc: 
         return "invalid recipient in cc"
     if not _valid_text(topic):
         return "invalid control characters in topic"
+    if len(topic) > MAX_DISCORD_TITLE:
+        return f"topic exceeds {MAX_DISCORD_TITLE} character Discord title limit"
     if not _valid_refs(refs):
         return "invalid message refs"
     if not body or not _valid_text(body, allow_newlines=True):
@@ -469,40 +587,47 @@ def _validate_queen_fields(queen_id: str, repos: list[str], env: str, branch: st
 def _build_message_embed(
     room: str, frm: str, author_id: str, kind: str, to: list[str], cc: list[str], topic: str, refs: dict[str, str], body: str
 ) -> tuple[dict, str, bytes]:
-    if err := _validate_message_fields(room, frm, kind, to, cc, topic, refs, body):
+    formatted_body = _format_discord_tables(body)
+    if err := _validate_message_fields(room, frm, kind, to, cc, topic, refs, formatted_body):
         raise queens.QueensError(2, err)
     fp_payload = {
         "r": room, "f": frm, "a": author_id, "k": kind,
-        "to": to, "cc": cc, "tp": topic, "rf": refs, "b": body,
+        "to": to, "cc": cc, "tp": topic, "rf": refs, "b": formatted_body,
     }
     fp16 = canonical_fingerprint("msg", fp_payload)
     fp8 = fp16[:8]
-    meta = {
-        "r": room, "f": frm, "k": kind,
-        "to": to, "cc": cc, "tp": topic, "rf": refs,
-    }
-    footer_text = f"{ENVELOPE_PREFIX}msg|{fp8}|{json.dumps(meta, sort_keys=True, separators=(',', ':'), ensure_ascii=False)}"
+    footer_text = f"{room} · {kind} · fp:{fp8}"
     if len(footer_text) > MAX_DISCORD_FOOTER:
         raise queens.QueensError(2, f"discord message metadata exceeds {MAX_DISCORD_FOOTER} character footer limit")
 
-    title = f"[{kind}] {room}" + (f" · {topic}" if topic else "")
-    fields = [{"name": "From", "value": _clamp(_code_span(frm), 1024), "inline": True}]
+    fields: list[dict] = []
     if to:
-        fields.append({"name": "To", "value": _clamp(", ".join(_code_span(x) for x in to), 1024), "inline": True})
+        to_val = ", ".join(_wrap_pill(x) for x in to)
+        if len(to_val) > 1024:
+            raise queens.QueensError(2, "discord message 'to' list exceeds 1024 character field limit")
+        fields.append({"name": "To", "value": to_val, "inline": True})
     if cc:
-        fields.append({"name": "CC", "value": _clamp(", ".join(_code_span(x) for x in cc), 1024), "inline": True})
+        cc_val = ", ".join(_wrap_pill(x) for x in cc)
+        if len(cc_val) > 1024:
+            raise queens.QueensError(2, "discord message 'cc' list exceeds 1024 character field limit")
+        fields.append({"name": "CC", "value": cc_val, "inline": True})
     if refs:
-        refs_text = " ".join(_code_span(f"{k}={v}") for k, v in refs.items())
-        fields.append({"name": "Refs", "value": _clamp(refs_text, 1024), "inline": False})
+        refs_val = "\n".join(f"`{k}`: {_wrap_pill(v)}" for k, v in refs.items())
+        if len(refs_val) > 1024:
+            raise queens.QueensError(2, "discord message refs exceed 1024 character field limit")
+        fields.append({"name": "Refs", "value": refs_val, "inline": False})
 
-    embed = {
-        "title": _clamp(title, 256),
-        "description": body,
+    embed: dict = {
+        "author": {"name": frm, "icon_url": f"attachment://fp-{fp8}.png"},
+        "description": formatted_body,
         "color": KIND_COLORS.get(kind, 0x58A6FF),
-        "fields": fields,
-        "thumbnail": {"url": f"attachment://fp-{fp8}.png"},
+        "timestamp": _now_iso(),
         "footer": {"text": footer_text},
     }
+    if topic:
+        embed["title"] = topic
+    if fields:
+        embed["fields"] = fields
     if _embed_char_count(embed) > MAX_DISCORD_EMBED_TOTAL:
         raise queens.QueensError(2, f"discord embed exceeds {MAX_DISCORD_EMBED_TOTAL} character combined limit")
     png = render_fingerprint_png(frm, fp16, is_presence=False)
@@ -521,6 +646,8 @@ def _build_presence_embed(queen_id: str, author_id: str, payload: dict) -> tuple
 
     if err := _validate_queen_fields(queen_id, repos, env, branch, status, summary, touching, harness, model):
         raise queens.QueensError(2, err)
+    if len(summary) > MAX_DISCORD_DESCRIPTION:
+        raise queens.QueensError(2, f"discord presence summary exceeds {MAX_DISCORD_DESCRIPTION} character limit")
 
     fp_payload = {
         "q": queen_id, "a": author_id, "rp": repos, "e": env, "br": branch,
@@ -528,32 +655,51 @@ def _build_presence_embed(queen_id: str, author_id: str, payload: dict) -> tuple
     }
     fp16 = canonical_fingerprint("queen", fp_payload)
     fp8 = fp16[:8]
-    meta = {k: v for k, v in fp_payload.items() if k != "a"}
-    footer_text = f"{ENVELOPE_PREFIX}queen|{fp8}|{json.dumps(meta, sort_keys=True, separators=(',', ':'), ensure_ascii=False)}"
-    if len(footer_text) > MAX_DISCORD_FOOTER:
-        raise queens.QueensError(2, f"discord presence record exceeds {MAX_DISCORD_FOOTER} character footer limit")
+    footer_text = f"thebees queen · fp:{fp8}"
 
-    dot = STATUS_DOTS.get(status, "·")
-    fields = []
+    dot = STATUS_DOTS.get(status, "●")
+    fields: list[dict] = []
     if repos:
-        fields.append({"name": "Repos", "value": _clamp(", ".join(_code_span(r) for r in repos), 1024), "inline": True})
-    env_branch = " · ".join(filter(None, (f"env:{env}" if env else "", branch)))
-    if env_branch:
-        fields.append({"name": "Env / Branch", "value": _clamp(_code_span(env_branch), 1024), "inline": True})
-    if harness or model:
-        fields.append({"name": "Seat", "value": _clamp(_code_span(" / ".join(filter(None, (harness, model)))), 1024), "inline": True})
+        val = ", ".join(_wrap_pill(r) for r in repos)
+        if len(val) > 1024:
+            raise queens.QueensError(2, "discord presence repos exceed 1024 character field limit")
+        fields.append({"name": "Repos", "value": val, "inline": True})
+    if branch:
+        val = _wrap_pill(branch)
+        if len(val) > 1024:
+            raise queens.QueensError(2, "discord presence branch exceeds 1024 character field limit")
+        fields.append({"name": "Branch", "value": val, "inline": True})
+    if env:
+        val = _wrap_pill(env)
+        if len(val) > 1024:
+            raise queens.QueensError(2, "discord presence env exceeds 1024 character field limit")
+        fields.append({"name": "Env", "value": val, "inline": True})
+    if harness:
+        val = _wrap_pill(harness)
+        if len(val) > 1024:
+            raise queens.QueensError(2, "discord presence harness exceeds 1024 character field limit")
+        fields.append({"name": "Seat", "value": val, "inline": True})
+    if model:
+        val = _wrap_pill(model)
+        if len(val) > 1024:
+            raise queens.QueensError(2, "discord presence model exceeds 1024 character field limit")
+        fields.append({"name": "Model", "value": val, "inline": True})
     if touching:
-        fields.append({"name": "Touching", "value": _clamp(", ".join(_code_span(t) for t in touching), 1024), "inline": False})
+        val = "\n".join(_wrap_pill(t) for t in touching)
+        if len(val) > 1024:
+            raise queens.QueensError(2, "discord presence touching exceeds 1024 character field limit")
+        fields.append({"name": "Touching", "value": val, "inline": False})
 
-    embed = {
-        "title": _clamp(f"{dot} {queen_id} · {status}", 256),
-        "description": _clamp(summary or "-", MAX_DISCORD_DESCRIPTION),
+    embed: dict = {
+        "author": {"name": f"{dot} {queen_id} · {status}", "icon_url": f"attachment://fp-{fp8}.png"},
         "color": STATUS_COLORS.get(status, 0x58A6FF),
-        "fields": fields,
-        "thumbnail": {"url": f"attachment://fp-{fp8}.png"},
         "timestamp": _now_iso(),
         "footer": {"text": footer_text},
     }
+    if summary:
+        embed["description"] = summary
+    if fields:
+        embed["fields"] = fields
     if _embed_char_count(embed) > MAX_DISCORD_EMBED_TOTAL:
         raise queens.QueensError(2, f"discord presence embed exceeds {MAX_DISCORD_EMBED_TOTAL} character combined limit")
     png = render_fingerprint_png(queen_id, fp16, is_presence=True)
@@ -564,8 +710,97 @@ def _build_presence_embed(queen_id: str, author_id: str, payload: dict) -> tuple
     return embed, fp8, png, norm
 
 
+def _embed_fields_map(embed: dict) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for fld in embed.get("fields") or ():
+        if isinstance(fld, dict) and isinstance(fld.get("name"), str) and isinstance(fld.get("value"), str):
+            out[fld["name"]] = fld["value"]
+    return out
+
+
+def _parse_v2_message_embed(discord_msg: dict) -> tuple[str, dict, dict] | None:
+    embeds = discord_msg.get("embeds")
+    if not isinstance(embeds, list):
+        return None
+    for embed in embeds:
+        if not isinstance(embed, dict):
+            continue
+        etype = embed.get("type")
+        if etype is not None and etype != "rich":
+            continue
+        footer = embed.get("footer")
+        author = embed.get("author")
+        if not isinstance(footer, dict) or not isinstance(author, dict):
+            continue
+        m = MSG_FOOTER_V2_RE.fullmatch(footer.get("text") or "")
+        if not m:
+            continue
+        room, kind, fp8 = m.group(1), m.group(2), m.group(3)
+        frm = author.get("name")
+        if not isinstance(frm, str):
+            continue
+        topic = embed.get("title") or ""
+        if not isinstance(topic, str):
+            continue
+        fmap = _embed_fields_map(embed)
+        to = [_unwrap_pill(p) for p in fmap["To"].split(",") if p.strip()] if "To" in fmap else []
+        cc = [_unwrap_pill(p) for p in fmap["CC"].split(",") if p.strip()] if "CC" in fmap else []
+        refs: dict[str, str] = {}
+        if "Refs" in fmap:
+            bad_ref = False
+            for line in fmap["Refs"].splitlines():
+                rm = REF_LINE_V2_RE.fullmatch(line)
+                if not rm:
+                    bad_ref = True
+                    break
+                refs[rm.group(1)] = _unwrap_pill(rm.group(2))
+            if bad_ref:
+                continue
+        meta = {"r": room, "f": frm, "k": kind, "to": to, "cc": cc, "tp": topic, "rf": refs}
+        return fp8, meta, embed
+    return None
+
+
+def _parse_v2_queen_embed(discord_msg: dict) -> tuple[str, dict, dict] | None:
+    embeds = discord_msg.get("embeds")
+    if not isinstance(embeds, list):
+        return None
+    for embed in embeds:
+        if not isinstance(embed, dict):
+            continue
+        etype = embed.get("type")
+        if etype is not None and etype != "rich":
+            continue
+        footer = embed.get("footer")
+        author = embed.get("author")
+        if not isinstance(footer, dict) or not isinstance(author, dict):
+            continue
+        fm = QUEEN_FOOTER_V2_RE.fullmatch(footer.get("text") or "")
+        am = QUEEN_AUTHOR_V2_RE.fullmatch(author.get("name") or "")
+        if not fm or not am:
+            continue
+        fp8 = fm.group(1)
+        queen_id, status = am.group(1), am.group(2)
+        summary = embed.get("description") or ""
+        if not isinstance(summary, str):
+            continue
+        fmap = _embed_fields_map(embed)
+        repos = [_unwrap_pill(p) for p in fmap["Repos"].split(",") if p.strip()] if "Repos" in fmap else []
+        branch = _unwrap_pill(fmap["Branch"]) if "Branch" in fmap else ""
+        env = _unwrap_pill(fmap["Env"]) if "Env" in fmap else ""
+        harness = _unwrap_pill(fmap["Seat"]) if "Seat" in fmap else ""
+        model = _unwrap_pill(fmap["Model"]) if "Model" in fmap else ""
+        touching = [_unwrap_pill(p) for p in fmap["Touching"].splitlines() if p.strip()] if "Touching" in fmap else []
+        meta = {
+            "q": queen_id, "rp": repos, "e": env, "br": branch,
+            "s": status, "sm": summary, "t": touching, "h": harness, "m": model,
+        }
+        return fp8, meta, embed
+    return None
+
+
 def _parse_discord_message(discord_msg: dict) -> tuple[str, dict] | None:
-    """Parse and fail-closed verify a Discord bot message; returns `(author_id, message_dict)` or None."""
+    """Parse and fail-closed verify a Discord bot message (v2 clean embed or legacy v1 footer)."""
     verified = _verified_bot_author(discord_msg)
     if verified is None:
         return None
@@ -573,7 +808,7 @@ def _parse_discord_message(discord_msg: dict) -> tuple[str, dict] | None:
     raw_id = discord_msg.get("id")
     if not isinstance(raw_id, str) or not SNOWFLAKE_RE.fullmatch(raw_id):
         return None
-    parsed = _parse_envelope(discord_msg, "msg")
+    parsed = _parse_v2_message_embed(discord_msg) or _parse_envelope(discord_msg, "msg")
     if parsed is None:
         return None
     fp8, meta, embed = parsed
@@ -620,7 +855,7 @@ def _parse_discord_queen(discord_msg: dict, ttl: int) -> tuple[str, str, dict, f
     msg_id = discord_msg.get("id")
     if not isinstance(msg_id, str) or not SNOWFLAKE_RE.fullmatch(msg_id):
         return None
-    parsed = _parse_envelope(discord_msg, "queen")
+    parsed = _parse_v2_queen_embed(discord_msg) or _parse_envelope(discord_msg, "queen")
     if parsed is None:
         return None
     fp8, meta, _ = parsed
@@ -696,6 +931,7 @@ class DiscordClient:
         self.presence_channel_id = spec["presence_channel_id"]
         self.ttl = spec["ttl"]
         self.poll_interval = spec["poll"]
+        self.pin_presence = spec["pin"]
         self.token = queens._validate_token(token, "Discord bot token")
         self._token_refresher = token_refresher
         self._token_lock = threading.Lock()
@@ -891,7 +1127,7 @@ class DiscordClient:
             mid = item.get("id")
             if isinstance(mid, str) and SNOWFLAKE_RE.fullmatch(mid):
                 raw_by_id[mid] = item
-        if self.presence_channel_id == self.channel_id:
+        if self.pin_presence and self.presence_channel_id == self.channel_id:
             for item in self._fetch_channel_pins(self.presence_channel_id):
                 mid = item.get("id")
                 if isinstance(mid, str) and SNOWFLAKE_RE.fullmatch(mid):
@@ -992,7 +1228,7 @@ class DiscordClient:
             if isinstance(new_id, str) and SNOWFLAKE_RE.fullmatch(new_id):
                 with self._presence_lock:
                     self._presence_msg_ids[queen_id] = new_id
-                if self.presence_channel_id == self.channel_id:
+                if self.pin_presence and self.presence_channel_id == self.channel_id:
                     try:
                         self._discord_request("PUT", f"/channels/{self.presence_channel_id}/pins/{new_id}")
                     except queens.QueensError as exc:
@@ -1115,7 +1351,7 @@ class DiscordClient:
         ) or _now_iso()
         return _message_record(
             msg_id=int(raw_id), room=room, frm=frm, owner=owner,
-            to=to, cc=cc, kind=kind, topic=topic, refs=refs, body=body, ts=ts,
+            to=to, cc=cc, kind=kind, topic=topic, refs=refs, body=embed["description"], ts=ts,
         )
 
     def _list_messages(self, room: str, query: dict[str, list[str]]) -> tuple[list[dict], int]:

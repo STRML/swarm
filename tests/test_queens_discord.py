@@ -340,7 +340,7 @@ class TestQueensDiscord(unittest.TestCase):
         joined = json.loads(out)
         self.assertEqual(joined["owner"], "alice-queens-bot#100000000000000001")
         self.assertEqual(joined["rooms"], ["repo:org/app"])
-        self.assertEqual(len(self.state.pins[chan]), 1)
+        self.assertEqual(len(self.state.pins.get(chan, set())), 0)
         self.assertEqual(self.state.payloads[-1]["allowed_mentions"], {"parse": []})
 
         # `queens status` updates the pinned presence card in place with a fresh PNG upload
@@ -421,7 +421,7 @@ class TestQueensDiscord(unittest.TestCase):
 
     def test_pagination_past_100_non_matching_messages_and_single_channel_pin_durability(self) -> None:
         chan = "123456789012345678"
-        url = f"discord://{chan}?ttl=300&poll=1"
+        url = f"discord://{chan}?ttl=300&poll=1&pin=1"
         alice = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base, sse_timeout=0.05)
 
         alice.call("PUT", "/v1/queens/alice:api", {
@@ -555,10 +555,8 @@ class TestQueensDiscord(unittest.TestCase):
             "timestamp": old_iso,
             "edited_timestamp": now_iso,
         })
-        # Tampered presence card (valid tag, wrong fp8 in parts[2]) must be dropped by fp check
-        fp_parts = bob_embed["footer"]["text"].split("|", 3)
-        fp_parts[2] = "00000000"
-        bad_pres_embed = {**bob_embed, "footer": {"text": "|".join(fp_parts)}}
+        # Tampered presence card (valid v2 footer, wrong fp8) must be dropped by fp check
+        bad_pres_embed = {**bob_embed, "footer": {"text": "thebees queen · fp:00000000"}}
         self.state.channels[pres].append({
             "id": self.state.alloc_id(),
             "author": dict(self.state.bots["tok-bob"]),
@@ -627,7 +625,9 @@ class TestQueensDiscord(unittest.TestCase):
             "from": "alice:solo", "kind": "fyi", "refs": {"note": "a` [link](https://x) `b"}, "body": "safe",
         })
         refs_field = self.state.channels[chan][-1]["embeds"][0]["fields"][-1]["value"]
-        self.assertEqual(refs_field.count("`"), 2)
+        self.assertIn("`` a` [link](https://x) `b ``", refs_field)
+        fetched = bob.call("GET", "/v1/rooms/repo:org/app/messages")["messages"]
+        self.assertEqual(fetched[-1]["refs"]["note"], "a` [link](https://x) `b")
 
         # Direct PATCH 404 (card deleted between scan and PATCH) falls back to POST creating a fresh card
         orig_scan = alice._scan_presence
@@ -661,6 +661,70 @@ class TestQueensDiscord(unittest.TestCase):
             client = queens._build_client(args, {})
         self.assertIsInstance(client, queens_discord.DiscordClient)
         self.assertEqual(client.channel_id, "123456789012345678")
+
+
+    def test_v2_clean_embeds_table_formatting_and_v1_compat(self) -> None:
+        chan = "123456789012345678"
+        url = f"discord://{chan}?ttl=300&poll=1"
+        alice = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base)
+
+        # Clean v2 presence embed: no raw JSON in footer, no thumbnail, compact author icon_url, no auto-pin
+        alice.call("PUT", "/v1/queens/alice:api", {
+            "repos": ["org/app"], "branch": "feat/clean", "env": "staging",
+            "harness": "agy", "model": "gemini-4-neon", "touching": ["src/a.py", "src/b.py"],
+            "summary": "collecting traces", "status": "working",
+        })
+        self.assertEqual(len(self.state.pins.get(chan, set())), 0)
+        pres_embed = self.state.channels[chan][-1]["embeds"][0]
+        self.assertNotIn("{", pres_embed["footer"]["text"])
+        self.assertTrue(pres_embed["footer"]["text"].startswith("thebees queen · fp:"))
+        self.assertNotIn("thumbnail", pres_embed)
+        self.assertTrue(pres_embed["author"]["icon_url"].startswith("attachment://fp-"))
+        who = alice.call("GET", "/v1/queens")["queens"]
+        self.assertEqual(len(who), 1)
+        self.assertEqual(who[0]["branch"], "feat/clean")
+        self.assertEqual(who[0]["env"], "staging")
+        self.assertEqual(who[0]["harness"], "agy")
+        self.assertEqual(who[0]["model"], "gemini-4-neon")
+        self.assertEqual(who[0]["touching"], ["src/a.py", "src/b.py"])
+
+        # Narrow GFM table becomes aligned monospace code block; wide benchmark table becomes scannable bold rows
+        narrow_md = "Results:\n| Arm | tok/s |\n|---|---|\n| base | 130.2 |\n| opt | 184.5 |"
+        wide_md = (
+            "Probe:\n"
+            "| Arm | code tok/s (avg_acc) | prose tok/s (avg_acc) | agent tok/s (avg_acc) | Verdict |\n"
+            "|---|---|---|---|---|\n"
+            "| baseline_clean | 130.2 (2.56, 79.3%) | 110.5 (1.81, 64.0%) | 109.4 (1.78, 70.1%) | baseline |\n"
+        )
+        m_narrow = alice.call("POST", "/v1/rooms/mlx-sushi/messages", {
+            "from": "alice:api", "kind": "fyi", "topic": "narrow", "refs": {"sha": "abc1234", "note": "k:v"}, "body": narrow_md,
+        })
+        m_wide = alice.call("POST", "/v1/rooms/mlx-sushi/messages", {
+            "from": "alice:api", "kind": "fyi", "topic": "wide", "body": wide_md,
+        })
+        self.assertIn("```\nArm   tok/s", m_narrow["body"])
+        self.assertIn("**baseline_clean** — `baseline`", m_wide["body"])
+        msg_embed = self.state.channels[chan][-1]["embeds"][0]
+        self.assertNotIn("{", msg_embed["footer"]["text"])
+        self.assertEqual(msg_embed["author"]["name"], "alice:api")
+        self.assertEqual(msg_embed["title"], "wide")
+        self.assertNotIn("thumbnail", msg_embed)
+
+        # Legacy v1 JSON-footer messages still parse and verify cleanly alongside v2 embeds
+        v1_body = "legacy v1 message"
+        v1_meta = {"r": "mlx-sushi", "f": "alice:api", "k": "fyi", "to": [], "cc": [], "tp": "old", "rf": {}}
+        v1_fp8 = queens_discord.canonical_fingerprint("msg", {**v1_meta, "a": "100000000000000001", "b": v1_body})[:8]
+        v1_footer = f"{queens_discord.ENVELOPE_PREFIX}msg|{v1_fp8}|{json.dumps(v1_meta, sort_keys=True, separators=(',', ':'))}"
+        self.state.channels[chan].append({
+            "id": self.state.alloc_id(),
+            "author": dict(self.state.bots["tok-alice"]),
+            "embeds": [{"description": v1_body, "footer": {"text": v1_footer}}],
+            "timestamp": queens_discord._now_iso(),
+        })
+        msgs = alice.call("GET", "/v1/rooms/mlx-sushi/messages")["messages"]
+        self.assertEqual([m["topic"] for m in msgs], ["narrow", "wide", "old"])
+        self.assertEqual(msgs[0]["refs"], {"sha": "abc1234", "note": "k:v"})
+        self.assertEqual(msgs[2]["body"], v1_body)
 
 
 if __name__ == "__main__":
