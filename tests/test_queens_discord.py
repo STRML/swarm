@@ -1049,6 +1049,23 @@ class TestQueensDiscord(unittest.TestCase):
         mid0_got = mid0_carol.call("GET", f"/v1/rooms/task-mid0/messages?after={mid0_next}")["messages"]
         self.assertEqual([m["body"] for m in mid0_got], ["m0-1", "m0-2"])
 
+        w_before = int(self.state.alloc_id())
+        w_m1 = mk("tok-alice").call("POST", "/v1/rooms/task-502/messages", {"from": "alice:api", "kind": "fyi", "body": "after-502"})
+        w_reader = mk("tok-bob")
+        w_reader._me()
+        orig_scan_502 = w_reader._scan_room_threads
+
+        def fail_once_scan(raw_parent=None):
+            w_reader._scan_room_threads = orig_scan_502
+            raise queens.QueensError(1, "502 Bad Gateway", transient=True, status=502)
+
+        w_reader._scan_room_threads = fail_once_scan
+        with self.assertRaises(queens.QueensError):
+            w_reader.call("GET", f"/v1/rooms/task-502/messages?after={w_m1['id'] - 1}")
+        self.assertEqual(w_reader._parent_watermark, 0)
+        w_got = w_reader.call("GET", f"/v1/rooms/task-502/messages?after={w_before}")["messages"]
+        self.assertEqual([m["body"] for m in w_got], ["after-502"])
+
         # Starter validation: missing/mismatched thread, wrong parent_id, locked ordering, and per-room cap
         valid_emb, _, _ = queens_discord._build_room_starter_embed("task-cap", "100000000000000001", "alice:a", "fyi", "", "body", [])
         base_author = dict(self.state.bots["tok-alice"])

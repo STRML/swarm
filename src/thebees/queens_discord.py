@@ -1060,6 +1060,7 @@ class DiscordClient:
         self._pending_starters: dict[str, tuple[str, int]] = {}
         self._room_lock = threading.Lock()
         self._room_create_lock = threading.Lock()
+        self._room_scan_lock = threading.Lock()
         self._bot_user: dict[str, str] | None = None
         self._pin_warned = False
         self._thread_warned = False
@@ -1473,7 +1474,10 @@ class DiscordClient:
         for sid, room_name in pending:
             if sid not in self._pending_starters:
                 if len(self._pending_starters) >= MAX_PENDING_STARTERS:
-                    self._pending_starters.pop(next(iter(self._pending_starters)))
+                    oldest_sid = min(self._pending_starters, key=int)
+                    if int(sid) <= int(oldest_sid):
+                        continue
+                    self._pending_starters.pop(oldest_sid, None)
                 self._pending_starters[sid] = (room_name, MAX_PENDING_POLLS)
 
     def _merge_room_threads(self, raw_parent: list[dict], *, record_pending: bool = True) -> None:
@@ -1648,10 +1652,12 @@ class DiscordClient:
                 with self._room_create_lock:
                     with self._room_lock:
                         cached_again = self._room_threads.get(room)
+                        unwritable = set(self._unwritable_threads)
                         can_create = self._can_create_threads
-                    if cached_again is not None and cached_again[0] not in unwritable:
-                        target_channel = cached_again[0]
-                        if cached_again[1] == bot_id:
+                    if cached_again is not None:
+                        primary_id, primary_author, all_ids = cached_again
+                        target_channel = next((tid for tid in all_ids if tid not in unwritable), self.channel_id)
+                        if target_channel == primary_id and primary_author == bot_id:
                             starter_to_refresh = target_channel
                     elif can_create:
                         starter_embed, s_fp8, s_png = _build_room_starter_embed(
@@ -1773,13 +1779,16 @@ class DiscordClient:
                 self._merge_room_threads(raw_parent)
                 with self._room_lock:
                     need_scan = after > self._parent_watermark
+                if need_scan:
+                    with self._room_scan_lock:
+                        with self._room_lock:
+                            still_needed = after > self._parent_watermark
+                        if still_needed:
+                            self._scan_room_threads()
+                with self._room_lock:
                     if parent_high > self._parent_watermark:
                         self._parent_watermark = parent_high
                     cached = self._room_threads.get(room)
-                if need_scan:
-                    self._scan_room_threads()
-                    with self._room_lock:
-                        cached = self._room_threads.get(room)
                 if cached is not None:
                     sources = list(cached[2])
 
