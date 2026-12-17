@@ -976,3 +976,177 @@ def refresh_codex(
             return (check_now, limits), f"cannot write cache {live_path}: {exc.strerror or exc}", "failed"
         clear_failure(failed_path)
         return (check_now, limits), "", "refreshed"
+
+
+# ---- agy ACP `/usage` (zero-model-call session context, cumulative tokens, and quota) ----------------
+
+_AGY_CONTEXT_RE = re.compile(r"^\s*-\s*Context:\s*([0-9,]+)\s*/\s*([0-9,]+)\s*tokens\b", re.MULTILINE)
+_AGY_TOTAL_RE = re.compile(
+    r"^\s*-\s*Total tokens:\s*([0-9,]+)(?:\s*\(([^)]*)\))?",
+    re.MULTILINE,
+)
+_AGY_TOKEN_PART_RE = re.compile(r"(input|cached read|output):\s*([0-9,]+)|incl\.\s*([0-9,]+)\s+thinking")
+AGY_ACP_MAX_LINES = 500
+
+
+def parse_agy_acp_usage_text(text):
+    """Parse `agy acp` `/usage` markdown response into session context & cumulative token counts."""
+    if not isinstance(text, str) or not text.strip():
+        return {}
+    out = {}
+    if m := _AGY_CONTEXT_RE.search(text):
+        out["context_tokens"] = int(m.group(1).replace(",", ""))
+        out["context_size"] = int(m.group(2).replace(",", ""))
+    if m := _AGY_TOTAL_RE.search(text):
+        out["total_tokens"] = int(m.group(1).replace(",", ""))
+        detail = m.group(2) or ""
+        for pm in _AGY_TOKEN_PART_RE.finditer(detail):
+            if pm.group(1) == "input":
+                out["input_tokens"] = int(pm.group(2).replace(",", ""))
+            elif pm.group(1) == "cached read":
+                out["cached_tokens"] = int(pm.group(2).replace(",", ""))
+            elif pm.group(1) == "output":
+                out["output_tokens"] = int(pm.group(2).replace(",", ""))
+            elif pm.group(3):
+                out["thinking_tokens"] = int(pm.group(3).replace(",", ""))
+    return out
+
+
+def ask_agy_acp_usage(command, *, session_id=None, cwd=None, timeout=LIVE_READ_TIMEOUT, cancel=None, env=None):
+    """Query `agy acp --stdio` with `/usage` (no model call). Returns `(info_dict, error_reason)`."""
+    if cancel is not None and cancel.is_set():
+        return None, "cancelled"
+    if timeout <= 0:
+        return None, "meter deadline exceeded"
+    argv = [*command, "acp", "--stdio"]
+    timed_out = threading.Event()
+    overflow = False
+    usage_update = None
+    chunks = []
+    prompt_reply = None
+    rpc_error = None
+    resolved_sid = session_id or ""
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            work_cwd = cwd or folder
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                cwd=work_cwd, env=env, start_new_session=True,
+            )
+            if not register_live(proc, cancel):
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2)
+                return None, "cancelled"
+
+            def on_timeout():
+                timed_out.set()
+                kill_group(proc)
+
+            def send_rpc(msg):
+                proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+
+            timer = threading.Timer(timeout, on_timeout)
+            timer.start()
+            try:
+                send_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+                remaining = MAX_LIVE_STDOUT
+                for _ in range(AGY_ACP_MAX_LINES):
+                    raw = proc.stdout.readline(remaining + 1)
+                    if not raw:
+                        break
+                    if len(raw) > remaining:
+                        overflow = True
+                        kill_group(proc)
+                        break
+                    remaining -= len(raw)
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    rid = obj.get("id")
+                    if rid == 1:
+                        if "error" in obj:
+                            rpc_error = str((obj["error"] or {}).get("message") or obj["error"])
+                            break
+                        if session_id:
+                            send_rpc({
+                                "jsonrpc": "2.0", "id": 2, "method": "session/resume",
+                                "params": {"sessionId": session_id, "cwd": work_cwd, "mcpServers": []},
+                            })
+                        else:
+                            send_rpc({
+                                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                                "params": {"cwd": work_cwd, "mcpServers": []},
+                            })
+                    elif rid == 2:
+                        if "error" in obj:
+                            rpc_error = str((obj["error"] or {}).get("message") or obj["error"])
+                            break
+                        res = obj.get("result") or {}
+                        resolved_sid = res.get("sessionId") or resolved_sid
+                        if not resolved_sid:
+                            rpc_error = "agy acp returned no sessionId"
+                            break
+                        send_rpc({
+                            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                            "params": {"sessionId": resolved_sid, "prompt": [{"type": "text", "text": "/usage"}]},
+                        })
+                    elif obj.get("method") == "session/update":
+                        upd = (obj.get("params") or {}).get("update") or {}
+                        kind = upd.get("sessionUpdate")
+                        if kind == "usage_update":
+                            usage_update = upd
+                        elif kind == "agent_message_chunk":
+                            content = upd.get("content") or {}
+                            if content.get("type") == "text" and isinstance(content.get("text"), str):
+                                chunks.append(content["text"])
+                    elif rid == 3:
+                        if "error" in obj:
+                            rpc_error = str((obj["error"] or {}).get("message") or obj["error"])
+                        else:
+                            prompt_reply = obj
+                        break
+            except OSError:
+                pass
+            finally:
+                timer.cancel()
+                kill_group(proc)
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2)
+                with REGISTRY_LOCK:
+                    LIVE_PROCS.discard(proc)
+    except OSError as exc:
+        return None, f"cannot run {safe_exe(argv[0])}: {exc.strerror or exc}"
+    if cancel is not None and cancel.is_set():
+        return None, "cancelled"
+    if timed_out.is_set():
+        return None, f"live read timed out after {timeout:g}s"
+    if overflow:
+        return None, f"live read output exceeded {MAX_LIVE_STDOUT // 1024} KB"
+    if rpc_error:
+        return None, f"agy acp error: {rpc_error}"
+    if prompt_reply is None:
+        return None, f"{safe_exe(argv[0])} acp gave no /usage reply"
+    text = "".join(chunks)
+    info = parse_agy_acp_usage_text(text)
+    if isinstance(usage_update, dict):
+        used = usage_update.get("used")
+        size = usage_update.get("size")
+        if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+            info.setdefault("context_tokens", used)
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            info.setdefault("context_size", size)
+    info["session_id"] = resolved_sid
+    info["text"] = text
+    return info, ""

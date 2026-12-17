@@ -1004,6 +1004,64 @@ class ReviewFixTest(LiveCase):
         self.assertEqual(usage_live.safe_exe("missing --token DEMO"), "<redacted>")
         self.assertEqual(usage_live.safe_exe("bad\t-x"), "<redacted>")
 
+    def test_agy_acp_usage_reads_context_tokens_and_worker_records_peak_context(self):
+        import sys
+        from thebees import worker
+
+        fake_acp = self.script(
+            "fake-agy-acp",
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    m, mid = msg.get('method'), msg.get('id')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1}}), flush=True)\n"
+            "    elif m in ('session/resume', 'session/new'):\n"
+            "        sid = (msg.get('params') or {}).get('sessionId') or 'new-sid-1'\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid}}), flush=True)\n"
+            "    elif m == 'session/prompt':\n"
+            "        sid = msg['params']['sessionId']\n"
+            "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':212450,'size':1048576}}}), flush=True)\n"
+            "        body = '### Session\\n- Context: 212450 / 1048576 tokens (20%)\\n- Total tokens: 950000 (input: 300000, cached read: 600000, output: 50000, incl. 12000 thinking)\\n'\n"
+            "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':body}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}), flush=True)\n",
+        )
+        info, err = usage_live.ask_agy_acp_usage([fake_acp], session_id="conv-123", cwd=self.tmp, timeout=5.0)
+        self.assertEqual(err, "")
+        self.assertEqual(info["session_id"], "conv-123")
+        self.assertEqual(info["context_tokens"], 212450)
+        self.assertEqual(info["context_size"], 1048576)
+        self.assertEqual(info["total_tokens"], 950000)
+        self.assertEqual(info["input_tokens"], 300000)
+        self.assertEqual(info["cached_tokens"], 600000)
+        self.assertEqual(info["output_tokens"], 50000)
+        self.assertEqual(info["thinking_tokens"], 12000)
+
+        # Verify Worker.record_turn probes agy context and persists it for cold rotation / notes nudge
+        w = worker.Worker.__new__(worker.Worker)
+        w.room, w.agent, w.key = "r1", "w-agy", "w-agy"
+        w.workspace = self.tmp
+        w.state_dir = self.tmp
+        w.seat = {"kind": "agy", "writes": True, "command": [fake_acp]}
+        w.cold_context_tokens = 150_000.0
+        w.cold_minutes = 15.0
+        w.cold_rotating = False
+        w.model = "gemini-4-neon"
+        w.r = None
+        saved_ctx = []
+        w.save_session = lambda sid: None
+        w.save_context = lambda sid, peak: saved_ctx.append((sid, peak))
+        w.clear_cold_rotating = lambda: None
+        w.clear_failover_note = lambda: None
+        w.turn_usage = lambda parsed, resumed, save=True: worker.NO_USAGE
+        w.uncounted_compactions = lambda: ({}, None)
+        w.record_usage = lambda *a, **kw: None
+        stdout = json.dumps({"conversation_id": "conv-123", "status": "SUCCESS", "response": "done", "usage": {"input_tokens": 1000, "output_tokens": 200}})
+        parsed = w.record_turn(stdout, "")
+        self.assertEqual(parsed["peak_context"], 212450)
+        self.assertEqual(saved_ctx, [("conv-123", 212450)])
+
 
 if __name__ == "__main__":
     unittest.main()

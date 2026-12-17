@@ -744,6 +744,51 @@ class AgyMeterTest(CliCase):
         self.use(self.config(self.fake_agy("echo hello")))
         self.assertEqual(self.seats()["agy"]["score"], FAILED)
 
+    def test_agy_usage_json_preserves_float_precision_and_falls_back_to_quota_for_older_cli(self):
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        payload = json.dumps({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": f"Gemini Models\tWeekly Limit Remaining\t60%\t{week}\n",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.6042, "reset_time": week},
+                            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1.0},
+                        ],
+                    }],
+                },
+            },
+        })
+        json_file = self.script("usage.json", payload, executable=False)
+        self.use(self.config(self.fake_agy(f"cat {json_file}")))
+        seat = self.seats()["agy"]
+        self.assertAlmostEqual(seat["score"], 60.42 - 14 * 3, delta=0.5)
+        self.assertEqual(self.calls(), 1)
+
+        # Corrupt remaining_fraction fails closed
+        bad_payload = json.dumps({
+            "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 1.5, "reset_time": week}]}]}},
+        })
+        bad_file = self.script("bad-usage.json", bad_payload, executable=False)
+        shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
+        self.use(self.config(self.fake_agy(f"cat {bad_file}")))
+        self.assertEqual(self.seats()["agy"]["score"], FAILED)
+
+        # Older agy rejecting `/usage` falls back to `-p /quota`
+        quota_file = self.script("fallback.tsv", self.quota(), executable=False)
+        legacy = self.script(
+            "legacy-agy",
+            "#!/bin/sh\n"
+            f'case "$*" in */usage*) echo "unknown command: /usage"; exit 2;; *) cat {quota_file};; esac\n',
+        )
+        shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
+        self.use(self.config(legacy))
+        self.assertAlmostEqual(self.seats()["agy"]["score"], 60 - 14 * 3, delta=1.0)
+
 
 class SeatsInBandTest(unittest.TestCase):
     EXAMPLE = os.path.join(os.path.dirname(__file__), os.pardir, "examples", "config.yaml")
