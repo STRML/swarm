@@ -1315,6 +1315,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             overrides["queen_ttl"] = args.ttl
         if args.room_maxlen is not None:
             overrides["room_maxlen"] = args.room_maxlen
+        if args.db_path is not None:
+            overrides["db_path"] = args.db_path
         if args.dev_owner is not None:
             overrides["dev_owner"] = args.dev_owner
             overrides["allow_dev_auth"] = True
@@ -1458,7 +1460,7 @@ def add_arguments(options: argparse.ArgumentParser) -> None:
     sub.add_argument("--dev-owner", default=None, help="single-user email for local loopback dev (127.0.0.1/localhost/::1)")
     sub.add_argument("--ttl", type=store.positive_int, default=None, help="queen presence TTL in seconds (default: 300)")
     sub.add_argument("--room-maxlen", type=store.positive_int, default=None, help="messages kept per room (default: 500)")
-
+    sub.add_argument("--db-path", default=None, help="SQLite file path for durable room history & message IDs (default: $QUEENS_DB_PATH or in-memory)")
 
 def cmd_queens(args: argparse.Namespace) -> int:
     action = getattr(args, "queens_action", None)
