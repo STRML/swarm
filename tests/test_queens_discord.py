@@ -1031,6 +1031,24 @@ class TestQueensDiscord(unittest.TestCase):
         mid_got = mid_carol.call("GET", f"/v1/rooms/task-mid/messages?after={mid_next}")["messages"]
         self.assertEqual([m["body"] for m in mid_got], ["mid-1", "mid-2"])
 
+        mid0_alice, mid0_carol = mk("tok-alice"), mk("tok-bob")
+        orig_mid0 = mid0_alice._discord_request
+        mid0_seen: dict[str, object] = {}
+
+        def mid0_spy(method, path, **kw):
+            if method == "POST" and path.endswith("/threads") and not mid0_seen:
+                mid0_seen["resp"] = mid0_carol.call("GET", "/v1/rooms/task-mid0/messages")
+            return orig_mid0(method, path, **kw)
+
+        with mock.patch.object(mid0_alice, "_discord_request", side_effect=mid0_spy):
+            mid0_alice.call("POST", "/v1/rooms/task-mid0/messages", {"from": "alice:api", "kind": "fyi", "body": "m0-1"})
+        mid0_next = mid0_seen["resp"].get("next_after", 0)
+        self.assertEqual(mid0_seen["resp"]["messages"], [])
+        self.assertGreater(mid0_next, 0)
+        mid0_alice.call("POST", "/v1/rooms/task-mid0/messages", {"from": "alice:api", "kind": "fyi", "body": "m0-2"})
+        mid0_got = mid0_carol.call("GET", f"/v1/rooms/task-mid0/messages?after={mid0_next}")["messages"]
+        self.assertEqual([m["body"] for m in mid0_got], ["m0-1", "m0-2"])
+
         # Starter validation: missing/mismatched thread, wrong parent_id, locked ordering, and per-room cap
         valid_emb, _, _ = queens_discord._build_room_starter_embed("task-cap", "100000000000000001", "alice:a", "fyi", "", "body", [])
         base_author = dict(self.state.bots["tok-alice"])

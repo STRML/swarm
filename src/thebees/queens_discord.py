@@ -57,7 +57,7 @@ MAX_DISCORD_TABLE_WIDTH = 64
 MAX_ROOM_STARTER_PREVIEW = 1500
 MAX_ROOM_STARTERS = 4
 MAX_PENDING_STARTERS = 16
-MAX_PENDING_POLLS = 5
+MAX_PENDING_POLLS = 15
 MAX_STARTER_SCAN_PAGES = 20
 THREAD_AUTO_ARCHIVE_MINUTES = 1440
 DEFAULT_TTL = 300
@@ -1453,25 +1453,35 @@ class DiscordClient:
             by_room[room] = [(row[2], row[3]) for row in rows[:MAX_ROOM_STARTERS]]
         return by_room
 
+    def _extract_pending_starters(self, items: list[dict]) -> list[tuple[str, str]]:
+        pending: list[tuple[str, str]] = []
+        for item in items:
+            if item.get("thread") is not None:
+                continue
+            verified = _verified_bot_author(item)
+            if verified is None:
+                continue
+            mid = item.get("id")
+            if not isinstance(mid, str) or not SNOWFLAKE_RE.fullmatch(mid):
+                continue
+            room_name = _room_starter_room(item, verified[0])
+            if room_name:
+                pending.append((mid, room_name))
+        return pending
+
+    def _record_pending_locked(self, pending: list[tuple[str, str]]) -> None:
+        for sid, room_name in pending:
+            if sid not in self._pending_starters:
+                if len(self._pending_starters) >= MAX_PENDING_STARTERS:
+                    self._pending_starters.pop(next(iter(self._pending_starters)))
+                self._pending_starters[sid] = (room_name, MAX_PENDING_POLLS)
+
     def _merge_room_threads(self, raw_parent: list[dict], *, record_pending: bool = True) -> None:
         """Merge newly discovered Room Starter Cards into the thread cache."""
         if not raw_parent:
             return
         by_room = self._collect_room_starters(raw_parent)
-        pending: list[tuple[str, str]] = []
-        if record_pending:
-            for item in raw_parent:
-                if item.get("thread") is not None:
-                    continue
-                verified = _verified_bot_author(item)
-                if verified is None:
-                    continue
-                mid = item.get("id")
-                if not isinstance(mid, str) or not SNOWFLAKE_RE.fullmatch(mid):
-                    continue
-                room_name = _room_starter_room(item, verified[0])
-                if room_name:
-                    pending.append((mid, room_name))
+        pending = self._extract_pending_starters(raw_parent) if record_pending else []
         with self._room_lock:
             for room, starters in by_room.items():
                 for sid, _ in starters:
@@ -1490,11 +1500,7 @@ class DiscordClient:
                         if sid not in merged_ids and len(merged_ids) < MAX_ROOM_STARTERS:
                             merged_ids.append(sid)
                     self._room_threads[room] = (primary_id, primary_author, tuple(merged_ids))
-            for sid, room_name in pending:
-                if sid not in self._pending_starters:
-                    if len(self._pending_starters) >= MAX_PENDING_STARTERS:
-                        self._pending_starters.pop(next(iter(self._pending_starters)))
-                    self._pending_starters[sid] = (room_name, MAX_PENDING_POLLS)
+            self._record_pending_locked(pending)
 
     def _recheck_pending_starters(self, room: str) -> None:
         """Re-check in-flight starter cards for `room` whose thread creation may have finished since the last poll."""
@@ -1542,6 +1548,7 @@ class DiscordClient:
             default=0,
         )
         by_room = self._collect_room_starters(items)
+        pending = self._extract_pending_starters(items)
         with self._room_lock:
             if max_id > self._parent_watermark:
                 self._parent_watermark = max_id
@@ -1550,6 +1557,7 @@ class DiscordClient:
                 self._room_threads[room] = (starters[0][0], starters[0][1], all_ids)
                 for sid in all_ids:
                     self._pending_starters.pop(sid, None)
+            self._record_pending_locked(pending)
         return by_room
 
     def _post_to_channel(self, channel_id: str, embed: dict, fp8: str, png: bytes) -> dict:
@@ -1676,7 +1684,6 @@ class DiscordClient:
                                         self._parent_watermark = int(starter_id)
                                 self._merge_room_threads(
                                     self._fetch_channel_messages(self.channel_id, limit=25),
-                                    record_pending=False,
                                 )
                                 target_channel = starter_id
 
