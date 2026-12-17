@@ -210,7 +210,7 @@ thebees --room "$R" wait --as coordinator --wake-kinds question,verdict,done,sys
      message).
    - Send one consolidated, numbered fix post (`--to <worker>`) with `file:line` citations and required tests.
    - Wait (`thebees wait`) for the worker to report a **new** HEAD SHA via `--kind done`.
-   - Retarget the entire track panel onto the new immutable SHA in one command:
+   - Retarget the entire track panel onto the new immutable SHA in one command (**never open a new `review-*-r2` / `r3` room for a fix round** — fresh rooms pay full cold cloud/Fable cache-write costs and leak idle local `omp-studio` slots):
      ```bash
      thebees panel reverify --room "$R" --sha <new-head-sha> --track "Sessions schema" --workspace ../repo-worktrees/auth-db --note "fixed race + tightened tests"
      ```
@@ -279,8 +279,15 @@ run Phase 0 alone (on a plan) or Phase 2 alone (on a diff — zero worktrees req
 ```bash
 thebees panel spawn --room "$R" --workspace <repo> --base main
 # Wait for verdicts, collapse/refute overlapping findings, check `thebees verdicts --sha <head>`
-# (exiting 0 on a 40-hex commit SHA writes the PR merge-gate marker automatically), then `thebees done`.
+# (exiting 0 on a 40-hex commit SHA writes the PR merge-gate marker automatically).
+# If another fix round is needed, reuse the SAME room via `thebees panel reverify --room "$R" --sha <new-sha>`
+# (never open fresh `review-*-r2..rN` rooms). Always retire immediately when done:
+thebees done --room "$R" --from coordinator "Review complete at <sha>."
 ```
+
+**Always run `thebees done` as soon as a review panel finishes:** idle unretired verifiers stay counted against shared
+local inference pools (`omp-studio` slots across all rooms), silently starving local seats and pushing later rooms onto
+cloud/Fable.
 
 For a single-seat raw invocation routed by `thebees headroom` (no Redis required), use `thebees run`:
 
@@ -410,7 +417,11 @@ thebees --room "$R" local
 
 Once the room exists, run it before splitting work. It prints the room's local mode, each local seat with its free
 slots, and whether its probe answers. Size the number of tracks that use local seats to the free slots, and give the
-rest to cloud seats.
+rest to cloud seats. Local pool capacity is shared across **every non-retired room**, so retire finished rooms and
+review panels immediately with `thebees done` (and reuse the same room via `thebees panel reverify` across rounds) so
+idle seats never starve local slots and push work onto cloud/Fable. To keep a model sub-limit (such as `fable`) from
+draining under panel vendor penalties, set `limit_reserve_pct` on the seat in `config.yaml` (e.g.
+`limit_reserve_pct: {fable: 20}`).
 
 Arguments the user may pass to `/thebees`:
 

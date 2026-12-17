@@ -994,6 +994,23 @@ def reserve_of(cfg, name):
     return max(float(other.get("reserve_pct") or 0.0) for seat, other in cfg["seats"].items() if meter_key(cfg, seat) == key)
 
 
+def limit_reserves_of(cfg, name):
+    """{limit_lower: pct} for named sub-limits on `name`'s account: the largest `limit_reserve_pct` across seats on it."""
+    key = meter_key(cfg, name)
+    if key is None:
+        return {}
+    out = {}
+    for seat, other in cfg["seats"].items():
+        if meter_key(cfg, seat) != key:
+            continue
+        for lim, pct in (other.get("limit_reserve_pct") or {}).items():
+            if pct is None:
+                continue
+            low = lim.lower()
+            out[low] = max(out.get(low, 0.0), float(pct))
+    return out
+
+
 def window_row(w):
     return {key: w[key] for key in WINDOW_KEYS}
 
@@ -1027,10 +1044,12 @@ def finish(meter, entry, reason, value, limits=None):
     return summarize(entry, meter, value, limits=limits, status=entry.get("refresh_status", "skipped"), reason=reason)
 
 
-def scored_limits(entry, daily, floor, weight):
+def scored_limits(entry, daily, floor, weight, reserves=None):
     out = {}
+    reserves = reserves or {}
     for name, w in (entry.get("limits") or {}).items():
-        val = weighted(score({"windows": [w]}, daily, floor, reserve_pct=0.0), weight)
+        reserve = reserves.get(name.lower(), 0.0)
+        val = weighted(score({"windows": [w]}, daily, floor, reserve_pct=reserve), weight)
         if isinstance(val, (int, float)) and not finite(val):
             val = FAILED
         out[name] = {**window_row(w), "score": val}
@@ -1072,7 +1091,7 @@ def read_cloud(
     }.get(meter, lambda: missing("no meter configured"))()
     if entry.get("failed"):
         return failed_reading(meter, entry["note"])
-    limits = scored_limits(entry, daily, floor, weight)
+    limits = scored_limits(entry, daily, floor, weight, limit_reserves_of(cfg, name))
     reason, value = judge(entry, daily, floor, reserve_of(cfg, name))
     return finish(meter, entry, reason, weighted(value, weight), limits=limits)
 
@@ -1220,24 +1239,44 @@ def read_shared(cfg, now, seats=None):
 
 
 def propagate_reserved(cfg, rows):
-    """`rows` with every seat reserved on an account where one is. Seats with separate caches can disagree, and the
-    reading that says the reserve is reached wins."""
+    """`rows` with every seat (and named sub-limit) reserved on an account where one is. Seats with separate caches
+    can disagree, and the reading that says the reserve is reached wins."""
     reserved = {meter_key(cfg, name) for name, row in rows.items() if row["score"] == RESERVED}
-
-    def held(row):
-        note = join_notes(row["note"], "another seat on this account is at its reserve")
-        return {**row, "score": RESERVED, "reason": "reserve", "note": note}
-
-    return {
-        name: held(row) if row["score"] != RESERVED and meter_key(cfg, name) in reserved else row
+    reserved_limits = {
+        (meter_key(cfg, name), lim)
         for name, row in rows.items()
+        for lim, w in (row.get("limits") or {}).items()
+        if w.get("score") == RESERVED
     }
+
+    def held(name, row):
+        key = meter_key(cfg, name)
+        out = row
+        if out["score"] != RESERVED and key in reserved:
+            note = join_notes(out["note"], "another seat on this account is at its reserve")
+            out = {**out, "score": RESERVED, "reason": "reserve", "note": note}
+        limits = out.get("limits") or {}
+        if any((key, lim) in reserved_limits and w.get("score") != RESERVED for lim, w in limits.items()):
+            out = {
+                **out,
+                "limits": {
+                    lim: ({**w, "score": RESERVED} if (key, lim) in reserved_limits else w)
+                    for lim, w in limits.items()
+                },
+            }
+        return out
+
+    return {name: held(name, row) for name, row in rows.items()}
 
 
 def with_reserve_siblings(cfg, seats):
     """`seats` and every seat on an account of theirs that keeps a reserve, since any of those can find it reached."""
     _, floor = settings(cfg)
-    keys = {meter_key(cfg, name) for name in cfg["seats"] if name in seats and reserve_of(cfg, name) > floor}
+    keys = {
+        meter_key(cfg, name)
+        for name in cfg["seats"]
+        if name in seats and (reserve_of(cfg, name) > floor or any(v > floor for v in limit_reserves_of(cfg, name).values()))
+    }
     return {name for name in cfg["seats"] if name in seats or meter_key(cfg, name) in keys}
 
 
@@ -1692,7 +1731,10 @@ def format_window(w, prefix=""):
 def describe_windows(reading):
     parts = [format_window(w) for w in reading["windows"]]
     for name, w in sorted((reading.get("limits") or {}).items()):
-        parts.append(format_window(w, name.capitalize()))
+        text = format_window(w, name.capitalize())
+        if w.get("score") == RESERVED:
+            text += " (reserved)"
+        parts.append(text)
     return "; ".join(parts)
 
 

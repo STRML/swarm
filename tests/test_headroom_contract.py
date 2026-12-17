@@ -664,6 +664,43 @@ class ReserveTest(ContractCase):
         self.assertAlmostEqual(fable["score"], 60 - 14, delta=0.1)
         self.assertEqual(json.loads(self.pick().stdout)["harness"], "claude")
 
+    def test_limit_reserve_pct_validates_config(self):
+        for good in ("{fable: 20}", "{fable: 0, opus: 15.5}", "{fable: null}", "null"):
+            with self.subTest(value=good):
+                self.use(f"seats:\n  a: {{kind: claude, limit_reserve_pct: {good}}}\n")
+                self.cfg()
+        for bad in ("20", "[20]", "{fable: -1}", "{fable: 100}", "{fable: true}", "{fable: .nan}", "{'bad key': 20}"):
+            with self.subTest(value=bad):
+                self.use(f"seats:\n  a: {{kind: claude, limit_reserve_pct: {bad}}}\n")
+                with self.assertRaisesRegex(SystemExit, r"seats\.a\.limit_reserve_pct"):
+                    self.cfg()
+
+    def test_limit_reserve_pct_holds_named_limit_without_blocking_other_models_on_seat(self):
+        self.use(
+            SECTION
+            + "seats:\n"
+            + "  claude: {kind: claude, limit_reserve_pct: {fable: 20}}\n"
+            + "  omp: {kind: omp, meter: claude, account: claude}\n"
+            + "models:\n"
+            + "  - {model: claude-fable-5-2, index: 62, seats: [claude, omp], limit: fable}\n"
+            + "  - {model: claude-sonnet-5-5, index: 41, seats: [claude]}\n"
+            + "roles:\n"
+            + "  worker: {min: 40, max: 45}\n"
+            + "  verifier: {min: 56, max: 62, writes: false}\n"
+        )
+        self.limits(week=40, days=2, fable=(80, 2 * DAY))
+        found = self.envelope("--cloud-only")
+        self.assertEqual(found["seats"]["claude"]["limits"]["fable"]["score"], "reserved")
+        self.assertEqual(found["seats"]["omp"]["limits"]["fable"]["score"], "reserved")
+        # Fable verifier is blocked by its limit reserve, while Sonnet worker stays pickable on the same seat.
+        ver = self.thebees("headroom", "--pick", "verifier")
+        self.assertNotEqual(ver.returncode, 0, ver.stdout)
+        wrk = self.thebees("headroom", "--pick", "worker")
+        self.assertEqual(wrk.returncode, 0, wrk.stderr)
+        self.assertEqual(json.loads(wrk.stdout)["model"], "claude-sonnet-5-5")
+        table = self.thebees("headroom", "--cloud-only")
+        self.assertIn("(reserved)", table.stdout)
+
     def test_a_reserve_at_or_under_the_floor_changes_nothing(self):
         for reserve in (0, 3, 5):
             with self.subTest(reserve=reserve):

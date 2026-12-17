@@ -137,6 +137,21 @@ def check_meter(name, entry):
     reserve = entry.get("reserve_pct")
     if reserve is not None and not (is_finite(reserve) and 0 <= reserve < 100):
         raise SystemExit(f"thebees config: seats.{name}.reserve_pct must be a number from 0 to below 100, got {reserve!r}")
+    limit_reserves = entry.get("limit_reserve_pct")
+    if limit_reserves is not None:
+        if not isinstance(limit_reserves, dict):
+            raise SystemExit(
+                f"thebees config: seats.{name}.limit_reserve_pct must be a mapping of limit names to percents, got {limit_reserves!r}"
+            )
+        for lim, pct in limit_reserves.items():
+            if not (isinstance(lim, str) and re.fullmatch(r"[A-Za-z0-9._-]+", lim)):
+                raise SystemExit(
+                    f"thebees config: seats.{name}.limit_reserve_pct key must be a name of letters, digits, dots, underscores and hyphens, got {lim!r}"
+                )
+            if pct is not None and not (is_finite(pct) and 0 <= pct < 100):
+                raise SystemExit(
+                    f"thebees config: seats.{name}.limit_reserve_pct.{lim} must be a number from 0 to below 100, got {pct!r}"
+                )
     account = entry.get("account", "x")
     if not (isinstance(account, str) and re.fullmatch(r"[A-Za-z0-9._-]+", account)):
         raise SystemExit(f"thebees config: seats.{name}.account must be a name of letters, digits, dots, underscores and hyphens, got {account!r}")
