@@ -9,7 +9,7 @@ override. A seat with no data scores null. Each seat reads a meter, chosen by `m
            refreshed live with `claude -p /usage` when older than refresh_minutes
   codex    the newest rate_limits in $CODEX_HOME/sessions, refreshed live with `codex app-server`
            when older than refresh_minutes
-  agy      `agy -p /quota`, cached for five minutes
+  agy      `agy -p /usage --output-format json` (with `/quota` TSV fallback), cached for five minutes
   command  {command: [...]} prints one JSON number, null, "throttled" or "reserved"
 
 Local seats (`local: true`) score by free slots instead; see thebees.local.
@@ -69,6 +69,7 @@ CODEX_FILES = 5
 CLAUDE_WINDOWS = (("five_hour", 5.0), ("seven_day", 168.0))
 AGY_POOL = "Gemini Models"
 AGY_WINDOWS = {"Weekly Limit Remaining": 168.0, "Five Hour Limit Remaining": 5.0}
+AGY_WINDOW_KEYS = {"weekly": 168.0, "5h": 5.0}
 KIND_METERS = {"claude": "claude", "codex": "codex", "agy": "agy"}
 HARNESSES = ("claude", "codex", "omp", "agy")
 DETECT_TIMEOUT = 1
@@ -626,6 +627,74 @@ def read_best_cached_text(cache, now):
     return text, age
 
 
+def _is_valid_agy_quota_output(stdout):
+    """True when `stdout` is either `agy -p /usage --output-format json` JSON or legacy TSV quota text."""
+    stripped = stdout.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            return False
+        if not isinstance(obj, dict):
+            return False
+        cmd = obj.get("command")
+        if isinstance(cmd, dict) and isinstance((cmd.get("data") or {}).get("groups"), list):
+            return True
+        resp = obj.get("response")
+        return isinstance(resp, str) and "Remaining" in resp
+    return "Remaining" in stdout
+
+
+def parse_agy_quota(text, pool, now):
+    """Parse agy quota windows for `pool` from either `/usage --output-format json` or legacy TSV."""
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            cmd = obj.get("command")
+            groups = (cmd.get("data") or {}).get("groups") if isinstance(cmd, dict) else None
+            if isinstance(groups, list):
+                windows = []
+                for group in groups:
+                    if not isinstance(group, dict) or group.get("name") != pool:
+                        continue
+                    for bucket in group.get("buckets") or ():
+                        if not isinstance(bucket, dict):
+                            continue
+                        length_h = AGY_WINDOW_KEYS.get(bucket.get("window")) or AGY_WINDOWS.get(bucket.get("name"))
+                        if length_h is None:
+                            continue
+                        rf = bucket.get("remaining_fraction")
+                        if not finite(rf) or rf < 0.0 or rf > 1.0:
+                            label = bucket.get("name") or bucket.get("window") or "bucket"
+                            raise Unreadable(f"{label} remaining_fraction is {rf!r}, not a fraction in [0, 1]")
+                        reset_raw = bucket.get("reset_time")
+                        resets_at = agy_epoch(reset_raw) if isinstance(reset_raw, str) else None
+                        if reset_raw is not None and not isinstance(reset_raw, str):
+                            raise Unreadable(f"reset_time is {reset_raw!r}, not a string")
+                        windows.append(window({"used_percent": (1.0 - float(rf)) * 100.0, "resets_at": resets_at}, length_h, now))
+                return [w for w in windows if w]
+            resp = obj.get("response")
+            if isinstance(resp, str):
+                text = resp
+    windows = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4 or parts[0] != pool or parts[1] not in AGY_WINDOWS:
+            continue
+        raw_pct = parts[2].rstrip("%")
+        if not re.fullmatch(r"\d+(?:\.\d+)?", raw_pct):
+            raise Unreadable(f"{parts[1]} is {parts[2][:20]!r}, not a percent")
+        pct = float(raw_pct)
+        if not finite(pct) or pct > 100.0:
+            raise Unreadable(f"{parts[1]} is {parts[2][:20]!r}, not a percent")
+        windows.append(window({"used_percent": 100.0 - pct, "resets_at": agy_epoch(parts[3])}, AGY_WINDOWS[parts[1]], now))
+    return [w for w in windows if w]
+
+
 def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True, force=False, started_at=None, cancel=None):
     """(agy's quota table, age in seconds, note, status, reading_ts) from cache while fresh, else asked for again.
 
@@ -659,28 +728,51 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
                 return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed", old_ts
             return "", 0, "", "failed", None
 
+        def _should_fallback_to_quota(rc, out):
+            if rc == 0:
+                return True
+            low = out.lower()
+            return any(tok in low for tok in ("unknown command", "/usage", "output-format", "flag provided"))
+
         def fetch(fallback_text, fallback_age, fallback_ts):
             if cancel is not None and cancel.is_set():
                 return fallback_text, fallback_age, "", "cancelled", fallback_ts
-            try:
-                with tempfile.TemporaryDirectory() as folder:
-                    returncode, stdout, overflow = usage_live.run_bounded_stdout(
-                        [*command, "-p", "/quota"], AGY_TIMEOUT, max_bytes=usage_live.MAX_LIVE_STDOUT, cancel=cancel, cwd=folder,
-                    )
-            except (OSError, subprocess.TimeoutExpired):
+            stdout = ""
+            overflow = False
+            returncode = 1
+            deadline = time.monotonic() + AGY_TIMEOUT
+            for idx, args in enumerate((("-p", "/usage", "--output-format", "json"), ("-p", "/quota"))):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    if cancel is not None and cancel.is_set():
+                        return fallback_text, fallback_age, "", "cancelled", fallback_ts
+                    remember_failure(failed)
+                    if fallback_text:
+                        return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
+                    return "", 0, "", "failed", None
+                try:
+                    with tempfile.TemporaryDirectory() as folder:
+                        returncode, stdout, overflow = usage_live.run_bounded_stdout(
+                            [*command, *args], rem, max_bytes=usage_live.MAX_LIVE_STDOUT, cancel=cancel, cwd=folder,
+                        )
+                except (OSError, subprocess.TimeoutExpired):
+                    if cancel is not None and cancel.is_set():
+                        return fallback_text, fallback_age, "", "cancelled", fallback_ts
+                    remember_failure(failed)
+                    if fallback_text:
+                        return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
+                    return "", 0, "", "failed", None
                 if cancel is not None and cancel.is_set():
                     return fallback_text, fallback_age, "", "cancelled", fallback_ts
-                remember_failure(failed)
-                if fallback_text:
-                    return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
-                return "", 0, "", "failed", None
-            if cancel is not None and cancel.is_set():
-                return fallback_text, fallback_age, "", "cancelled", fallback_ts
-            if overflow:
-                remember_failure(failed)
-                msg = f"live read output exceeded {usage_live.MAX_LIVE_STDOUT // 1024} KB"
-                return (fallback_text, fallback_age, msg, "failed", fallback_ts) if fallback_text else ("", 0, msg, "failed", None)
-            if returncode or "Remaining" not in stdout:
+                if overflow:
+                    remember_failure(failed)
+                    msg = f"live read output exceeded {usage_live.MAX_LIVE_STDOUT // 1024} KB"
+                    return (fallback_text, fallback_age, msg, "failed", fallback_ts) if fallback_text else ("", 0, msg, "failed", None)
+                if returncode == 0 and _is_valid_agy_quota_output(stdout):
+                    break
+                if idx == 0 and not _should_fallback_to_quota(returncode, stdout):
+                    break
+            if returncode or not _is_valid_agy_quota_output(stdout):
                 remember_failure(failed)
                 if fallback_text:
                     return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
@@ -753,24 +845,14 @@ def read_agy(seat_cfg, pool, now, *, cfg=None, refresh_s=None, allow_live=None, 
     text, age, refresh_note, status, reading_ts = _agy_quota_reading(
         command, now, max_age=max_age, allow_live=can_live, force=force, started_at=started_at, cancel=cancel,
     )
-    windows = []
-    for line in text.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 4 or parts[0] != pool or parts[1] not in AGY_WINDOWS:
-            continue
-        if not parts[2].rstrip("%").isdigit():
-            raise Unreadable(f"{parts[1]} is {parts[2][:20]!r}, not a percent")
-        windows.append(window(
-            {"used_percent": 100 - int(parts[2].rstrip("%")), "resets_at": agy_epoch(parts[3])}, AGY_WINDOWS[parts[1]], now
-        ))
-    windows = [w for w in windows if w]
+    windows = parse_agy_quota(text, pool, now)
     if windows:
         return {"windows": windows, "age_s": age, "reading_at": reading_ts, "source": "live", "note": refresh_note, "refresh_status": status}
     if status in ("busy", "cancelled"):
         return {**missing("live refresh already in progress" if status == "busy" else "live refresh cancelled"), "refresh_status": status}
     if not force and not can_live:
         return {**missing("live refresh disabled; no cached agy quota"), "refresh_status": status}
-    note = f"`agy -p /quota` gave no {pool} windows"
+    note = f"`agy -p /usage` gave no {pool} windows"
     if refresh_note:
         note = join_notes(note, refresh_note)
     elif now - mtime(agy_cache_paths(command)[1]) < AGY_FAIL_SECS:

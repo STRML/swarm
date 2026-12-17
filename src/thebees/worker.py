@@ -973,6 +973,29 @@ class Worker:
             return
         self.record_turn(stdout, self.session())
 
+    def probe_agy_context(self, sid):
+        """Query live session context fill for an agy writing seat via `agy acp` `/usage` (no model call).
+
+        Fail-open: returns None if the binary predates `agy acp /usage`, times out, or errors.
+        """
+        seat = getattr(self, "seat", {})
+        if not sid or seat.get("kind") != "agy" or not thebees_config.writes(seat):
+            return None
+        if getattr(self, "cold_context_tokens", 0.0) <= 0 or thebees_config.is_local(seat):
+            return None
+        cmd = list(seat.get("command") or ["agy"])
+        try:
+            isolate.refuse_terminator(cmd, "the seat's command")
+        except ValueError:
+            return None
+        info, _ = usage_live.ask_agy_acp_usage(
+            cmd, session_id=sid, cwd=getattr(self, "workspace", None), timeout=5.0, env=base_env(self, sid),
+        )
+        if not isinstance(info, dict):
+            return None
+        ctx = info.get("context_tokens")
+        return ctx if isinstance(ctx, int) and ctx > 0 else None
+
     def record_turn(self, stdout, resumed, *, save=True, count_turn=True):
         parsed = parse_output(stdout)
         rotating = getattr(self, "cold_rotating", False)
@@ -980,6 +1003,10 @@ class Worker:
         commit_session = save and (not rotating or bool(sid))
         if commit_session:
             self.save_session(sid)
+            if count_turn and parsed["peak_context"] is None and (sid or resumed) and hasattr(self, "probe_agy_context"):
+                probed = self.probe_agy_context(sid or resumed)
+                if probed is not None:
+                    parsed["peak_context"] = probed
             if count_turn and parsed["peak_context"] is not None:
                 self.save_context(sid or resumed, parsed["peak_context"])
             elif rotating and sid:
