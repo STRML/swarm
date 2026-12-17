@@ -23,6 +23,11 @@ class _MockDiscordState:
             "tok-bob": {"id": "100000000000000002", "username": "bob-queens-bot", "bot": True},
         }
         self.channels: dict[str, list[dict]] = {}
+        self.known_channels: set[str] = {
+            "123456789012345678",
+            "987654321098765432",
+            "223456789012345678",
+        }
         self.threads: dict[str, dict] = {}
         self.pins: dict[str, list[str]] = {}
         self.uploads: list[tuple[str, bytes]] = []
@@ -33,7 +38,9 @@ class _MockDiscordState:
         self.fail_get_502_once = False
         self.forbid_pins = False
         self.forbid_threads = False
-        self.lock = threading.RLock()
+        self.forbid_thread_post_tokens: set[str] = set()
+        self.fail_thread_create_500_once = False
+        self.lock = threading.Lock()
 
     def alloc_id(self) -> str:
         with self.lock:
@@ -120,19 +127,27 @@ class _MockDiscordHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, list(reversed(pinned)))
             return
         if len(parts) == 3 and parts[0] == "channels" and parts[2] == "messages":
+            cid = parts[1]
             with self.state.lock:
                 if self.state.fail_get_502_once:
                     self.state.fail_get_502_once = False
                     self._send_json(502, {"message": "Bad Gateway"})
                     return
-                msgs = list(self.state.channels.get(parts[1], []))
+                if cid not in self.state.known_channels and cid not in self.state.threads:
+                    self._send_json(404, {"code": 10003, "message": "Unknown Channel"})
+                    return
+                msgs = list(self.state.channels.get(cid, []))
             qs = urllib.parse.parse_qs(parsed.query)
             after = int(qs["after"][0]) if "after" in qs else 0
+            before = int(qs["before"][0]) if "before" in qs else 0
             limit = int(qs["limit"][0]) if "limit" in qs else 100
             if after > 0:
                 # Discord `after` returns the oldest `limit` messages strictly after `after`, newest-first
                 newer = [m for m in msgs if int(m["id"]) > after][:limit]
                 self._send_json(200, list(reversed(newer)))
+            elif before > 0:
+                older = [m for m in msgs if int(m["id"]) < before]
+                self._send_json(200, list(reversed(older))[:limit])
             else:
                 self._send_json(200, list(reversed(msgs))[:limit])
             return
@@ -171,6 +186,10 @@ class _MockDiscordHandler(http.server.BaseHTTPRequestHandler):
             cid, mid = parts[1], parts[3]
             payload = self._read_body_payload()
             with self.state.lock:
+                if self.state.fail_thread_create_500_once:
+                    self.state.fail_thread_create_500_once = False
+                    self._send_json(500, {"message": "Internal Server Error"})
+                    return
                 if self.state.forbid_threads:
                     self._send_json(403, {"message": "Missing Permissions"})
                     return
@@ -183,6 +202,7 @@ class _MockDiscordHandler(http.server.BaseHTTPRequestHandler):
                     "parent_id": cid,
                     "name": payload.get("name") or "room",
                     "archived": False,
+                    "locked": False,
                     "message_count": 0,
                     "last_message_id": None,
                 }
@@ -194,14 +214,22 @@ class _MockDiscordHandler(http.server.BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[0] == "channels" and parts[2] == "messages":
             cid = parts[1]
             payload = self._read_body_payload()
+            tok = (self.headers.get("Authorization") or "")[4:]
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+            new_id = self.state.alloc_id()
             with self.state.lock:
+                if cid not in self.state.known_channels and cid not in self.state.threads:
+                    self._send_json(404, {"code": 10003, "message": "Unknown Channel"})
+                    return
                 thread_obj = self.state.threads.get(cid)
+                if thread_obj is not None and tok in self.state.forbid_thread_post_tokens:
+                    self._send_json(403, {"code": 50013, "message": "Missing Permissions"})
+                    return
                 if thread_obj is not None and thread_obj.get("archived"):
                     self._send_json(400, {"code": 50083, "message": "Thread is archived"})
                     return
                 msg = {
-                    "id": self.state.alloc_id(),
+                    "id": new_id,
                     "channel_id": cid,
                     "author": dict(bot),
                     "embeds": payload.get("embeds") or [],
@@ -230,6 +258,9 @@ class _MockDiscordHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(404, {"message": "Unknown Channel"})
                     return
                 if "archived" in payload:
+                    if thread_obj.get("locked"):
+                        self._send_json(403, {"message": "Thread is locked"})
+                        return
                     thread_obj["archived"] = bool(payload["archived"])
             self._send_json(200, thread_obj)
             return
@@ -638,11 +669,16 @@ class TestQueensDiscord(unittest.TestCase):
             "embeds": [{**orig_msg["embeds"][0], "description": "TAMPERED"}],
         }
         self.state.channels[app_tid].extend([wh_msg, human_msg, tampered])
-        # Tampered room starter card in parent channel (bad fp8) must also be ignored
+        # Tampered room starter card in parent channel (bad fp8 even WITH attached thread) must be ignored
+        forged_tid = self.state.alloc_id()
+        forged_thread = {"id": forged_tid, "parent_id": chan, "name": "repo:org/app", "archived": False}
+        self.state.threads[forged_tid] = forged_thread
+        self.state.channels[forged_tid] = [{**orig_msg, "id": self.state.alloc_id(), "channel_id": forged_tid}]
         bad_starter = {
-            "id": self.state.alloc_id(),
+            "id": forged_tid,
             "author": dict(self.state.bots["tok-bob"]),
             "embeds": [{"footer": {"text": "thebees room · repo:org/app · fp:00000000"}, "description": "forged"}],
+            "thread": forged_thread,
             "timestamp": now_iso,
         }
         self.state.channels[chan].append(bad_starter)
@@ -842,12 +878,147 @@ class TestQueensDiscord(unittest.TestCase):
             flat_m = alice_no_perm.call("POST", "/v1/rooms/task-b/messages", {
                 "from": "alice:api", "kind": "fyi", "body": "flat fallback",
             })
+            # Second post does not even attempt thread creation again (_can_create_threads is False)
+            flat_m2 = alice_no_perm.call("POST", "/v1/rooms/task-c/messages", {
+                "from": "alice:api", "kind": "fyi", "body": "second flat",
+            })
         self.assertIn("falling back to flat channel", err_buf.getvalue())
-        self.assertEqual(len(self.state.channels[chan2]), 1)
+        self.assertEqual(len(self.state.channels[chan2]), 2)
+        self.assertTrue(alice_no_perm.use_threads)
+        self.assertFalse(alice_no_perm._can_create_threads)
         self.assertEqual(
             [m["id"] for m in alice_no_perm.call("GET", "/v1/rooms/task-b/messages")["messages"]],
             [flat_m["id"]],
         )
+        self.assertEqual(
+            [m["id"] for m in alice_no_perm.call("GET", "/v1/rooms/task-c/messages")["messages"]],
+            [flat_m2["id"]],
+        )
+
+    def test_room_threads_resilience_cursors_races_and_chaos_matrix(self) -> None:
+        chan = "123456789012345678"
+        url = f"discord://{chan}?ttl=300&poll=1"
+
+        def mk(tok: str) -> queens_discord.DiscordClient:
+            return queens_discord.DiscordClient(url, token=tok, api_base=self.api_base, sse_timeout=0.02)
+
+        # 1. Transient 500 on thread create cleans up orphan starter; retry succeeds for after>0 & events()
+        cursor0 = int(self.state.alloc_id())
+        self.state.fail_thread_create_500_once = True
+        with self.assertRaises(queens.QueensError) as c500:
+            mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "lost"})
+        self.assertEqual(c500.exception.status, 500)
+        self.assertEqual(len(self.state.channels.get(chan, [])), 0)
+        r1 = mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "retry-1"})
+        r2 = mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "retry-2"})
+        # Fresh after>0 reader (kills M13) and cached after>0 reader (kills M6)
+        reader = mk("tok-bob")
+        self.assertEqual([m["body"] for m in reader.call("GET", f"/v1/rooms/task-500/messages?after={cursor0}")["messages"]], ["retry-1", "retry-2"])
+        r3 = mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "retry-3"})
+        self.assertEqual([m["body"] for m in reader.events("task-500", after=r2["id"])], ["retry-3"])
+        self.assertEqual(r3["body"], "retry-3")
+
+        # Human/webhook noise inside thread must NOT inflate `rooms` count (verified-only)
+        tid_500 = next(iter(self.state.threads))
+        self.state.channels[tid_500].append({
+            "id": self.state.alloc_id(), "channel_id": tid_500,
+            "author": {"id": "999", "username": "human", "bot": False},
+            "content": "nice!", "embeds": [], "timestamp": queens_discord._now_iso(),
+        })
+        rooms_list = reader.call("GET", "/v1/rooms")["rooms"]
+        self.assertEqual(next(r["messages"] for r in rooms_list if r["room"] == "task-500"), 3)
+
+        # 2. Thread deleted while starter stays -> 404 fallback posts flat, rooms & after>0 readers still work (kills M2, M12)
+        self.state.threads.pop(tid_500)
+        self.state.channels.pop(tid_500)
+        r4 = mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "after-delete"})
+        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", f"/v1/rooms/task-500/messages?after={r3['id']}")["messages"]], ["after-delete"])
+        self.assertEqual(r4["body"], "after-delete")
+        # `rooms` must not crash on the deleted thread
+        self.assertGreaterEqual(len(mk("tok-bob").call("GET", "/v1/rooms")["rooms"]), 1)
+
+        # 3. Bob lacks SEND_MESSAGES_IN_THREADS -> 403 fallback does NOT blind Bob or Alice's cursor reads (kills M3)
+        self.state.forbid_thread_post_tokens.add("tok-bob")
+        alice = mk("tok-alice")
+        bob = mk("tok-bob")
+        m1 = alice.call("POST", "/v1/rooms/task-403/messages", {"from": "alice:api", "kind": "fyi", "body": "m1"})
+        with mock.patch("sys.stderr", io.StringIO()):
+            m2 = bob.call("POST", "/v1/rooms/task-403/messages", {"from": "bob:ui", "kind": "fyi", "body": "m2-bob-flat"})
+        self.assertEqual([m["body"] for m in alice.call("GET", f"/v1/rooms/task-403/messages?after={m1['id']}")["messages"]], ["m2-bob-flat"])
+        m3 = alice.call("POST", "/v1/rooms/task-403/messages", {"from": "alice:api", "kind": "fyi", "body": "m3-alice-thread"})
+        self.assertEqual([m["body"] for m in bob.call("GET", f"/v1/rooms/task-403/messages?after={m2['id']}")["messages"]], ["m3-alice-thread"])
+        self.assertEqual([m["body"] for m in bob.call("GET", "/v1/rooms/task-403/messages")["messages"]], ["m1", "m2-bob-flat", "m3-alice-thread"])
+        self.assertEqual(m3["body"], "m3-alice-thread")
+        self.state.forbid_thread_post_tokens.discard("tok-bob")
+
+        # 4. Locked + archived thread (persistent 400) falls back to parent without locking out writes
+        tid_403 = alice._room_threads["task-403"][0]
+        self.state.threads[tid_403]["archived"] = True
+        self.state.threads[tid_403]["locked"] = True
+        with mock.patch("sys.stderr", io.StringIO()):
+            m4 = alice.call("POST", "/v1/rooms/task-403/messages", {"from": "alice:api", "kind": "fyi", "body": "after-lock"})
+        self.assertEqual([m["body"] for m in bob.call("GET", f"/v1/rooms/task-403/messages?after={m3['id']}")["messages"]], ["after-lock"])
+        self.assertEqual(m4["body"], "after-lock")
+
+        # 5. Concurrent first-post race creates 2 starter threads -> cached watcher discovers 2nd thread & oldest-first wins (kills M7, M9)
+        carol = mk("tok-alice")
+        racer = mk("tok-bob")
+        c_cursor = int(self.state.alloc_id())
+        orig_scan = racer._scan_room_threads
+        raced: dict[str, object] = {}
+
+        def racing_scan(raw_parent=None):
+            res = orig_scan(raw_parent)
+            if not raced:
+                raced["m1"] = alice.call("POST", "/v1/rooms/task-race/messages", {"from": "alice:api", "kind": "fyi", "body": "m1-alice"})
+                raced["poll1"] = [m["body"] for m in carol.call("GET", f"/v1/rooms/task-race/messages?after={c_cursor}")["messages"]]
+                with racer._room_lock:
+                    racer._room_threads.clear()
+            return res
+
+        racer._scan_room_threads = racing_scan
+        racer.call("POST", "/v1/rooms/task-race/messages", {"from": "bob:ui", "kind": "fyi", "body": "m2-bob"})
+        self.assertEqual(raced["poll1"], ["m1-alice"])
+        self.assertEqual(
+            [m["body"] for m in carol.call("GET", f"/v1/rooms/task-race/messages?after={raced['m1']['id']}")["messages"]],
+            ["m2-bob"],
+        )
+        # Fresh client converges on oldest starter (Alice's, not Bob's) and Bob posting does NOT PATCH Alice's starter
+        fresh_bob = mk("tok-bob")
+        orig_patch = fresh_bob._discord_request
+        patch_paths: list[str] = []
+
+        def spy_req(method, path, **kw):
+            if method == "PATCH":
+                patch_paths.append(path)
+            return orig_patch(method, path, **kw)
+
+        with mock.patch.object(fresh_bob, "_discord_request", side_effect=spy_req):
+            fresh_bob.call("POST", "/v1/rooms/task-race/messages", {"from": "bob:ui", "kind": "fyi", "body": "m3-bob-converged"})
+        self.assertEqual(patch_paths, [])
+        alice_race_tid = alice._room_threads["task-race"][0]
+        self.assertIn("m3-bob-converged", [m["embeds"][0]["description"] for m in self.state.channels[alice_race_tid]])
+
+        # 6. >100 parent messages after starter card: fresh client paginates `before=` and reuses existing thread (no split)
+        m_old = mk("tok-alice").call("POST", "/v1/rooms/task-deep/messages", {"from": "alice:api", "kind": "fyi", "body": "deep-1"})
+        for i in range(105):
+            self.state.channels[chan].append({
+                "id": self.state.alloc_id(), "channel_id": chan,
+                "author": {"id": "5", "username": "human", "bot": False},
+                "content": f"chat {i}", "embeds": [], "timestamp": queens_discord._now_iso(),
+            })
+        mk("tok-bob").call("POST", "/v1/rooms/task-deep/messages", {"from": "bob:ui", "kind": "fyi", "body": "deep-2"})
+        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", "/v1/rooms/task-deep/messages")["messages"]], ["deep-1", "deep-2"])
+        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", f"/v1/rooms/task-deep/messages?after={m_old['id']}")["messages"]], ["deep-2"])
+        rooms_deep = mk("tok-bob").call("GET", "/v1/rooms")["rooms"]
+        self.assertEqual(next(r["messages"] for r in rooms_deep if r["room"] == "task-deep"), 2)
+
+        # 7. `_clamp_preview` never emits an unbalanced code fence at boundary lengths
+        for prefix_len in range(40, 50):
+            sample = "a" * prefix_len + "```\ncode line\nmore code\n```\ntrailing"
+            clamped = queens_discord._clamp_preview(sample, 50)
+            self.assertLessEqual(len(clamped), 50)
+            self.assertEqual(clamped.count("```") % 2, 0, f"unbalanced fence for prefix_len={prefix_len}: {clamped!r}")
 
 
 if __name__ == "__main__":
