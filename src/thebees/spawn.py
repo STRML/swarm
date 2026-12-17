@@ -192,7 +192,7 @@ def pick_seat(cfg, args, r, now=None, mode=READ, scores=None):
         seat = local.pick_only(cfg, args, local.status(r, cfg, skip=(args.room, args.agent)), needs_tools=needs_tools)
     elif args.harness:
         local.check_named(r, cfg, args)
-        entry = {} if args.model else thebees_config.band_model(cfg, args.role, args.harness)
+        entry = {} if args.model else thebees_config.named_seat_model(cfg, args.role, args.harness)
         seat = {
             "harness": args.harness,
             "model": args.model or entry.get("model"),
