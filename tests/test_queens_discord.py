@@ -654,7 +654,6 @@ class TestQueensDiscord(unittest.TestCase):
         alice.call("PUT", "/v1/queens/alice:api", {"repos": ["org/app"], "env": "staging", "summary": "still mine", "status": "working"})
         self.assertEqual(self.state.payloads[-1]["attachments"][0]["id"], 0)
 
-        # CRLF body normalizes cleanly to LF and verifies on read (inside room thread)
         good = alice.call("POST", "/v1/rooms/repo:org/app/messages", {
             "from": "alice:api", "kind": "fyi", "body": "clean\r\nline2",
         })
@@ -669,7 +668,6 @@ class TestQueensDiscord(unittest.TestCase):
             "embeds": [{**orig_msg["embeds"][0], "description": "TAMPERED"}],
         }
         self.state.channels[app_tid].extend([wh_msg, human_msg, tampered])
-        # Tampered room starter card in parent channel (bad fp8 even WITH attached thread) must be ignored
         forged_tid = self.state.alloc_id()
         forged_thread = {"id": forged_tid, "parent_id": chan, "name": "repo:org/app", "archived": False}
         self.state.threads[forged_tid] = forged_thread
@@ -806,14 +804,12 @@ class TestQueensDiscord(unittest.TestCase):
         self.assertEqual(msg_embed["title"], "wide")
         self.assertNotIn("thumbnail", msg_embed)
 
-        # Starter card in parent channel shows the latest message preview and updates in place
         starter_msg = next(m for m in self.state.channels[chan] if m["id"] == thread_id)
         starter_embed = starter_msg["embeds"][0]
         self.assertEqual(starter_embed["author"]["name"], "🧵 mlx-sushi")
         self.assertEqual(starter_embed["title"], "wide")
         self.assertIn("**baseline_clean** — `baseline`", starter_embed["description"])
 
-        # Legacy v1 JSON-footer messages in parent channel still backfill cleanly alongside room thread messages
         v1_body = "legacy v1 message"
         v1_meta = {"r": "mlx-sushi", "f": "alice:api", "k": "fyi", "to": [], "cc": [], "tp": "old", "rf": {}}
         v1_fp8 = queens_discord.canonical_fingerprint("msg", {**v1_meta, "a": "100000000000000001", "b": v1_body})[:8]
@@ -835,7 +831,6 @@ class TestQueensDiscord(unittest.TestCase):
         alice = queens_discord.DiscordClient(url, token="tok-alice", api_base=self.api_base)
         bob = queens_discord.DiscordClient(url, token="tok-bob", api_base=self.api_base)
 
-        # Alice creates room `task-a` -> 1 starter card in parent channel + 1 thread with chronological posts
         m1 = alice.call("POST", "/v1/rooms/task-a/messages", {
             "from": "alice:api", "kind": "fyi", "topic": "step-1", "body": "initial baseline",
         })
@@ -844,14 +839,12 @@ class TestQueensDiscord(unittest.TestCase):
         tid = next(iter(self.state.threads))
         self.assertEqual(len(self.state.channels[tid]), 1)
 
-        # Bob posts into the SAME room thread without failing on starter-card PATCH ownership
         m2 = bob.call("POST", "/v1/rooms/task-a/messages", {
             "from": "bob:ui", "to": ["alice:api"], "kind": "handoff", "topic": "step-2", "body": "bob reply in thread",
         })
         self.assertEqual(len(self.state.channels[chan]), 1)
         self.assertEqual(len(self.state.channels[tid]), 2)
 
-        # Simulate thread auto-archive -> Alice's next post unarchives transparently and refreshes starter card
         self.state.threads[tid]["archived"] = True
         m3 = alice.call("POST", "/v1/rooms/task-a/messages", {
             "from": "alice:api", "kind": "fyi", "topic": "step-3", "body": "after unarchive",
@@ -862,14 +855,12 @@ class TestQueensDiscord(unittest.TestCase):
         self.assertEqual(starter_embed["title"], "step-3")
         self.assertEqual(starter_embed["description"], "after unarchive")
 
-        # Both Alice and Bob read all 3 chronological messages in order, and `rooms` reports exact count
         tail_bob = bob.call("GET", "/v1/rooms/task-a/messages")["messages"]
         self.assertEqual([m["id"] for m in tail_bob], [m1["id"], m2["id"], m3["id"]])
         rooms = bob.call("GET", "/v1/rooms")["rooms"]
         self.assertEqual(rooms[0]["room"], "task-a")
         self.assertEqual(rooms[0]["messages"], 3)
 
-        # 403 on thread creation falls back cleanly to flat parent channel and cleans up orphaned starter
         chan2 = "223456789012345678"
         self.state.forbid_threads = True
         alice_no_perm = queens_discord.DiscordClient(f"discord://{chan2}?ttl=300&poll=1", token="tok-alice", api_base=self.api_base)
@@ -878,7 +869,6 @@ class TestQueensDiscord(unittest.TestCase):
             flat_m = alice_no_perm.call("POST", "/v1/rooms/task-b/messages", {
                 "from": "alice:api", "kind": "fyi", "body": "flat fallback",
             })
-            # Second post does not even attempt thread creation again (_can_create_threads is False)
             flat_m2 = alice_no_perm.call("POST", "/v1/rooms/task-c/messages", {
                 "from": "alice:api", "kind": "fyi", "body": "second flat",
             })
@@ -902,7 +892,6 @@ class TestQueensDiscord(unittest.TestCase):
         def mk(tok: str) -> queens_discord.DiscordClient:
             return queens_discord.DiscordClient(url, token=tok, api_base=self.api_base, sse_timeout=0.02)
 
-        # 1. Transient 500 on thread create cleans up orphan starter; retry succeeds for after>0 & events()
         cursor0 = int(self.state.alloc_id())
         self.state.fail_thread_create_500_once = True
         with self.assertRaises(queens.QueensError) as c500:
@@ -911,14 +900,12 @@ class TestQueensDiscord(unittest.TestCase):
         self.assertEqual(len(self.state.channels.get(chan, [])), 0)
         r1 = mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "retry-1"})
         r2 = mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "retry-2"})
-        # Fresh after>0 reader (kills M13) and cached after>0 reader (kills M6)
         reader = mk("tok-bob")
         self.assertEqual([m["body"] for m in reader.call("GET", f"/v1/rooms/task-500/messages?after={cursor0}")["messages"]], ["retry-1", "retry-2"])
         r3 = mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "retry-3"})
         self.assertEqual([m["body"] for m in reader.events("task-500", after=r2["id"])], ["retry-3"])
         self.assertEqual(r3["body"], "retry-3")
 
-        # Human/webhook noise inside thread must NOT inflate `rooms` count (verified-only)
         tid_500 = next(iter(self.state.threads))
         self.state.channels[tid_500].append({
             "id": self.state.alloc_id(), "channel_id": tid_500,
@@ -928,22 +915,23 @@ class TestQueensDiscord(unittest.TestCase):
         rooms_list = reader.call("GET", "/v1/rooms")["rooms"]
         self.assertEqual(next(r["messages"] for r in rooms_list if r["room"] == "task-500"), 3)
 
-        # 2. Thread deleted while starter stays -> 404 fallback posts flat, rooms & after>0 readers still work (kills M2, M12)
         self.state.threads.pop(tid_500)
         self.state.channels.pop(tid_500)
-        r4 = mk("tok-alice").call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "after-delete"})
+        writer_404 = mk("tok-alice")
+        r4 = writer_404.call("POST", "/v1/rooms/task-500/messages", {"from": "alice:api", "kind": "fyi", "body": "after-delete"})
+        self.assertIn(tid_500, writer_404._unwritable_threads)
         self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", f"/v1/rooms/task-500/messages?after={r3['id']}")["messages"]], ["after-delete"])
         self.assertEqual(r4["body"], "after-delete")
-        # `rooms` must not crash on the deleted thread
         self.assertGreaterEqual(len(mk("tok-bob").call("GET", "/v1/rooms")["rooms"]), 1)
 
-        # 3. Bob lacks SEND_MESSAGES_IN_THREADS -> 403 fallback does NOT blind Bob or Alice's cursor reads (kills M3)
         self.state.forbid_thread_post_tokens.add("tok-bob")
         alice = mk("tok-alice")
         bob = mk("tok-bob")
         m1 = alice.call("POST", "/v1/rooms/task-403/messages", {"from": "alice:api", "kind": "fyi", "body": "m1"})
+        tid_403 = alice._room_threads["task-403"][0]
         with mock.patch("sys.stderr", io.StringIO()):
             m2 = bob.call("POST", "/v1/rooms/task-403/messages", {"from": "bob:ui", "kind": "fyi", "body": "m2-bob-flat"})
+        self.assertIn(tid_403, bob._unwritable_threads)
         self.assertEqual([m["body"] for m in alice.call("GET", f"/v1/rooms/task-403/messages?after={m1['id']}")["messages"]], ["m2-bob-flat"])
         m3 = alice.call("POST", "/v1/rooms/task-403/messages", {"from": "alice:api", "kind": "fyi", "body": "m3-alice-thread"})
         self.assertEqual([m["body"] for m in bob.call("GET", f"/v1/rooms/task-403/messages?after={m2['id']}")["messages"]], ["m3-alice-thread"])
@@ -951,16 +939,14 @@ class TestQueensDiscord(unittest.TestCase):
         self.assertEqual(m3["body"], "m3-alice-thread")
         self.state.forbid_thread_post_tokens.discard("tok-bob")
 
-        # 4. Locked + archived thread (persistent 400) falls back to parent without locking out writes
-        tid_403 = alice._room_threads["task-403"][0]
         self.state.threads[tid_403]["archived"] = True
         self.state.threads[tid_403]["locked"] = True
         with mock.patch("sys.stderr", io.StringIO()):
             m4 = alice.call("POST", "/v1/rooms/task-403/messages", {"from": "alice:api", "kind": "fyi", "body": "after-lock"})
+        self.assertIn(tid_403, alice._unwritable_threads)
         self.assertEqual([m["body"] for m in bob.call("GET", f"/v1/rooms/task-403/messages?after={m3['id']}")["messages"]], ["after-lock"])
         self.assertEqual(m4["body"], "after-lock")
 
-        # 5. Concurrent first-post race creates 2 starter threads -> cached watcher discovers 2nd thread & oldest-first wins (kills M7, M9)
         carol = mk("tok-alice")
         racer = mk("tok-bob")
         c_cursor = int(self.state.alloc_id())
@@ -983,7 +969,6 @@ class TestQueensDiscord(unittest.TestCase):
             [m["body"] for m in carol.call("GET", f"/v1/rooms/task-race/messages?after={raced['m1']['id']}")["messages"]],
             ["m2-bob"],
         )
-        # Fresh client converges on oldest starter (Alice's, not Bob's) and Bob posting does NOT PATCH Alice's starter
         fresh_bob = mk("tok-bob")
         orig_patch = fresh_bob._discord_request
         patch_paths: list[str] = []
@@ -997,9 +982,51 @@ class TestQueensDiscord(unittest.TestCase):
             fresh_bob.call("POST", "/v1/rooms/task-race/messages", {"from": "bob:ui", "kind": "fyi", "body": "m3-bob-converged"})
         self.assertEqual(patch_paths, [])
         alice_race_tid = alice._room_threads["task-race"][0]
+        bob_race_tid = racer._room_threads["task-race"][0]
         self.assertIn("m3-bob-converged", [m["embeds"][0]["description"] for m in self.state.channels[alice_race_tid]])
 
-        # 6. >100 parent messages after starter card: fresh client paginates `before=` and reuses existing thread (no split)
+        fresh_bob._unwritable_threads.add(alice_race_tid)
+        fresh_bob.call("POST", "/v1/rooms/task-race/messages", {"from": "bob:ui", "kind": "fyi", "body": "m4-alt-thread"})
+        self.assertIn("m4-alt-thread", [m["embeds"][0]["description"] for m in self.state.channels[bob_race_tid]])
+
+        same1, same2 = mk("tok-alice"), mk("tok-alice")
+        orig_same_scan = same2._scan_room_threads
+        same_raced: dict[str, object] = {}
+
+        def same_bot_race(raw_parent=None):
+            res = orig_same_scan(raw_parent)
+            if not same_raced:
+                same_raced["m1"] = same1.call("POST", "/v1/rooms/task-same/messages", {"from": "alice:a", "kind": "fyi", "body": "same-1"})
+                with same2._room_lock:
+                    same2._room_threads.pop("task-same", None)
+            return res
+
+        same2._scan_room_threads = same_bot_race
+        sm2 = same2.call("POST", "/v1/rooms/task-same/messages", {"from": "alice:b", "kind": "fyi", "body": "same-2"})
+        same2._scan_room_threads = orig_same_scan
+        same2.call("POST", "/v1/rooms/task-same/messages", {"from": "alice:b", "kind": "fyi", "body": "same-3"})
+        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", "/v1/rooms/task-same/messages")["messages"]], ["same-1", "same-2", "same-3"])
+        self.assertEqual([m["body"] for m in mk("tok-bob").call("GET", f"/v1/rooms/task-same/messages?after={sm2['id']}")["messages"]], ["same-3"])
+
+        # Starter validation: missing/mismatched thread, wrong parent_id, locked ordering, and per-room cap
+        valid_emb, _, _ = queens_discord._build_room_starter_embed("task-cap", "100000000000000001", "alice:a", "fyi", "", "body", [])
+        base_author = dict(self.state.bots["tok-alice"])
+        s_bad_id = self.state.alloc_id()
+        s_bad_parent = self.state.alloc_id()
+        s_locked = self.state.alloc_id()
+        s_open = [self.state.alloc_id() for _ in range(5)]
+        synthetic = [
+            {"id": self.state.alloc_id(), "author": base_author, "embeds": [valid_emb]},
+            {"id": s_bad_id, "author": base_author, "embeds": [valid_emb], "thread": {"id": self.state.alloc_id(), "parent_id": chan}},
+            {"id": s_bad_parent, "author": base_author, "embeds": [valid_emb], "thread": {"id": s_bad_parent, "parent_id": "999999999999999999"}},
+            {"id": s_locked, "author": base_author, "embeds": [valid_emb], "thread": {"id": s_locked, "parent_id": chan, "locked": True}},
+            *[{"id": sid, "author": base_author, "embeds": [valid_emb], "thread": {"id": sid, "parent_id": chan, "locked": False}} for sid in s_open],
+        ]
+        found_cap = mk("tok-bob")._collect_room_starters(synthetic)["task-cap"]
+        self.assertEqual([q[0] for q in found_cap], s_open[:queens_discord.MAX_ROOM_STARTERS])
+        found_lock = mk("tok-bob")._collect_room_starters([synthetic[3], synthetic[4]])["task-cap"]
+        self.assertEqual([q[0] for q in found_lock], [s_open[0], s_locked])
+
         m_old = mk("tok-alice").call("POST", "/v1/rooms/task-deep/messages", {"from": "alice:api", "kind": "fyi", "body": "deep-1"})
         for i in range(105):
             self.state.channels[chan].append({
@@ -1013,7 +1040,21 @@ class TestQueensDiscord(unittest.TestCase):
         rooms_deep = mk("tok-bob").call("GET", "/v1/rooms")["rooms"]
         self.assertEqual(next(r["messages"] for r in rooms_deep if r["room"] == "task-deep"), 2)
 
-        # 7. `_clamp_preview` never emits an unbalanced code fence at boundary lengths
+        idle_w = mk("tok-bob")
+        idle_cursor = int(self.state.alloc_id())
+        idle_w.call("GET", f"/v1/rooms/task-empty/messages?after={idle_cursor}")
+        get_calls: list[str] = []
+        orig_idle_req = idle_w._discord_request
+
+        def spy_idle(method, path, **kw):
+            if method == "GET":
+                get_calls.append(path)
+            return orig_idle_req(method, path, **kw)
+
+        with mock.patch.object(idle_w, "_discord_request", side_effect=spy_idle):
+            idle_w.call("GET", f"/v1/rooms/task-empty/messages?after={idle_cursor}")
+        self.assertEqual(len(get_calls), 1)
+
         for prefix_len in range(40, 50):
             sample = "a" * prefix_len + "```\ncode line\nmore code\n```\ntrailing"
             clamped = queens_discord._clamp_preview(sample, 50)
