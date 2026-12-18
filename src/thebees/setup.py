@@ -13,7 +13,7 @@ from thebees import rates, store, swarm_alias
 
 HARNESSES = ("claude", "codex", "omp", "agy")
 # Starter models, each at its vendor's API-default effort (never xhigh or max): the cheapest set from examples/config.yaml
-# that lets any one detected harness fill the worker, deep and verifier bands (claude and codex also take simple work).
+# that lets any one detected harness fill the worker, deep, verifier and verifier-lite bands (claude and codex also take simple work).
 # A harness without an entry is used through `spawn --harness`.
 STARTER_MODELS = {
     "claude": [
@@ -26,7 +26,10 @@ STARTER_MODELS = {
         {"model": "gpt-*-sol", "index": 55, "effort": "medium"},
         {"model": "gpt-*-astra", "index": 61, "effort": "medium"},
     ],
-    "agy": [{"model": "gemini-4-neon-high", "index": 58}],
+    "agy": [
+        {"model": "gemini-helium-high", "index": 51},
+        {"model": "gemini-4-neon-high", "index": 58},
+    ],
 }
 STARTER_ROLES = {
     "simple": {"min": 24, "max": 40},

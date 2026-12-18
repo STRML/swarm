@@ -4,7 +4,7 @@ A subscription does not bill these prices, but they track how fast each model us
 import re
 from typing import NamedTuple
 
-AS_OF = "2026-12-14"
+AS_OF = "2026-12-18"
 # Share of fresh input, cached input and output in a long-lived worker's tokens, from 42 turns of a real one
 # (74.4M fresh, 7692M cached, 17.9M output).
 AGENT_MIX = (0.0096, 0.9881, 0.0023)
@@ -32,6 +32,7 @@ RATES = {
     "gemini-4-carbon": Rate(4, 0.20, 20),
     "gemini-4-neon": Rate(3, 0.15, 15),
     "gemini-4-hydrogen": Rate(1.50, 0.075, 7.50),
+    "gemini-helium": Rate(1.50, 0.075, 7.50),
     "gemini-4-argon": Rate(4, 0.20, 20),
     "global.amazon.ergo-1.0": Rate(1.0, 0.03, 3.0),
 }

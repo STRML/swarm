@@ -1786,6 +1786,8 @@ class PureHelperTests(unittest.TestCase):
         from rich.cells import cell_len
         cases = [
             ({"model": "gemini-4-neon-high", "harness": "agy"}, "gemini"),
+            ({"model": "gemini-helium-high", "harness": "agy"}, "gemini"),
+            ({"model": "helium-high", "harness": "cmd"}, "gemini"),
             ({"model": "claude-sonnet-5-5", "harness": "claude"}, "claude"),
             ({"model": "gpt-6.2-sol", "harness": "codex"}, "codex"),
             ({"model": "deepseek/deepseek-flash", "harness": "omp"}, "deepseek"),

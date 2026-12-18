@@ -55,6 +55,11 @@ class LookupTests(unittest.TestCase):
     def test_gpt_6_3_astra_rate_is_known(self):
         self.assertEqual(rates.lookup("gpt-6.3-astra"), rates.Rate(8, 0.40, 40))
 
+    def test_gemini_helium_rate_is_known(self):
+        expected = rates.Rate(1.50, 0.075, 7.50)
+        for model in ("gemini-helium", "gemini-helium-high", "gemini-helium-xhigh", "agy/gemini-helium-medium"):
+            self.assertEqual(rates.lookup(model), expected, model)
+
     def test_the_agent_mix_adds_up(self):
         self.assertAlmostEqual(sum(rates.AGENT_MIX), 1.0)
 

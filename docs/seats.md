@@ -24,19 +24,19 @@ with a note giving the seat a `thebees tail --room ROOM -n 20` command.
 
 [examples/config.yaml](../examples/config.yaml) ships these bands, with each model at its vendor's API-default effort, which is
 also how ratings are read. Never use `xhigh` or `max` unless you mean to pay for it. `thebees init` writes the cheapest subset
-that lets any one detected harness fill the `worker`, `deep` and `verifier` bands. Claude and Codex also fill `verifier-lite`.
+that lets any one detected harness fill the `worker`, `deep`, `verifier` and `verifier-lite` bands (Claude and Codex also fill `simple`).
 
 | Role | Band | Models, by index |
 |---|---|---|
 | `simple` | 24 to 40 | `claude-haiku-5-5` 30 (claude, medium), `gpt-*-terra` 38 (codex, medium) |
-| `worker` | 41 to 55 | `gemini-4-hydrogen-high` 46 (agy, read only), `claude-sonnet-5-5` 52 (claude, high), `gpt-*-sol` 55 (codex, medium) |
+| `worker` | 41 to 55 | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-5` 52 (claude, high), `gpt-*-sol` 55 (codex, medium) |
 | `deep` | 56 to 62 | `claude-opus-5-5` 56 (claude, medium), `gemini-4-neon-high` 58 (agy, read only), `gpt-*-astra` 61 (codex, medium) |
 | `verifier` | 56 to 62, read only allowed | the `deep` models |
-| `verifier-lite` | 48 to 55, read only allowed | `claude-sonnet-5-5` 52, `gpt-*-sol` 55 |
+| `verifier-lite` | 48 to 55, read only allowed | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-5` 52, `gpt-*-sol` 55 |
 
 Use `verifier-lite` for routine PR verification and `verifier` for money, security, concurrency or a disputed finding. A
-Claude-only or Codex-only install fills `verifier-lite` with Sonnet or Sol. An agy-only install gets nothing from it:
-`gemini-4-neon-high` sits at 58 and `gemini-4-hydrogen-high` at 46, both outside 48 to 55, so that install spawns `verifier`.
+Claude-only, Codex-only, or agy-only install fills `verifier-lite` with Sonnet, Sol, or `gemini-helium-high` (51), while
+`gemini-4-neon-high` sits at 58 in `deep` and `verifier`.
 
 The `index` values are placeholders that fit the bands. Replace them with the ratings you trust. Opus sits at the floor of the
 `deep` and `verifier` bands so a Claude-only install can fill them. Name every role you spawn, and every role in `local.roles`,

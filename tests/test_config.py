@@ -258,24 +258,24 @@ class ExampleConfigTest(unittest.TestCase):
             "verifier-lite": {"min": 48, "max": 55, "writes": False},
         })
 
-    def test_verifier_lite_admits_sol_and_sonnet_and_keeps_the_deep_models_out(self):
+    def test_verifier_lite_admits_sol_sonnet_and_helium_and_keeps_the_deep_models_out(self):
         band = thebees_config.role_band(self.cfg, "verifier-lite")
         scores = {"claude": 10, "codex": 10, "agy": 10}
         names = {c[3]["model"] for c in thebees_config.candidates(self.cfg, band, scores)}
-        self.assertEqual(names, {"gpt-*-sol", "claude-sonnet-5-5"})
+        self.assertEqual(names, {"gpt-*-sol", "claude-sonnet-5-5", "gemini-helium-high"})
 
     def test_a_spawn_for_verifier_lite_picks_a_lite_model_when_every_seat_has_room(self):
         for scores in ({"claude": 10, "codex": 10, "agy": 10}, {"claude": 90, "codex": 0, "agy": 50}, {}):
             with self.subTest(scores=scores):
                 picked = thebees_config.choose(self.cfg, "verifier-lite", scores)
-                self.assertIn(picked["model"], ("gpt-*-sol", "claude-sonnet-5-5"))
+                self.assertIn(picked["model"], ("gpt-*-sol", "claude-sonnet-5-5", "gemini-helium-high"))
 
     def test_it_lists_the_default_models_at_their_api_default_effort(self):
         models = {m["model"]: (m["index"], m["seats"], m.get("effort")) for m in self.cfg["models"]}
         self.assertEqual(models, {
             "gpt-*-astra": (61, ["codex"], "medium"), "gemini-4-neon-high": (58, ["agy"], None),
             "claude-opus-5-5": (56, ["claude"], "medium"), "gpt-*-sol": (55, ["codex"], "medium"),
-            "claude-sonnet-5-5": (52, ["claude"], "high"), "gemini-4-hydrogen-high": (46, ["agy"], None),
+            "claude-sonnet-5-5": (52, ["claude"], "high"), "gemini-helium-high": (51, ["agy"], None),
             "gpt-*-terra": (38, ["codex"], "medium"), "claude-haiku-5-5": (30, ["claude"], "medium"),
         })
 

@@ -392,7 +392,7 @@ def vendor_of(info):
             continue
         if any(k in text for k in ("deepseek", "ds4", "studio-local", "studio/")):
             return "deepseek"
-        if any(k in text for k in ("gemini", "agy", "antigravity", "hydrogen", "neon", "carbon", "argon")):
+        if any(k in text for k in ("gemini", "agy", "antigravity", "hydrogen", "neon", "carbon", "argon", "helium")):
             return "gemini"
         if any(k in text for k in ("claude", "haiku", "sonnet", "opus", "fable", "anthropic")):
             return "claude"

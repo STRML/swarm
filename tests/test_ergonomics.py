@@ -497,28 +497,21 @@ class InitE2E(CliE2E):
                 chosen = self.starter_pick("verifier")
                 self.assertEqual((chosen["harness"], chosen["model"]), (verifier, verifier_model))
 
-    def test_a_lone_claude_or_codex_can_fill_verifier_lite_and_a_lone_agy_cannot(self):
+    def test_a_lone_claude_codex_or_agy_can_fill_verifier_lite(self):
         self.write_codex_catalog()
-        for binary, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-*-sol")):
+        for binary, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-*-sol"), ("agy", "gemini-helium-high")):
             with self.subTest(binary=binary):
                 shutil.rmtree(self.bin)
                 os.makedirs(self.bin)
                 self.install("thebees", binary)
                 self.init("--force")
                 self.assertEqual(self.starter_pick("verifier-lite")["model"], model)
-        shutil.rmtree(self.bin)
-        os.makedirs(self.bin)
-        self.install("thebees", "agy")
-        self.init("--force")
-        with self.assertRaises(SystemExit) as caught:
-            self.starter_pick("verifier-lite")
-        self.assertIn("48-55", str(caught.exception))
 
     def test_all_three_harnesses_fill_verifier_lite_with_a_model_below_the_deep_band(self):
         self.write_codex_catalog()
         self.install("claude", "codex", "agy")
         self.init()
-        self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-5"))
+        self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-5", "gemini-helium-high"))
 
     def test_a_lone_agy_fills_the_verifier_band_with_neon(self):
         self.install("agy")
