@@ -38,7 +38,7 @@ STARTER_ROLES = {
     "verifier": {"min": 56, "max": 62, "writes": False},
     "verifier-lite": {"min": 48, "max": 55, "writes": False},
 }
-SKILL_LINKS = {"thebees": "thebees", "rooms": "thebees-rooms", "headroom": "thebees-headroom", "queens": "thebees-queens"}
+SKILL_LINKS = {"thebees": "thebees", "rooms": "thebees-rooms", "headroom": "thebees-headroom", "queens": "thebees-queens", "climb": "thebees-climb"}
 SKILL_HOMES = {".claude": "claude", ".gemini": "agy"}
 
 
