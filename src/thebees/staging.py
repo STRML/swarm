@@ -14,7 +14,7 @@ from collections.abc import Iterator, Sequence
 
 DEFAULT_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-_RAW_EXCLUDED = (
+_RAW_EXCLUDED_DIRS = (
     ".git",
     ".claude",
     ".nanocode",
@@ -22,11 +22,17 @@ _RAW_EXCLUDED = (
     ".thebees",
     ".climb_outbox",
     ".climb_inbox",
+)
+_RAW_EXCLUDED = (
+    *_RAW_EXCLUDED_DIRS,
     "nohup.out",
     "results.tsv",
     "runner.exit",
 )
 
+DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset(
+    unicodedata.normalize("NFC", name).casefold() for name in _RAW_EXCLUDED_DIRS
+)
 DEFAULT_ALWAYS_EXCLUDED: frozenset[str] = frozenset(
     unicodedata.normalize("NFC", name).casefold() for name in _RAW_EXCLUDED
 )
@@ -93,7 +99,83 @@ def validate_keep_path(
     excluded_norm = excluded if excluded is DEFAULT_ALWAYS_EXCLUDED else frozenset(_norm_key(x) for x in excluded)
     if _norm_key(parts[0]) in excluded_norm:
         raise ValueError(f"keep path targets excluded entry {parts[0]!r}: {raw!r}")
+    for part in parts[1:]:
+        if _norm_key(part) in DEFAULT_EXCLUDED_DIRS:
+            raise ValueError(f"keep path targets excluded directory {part!r}: {raw!r}")
     return "/".join(parts)
+
+
+def write_all(fd: int, data: bytes) -> None:
+    """Write all bytes to `fd`, failing closed on 0-byte or negative writes."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write")
+        written += n
+
+
+def read_path_nofollow(path: str, *, max_bytes: int) -> bytes:
+    """Read a regular single-link file at `path` without following symlinks at the leaf or its parent."""
+    if not path or "\x00" in path:
+        raise ValueError(f"invalid file path: {path!r}")
+    parent, name = os.path.split(path)
+    if not name or name in (".", ".."):
+        raise ValueError(f"invalid file path: {path!r}")
+    # O_NOFOLLOW rejects a symlinked leaf parent while permitting OS prefixes like /var on macOS.
+    dir_fd = os.open(parent or ".", _DIR_OPEN_FLAGS)
+    try:
+        return read_regular_nofollow(dir_fd, name, max_bytes=max_bytes)
+    finally:
+        os.close(dir_fd)
+
+
+def append_nofollow(
+    dir_fd: int,
+    name: str,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    fsync: bool = False,
+) -> None:
+    """Append `data` to a single-link regular file beneath `dir_fd` without following symlinks or FIFOs."""
+    _check_component(name, label="filename")
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+        mode,
+        dir_fd=dir_fd,
+    )
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"unsafe append target: {name!r}")
+        os.fchmod(fd, mode)
+        write_all(fd, data)
+        if fsync:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def open_or_create_dir_nofollow(root_fd: int, rel_parts: Sequence[str], mode: int = 0o700) -> int:
+    """Walk/create every directory component in `rel_parts` beneath `root_fd` with `O_DIRECTORY | O_NOFOLLOW`."""
+    fd = os.dup(root_fd)
+    try:
+        for part in rel_parts:
+            _check_component(part, label="directory component")
+            try:
+                os.mkdir(part, mode, dir_fd=fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def open_dir_nofollow(root_fd: int, rel_parts: Sequence[str]) -> int:
@@ -181,33 +263,96 @@ def _open_or_create_parent_nofollow(parent_path: str) -> int:
             missing.append(tail)
             cur = head
     try:
-        for part in reversed(missing):
-            _check_component(part, label="directory component")
-            try:
-                os.mkdir(part, 0o700, dir_fd=fd)
-            except FileExistsError:
-                pass
-            next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
-        return fd
-    except BaseException:
+        return open_or_create_dir_nofollow(fd, list(reversed(missing)), 0o700)
+    finally:
         os.close(fd)
+
+
+def _split_rel_parts(rel_path: str, *, label: str = "relative path") -> list[str]:
+    if not isinstance(rel_path, str) or not rel_path:
+        raise ValueError(f"{label} must be a non-empty string")
+    if "\x00" in rel_path or "\\" in rel_path or rel_path.startswith("/"):
+        raise ValueError(f"invalid {label}: {rel_path!r}")
+    parts = rel_path.split("/")
+    for part in parts:
+        _check_component(part, label=f"{label} component")
+    return parts
+
+
+def _copy_to_dir_fd(
+    source,
+    info: os.stat_result,
+    dst_dir_fd: int,
+    dst_name: str,
+    rel_path: str,
+    *,
+    max_bytes: int,
+    replace: bool,
+) -> int:
+    if replace:
+        try:
+            os.unlink(dst_name, dir_fd=dst_dir_fd)
+        except FileNotFoundError:
+            pass
+    dst_mode = 0o600 | (stat.S_IMODE(info.st_mode) & 0o100)
+    dst_fd = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, dst_mode, dir_fd=dst_dir_fd)
+    copied = 0
+    try:
+        os.fchmod(dst_fd, dst_mode)
+        with os.fdopen(dst_fd, "wb") as target:
+            dst_fd = -1
+            while chunk := source.read(_COPY_CHUNK_BYTES):
+                copied += len(chunk)
+                if copied > max_bytes:
+                    raise ValueError(f"file exceeded {max_bytes} bytes while staging: {rel_path!r}")
+                target.write(chunk)
+        if copied != info.st_size:
+            raise ValueError(f"file changed while staging: {rel_path!r}")
+        return copied
+    except BaseException:
+        if dst_fd >= 0:
+            os.close(dst_fd)
+        with contextlib.suppress(OSError):
+            os.unlink(dst_name, dir_fd=dst_dir_fd)
         raise
+
+
+def stage_regular_file_at(
+    src_root_fd: int,
+    rel_path: str,
+    dst_root_fd: int,
+    dst_rel_path: str | None = None,
+    *,
+    max_bytes: int,
+    replace: bool = False,
+) -> int:
+    """Copy one single-link regular file beneath `src_root_fd` to `dst_root_fd` walking every component nofollow."""
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {max_bytes!r}")
+    src_parts = _split_rel_parts(rel_path, label="relative path")
+    dst_parts = src_parts if dst_rel_path is None else _split_rel_parts(dst_rel_path, label="destination relative path")
+
+    src_dir_fd = open_dir_nofollow(src_root_fd, src_parts[:-1])
+    try:
+        src_fd, info = open_regular_nofollow(src_dir_fd, src_parts[-1], max_bytes=max_bytes, label=rel_path)
+    finally:
+        os.close(src_dir_fd)
+
+    with os.fdopen(src_fd, "rb") as source:
+        dst_dir_fd = open_or_create_dir_nofollow(dst_root_fd, dst_parts[:-1], 0o700)
+        try:
+            return _copy_to_dir_fd(
+                source, info, dst_dir_fd, dst_parts[-1], rel_path, max_bytes=max_bytes, replace=replace,
+            )
+        finally:
+            os.close(dst_dir_fd)
 
 
 def stage_regular_file(src_root_fd: int, rel_path: str, dst_path: str, *, max_bytes: int) -> int:
     """Copy one single-link regular file beneath `src_root_fd` to `dst_path` safely."""
-    if not isinstance(rel_path, str) or not rel_path:
-        raise ValueError("rel_path must be a non-empty string")
     if max_bytes < 0:
         raise ValueError(f"max_bytes must be >= 0, got {max_bytes!r}")
-    if "\x00" in rel_path or "\\" in rel_path or rel_path.startswith("/"):
-        raise ValueError(f"invalid relative path: {rel_path!r}")
-    parts = rel_path.split("/")
-    for part in parts:
-        _check_component(part, label="relative path component")
-
+    parts = _split_rel_parts(rel_path, label="relative path")
     dst_parent, dst_name = os.path.split(os.path.abspath(dst_path))
     _check_component(dst_name, label="destination filename")
 
@@ -220,27 +365,9 @@ def stage_regular_file(src_root_fd: int, rel_path: str, dst_path: str, *, max_by
     with os.fdopen(src_fd, "rb") as source:
         dst_dir_fd = _open_or_create_parent_nofollow(dst_parent)
         try:
-            dst_mode = 0o600 | (stat.S_IMODE(info.st_mode) & 0o100)
-            dst_fd = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, dst_mode, dir_fd=dst_dir_fd)
-            copied = 0
-            try:
-                os.fchmod(dst_fd, dst_mode)
-                with os.fdopen(dst_fd, "wb") as target:
-                    dst_fd = -1
-                    while chunk := source.read(_COPY_CHUNK_BYTES):
-                        copied += len(chunk)
-                        if copied > max_bytes:
-                            raise ValueError(f"file exceeded {max_bytes} bytes while staging: {rel_path!r}")
-                        target.write(chunk)
-                if copied != info.st_size:
-                    raise ValueError(f"file changed while staging: {rel_path!r}")
-                return copied
-            except BaseException:
-                if dst_fd >= 0:
-                    os.close(dst_fd)
-                with contextlib.suppress(OSError):
-                    os.unlink(dst_name, dir_fd=dst_dir_fd)
-                raise
+            return _copy_to_dir_fd(
+                source, info, dst_dir_fd, dst_name, rel_path, max_bytes=max_bytes, replace=False,
+            )
         finally:
             os.close(dst_dir_fd)
 

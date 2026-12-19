@@ -8,7 +8,6 @@ import json
 import os
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
@@ -63,10 +62,10 @@ def _oneshot_result(
     )
 
 
-def _write_schedule(ws: str, score: float, complexity: float = 100.0, valid: bool = True) -> None:
+def _write_schedule(ws: str, score: float, complexity: int = 100, valid: bool = True) -> None:
     path = os.path.join(ws, "schedule.py")
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write(f"SCORE = {score!r}\nCOMPLEXITY = {complexity!r}\nVALID = {valid!r}\nHELDOUT_DELTA = 0.5\n")
+        handle.write(f"SCORE = {score!r}\nCOMPLEXITY = {int(complexity)!r}\nVALID = {valid!r}\nHELDOUT_DELTA = 0.5\n")
 
 
 def _init_git_repo(path: str) -> str:
@@ -164,10 +163,10 @@ class ClimbEndToEndTest(ClimbBaseTest):
         def fake_invoke(prompt, role, workspace, **kwargs):
             if kwargs.get("zero_tools"):
                 sys_p = kwargs.get("system_prompt", "")
-                self.assertFalse(kwargs.get("allow_readonly_fallback", False))
                 self.assertFalse(kwargs.get("record_blocks", True))
                 self.assertIn("THEBEES_CLIMB_SECRET", kwargs.get("env_drop", ()))
                 self.assertIn("THEBEES_CLIMB_WS", kwargs.get("env_drop", ()))
+                self.assertIn("SSH_AUTH_SOCK", kwargs.get("env_drop", ()))
                 self.assertIsNone(kwargs.get("env_extra"))
                 if sys_p == expected_stretch_sys:
                     with lock:
@@ -229,15 +228,15 @@ class ClimbEndToEndTest(ClimbBaseTest):
 
             # Leg 0 improves score (8.0); Leg 1 submits identical 8.0 (cache hit); Leg 2 tests jitter tie-break + RESET.
             if idx == 0:
-                submit_async(8.0, 90.0)
+                submit_async(8.0, 90)
                 leg0_done.set()
             elif idx == 1:
                 leg0_done.wait(timeout=10.0)
-                submit_async(8.0, 90.0)
+                submit_async(8.0, 90)
                 leg1_done.set()
             else:
                 leg1_done.wait(timeout=10.0)
-                submit_async(8.1, 40.0)
+                submit_async(8.1, 40)
                 event = {"type": "assistant", "message": {"usage": {"input_tokens": 900, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}
                 with open(stream_log, "a", encoding="utf-8") as log_f:
                     log_f.write(json.dumps(event) + "\n")
@@ -257,7 +256,6 @@ class ClimbEndToEndTest(ClimbBaseTest):
             mock.patch.object(climb_cmd.headroom, "scores", return_value={"claude-main": 90.0, "codex": 80.0}),
             mock.patch.object(run_cmd, "invoke_oneshot", side_effect=fake_invoke),
         ):
-            # Force sequential slots inside run? No, use workers=3 to exercise parallel lanes + wildcard!
             run_rc, run_out, run_err = _capture_dispatch(["run", "--id", "e2e-climb", "--workers", "3", "--json"])
 
         self.assertEqual(run_rc, 0, run_err)
@@ -291,9 +289,12 @@ class ClimbEndToEndTest(ClimbBaseTest):
         self.assertEqual(len(reset_events), 1)
         self.assertTrue(any(len(e["samples"]) == 3 for e in confirm_events))
 
-        eval_rc, eval_out, eval_err = _capture_dispatch(["eval", "--id", "e2e-climb", "--heldout"])
+        eval_rc, eval_out, eval_err = _capture_dispatch(["eval", "--id", "e2e-climb", "--heldout", "--json"])
         self.assertEqual(eval_rc, 0, eval_err)
         self.assertEqual(json.loads(eval_out)["result"]["score"], 8.6)
+        eval_h_rc, eval_h_out, eval_h_err = _capture_dispatch(["eval", "--id", "e2e-climb", "--heldout"])
+        self.assertEqual(eval_h_rc, 0, eval_h_err)
+        self.assertIn("score=8.6", eval_h_out)
 
         st_rc, st_out, st_err = _capture_dispatch(["status", "--id", "e2e-climb", "--json"])
         self.assertEqual(st_rc, 0, st_err)
@@ -308,6 +309,10 @@ class ClimbEndToEndTest(ClimbBaseTest):
         run2_rc, run2_out, _ = _capture_dispatch(["run", "--id", "e2e-climb", "--json"])
         self.assertEqual(run2_rc, 0)
         self.assertEqual(json.loads(run2_out)["stop_reason"], "stop_file")
+        # Stop sentinel is cleared once run() exits so future status --watch / run are not stuck.
+        self.assertFalse(os.path.lexists(os.path.join(cdir, "stop")))
+        watch_rc, _watch_out, _watch_err = _capture_dispatch(["status", "--id", "e2e-climb", "--watch", "--interval", "0.1"])
+        self.assertEqual(watch_rc, 0)
 
         orphan_stage = os.path.join(cdir, "staging", "orphan-dir")
         os.makedirs(orphan_stage)
@@ -369,7 +374,7 @@ class ClimbSubmitAndSecurityTest(ClimbBaseTest):
         ctrl = climb_cmd.ClimbController(climb_id, cfg=_fake_cfg())
         ctrl.queue.start()
         self.addCleanup(ctrl.queue.stop)
-        leg_ws = ctrl._stage_leg_workspace("leg-test")
+        leg_ws, gitdir = ctrl._stage_leg_workspace("leg-test")
         leg = climb_cmd._LegRuntime(
             leg_id="leg-test",
             slot_idx=0,
@@ -379,6 +384,7 @@ class ClimbSubmitAndSecurityTest(ClimbBaseTest):
             tier="tight",
             leg_ws=leg_ws,
             log_path=os.path.join(ctrl.cdir, "logs", "leg-test.jsonl"),
+            gitdir=gitdir,
         )
         ctrl._active_legs["leg-test"] = leg
         self.addCleanup(lambda: ctrl._cleanup_leg_workspace(leg_ws))
@@ -407,7 +413,7 @@ class ClimbSubmitAndSecurityTest(ClimbBaseTest):
     def test_git_submit_rejects_tracked_and_untracked_non_keep_edits(self):
         _, ctrl, leg_ws = self._make_git_leg_controller("keep-guard")
 
-        _write_schedule(leg_ws, 9.0, 50.0)
+        _write_schedule(leg_ws, 9.0, 50)
         rc_ok, out_ok, err_ok = self._run_submit_pumped(
             ctrl, leg_ws, ["submit", "--wait", "--timeout", "5"], {"THEBEES_CLIMB_WS": leg_ws, "THEBEES_AGENT": "run"},
         )
@@ -450,7 +456,7 @@ class ClimbSubmitAndSecurityTest(ClimbBaseTest):
             "import json, os, time; time.sleep(0.25); "
             "ns = {}; exec(open(os.path.join(os.environ['THEBEES_CANDIDATE_DIR'], 'schedule.py')).read(), ns); "
             "open(os.environ['THEBEES_EVAL_RESULT'], 'w').write(json.dumps("
-            "{'schema':1,'status':'ok','pass':True,'score':float(ns['SCORE']),'complexity':10.0}))"
+            "{'schema':1,'status':'ok','pass':True,'score':float(ns['SCORE']),'complexity':10}))"
         )
         rc, _, err = _capture_dispatch([
             "init", "--id", "spec-climb", "--mode", "spec", "--goal", "g",
@@ -488,16 +494,17 @@ class ClimbSubmitAndSecurityTest(ClimbBaseTest):
             os.unlink(os.path.join(workspace, "extra.txt"))
 
             box2: dict = {}
-            _write_schedule(workspace, 3.0, 10.0)
+            _write_schedule(workspace, 3.0, 10)
             t_ok = threading.Thread(target=run_sub, args=(box2,), daemon=True)
             t_ok.start()
             while t_ok.is_alive():
                 on_poll(stream_log, 0, 0.1)
                 seen_extend.append(bool(extend_fn()))
                 if seen_extend[-1] and not cancel_seen:
-                    touched = ctrl_ref.queue.cancel_active()
-                    if touched:
-                        cancel_seen.append(touched)
+                    with ctrl_ref.queue._cond:
+                        paths = list(ctrl_ref.queue._active_cancel_files)
+                    if paths:
+                        cancel_seen.append(paths)
                 time.sleep(0.02)
             t_ok.join(timeout=2.0)
             self.assertEqual(box2["rc"], 0)
@@ -513,7 +520,7 @@ class ClimbSubmitAndSecurityTest(ClimbBaseTest):
             summary = ctrl_ref.run()
         self.assertEqual(summary["incumbent_score"], 3.0)
         self.assertTrue(any(seen_extend))
-        self.assertTrue(cancel_seen and cancel_seen[0] and os.path.exists(cancel_seen[0][0]))
+        self.assertTrue(cancel_seen and cancel_seen[0])
 
     def test_submit_resolution_env_upward_walk_and_explicit_path(self):
         _, ctrl, leg_ws = self._make_git_leg_controller("walk-res")
@@ -722,6 +729,299 @@ class ClimbBackendFixesTest(ClimbBaseTest):
             self.assertIsNone(loc_seen["CLIMB_STUDIO_BOX"])
             self.assertIsNone(loc_seen["THEBEES_CLIMB_SECRET"])
             self.assertIsNone(loc_seen["THEBEES_CLIMB_WS"])
+
+
+class ClimbRegressionTest(ClimbBaseTest):
+    def test_init_rejects_max_gpu_evals_below_confirm_runs(self):
+        repo = os.path.join(self.tmp.name, "repo_bud")
+        _init_git_repo(repo)
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "bud-fail", "--goal", "g", "--keep", "schedule.py",
+            "--eval-json", json.dumps([sys.executable, EVAL_TOY]), "--min",
+            "--confirm-runs", "3", "--max-gpu-evals", "2", "--workspace", repo,
+        ])
+        self.assertEqual(rc, 2)
+        self.assertIn("max_gpu_evals", err)
+
+    def test_submit_rejects_non_finite_timeout(self):
+        rc, _, err = _capture_dispatch(["submit", "--timeout", "inf"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--timeout", err)
+
+    def test_git_mode_rejects_replaced_dotgit_deleted_dotgit_and_backslash(self):
+        # Backslash file must NOT normalize to a/b.py.
+        repo = os.path.join(self.tmp.name, "repo_git_sec")
+        _init_git_repo(repo)
+        os.makedirs(os.path.join(repo, "a"), exist_ok=True)
+        with open(os.path.join(repo, "a", "b.py"), "w", encoding="utf-8") as handle:
+            handle.write("x = 1\n")
+        panel.hardened_git(repo, ["add", "a/b.py"])
+        panel.hardened_git(repo, ["commit", "-m", "add keep file"])
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "git-sec", "--goal", "g", "--keep", "a/b.py",
+            "--eval-json", json.dumps([sys.executable, "-c",
+                "import json,os; open(os.environ['THEBEES_EVAL_RESULT'],'w').write(json.dumps({'schema':1,'status':'ok','pass':True,'score':1.0}))"]),
+            "--min", "--workspace", repo,
+        ])
+        self.assertEqual(rc, 0, err)
+        ctrl = climb_cmd.ClimbController("git-sec", cfg=_fake_cfg())
+        leg_ws, gitdir = ctrl._stage_leg_workspace("leg-sec")
+        self.addCleanup(lambda: ctrl._cleanup_leg_workspace(leg_ws))
+
+        # Backslash file must NOT normalize to a/b.py.
+        bs_path = os.path.join(leg_ws, "a\\b.py")
+        with open(bs_path, "w", encoding="utf-8") as handle:
+            handle.write("evil\n")
+        _, violations = climb_cmd.check_git_keep_only(leg_ws, ["a/b.py"], expected_gitdir=gitdir)
+        self.assertIn("a\\b.py", violations)
+        os.unlink(bs_path)
+
+        # Replacing .git with a forged directory fails closed and never runs filter.*.clean.
+        marker = os.path.join(self.tmp.name, "filter_ran")
+        git_file = os.path.join(leg_ws, ".git")
+        with open(git_file, "r", encoding="utf-8") as handle:
+            orig_git_file = handle.read()
+        os.unlink(git_file)
+        os.makedirs(git_file)
+        with open(os.path.join(git_file, "config"), "w", encoding="utf-8") as handle:
+            handle.write(f"[filter \"evil\"]\n\tclean = touch {marker}\n")
+        with self.assertRaises(ValueError):
+            climb_cmd.check_git_keep_only(leg_ws, ["a/b.py"], expected_gitdir=gitdir)
+        self.assertFalse(os.path.exists(marker))
+
+        # Deleting .git fails closed in git mode via _handle_dropbox_request.
+        shutil.rmtree(git_file)
+        leg = climb_cmd._LegRuntime(
+            leg_id="leg-sec", slot_idx=0, generation=1, wave=0, lane="any", tier="tight",
+            leg_ws=leg_ws, log_path=os.path.join(ctrl.cdir, "logs", "leg-sec.jsonl"), gitdir=gitdir,
+        )
+        ctrl._active_legs["leg-sec"] = leg
+        rep = ctrl._handle_dropbox_request("leg-sec", "a" * 16, {"op": "submit"})
+        self.assertEqual(rep["status"], "invalid_candidate")
+        self.assertEqual(rep["gate_failures"], ["status_error"])
+        with open(git_file, "w", encoding="utf-8") as handle:
+            handle.write(orig_git_file)
+
+    def test_spec_mode_rejects_symlinked_outbox_and_on_poll_halts_leg(self):
+        spec_dir = os.path.join(self.tmp.name, "spec_sym")
+        os.makedirs(spec_dir)
+        shutil.copy2(SCHEDULE_TOY, os.path.join(spec_dir, "schedule.py"))
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "spec-sym", "--mode", "spec", "--goal", "g",
+            "--keep", "schedule.py", "--eval-json", json.dumps([sys.executable, EVAL_TOY]),
+            "--min", "--workspace", spec_dir,
+        ])
+        self.assertEqual(rc, 0, err)
+        ctrl = climb_cmd.ClimbController("spec-sym", cfg=_fake_cfg())
+        leg_ws, _ = ctrl._stage_leg_workspace("leg-sym")
+        self.addCleanup(lambda: ctrl._cleanup_leg_workspace(leg_ws))
+        outbox = os.path.join(leg_ws, climb.OUTBOX_DIR_NAME)
+        shutil.rmtree(outbox)
+        outside = os.path.join(self.tmp.name, "outside_dir")
+        os.makedirs(outside)
+        os.symlink(outside, outbox)
+        violations = climb_cmd.check_spec_keep_only(leg_ws, ["schedule.py"])
+        self.assertIn(climb.OUTBOX_DIR_NAME, violations)
+
+        leg = climb_cmd._LegRuntime(
+            leg_id="leg-sym", slot_idx=0, generation=1, wave=0, lane="any", tier="tight",
+            leg_ws=leg_ws, log_path=os.path.join(ctrl.cdir, "logs", "leg-sym.jsonl"),
+        )
+        ctrl._active_legs["leg-sym"] = leg
+        should_stop = ctrl._on_poll_leg(leg, leg.log_path, 0, 1.0)
+        self.assertTrue(should_stop)
+        self.assertTrue(ctrl._stop_event.is_set())
+
+    def test_late_eval_promotes_best_after_leg_exit_and_no_ticket_collision(self):
+        spec_dir = os.path.join(self.tmp.name, "spec_late")
+        os.makedirs(spec_dir)
+        shutil.copy2(SCHEDULE_TOY, os.path.join(spec_dir, "schedule.py"))
+        slow_eval = (
+            "import json, os, time; time.sleep(0.35); "
+            "ns = {}; exec(open(os.path.join(os.environ['THEBEES_CANDIDATE_DIR'], 'schedule.py')).read(), ns); "
+            "open(os.environ['THEBEES_EVAL_RESULT'], 'w').write(json.dumps("
+            "{'schema':1,'status':'ok','pass':True,'score':float(ns['SCORE']),'complexity':5}))"
+        )
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "late-promo", "--mode", "spec", "--goal", "g",
+            "--keep", "schedule.py", "--eval-json", json.dumps([sys.executable, "-c", slow_eval]),
+            "--min", "--workspace", spec_dir,
+        ])
+        self.assertEqual(rc, 0, err)
+        ctrl = climb_cmd.ClimbController("late-promo", cfg=_fake_cfg())
+        ctrl.queue.start()
+        leg_ws, _ = ctrl._stage_leg_workspace("leg-late")
+        leg = climb_cmd._LegRuntime(
+            leg_id="leg-late", slot_idx=0, generation=1, wave=0, lane="any", tier="tight",
+            leg_ws=leg_ws, log_path=os.path.join(ctrl.cdir, "logs", "leg-late.jsonl"),
+        )
+        ctrl._active_legs["leg-late"] = leg
+        _write_schedule(leg_ws, 3.0, 5)
+        rep1 = ctrl._handle_dropbox_request("leg-late", "1" * 16, {"op": "submit", "wait": False})
+        self.assertEqual(rep1["status"], "queued")
+        # Simulate leg exiting with wait_s=0 before eval completes; eval thread must still promote best/.
+        ctrl._drain_finished_tickets(leg, wait_s=0.0)
+        ctrl._active_legs.pop("leg-late", None)
+        ctrl._cleanup_leg_workspace(leg_ws)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and ctrl.queue.wait(rep1["ticket_id"], timeout_s=0.05)["status"] == "pending":
+            pass
+        ctrl.queue.stop()
+        with open(os.path.join(ctrl.cdir, "best", "schedule.py"), encoding="utf-8") as handle:
+            self.assertIn("SCORE = 3.0", handle.read())
+        self.assertEqual(ctrl.queue.state.incumbent_score, 3.0)
+        eval_runs = os.path.join(ctrl.cdir, "eval_runs")
+        self.assertFalse(any(n.startswith("cand-") for n in os.listdir(eval_runs)))
+
+        # Same candidate submitted twice gets distinct per-submission ticket_ids (no collision).
+        leg_ws2, _ = ctrl._stage_leg_workspace("leg-dup")
+        leg2 = climb_cmd._LegRuntime(
+            leg_id="leg-dup", slot_idx=0, generation=2, wave=0, lane="any", tier="tight",
+            leg_ws=leg_ws2, log_path=os.path.join(ctrl.cdir, "logs", "leg-dup.jsonl"),
+        )
+        ctrl._active_legs["leg-dup"] = leg2
+        ctrl.queue.start()
+        try:
+            _write_schedule(leg_ws2, 3.0, 5)
+            d1 = ctrl._handle_dropbox_request("leg-dup", "2" * 16, {"op": "submit"})
+            ctrl.queue.wait(d1["ticket_id"], timeout_s=5.0)
+            d2 = ctrl._handle_dropbox_request("leg-dup", "3" * 16, {"op": "submit"})
+            self.assertNotEqual(d1["ticket_id"], d2["ticket_id"])
+            ctrl.queue.wait(d2["ticket_id"], timeout_s=5.0)
+        finally:
+            ctrl.queue.stop()
+            ctrl._cleanup_leg_workspace(leg_ws2)
+
+    def test_plateau_threshold_gate_and_log_buf_cap(self):
+        spec_dir = os.path.join(self.tmp.name, "spec_plat")
+        os.makedirs(spec_dir)
+        shutil.copy2(SCHEDULE_TOY, os.path.join(spec_dir, "schedule.py"))
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "plat-gate", "--mode", "spec", "--goal", "g",
+            "--keep", "schedule.py", "--eval-json", json.dumps([sys.executable, EVAL_TOY]),
+            "--min", "--plateau-threshold", "80", "--workspace", spec_dir,
+        ])
+        self.assertEqual(rc, 0, err)
+        ctrl = climb_cmd.ClimbController("plat-gate", cfg=_fake_cfg())
+        log_path = os.path.join(ctrl.cdir, "logs", "big.jsonl")
+        leg = climb_cmd._LegRuntime(
+            leg_id="leg-p", slot_idx=0, generation=1, wave=0, lane="any", tier="tight",
+            leg_ws=spec_dir, log_path=log_path,
+        )
+        with (
+            mock.patch.object(climb_cmd.headroom, "scores", return_value={"claude-main": 90.0}),
+            mock.patch.object(run_cmd, "invoke_oneshot", return_value=_oneshot_result(
+                '{"plateau_score": 50, "decision": "RESET", "reason": "below threshold"}'
+            )),
+        ):
+            self.assertEqual(ctrl._run_referee(leg), run_cmd.POLL_KEEP)
+
+        # Unbounded no-newline output is capped to _MAX_LINE_READ_BYTES.
+        with open(log_path, "wb") as handle:
+            handle.write(b"x" * (climb_cmd._MAX_LINE_READ_BYTES + 4096))
+        ctrl._tail_leg_log(leg)
+        ctrl._tail_leg_log(leg)
+        self.assertLessEqual(len(leg.log_buf), climb_cmd._MAX_LINE_READ_BYTES)
+
+    def test_local_backend_cancel_active_kills_process_group(self):
+        cand = os.path.join(self.tmp.name, "cand_cancel")
+        os.makedirs(cand)
+        pid_file = os.path.join(self.tmp.name, "eval.pid")
+        script = f"import os, time; open({pid_file!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+        plan = climb.Plan(
+            climb_id="cancel-loc", goal="g", mode="spec", base_ref="spec",
+            keep=["schedule.py"], eval_argv=[sys.executable, "-c", script],
+            direction="minimize", eval_timeout_secs=30.0,
+        )
+        state = climb.ClimbState()
+        backend = climb.LocalBackend()
+        q = climb.EvalQueue(plan, state, backend, work_dir=os.path.join(self.tmp.name, "q_cancel"))
+        q.start()
+        try:
+            q.enqueue(climb.EvalTicket("tk-cancel", "leg-c", 1, cand, "sha", "ck"))
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not os.path.exists(pid_file):
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(pid_file))
+            with open(pid_file, encoding="utf-8") as handle:
+                pid = int(handle.read().strip())
+            q.cancel_active()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"eval pid {pid} survived cancel_active")
+        finally:
+            q.stop(timeout_s=3.0)
+
+    def test_streaming_controller_quiet_hit_keep_integration(self):
+        spec_dir = os.path.join(self.tmp.name, "spec_stream")
+        os.makedirs(spec_dir)
+        shutil.copy2(SCHEDULE_TOY, os.path.join(spec_dir, "schedule.py"))
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "stream-keep", "--mode", "spec", "--goal", "g",
+            "--keep", "schedule.py", "--eval-json", json.dumps([sys.executable, EVAL_TOY]),
+            "--min", "--leg-quiet-timeout", "0.35", "--leg-hard-timeout", "5",
+            "--max-legs", "1", "--workspace", spec_dir,
+        ])
+        self.assertEqual(rc, 0, err)
+        ctrl = climb_cmd.ClimbController("stream-keep", cfg=_fake_cfg())
+        ctrl.queue.start()
+        leg_ws, _ = ctrl._stage_leg_workspace("leg-sk")
+        leg = climb_cmd._LegRuntime(
+            leg_id="leg-sk", slot_idx=0, generation=1, wave=0, lane="any", tier="tight",
+            leg_ws=leg_ws, log_path=os.path.join(ctrl.cdir, "logs", "leg-sk.jsonl"),
+        )
+        ctrl._active_legs["leg-sk"] = leg
+        try:
+            with (
+                mock.patch.object(climb_cmd.headroom, "scores", return_value={"claude-main": 90.0}),
+                mock.patch.object(run_cmd, "invoke_oneshot", return_value=_oneshot_result(
+                    '{"plateau_score": 10, "decision": "KEEP", "reason": "still progressing"}'
+                )),
+            ):
+                code, _out, _err, timed_out, stopped_by_poll = run_cmd._run_process_streaming(
+                    [sys.executable, "-c", "import time; time.sleep(0.55)"],
+                    None, dict(os.environ), leg_ws,
+                    timeout_s=0.35, hard_timeout_s=5.0,
+                    stream_log_path=leg.log_path,
+                    on_poll=lambda lp, bw, el: ctrl._on_poll_leg(leg, lp, bw, el),
+                    extend_timeout_fn=lambda: leg.active_wait_ticket_id is not None,
+                )
+        finally:
+            ctrl.queue.stop()
+            ctrl._cleanup_leg_workspace(leg_ws)
+        self.assertEqual(code, 0)
+        self.assertFalse(timed_out)
+        self.assertFalse(stopped_by_poll)
+
+    def test_pick_worker_seat_skips_blocked_and_stage_cleans_worktree(self):
+        cfg = {
+            "seats": {
+                "s1": {"kind": "codex"},
+                "s2": {"kind": "claude"},
+            },
+            "roles": {"worker": {"band": ["s1", "s2"]}},
+        }
+        self.assertEqual(climb_cmd._pick_worker_seat(cfg, {"s1": 90.0, "s2": 80.0}, {"s1"}), "s2")
+
+        repo = os.path.join(self.tmp.name, "repo_wt_leak")
+        _init_git_repo(repo)
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "wt-leak", "--goal", "g", "--keep", "schedule.py",
+            "--eval-json", json.dumps([sys.executable, EVAL_TOY]), "--min", "--workspace", repo,
+        ])
+        self.assertEqual(rc, 0, err)
+        ctrl = climb_cmd.ClimbController("wt-leak", cfg=_fake_cfg())
+        with mock.patch.object(climb_cmd, "_stage_keep_files", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                ctrl._stage_leg_workspace("leg-fail")
+        wt_res = panel.hardened_git(repo, ["worktree", "list", "--porcelain"])
+        self.assertNotIn("leg-fail", wt_res.stdout.decode("utf-8", "replace"))
 
 
 if __name__ == "__main__":

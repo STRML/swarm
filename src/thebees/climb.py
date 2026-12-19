@@ -57,7 +57,11 @@ REQ_FILENAME_RE = re.compile(r"^([0-9a-f]{16,32})\.req$")
 STUDIO_JOB_ID_RE = re.compile(r"^[0-9]{1,12}$")
 
 _REDACT_PATTERNS = (
-    re.compile(r"THEBEES_CLIMB_[A-Za-z0-9_]*(?:[\"']?\s*[:=]\s*[^\s,;)\]}]+)?"),
+    re.compile(r"(?i)\b(?:THEBEES_CLIMB_[A-Za-z0-9_]*|CLIMB_STUDIO_[A-Za-z0-9_]*)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)"),
+    re.compile(r"\b(?:THEBEES_CLIMB_[A-Za-z0-9_]*|CLIMB_STUDIO_[A-Za-z0-9_]*)\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"),
+    re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\$\s*\d+(?:[.,]\d+)?(?:\s*[kKmMbB])?"),
     re.compile(r"(?i)\b(?:cost_usd|remaining_usd|budget|headroom)\b(?:[\"']?\s*[:=]\s*[^\s,;)\]}]+)?"),
 )
@@ -72,7 +76,6 @@ def _norm_segment(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
-ALWAYS_EXCLUDED = staging.DEFAULT_ALWAYS_EXCLUDED
 validate_keep_path = staging.validate_keep_path
 
 
@@ -106,32 +109,6 @@ def climb_dir(climb_id: str, state_root: str | None = None) -> str:
     cid = validate_climb_id(climb_id)
     base = os.path.abspath(state_root) if state_root is not None else store.state_root()
     return os.path.join(base, CLIMBS_ROOT_NAME, cid)
-
-
-# ---- safe filesystem primitives ---------------------------------------------
-
-def _read_regular_path_nofollow(path: str, *, max_bytes: int) -> bytes:
-    if not path or "\x00" in path:
-        raise ValueError(f"invalid file path: {path!r}")
-    parent, name = os.path.split(path)
-    if not name or name in (".", ".."):
-        raise ValueError(f"invalid file path: {path!r}")
-    # O_NOFOLLOW rejects a symlinked leaf parent while permitting OS prefixes like /var on macOS.
-    dir_fd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        return staging.read_regular_nofollow(dir_fd, name, max_bytes=max_bytes)
-    finally:
-        os.close(dir_fd)
-
-
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    written = 0
-    while written < len(view):
-        n = os.write(fd, view[written:])
-        if n <= 0:
-            raise OSError("short write")
-        written += n
 
 
 # ---- strict JSON ------------------------------------------------------------
@@ -203,7 +180,6 @@ class Plan:
     plateau_threshold: int = 80
     stall_headroom_step: int = 10_000
     max_stall_headroom_steps: int = 4
-    hint_first_leg: bool = False
     build_cache: str = "disabled"
 
     def validate(self) -> Plan:
@@ -280,8 +256,6 @@ class Plan:
             if not _is_real_finite_number(val) or val <= 0:
                 raise ValueError(f"{name} must be finite and > 0: {val!r}")
             setattr(self, name, float(val))
-        if not isinstance(self.hint_first_leg, bool):
-            raise ValueError(f"hint_first_leg must be bool: {self.hint_first_leg!r}")
         if self.build_cache not in VALID_BUILD_CACHES:
             raise ValueError(f"invalid build_cache: {self.build_cache!r}")
         return self
@@ -317,7 +291,7 @@ class EvalResult:
     status: str
     score: float | None = None
     passed: bool = False
-    complexity: float = 0.0
+    complexity: int = 0
     metrics: dict[str, float] = dataclasses.field(default_factory=dict)
     detail: str = ""
     detail_raw: str = ""
@@ -331,7 +305,7 @@ def _make_eval_result(
     *,
     score: float | None = None,
     passed: bool = False,
-    complexity: float = 0.0,
+    complexity: int = 0,
     metrics: dict[str, float] | None = None,
     detail_raw: str = "",
     gate_failures_raw: Sequence[str] = (),
@@ -376,9 +350,9 @@ def parse_eval_result(raw_bytes: bytes) -> EvalResult:
         raise ValueError(f"eval result score must be a finite number: {score_val!r}")
     if status == "ok" and passed and score is None:
         raise ValueError("eval result with status 'ok' and pass=true requires a numeric score")
-    comp_val = data.get("complexity", 0.0)
-    if not _is_real_finite_number(comp_val) or comp_val < 0:
-        raise ValueError(f"eval result complexity must be a finite non-negative number: {comp_val!r}")
+    comp_val = data.get("complexity", 0)
+    if not _is_real_int(comp_val) or comp_val < 0:
+        raise ValueError(f"eval result complexity must be a non-negative integer: {comp_val!r}")
     metrics_raw = data.get("metrics", {})
     if not isinstance(metrics_raw, dict):
         raise ValueError("eval result metrics must be a JSON object")
@@ -399,7 +373,7 @@ def parse_eval_result(raw_bytes: bytes) -> EvalResult:
         status,
         score=score,
         passed=passed,
-        complexity=float(comp_val),
+        complexity=comp_val,
         metrics=metrics,
         detail_raw=detail_raw,
         gate_failures_raw=gates_raw,
@@ -407,7 +381,7 @@ def parse_eval_result(raw_bytes: bytes) -> EvalResult:
 
 
 def read_eval_result_file(path: str, max_bytes: int = MAX_EVAL_RESULT_BYTES) -> EvalResult:
-    raw = _read_regular_path_nofollow(path, max_bytes=max_bytes)
+    raw = staging.read_path_nofollow(path, max_bytes=max_bytes)
     return parse_eval_result(raw)
 
 
@@ -452,7 +426,6 @@ class ClimbState:
     circuit_open: bool = False
     circuit_reason: str = ""
     slot_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
-    eval_backend_state: dict[str, str] = dataclasses.field(default_factory=dict)
     started_at: float | None = None
 
 
@@ -741,28 +714,14 @@ class EvalCache:
                         os.ftruncate(tfd, good_end)
                     finally:
                         os.close(tfd)
-            fd = os.open(
-                name,
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
-                0o600,
-                dir_fd=dir_fd,
-            )
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ValueError(f"unsafe cache file: {name!r}")
-                os.fchmod(fd, 0o600)
-                _write_all(fd, line)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            staging.append_nofollow(dir_fd, name, line, mode=0o600, fsync=True)
         return True
 
 
 # ---- backends ---------------------------------------------------------------
 
 def validate_backend_state_file(path: str, max_bytes: int = MAX_BACKEND_STATE_BYTES) -> dict[str, Any]:
-    raw = _read_regular_path_nofollow(path, max_bytes=max_bytes)
+    raw = staging.read_path_nofollow(path, max_bytes=max_bytes)
     data = _parse_strict_json(raw)
     if not isinstance(data, dict):
         raise ValueError("backend state must be a JSON object")
@@ -781,7 +740,7 @@ class EvalTicket:
     candidate_dir: str
     candidate_sha256: str
     cache_key: str
-    submitted_at: float
+    backend_state_key: str = ""
     cancelled: bool = False
 
 
@@ -806,7 +765,9 @@ def _run_backend_argv(
     backend_state_path: str,
     validate_state: bool = False,
     include_subprocess_env: bool = False,
-) -> tuple[EvalResult, dict[str, Any] | None]:
+    active_pids: set[int] | None = None,
+    pids_lock: threading.Lock | None = None,
+) -> EvalResult:
     extra: dict[str, str] = {}
     if include_subprocess_env:
         if "SSH_AUTH_SOCK" in os.environ:
@@ -819,7 +780,7 @@ def _run_backend_argv(
             "THEBEES_CANDIDATE_DIR": ticket.candidate_dir,
             "THEBEES_BASE_REF": plan.base_ref,
             "THEBEES_EVAL_RESULT": result_path,
-            "THEBEES_TICKET_ID": ticket.ticket_id,
+            "THEBEES_TICKET_ID": ticket.backend_state_key or ticket.ticket_id,
             "THEBEES_BACKEND_STATE": backend_state_path,
             "THEBEES_CANCEL_FILE": cancel_file,
         }
@@ -836,7 +797,11 @@ def _run_backend_argv(
             start_new_session=True,
         )
     except OSError as exc:
-        return _make_eval_result("infra_error", detail_raw=f"cannot start eval command: {exc}"), None
+        return _make_eval_result("infra_error", detail_raw=f"cannot start eval command: {exc}")
+
+    if active_pids is not None and pids_lock is not None:
+        with pids_lock:
+            active_pids.add(proc.pid)
 
     out_buf, err_buf = bytearray(), bytearray()
     readers = [
@@ -854,18 +819,21 @@ def _run_backend_argv(
             proc.wait(timeout=DRAIN_SECONDS)
         for reader in readers:
             reader.join(DRAIN_SECONDS)
-        return _make_eval_result("timeout", detail_raw=f"eval timed out after {plan.eval_timeout_secs}s"), None
+        return _make_eval_result("timeout", detail_raw=f"eval timed out after {plan.eval_timeout_secs}s")
+    finally:
+        if active_pids is not None and pids_lock is not None:
+            with pids_lock:
+                active_pids.discard(proc.pid)
 
     for reader in readers:
         reader.join(DRAIN_SECONDS)
     stderr_tail = err_buf.decode("utf-8", errors="replace").strip()
 
-    backend_state: dict[str, Any] | None = None
     if validate_state and os.path.lexists(backend_state_path):
         try:
-            backend_state = validate_backend_state_file(backend_state_path)
+            validate_backend_state_file(backend_state_path)
         except (OSError, ValueError, UnicodeDecodeError) as exc:
-            return _make_eval_result("infra_error", detail_raw=f"invalid backend state: {exc}"), None
+            return _make_eval_result("infra_error", detail_raw=f"invalid backend state: {exc}")
 
     try:
         result = read_eval_result_file(result_path)
@@ -873,18 +841,28 @@ def _run_backend_argv(
         detail = f"invalid or missing eval result (exit {rc}): {exc}"
         if stderr_tail:
             detail = f"{detail}; stderr: {stderr_tail}"
-        return _make_eval_result("infra_error", detail_raw=detail), backend_state
+        return _make_eval_result("infra_error", detail_raw=detail)
 
     if rc != 0 and result.status == "ok":
         detail = f"eval command exited {rc} despite status='ok'"
         if stderr_tail:
             detail = f"{detail}; stderr: {stderr_tail}"
-        return _make_eval_result("infra_error", detail_raw=detail), backend_state
-    return result, backend_state
+        return _make_eval_result("infra_error", detail_raw=detail)
+    return result
 
 
 class LocalBackend:
     """Executes `plan.eval_argv` directly with an allowlisted env and strict result readback."""
+
+    def __init__(self) -> None:
+        self._pids_lock = threading.Lock()
+        self._active_pids: set[int] = set()
+
+    def cancel_active(self) -> None:
+        with self._pids_lock:
+            pids = list(self._active_pids)
+        for pid in pids:
+            _kill_group(pid)
 
     def run(
         self,
@@ -896,7 +874,7 @@ class LocalBackend:
     ) -> EvalResult:
         argv = _validate_argv(plan.eval_argv, "eval_argv")
         assert argv is not None
-        result, _ = _run_backend_argv(
+        return _run_backend_argv(
             argv,
             ticket=ticket,
             plan=plan,
@@ -904,15 +882,13 @@ class LocalBackend:
             cancel_file=cancel_file,
             backend_state_path=backend_state_path,
             validate_state=False,
+            active_pids=self._active_pids,
+            pids_lock=self._pids_lock,
         )
-        return result
 
 
 class SubprocessBackend:
     """Executes `plan.backend_cmd` with allowlisted env and validated backend-state readback."""
-
-    def __init__(self) -> None:
-        self.last_backend_state: dict[str, dict[str, Any]] = {}
 
     def run(
         self,
@@ -924,7 +900,7 @@ class SubprocessBackend:
     ) -> EvalResult:
         argv = _validate_argv(plan.backend_cmd, "backend_cmd")
         assert argv is not None
-        result, backend_state = _run_backend_argv(
+        return _run_backend_argv(
             argv,
             ticket=ticket,
             plan=plan,
@@ -934,9 +910,6 @@ class SubprocessBackend:
             validate_state=True,
             include_subprocess_env=True,
         )
-        if backend_state is not None:
-            self.last_backend_state[ticket.ticket_id] = backend_state
-        return result
 
 
 # ---- FIFO EvalQueue ---------------------------------------------------------
@@ -955,6 +928,7 @@ class EvalQueue:
         backend_state_dir: str | None = None,
         clock: Callable[[], float] = time.time,
         retry_after_s: float = 5.0,
+        on_ticket_outcome: Callable[[EvalTicket, dict[str, Any]], None] | None = None,
     ):
         self.plan = plan
         self.state = state
@@ -970,6 +944,7 @@ class EvalQueue:
         os.makedirs(self.backend_state_dir, mode=0o700, exist_ok=True)
         self.clock = clock
         self.retry_after_s = retry_after_s
+        self._on_ticket_outcome = on_ticket_outcome
         self._cond = threading.Condition()
         self._pending: collections.deque[EvalTicket] = collections.deque()
         self._pending_by_leg: dict[str, str] = {}
@@ -1006,6 +981,12 @@ class EvalQueue:
                 return {
                     "status": "leg_busy",
                     "ticket_id": self._pending_by_leg[ticket.leg_id],
+                    "retry_after_s": self.retry_after_s,
+                }
+            if self._active_ticket is not None and self._active_ticket.leg_id == ticket.leg_id:
+                return {
+                    "status": "leg_busy",
+                    "ticket_id": self._active_ticket.ticket_id,
                     "retry_after_s": self.retry_after_s,
                 }
             if (
@@ -1094,6 +1075,9 @@ class EvalQueue:
                     touched.append(path)
                 finally:
                     os.close(dir_fd)
+        cancel_fn = getattr(self.backend, "cancel_active", None)
+        if callable(cancel_fn):
+            cancel_fn()
         return touched
 
     def snapshot_state(self) -> ClimbState:
@@ -1102,11 +1086,11 @@ class EvalQueue:
                 self.state,
                 evals_timestamps=list(self.state.evals_timestamps),
                 slot_lanes=dict(self.state.slot_lanes),
-                eval_backend_state=dict(self.state.eval_backend_state),
             )
 
     def _run_backend_once(self, ticket: EvalTicket, run_idx: int) -> EvalResult:
-        tid = staging.validate_safe_id(ticket.ticket_id, pattern=CLIMB_ID_RE, label="ticket_id")
+        state_key = ticket.backend_state_key or ticket.ticket_id
+        tid = staging.validate_safe_id(state_key, pattern=CLIMB_ID_RE, label="backend_state_key")
         if not _is_real_int(run_idx) or run_idx < 0:
             raise ValueError(f"run_idx must be >= 0: {run_idx!r}")
         os.makedirs(self.backend_state_dir, mode=0o700, exist_ok=True)
@@ -1145,6 +1129,73 @@ class EvalQueue:
         with self._cond:
             self.state.consecutive_infra_errors = 0
 
+    def _outcome(
+        self,
+        status: str,
+        ticket: EvalTicket,
+        *,
+        result: EvalResult | None = None,
+        reason: str = "",
+        cache_hit: bool = False,
+        promoted: bool = False,
+        runs: int = 0,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "status": status,
+            "ticket_id": ticket.ticket_id,
+            "reason": reason,
+            "runs": runs,
+        }
+        if result is not None:
+            payload["result"] = result
+            payload["cache_hit"] = cache_hit
+            payload["promoted"] = promoted
+        payload.update(extra)
+        return payload
+
+    def _classify_run(
+        self,
+        ticket: EvalTicket,
+        res: EvalResult,
+        *,
+        runs: int,
+        samples: list[float] | None = None,
+        is_confirm: bool = False,
+    ) -> dict[str, Any] | None:
+        extra: dict[str, Any] = {}
+        if samples is not None:
+            extra["samples"] = samples
+        if is_confirm:
+            extra["peak_updated"] = False
+        if res.status == "infra_error":
+            tripped, circuit_reason = self._record_infra_error(res.detail)
+            return self._outcome(
+                "infra_error",
+                ticket,
+                result=res,
+                reason=circuit_reason if tripped else res.detail,
+                runs=runs,
+                circuit_open=tripped,
+                **extra,
+            )
+        if res.status == "timeout":
+            return self._outcome("timeout", ticket, result=res, reason=res.detail, runs=runs, **extra)
+        if res.status != "ok" or not res.passed or res.score is None:
+            if self.cache is not None:
+                self.cache.put(ticket.cache_key, res)
+            if is_confirm:
+                extra["confirmed"] = False
+            return self._outcome(
+                res.status,
+                ticket,
+                result=res,
+                reason="confirm_failed_gate" if is_confirm else "invalid_or_failed_gate",
+                runs=runs,
+                **extra,
+            )
+        return None
+
     def _process_ticket(self, ticket: EvalTicket) -> dict[str, Any]:
         with self._cond:
             if self.state.circuit_open:
@@ -1153,61 +1204,22 @@ class EvalQueue:
         if self.cache is not None:
             cached = self.cache.get(ticket.cache_key)
             if cached is not None:
-                return {
-                    "status": cached.status,
-                    "ticket_id": ticket.ticket_id,
-                    "cache_hit": True,
-                    "result": cached,
-                    "promoted": False,
-                    "reason": "cache_hit",
-                    "runs": 0,
-                }
+                return self._outcome(cached.status, ticket, result=cached, cache_hit=True, reason="cache_hit", runs=0)
 
         now = self.clock()
         with self._cond:
             ok, reason = _check_eval_budget(self.plan, self.state, now=now)
         if not ok:
-            return {"status": "budget_exhausted", "ticket_id": ticket.ticket_id, "reason": reason, "runs": 0}
+            return self._outcome("budget_exhausted", ticket, reason=reason, runs=0)
 
         first = self._run_backend_once(ticket, 0)
         self._record_gpu_eval(now)
-        if first.status == "infra_error":
-            tripped, circuit_reason = self._record_infra_error(first.detail)
-            return {
-                "status": "infra_error",
-                "ticket_id": ticket.ticket_id,
-                "cache_hit": False,
-                "result": first,
-                "promoted": False,
-                "circuit_open": tripped,
-                "reason": circuit_reason if tripped else first.detail,
-                "runs": 1,
-            }
-        if first.status == "timeout":
-            return {
-                "status": "timeout",
-                "ticket_id": ticket.ticket_id,
-                "cache_hit": False,
-                "result": first,
-                "promoted": False,
-                "reason": first.detail,
-                "runs": 1,
-            }
+        if (early := self._classify_run(ticket, first, runs=1)) is not None:
+            if early["status"] not in ("infra_error", "timeout"):
+                self._reset_infra_errors()
+            return early
 
-        self._reset_infra_errors()
-        if first.status != "ok" or not first.passed or first.score is None:
-            if self.cache is not None:
-                self.cache.put(ticket.cache_key, first)
-            return {
-                "status": first.status,
-                "ticket_id": ticket.ticket_id,
-                "cache_hit": False,
-                "result": first,
-                "promoted": False,
-                "reason": "invalid_or_failed_gate",
-                "runs": 1,
-            }
-
+        assert first.score is not None
         with self._cond:
             prelim_promote, prelim_peak, prelim_reason = evaluate_promotion(
                 self.state, self.plan, first.score, first.complexity
@@ -1220,61 +1232,24 @@ class EvalQueue:
                 with self._cond:
                     ok, budget_reason = _check_eval_budget(self.plan, self.state, now=step_now)
                 if not ok:
-                    return {
-                        "status": "ok",
-                        "ticket_id": ticket.ticket_id,
-                        "cache_hit": False,
-                        "result": first,
-                        "samples": samples,
-                        "promoted": False,
-                        "peak_updated": False,
-                        "confirmed": False,
-                        "reason": f"confirm_budget_exhausted: {budget_reason}",
-                        "runs": len(samples),
-                    }
+                    self._reset_infra_errors()
+                    return self._outcome(
+                        "ok",
+                        ticket,
+                        result=first,
+                        samples=samples,
+                        peak_updated=False,
+                        confirmed=False,
+                        reason=f"confirm_budget_exhausted: {budget_reason}",
+                        runs=len(samples),
+                    )
                 extra = self._run_backend_once(ticket, run_idx)
                 self._record_gpu_eval(step_now)
-                if extra.status == "infra_error":
-                    tripped, circuit_reason = self._record_infra_error(extra.detail)
-                    return {
-                        "status": "infra_error",
-                        "ticket_id": ticket.ticket_id,
-                        "cache_hit": False,
-                        "result": extra,
-                        "samples": samples,
-                        "promoted": False,
-                        "peak_updated": False,
-                        "circuit_open": tripped,
-                        "reason": circuit_reason if tripped else extra.detail,
-                        "runs": len(samples) + 1,
-                    }
-                if extra.status == "timeout":
-                    return {
-                        "status": "timeout",
-                        "ticket_id": ticket.ticket_id,
-                        "cache_hit": False,
-                        "result": extra,
-                        "samples": samples,
-                        "promoted": False,
-                        "peak_updated": False,
-                        "reason": extra.detail,
-                        "runs": len(samples) + 1,
-                    }
-                if extra.status != "ok" or not extra.passed or extra.score is None:
-                    if self.cache is not None:
-                        self.cache.put(ticket.cache_key, extra)
-                    return {
-                        "status": extra.status,
-                        "ticket_id": ticket.ticket_id,
-                        "cache_hit": False,
-                        "result": extra,
-                        "samples": samples,
-                        "promoted": False,
-                        "peak_updated": False,
-                        "confirmed": False,
-                        "reason": "confirm_failed_gate",
-                        "runs": len(samples) + 1,
-                    }
+                if (early := self._classify_run(ticket, extra, runs=len(samples) + 1, samples=samples, is_confirm=True)) is not None:
+                    if early["status"] not in ("infra_error", "timeout"):
+                        self._reset_infra_errors()
+                    return early
+                assert extra.score is not None
                 samples.append(extra.score)
             confirmed_score = aggregate_confirm_scores(samples, self.plan.direction, self.plan.confirm_agg)
             final_result = dataclasses.replace(first, score=confirmed_score)
@@ -1287,6 +1262,7 @@ class EvalQueue:
             final_result = first
             promote, update_peak, promo_reason = prelim_promote, prelim_peak, prelim_reason
 
+        self._reset_infra_errors()
         with self._cond:
             if update_peak:
                 self.state.peak_raw_score = confirmed_score
@@ -1299,27 +1275,55 @@ class EvalQueue:
         if self.cache is not None:
             self.cache.put(ticket.cache_key, final_result)
 
-        return {
-            "status": "ok",
-            "ticket_id": ticket.ticket_id,
-            "cache_hit": False,
-            "result": final_result,
-            "samples": samples,
-            "confirmed_score": confirmed_score,
-            "promoted": promote,
-            "peak_updated": update_peak,
-            "confirmed": True,
-            "reason": promo_reason,
-            "runs": len(samples),
-        }
+        return self._outcome(
+            "ok",
+            ticket,
+            result=final_result,
+            samples=samples,
+            confirmed_score=confirmed_score,
+            promoted=promote,
+            peak_updated=update_peak,
+            confirmed=True,
+            reason=promo_reason,
+            runs=len(samples),
+        )
+
+    def _execute_ticket(self, ticket: EvalTicket) -> dict[str, Any]:
+        try:
+            outcome = self._process_ticket(ticket)
+        except Exception as exc:
+            detail = store.terminal_line(f"{type(exc).__name__}: {exc}")[:512]
+            tripped, circuit_reason = self._record_infra_error(detail)
+            outcome = self._outcome(
+                "infra_error",
+                ticket,
+                result=_make_eval_result("infra_error", detail_raw=detail),
+                reason=circuit_reason if tripped else detail,
+                circuit_open=tripped,
+                runs=0,
+            )
+        if self._on_ticket_outcome is not None:
+            try:
+                self._on_ticket_outcome(ticket, outcome)
+            except Exception as exc:
+                detail = store.terminal_line(f"outcome_callback: {type(exc).__name__}: {exc}")[:512]
+                tripped, circuit_reason = self._record_infra_error(detail)
+                outcome = self._outcome(
+                    "infra_error",
+                    ticket,
+                    result=_make_eval_result("infra_error", detail_raw=detail),
+                    reason=circuit_reason if tripped else detail,
+                    circuit_open=tripped,
+                    runs=outcome.get("runs", 0),
+                )
+        return self._finish_ticket(ticket, outcome)
 
     def run_one(self) -> dict[str, Any] | None:
         with self._cond:
             ticket = self._pop_next_locked()
         if ticket is None:
             return None
-        outcome = self._process_ticket(ticket)
-        return self._finish_ticket(ticket, outcome)
+        return self._execute_ticket(ticket)
 
     def _loop(self) -> None:
         while True:
@@ -1331,20 +1335,22 @@ class EvalQueue:
                 if ticket is None and self._stop:
                     return
             assert ticket is not None
-            outcome = self._process_ticket(ticket)
-            self._finish_ticket(ticket, outcome)
+            self._execute_ticket(ticket)
 
 
 # ---- atomic dropbox IPC -----------------------------------------------------
 
 def resolve_climb_workspace(start_dir: str | None = None) -> str:
-    env_ws = os.environ.get("THEBEES_CLIMB_WS")
-    if env_ws:
-        ws = os.path.abspath(env_ws)
-        if not os.path.isdir(ws) or os.path.islink(ws):
-            raise FileNotFoundError(f"THEBEES_CLIMB_WS is not a real directory: {ws!r}")
-        return ws
+    if start_dir is None:
+        env_ws = os.environ.get("THEBEES_CLIMB_WS")
+        if env_ws:
+            ws = os.path.abspath(env_ws)
+            if not os.path.isdir(ws) or os.path.islink(ws):
+                raise FileNotFoundError(f"THEBEES_CLIMB_WS is not a real directory: {ws!r}")
+            return ws
     cur = os.path.abspath(start_dir or os.getcwd())
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
     while True:
         candidate = os.path.join(cur, OUTBOX_DIR_NAME)
         if os.path.isdir(candidate) and not os.path.islink(candidate):
@@ -1458,28 +1464,43 @@ class DropboxServer:
         try:
             inbox_fd = os.open(os.path.join(leg_ws, INBOX_DIR_NAME), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                matched: list[tuple[str, str]] = []
-                for name in sorted(os.listdir(outbox_fd)):
+                matched: list[tuple[int, str, str]] = []
+                for name in os.listdir(outbox_fd):
                     m = REQ_FILENAME_RE.fullmatch(name)
-                    if m is not None:
-                        matched.append((name, m.group(1)))
+                    if m is None:
+                        continue
+                    try:
+                        st = os.stat(name, dir_fd=outbox_fd, follow_symlinks=False)
+                        mtime_ns = st.st_mtime_ns
+                    except FileNotFoundError:
+                        continue
+                    matched.append((mtime_ns, name, m.group(1)))
+                matched.sort(key=lambda item: (item[0], item[1]))
                 events: list[dict[str, Any]] = []
-                for name, req_id in matched[: self.max_unread]:
+                for _mtime_ns, name, req_id in matched[: self.max_unread]:
                     try:
                         raw = staging.read_regular_nofollow(outbox_fd, name, max_bytes=self.max_req_bytes)
                     except staging.OversizeError as exc:
-                        with contextlib.suppress(OSError):
+                        with contextlib.suppress(FileNotFoundError, OSError):
                             os.unlink(name, dir_fd=outbox_fd)
+                        if not self._rate_allowed(leg_id, ts):
+                            reply = {"status": "rate_limited", "retry_after_s": 60.0}
+                            reply_state = self._write_reply(inbox_fd, req_id, reply)
+                            events.append({"req_id": req_id, "status": "rate_limited", "reply_state": reply_state})
+                            continue
                         reply = {"status": "error", "error": store.terminal_line(exc)}
                         reply_state = self._write_reply(inbox_fd, req_id, reply)
                         events.append({"req_id": req_id, "status": "rejected", "reply_state": reply_state})
                         continue
                     except (OSError, ValueError) as exc:
-                        with contextlib.suppress(OSError):
+                        with contextlib.suppress(FileNotFoundError, OSError):
                             os.unlink(name, dir_fd=outbox_fd)
                         events.append({"req_id": req_id, "status": "rejected", "error": store.terminal_line(exc)})
                         continue
-                    os.unlink(name, dir_fd=outbox_fd)
+                    try:
+                        os.unlink(name, dir_fd=outbox_fd)
+                    except FileNotFoundError:
+                        continue
                     if not self._rate_allowed(leg_id, ts):
                         reply = {"status": "rate_limited", "retry_after_s": 60.0}
                         reply_state = self._write_reply(inbox_fd, req_id, reply)

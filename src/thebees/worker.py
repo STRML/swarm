@@ -2263,6 +2263,10 @@ def _base_env_with_cache(w, sid):
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",
     )
+    if getattr(w, "no_build_cache", False):
+        env["THEBEES_NO_BUILD_CACHE"] = "1"
+    if getattr(w, "cargo_target_dir", None):
+        env["CARGO_TARGET_DIR"] = w.cargo_target_dir
     ensure_locks = getattr(w, "_ensure_cache_locks", None)
     cfg = getattr(w, "cfg", None)
     cache_env, writable_dirs = build_cache.env_for_workspace(

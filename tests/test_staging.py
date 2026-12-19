@@ -67,6 +67,9 @@ class StagingTests(unittest.TestCase):
             "NOHUP.OUT",
             "Results.tsv",
             "runner.exit",
+            "sub/.git/config",
+            "sub/.claude/settings.json",
+            "sub/.climb_outbox/x",
         ):
             with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
                 staging.validate_keep_path(bad)
@@ -187,6 +190,20 @@ class StagingTests(unittest.TestCase):
             staging.stage_regular_file(src_fd, "single.txt", os.path.join(dst_dir, "evil_parent", "new", "solo.txt"), max_bytes=64)
         self.assertIn(ctx.exception.errno, (errno.ELOOP, errno.ENOTDIR))
         self.assertEqual(os.listdir(evil_target), [])
+
+        # stage_regular_file_at rejects intermediate symlink traversal even when a deeper dir already exists.
+        nested_target = os.path.join(evil_target, "b")
+        os.mkdir(nested_target)
+        victim = os.path.join(nested_target, "c.txt")
+        with open(victim, "wb") as handle:
+            handle.write(b"victim")
+        os.symlink(evil_target, os.path.join(dst_dir, "sym_a"))
+        dst_fd = self._open_dir(dst_dir)
+        with self.assertRaises(OSError) as ctx2:
+            staging.stage_regular_file_at(src_fd, "single.txt", dst_fd, "sym_a/b/c.txt", max_bytes=64, replace=True)
+        self.assertIn(ctx2.exception.errno, (errno.ELOOP, errno.ENOTDIR))
+        with open(victim, "rb") as handle:
+            self.assertEqual(handle.read(), b"victim")
 
     def test_flock_dir_bounded_succeeds_and_fails_closed_on_timeout(self):
         lock_dir = os.path.join(self.root, "lockdir")

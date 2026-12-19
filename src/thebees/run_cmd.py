@@ -36,8 +36,14 @@ _STRIPPED_CHILD_ENV = (
     "THEBEES_URL",
     "THEBEES_BASE",
 )
+_STRIPPED_CHILD_ENV_PREFIXES = ("THEBEES_CLIMB_",)
 _ZERO_TOOLS_DISALLOWED = "Bash,Read,Edit,Write,WebFetch,WebSearch,NotebookEdit,Task,Agent"
-_ZERO_TOOLS_STRIP_BOOL = frozenset({"--dangerously-skip-permissions"})
+_ZERO_TOOLS_STRIP_BOOL = frozenset({
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--chrome",
+    "--ide",
+})
 _ZERO_TOOLS_STRIP_VALS = frozenset({
     "--tools",
     "--allowedTools",
@@ -45,11 +51,16 @@ _ZERO_TOOLS_STRIP_VALS = frozenset({
     "--disallowedTools",
     "--disallowed-tools",
     "--setting-sources",
+    "--settings",
+    "--plugin-dir",
+    "--agent",
+    "--agents",
     "--mcp-config",
     "--add-dir",
     "--permission-mode",
 })
 _ZERO_TOOLS_STRIP_EQ = tuple(f"{name}=" for name in (_ZERO_TOOLS_STRIP_BOOL | _ZERO_TOOLS_STRIP_VALS))
+POLL_KEEP = "keep"
 
 
 @dataclass
@@ -103,7 +114,23 @@ def _read_system_prompt(args, lens_obj) -> str:
 class _OneShotStub:
     """Minimal duck-typed worker object for `worker.SEATS[kind]`."""
 
-    def __init__(self, *, cfg, seat_name, seat, model, effort, workspace, role, system_text, state_dir, no_snapshot=False, base=None):
+    def __init__(
+        self,
+        *,
+        cfg,
+        seat_name,
+        seat,
+        model,
+        effort,
+        workspace,
+        role,
+        system_text,
+        state_dir,
+        no_snapshot=False,
+        no_build_cache=False,
+        cargo_target_dir=None,
+        base=None,
+    ):
         self.cfg = cfg
         self.harness = seat_name
         self.seat = seat
@@ -121,6 +148,8 @@ class _OneShotStub:
         self.idle_compact_seconds = 0
         self._system_text = system_text
         self.no_snapshot = no_snapshot
+        self.no_build_cache = no_build_cache
+        self.cargo_target_dir = cargo_target_dir
         self.base = base
 
     def system_prompt(self) -> str:
@@ -149,24 +178,41 @@ def _strip_zero_tools_claude_flags(flags: Sequence[str]) -> list[str]:
     return out
 
 
+def _check_zero_tools_launcher(launch: Sequence[str], seat_name: str) -> None:
+    """Reject flags inside `seat['launcher']` beyond env wrapper tokens (or test python runners)."""
+    i = 0
+    if i < len(launch) and os.path.basename(launch[i]) == "env":
+        i += 1
+        while i < len(launch):
+            tok = launch[i]
+            if tok == "-u" and i + 1 < len(launch):
+                i += 2
+                continue
+            if tok == "-i" or ("=" in tok and not tok.startswith("-")):
+                i += 1
+                continue
+            break
+    if i >= len(launch):
+        raise ValueError(f"zero_tools=True launcher has no command on seat {seat_name!r}")
+    if os.path.basename(launch[i]).startswith("python"):
+        return
+    for tok in launch[i + 1:]:
+        if tok.startswith("-"):
+            raise ValueError(f"zero_tools=True forbids launcher flags on seat {seat_name!r}: {tok!r}")
+
+
 def _build_command(
     stub: _OneShotStub,
     prompt: str,
     readonly: bool,
     *,
     zero_tools: bool = False,
-    allow_readonly_fallback: bool = False,
 ):
     kind = stub.seat["kind"]
     if zero_tools:
         stub.no_snapshot = True
         if kind != "claude":
-            if not allow_readonly_fallback:
-                raise ValueError(f"zero_tools=True requires a claude seat, got {stub.harness!r} (kind={kind!r})")
-            sys.stderr.write(
-                f"thebees run: zero_tools=True falling back to readonly for seat {stub.harness!r} (kind={kind!r})\n"
-            )
-            readonly = True
+            raise ValueError(f"zero_tools=True requires a claude seat, got {stub.harness!r} (kind={kind!r})")
     if readonly and kind not in READONLY_KINDS:
         raise ValueError(f"seat {stub.harness!r} (kind={kind!r}) has no enforceable read-only mode")
 
@@ -185,7 +231,9 @@ def _build_command(
         flags = list(shlex.split(os.environ["THEBEES_CLAUDE_FLAGS"]) if from_env else stub.claude_flags)
         isolate.refuse_terminator(flags, "THEBEES_CLAUDE_FLAGS" if from_env else "claude_flags")
         flags = thebees_config.migrate_legacy_claude_flags(flags)
+        launch = worker.launcher(stub, "claude")
         if zero_tools:
+            _check_zero_tools_launcher(launch, stub.harness)
             flags = _strip_zero_tools_claude_flags(flags)
             flags.extend([
                 "--tools", "",
@@ -199,7 +247,6 @@ def _build_command(
         sys_args = ["--append-system-prompt", sys_prompt] if sys_prompt else []
         model = ["--model", stub.model] if stub.model else []
         effort = ["--effort", stub.effort] if stub.effort else []
-        launch = worker.launcher(stub, "claude")
         env = worker.base_env(stub, "")
         argv = [*launch, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", *flags, *sys_args, *model, *effort]
         return argv, prompt, env
@@ -226,23 +273,23 @@ def _build_command(
 def _child_env(
     env: dict,
     *,
-    agent: str = "run",
     env_drop: Sequence[str] = (),
     env_extra: dict[str, str] | None = None,
 ) -> dict:
     # Keep THEBEES_AGENT/SWARM_AGENT set so one-shot children cannot invoke coordinator-only verbs
-    # (spawn, stop, done, panel, gc, run) or stamp merge-gate markers; strip room/URL/base bindings.
+    # (spawn, stop, done, panel, gc, run) or stamp merge-gate markers; strip room/URL/base/climb bindings.
     out = dict(env)
-    for key in _STRIPPED_CHILD_ENV:
-        out.pop(key, None)
+    for key in list(out):
+        if key.startswith(_STRIPPED_CHILD_ENV_PREFIXES):
+            out.pop(key, None)
     for key in env_drop:
         out.pop(key, None)
     if env_extra:
         out.update(env_extra)
     for key in _STRIPPED_CHILD_ENV:
         out.pop(key, None)
-    out["THEBEES_AGENT"] = agent
-    out["SWARM_AGENT"] = agent
+    out["THEBEES_AGENT"] = "run"
+    out["SWARM_AGENT"] = "run"
     return out
 
 
@@ -402,13 +449,6 @@ def _open_stream_log(stream_log_path: str) -> int:
         raise
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    written = 0
-    while written < len(view):
-        written += os.write(fd, view[written:])
-
-
 def _feed_stdin(pipe, payload: bytes) -> None:
     try:
         pipe.write(payload)
@@ -421,17 +461,10 @@ def _feed_stdin(pipe, payload: bytes) -> None:
 
 
 def _read_stream_log(stream_log_path: str, max_log_bytes: int) -> str:
-    parent, name = os.path.split(os.path.abspath(stream_log_path))
     try:
-        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError:
-        return ""
-    try:
-        data = staging.read_regular_nofollow(dir_fd, name, max_bytes=max_log_bytes)
+        data = staging.read_path_nofollow(stream_log_path, max_bytes=max_log_bytes)
     except (OSError, ValueError):
         return ""
-    finally:
-        os.close(dir_fd)
     return data.decode("utf-8", "replace")
 
 
@@ -465,11 +498,27 @@ def _drain_stream_fds(streams: dict[int, object], on_chunk, deadline: float) -> 
     streams.clear()
 
 
-def _stop_group_for_poll(proc) -> None:
-    worker.signal_group(proc, signal.SIGTERM)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=0.3)
+def _kill_and_drain(
+    proc,
+    streams: dict[int, object],
+    on_chunk,
+    *,
+    term_first: bool = False,
+    first_sig: int | None = None,
+    wait_s: float = 0.3,
+) -> None:
+    if first_sig is not None:
+        worker.signal_group(proc, first_sig)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=wait_s)
+    elif term_first:
+        worker.signal_group(proc, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=wait_s)
     worker.signal_group(proc, signal.SIGKILL)
+    _drain_stream_fds(streams, on_chunk, time.monotonic() + 1.0)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=1.0)
 
 
 def _run_process_streaming(
@@ -481,13 +530,11 @@ def _run_process_streaming(
     timeout_s: float,
     hard_timeout_s: float | None = None,
     stream_log_path: str | None = None,
-    log_fd: int | None = None,
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
-    on_poll: Callable[[str, int, float], bool] | None = None,
+    on_poll: Callable[[str, int, float], bool | str] | None = None,
     extend_timeout_fn: Callable[[], bool] | None = None,
 ) -> tuple[int, str, str, bool, bool]:
-    if log_fd is None and stream_log_path is not None:
-        log_fd = _open_stream_log(stream_log_path)
+    log_fd = _open_stream_log(stream_log_path) if stream_log_path is not None else None
     proc = None
     streams: dict[int, object] = {}
     stdin_thread = None
@@ -498,6 +545,25 @@ def _run_process_streaming(
     timed_out = False
     stopped_by_poll = False
     code = 0
+
+    def handle_chunk(fd: int, chunk: bytes) -> None:
+        nonlocal stdout_written, stdout_truncated
+        if fd == out_fd:
+            remaining = max_log_bytes - stdout_written
+            if remaining > 0:
+                kept = chunk[:remaining]
+                if log_fd is not None:
+                    staging.write_all(log_fd, kept)
+                else:
+                    stdout_buf.extend(kept)
+                stdout_written += len(kept)
+            if len(chunk) > remaining and not stdout_truncated:
+                stdout_truncated = True
+                note = f"\nthebees run: stdout truncated at {max_log_bytes} bytes\n".encode("utf-8")
+                if len(stderr_buf) < _MAX_STDERR_BYTES:
+                    stderr_buf.extend(note[: _MAX_STDERR_BYTES - len(stderr_buf)])
+        elif len(stderr_buf) < _MAX_STDERR_BYTES:
+            stderr_buf.extend(chunk[: _MAX_STDERR_BYTES - len(stderr_buf)])
 
     try:
         try:
@@ -527,34 +593,16 @@ def _run_process_streaming(
         os.set_blocking(err_fd, False)
         streams = {out_fd: proc.stdout, err_fd: proc.stderr}
 
-        def handle_chunk(fd: int, chunk: bytes) -> None:
-            nonlocal stdout_written, stdout_truncated
-            if fd == out_fd:
-                remaining = max_log_bytes - stdout_written
-                if remaining > 0:
-                    kept = chunk[:remaining]
-                    if log_fd is not None:
-                        _write_all(log_fd, kept)
-                    else:
-                        stdout_buf.extend(kept)
-                    stdout_written += len(kept)
-                if len(chunk) > remaining and not stdout_truncated:
-                    stdout_truncated = True
-                    note = f"\nthebees run: stdout truncated at {max_log_bytes} bytes\n".encode("utf-8")
-                    if len(stderr_buf) < _MAX_STDERR_BYTES:
-                        stderr_buf.extend(note[: _MAX_STDERR_BYTES - len(stderr_buf)])
-            elif len(stderr_buf) < _MAX_STDERR_BYTES:
-                stderr_buf.extend(chunk[: _MAX_STDERR_BYTES - len(stderr_buf)])
-
+        poll_step = min(_POLL_INTERVAL_S, timeout_s)
         started = time.monotonic()
         last_tick = started
         active_elapsed = 0.0
-        next_poll_at = started + _POLL_INTERVAL_S
+        next_poll_at = started + poll_step
         extending = bool(extend_timeout_fn()) if extend_timeout_fn is not None else False
         exit_drain_deadline: float | None = None
 
         while True:
-            wait_s = min(_POLL_INTERVAL_S, max(0.01, next_poll_at - time.monotonic()))
+            wait_s = min(poll_step, max(0.01, next_poll_at - time.monotonic()))
             if not extending:
                 wait_s = min(wait_s, max(0.01, timeout_s - active_elapsed))
             if hard_timeout_s is not None:
@@ -589,26 +637,28 @@ def _run_process_streaming(
                 active_elapsed += dt
 
             if hard_timeout_s is not None and total_elapsed >= hard_timeout_s:
-                worker.signal_group(proc, signal.SIGKILL)
-                _drain_stream_fds(streams, handle_chunk, time.monotonic() + 1.0)
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    proc.wait(timeout=1.0)
-                note = f"\nthebees run: hard timed out after {hard_timeout_s:g}s\n".encode("utf-8")
-                stderr_buf.extend(note)
+                _kill_and_drain(proc, streams, handle_chunk)
+                stderr_buf.extend(f"\nthebees run: hard timed out after {hard_timeout_s:g}s\n".encode("utf-8"))
                 code = 124
                 timed_out = True
                 break
 
-            if now >= next_poll_at:
-                next_poll_at = now + _POLL_INTERVAL_S
-                if on_poll is not None and on_poll(stream_log_path or "", stdout_written, total_elapsed):
-                    _stop_group_for_poll(proc)
-                    _drain_stream_fds(streams, handle_chunk, time.monotonic() + 1.0)
-                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                        proc.wait(timeout=1.0)
+            if on_poll is not None and (now >= next_poll_at or (active_elapsed >= timeout_s and not extending)):
+                next_poll_at = now + poll_step
+                poll_res = on_poll(stream_log_path or "", stdout_written, total_elapsed)
+                # Pause active_elapsed while on_poll runs (e.g. referee latency).
+                last_tick = time.monotonic()
+                if poll_res is True:
+                    _kill_and_drain(proc, streams, handle_chunk, term_first=True)
                     code = proc.returncode if proc.returncode is not None else 137
                     stopped_by_poll = True
                     break
+                if poll_res == POLL_KEEP:
+                    active_elapsed = 0.0
+                if extend_timeout_fn is not None:
+                    extending = bool(extend_timeout_fn())
+            elif now >= next_poll_at:
+                next_poll_at = now + poll_step
                 if extend_timeout_fn is not None:
                     extending = bool(extend_timeout_fn())
 
@@ -616,12 +666,8 @@ def _run_process_streaming(
                 if extend_timeout_fn is not None and extend_timeout_fn():
                     extending = True
                 else:
-                    worker.signal_group(proc, signal.SIGKILL)
-                    _drain_stream_fds(streams, handle_chunk, time.monotonic() + 1.0)
-                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                        proc.wait(timeout=1.0)
-                    note = f"\nthebees run: timed out after {timeout_s:g}s\n".encode("utf-8")
-                    stderr_buf.extend(note)
+                    _kill_and_drain(proc, streams, handle_chunk)
+                    stderr_buf.extend(f"\nthebees run: timed out after {timeout_s:g}s\n".encode("utf-8"))
                     code = 124
                     timed_out = True
                     break
@@ -638,15 +684,14 @@ def _run_process_streaming(
                     break
     except KeyboardInterrupt:
         if proc is not None:
-            worker.signal_group(proc, signal.SIGINT)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=2)
-            worker.signal_group(proc, signal.SIGKILL)
-            _drain_stream_fds(streams, lambda _fd, _chunk: None, time.monotonic() + 1.0)
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=1.0)
+            _kill_and_drain(proc, streams, lambda _fd, _chunk: None, first_sig=signal.SIGINT, wait_s=2.0)
         return 130, "", "interrupted\n", False, False
     finally:
+        if proc is not None:
+            # Reap the full process group on both normal exit (background children) and exceptions in on_poll.
+            worker.signal_group(proc, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=1.0)
         for stream in list(streams.values()):
             with contextlib.suppress(OSError):
                 stream.close()
@@ -691,8 +736,9 @@ def invoke_oneshot(
     effort: str | None = None,
     readonly: bool = False,
     zero_tools: bool = False,
-    allow_readonly_fallback: bool = False,
     no_snapshot: bool = False,
+    no_build_cache: bool = False,
+    cargo_target_dir: str | None = None,
     record_blocks: bool = True,
     env_drop: Sequence[str] = (),
     env_extra: dict[str, str] | None = None,
@@ -700,18 +746,10 @@ def invoke_oneshot(
     hard_timeout_s: float | None = None,
     stream_log_path: str | None = None,
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
-    on_poll: Callable[[str, int, float], bool] | None = None,
+    on_poll: Callable[[str, int, float], bool | str] | None = None,
     extend_timeout_fn: Callable[[], bool] | None = None,
     cfg: dict | None = None,
-    agent: str = "run",
     base: str | None = None,
-    cloud_only: bool = False,
-    needs_tools: bool = False,
-    lens: str | None = None,
-    room: str | None = None,
-    room_given: bool = False,
-    track: str | None = None,
-    url: str | None = None,
 ) -> OneShotResult:
     """Invoke a configured seat once without Redis and return structured output."""
     if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -728,19 +766,11 @@ def invoke_oneshot(
         harness=harness,
         model=model,
         effort=effort,
-        cloud_only=cloud_only,
-        needs_tools=needs_tools,
-        lens_label=lens,
-        room=room,
-        room_given=room_given,
-        track=track,
-        url=url,
     )
     seat_name = chosen["harness"]
     seat = thebees_config.seat(active_cfg, seat_name)
     resolved_model = chosen.get("model") or ""
     resolved_effort = chosen.get("effort") or ""
-    effective_no_snapshot = bool(no_snapshot or zero_tools)
 
     with tempfile.TemporaryDirectory(prefix="thebees-run-") as state_dir:
         stub = _OneShotStub(
@@ -753,7 +783,9 @@ def invoke_oneshot(
             role=role,
             system_text=system_prompt,
             state_dir=state_dir,
-            no_snapshot=effective_no_snapshot,
+            no_snapshot=bool(no_snapshot),
+            no_build_cache=no_build_cache,
+            cargo_target_dir=cargo_target_dir,
             base=base,
         )
         argv, stdin_text, raw_env = _build_command(
@@ -761,9 +793,8 @@ def invoke_oneshot(
             prompt,
             readonly,
             zero_tools=zero_tools,
-            allow_readonly_fallback=allow_readonly_fallback,
         )
-        env = _child_env(raw_env, agent=agent, env_drop=env_drop, env_extra=env_extra)
+        env = _child_env(raw_env, env_drop=env_drop, env_extra=env_extra)
 
         started = time.monotonic()
         use_streaming = (
@@ -773,7 +804,6 @@ def invoke_oneshot(
             or hard_timeout_s is not None
         )
         if use_streaming:
-            log_fd = _open_stream_log(stream_log_path) if stream_log_path is not None else None
             code, stdout, stderr, timed_out, stopped_by_poll = _run_process_streaming(
                 argv,
                 stdin_text,
@@ -782,7 +812,6 @@ def invoke_oneshot(
                 timeout_s=float(timeout_s),
                 hard_timeout_s=float(hard_timeout_s) if hard_timeout_s is not None else None,
                 stream_log_path=stream_log_path,
-                log_fd=log_fd,
                 max_log_bytes=max_log_bytes,
                 on_poll=on_poll,
                 extend_timeout_fn=extend_timeout_fn,

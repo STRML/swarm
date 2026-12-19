@@ -1785,7 +1785,7 @@ split_tee_command = split_tail_command
 def _uses_room(args):
     if args.cmd in (
         "doctor", "gc", "init", "selfupdate", "self-update", "rates", "ratings",
-        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate", "queens", "run", "climb",
+        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate", "queens", "run",
     ):
         return False
     if args.cmd == "panel" and getattr(args, "panel_action", None) == "check":

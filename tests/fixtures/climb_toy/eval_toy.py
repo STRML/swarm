@@ -44,7 +44,7 @@ def main() -> int:
             "status": "ok",
             "pass": True,
             "score": score,
-            "complexity": float(getattr(mod, "COMPLEXITY", 1.0)),
+            "complexity": int(getattr(mod, "COMPLEXITY", 1)),
             "metrics": {"toy_score": score},
             "detail": "heldout" if heldout else "train",
         }

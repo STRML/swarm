@@ -38,7 +38,7 @@ def _make_ticket(
     candidate_dir: str = ".",
     candidate_sha256: str = "sha",
     cache_key: str = "ck",
-    submitted_at: float = 0.0,
+    backend_state_key: str = "",
 ) -> climb.EvalTicket:
     return climb.EvalTicket(
         ticket_id=ticket_id,
@@ -47,7 +47,7 @@ def _make_ticket(
         candidate_dir=candidate_dir,
         candidate_sha256=candidate_sha256,
         cache_key=cache_key,
-        submitted_at=submitted_at,
+        backend_state_key=backend_state_key,
     )
 
 
@@ -220,6 +220,7 @@ class EvalResultParsingTest(ClimbCoreBaseTest):
             b'{"schema":1,"status":"ok","pass":true,"score":true}',
             b'{"schema":1,"status":"ok","pass":true,"score":1.0,"complexity":true}',
             b'{"schema":1,"status":"ok","pass":true,"score":1.0,"complexity":-1}',
+            b'{"schema":1,"status":"ok","pass":true,"score":1.0,"complexity":1.5}',
             b'{"schema":1,"status":"ok","pass":true,"score":1.0,"metrics":[]}',
             b'{"schema":1,"status":"ok","pass":true,"score":1.0,"metrics":{"a":false}}',
             b'{"schema":1,"status":"ok","pass":true,"score":1.0,"metrics":{"a":NaN}}',
@@ -347,7 +348,7 @@ class PromotionAndCacheTest(ClimbCoreBaseTest):
         cache_path = os.path.join(cache_dir, "evals.jsonl")
         cache = climb.EvalCache(cache_path, lock_timeout_s=0.2, warn_fn=warnings.append)
 
-        ok_res = climb.EvalResult(status="ok", score=1.5, passed=True, complexity=10.0)
+        ok_res = climb.EvalResult(status="ok", score=1.5, passed=True, complexity=10)
         inv_res = climb.EvalResult(status="invalid_candidate", passed=False, detail="bad")
         infra_res = climb.EvalResult(status="infra_error", detail="gpu gone")
         to_res = climb.EvalResult(status="timeout", detail="slow")
@@ -409,18 +410,84 @@ class EvalQueueTest(ClimbCoreBaseTest):
         queue.run_one()
         self.assertEqual(order, ["t1", "t3"])
 
+    def test_leg_busy_while_active_and_loop_survives_exception(self):
+        started = threading.Event()
+        release = threading.Event()
+        plan = _base_plan(max_queued=2, max_gpu_evals=10, infra_error_limit=5)
+        state = climb.ClimbState()
+
+        class BlockingBackend:
+            def __init__(self):
+                self.n = 0
+
+            def run(self, ticket, plan, result_path, cancel_file, backend_state_path):
+                self.n += 1
+                if self.n == 1:
+                    started.set()
+                    release.wait(timeout=5.0)
+                    raise OSError(28, "No space left on device")
+                return climb.EvalResult(status="ok", score=4.0, passed=True)
+
+        queue = climb.EvalQueue(plan, state, BlockingBackend(), work_dir=os.path.join(self.tmp.name, "q_exc"))
+        queue.start()
+        try:
+            self.assertEqual(queue.enqueue(_make_ticket("a1", leg_id="l1"))["status"], "queued")
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertEqual(queue.enqueue(_make_ticket("a2", leg_id="l1"))["status"], "leg_busy")
+            release.set()
+            out1 = queue.wait("a1", timeout_s=5.0)
+            self.assertEqual(out1["status"], "infra_error")
+            self.assertTrue(queue._thread.is_alive())
+            self.assertEqual(queue.enqueue(_make_ticket("a3", leg_id="l1", cache_key="ck3"))["status"], "queued")
+            out2 = queue.wait("a3", timeout_s=5.0)
+            self.assertEqual(out2["status"], "ok")
+        finally:
+            queue.stop()
+
+    def test_confirm_infra_error_trips_circuit_and_budget_gate(self):
+        plan = _base_plan(confirm_runs=2, infra_error_limit=2, max_gpu_evals=10)
+        state = climb.ClimbState()
+        backend = _ScriptedBackend([
+            climb.EvalResult(status="ok", score=5.0, passed=True),
+            climb.EvalResult(status="infra_error", detail="gpu crash r1"),
+            climb.EvalResult(status="ok", score=4.0, passed=True),
+            climb.EvalResult(status="infra_error", detail="gpu crash r1b"),
+        ])
+        queue = climb.EvalQueue(plan, state, backend, work_dir=os.path.join(self.tmp.name, "q_cinf"))
+        queue.enqueue(_make_ticket("ci1", leg_id="l1", cache_key="ckci1"))
+        r1 = queue.run_one()
+        self.assertEqual(r1["status"], "infra_error")
+        self.assertEqual(state.consecutive_infra_errors, 1)
+        queue.enqueue(_make_ticket("ci2", leg_id="l1", cache_key="ckci2"))
+        r2 = queue.run_one()
+        self.assertTrue(r2["circuit_open"])
+        self.assertTrue(state.circuit_open)
+
+        plan_bud = _base_plan(confirm_runs=3, max_gpu_evals=2)
+        state_bud = climb.ClimbState()
+        be_bud = _ScriptedBackend([
+            climb.EvalResult(status="ok", score=5.0, passed=True),
+            climb.EvalResult(status="ok", score=5.0, passed=True),
+        ])
+        q_bud = climb.EvalQueue(plan_bud, state_bud, be_bud, work_dir=os.path.join(self.tmp.name, "q_cbud"))
+        q_bud.enqueue(_make_ticket("cb1", leg_id="l1", cache_key="ckcb1"))
+        rb = q_bud.run_one()
+        self.assertFalse(rb["promoted"])
+        self.assertFalse(rb["confirmed"])
+        self.assertTrue(rb["reason"].startswith("confirm_budget_exhausted"))
+
     def test_synchronous_confirm_runs_no_deadlock_and_spike_proof(self):
         plan = _base_plan(direction="maximize", confirm_runs=3, confirm_agg="median", max_gpu_evals=10, max_queued=1)
         state = climb.ClimbState()
         cache = climb.EvalCache(os.path.join(self.tmp.name, "qcache", "evals.jsonl"))
         thread_ids: list[int] = []
         responses = [
-            climb.EvalResult(status="ok", score=10.0, passed=True, complexity=10.0),
-            climb.EvalResult(status="ok", score=10.0, passed=True, complexity=10.0),
-            climb.EvalResult(status="ok", score=10.0, passed=True, complexity=10.0),
-            climb.EvalResult(status="ok", score=100.0, passed=True, complexity=10.0),
-            climb.EvalResult(status="ok", score=5.0, passed=True, complexity=10.0),
-            climb.EvalResult(status="ok", score=5.0, passed=True, complexity=10.0),
+            climb.EvalResult(status="ok", score=10.0, passed=True, complexity=10),
+            climb.EvalResult(status="ok", score=10.0, passed=True, complexity=10),
+            climb.EvalResult(status="ok", score=10.0, passed=True, complexity=10),
+            climb.EvalResult(status="ok", score=100.0, passed=True, complexity=10),
+            climb.EvalResult(status="ok", score=5.0, passed=True, complexity=10),
+            climb.EvalResult(status="ok", score=5.0, passed=True, complexity=10),
         ]
         backend = _ScriptedBackend(responses, on_run=lambda t, i: thread_ids.append(threading.get_ident()))
         queue = climb.EvalQueue(plan, state, backend, cache=cache, work_dir=os.path.join(self.tmp.name, "q2"))
@@ -557,7 +624,7 @@ class BackendsTest(ClimbCoreBaseTest):
             os.path.join(self.tmp.name, "sb1.json"),
         )
         self.assertEqual(res.status, "ok")
-        self.assertEqual(backend.last_backend_state["sub1"]["studio_job_id"], "123456")
+        self.assertEqual(climb.validate_backend_state_file(os.path.join(self.tmp.name, "sb1.json"))["studio_job_id"], "123456")
 
         bad_script = (
             "import json, os; "
@@ -701,13 +768,35 @@ class DropboxIPCTest(ClimbCoreBaseTest):
         self.assertEqual(events[0]["status"], "ok")
         self.assertEqual(events[1]["status"], "rate_limited")
 
+        ws_big, outbox_big, _ = self._make_ws("bigws")
         big_id = "d" * 16
-        with open(os.path.join(outbox, f"{big_id}.req"), "w", encoding="utf-8") as f:
+        with open(os.path.join(outbox_big, f"{big_id}.req"), "w", encoding="utf-8") as f:
             f.write("{" + '"a":"' + "z" * 100 + '"}')
-        ev_big = server.poll_once("leg-2", ws, now=200.0)
+        ev_big = server.poll_once("leg-2", ws_big, now=200.0)
         by_id = {e["req_id"]: e for e in ev_big}
         self.assertEqual(by_id[big_id]["status"], "rejected")
-        self.assertFalse(os.path.exists(os.path.join(outbox, f"{big_id}.req")))
+        self.assertFalse(os.path.exists(os.path.join(outbox_big, f"{big_id}.req")))
+
+        # Rate limit applies to OversizeError replies too.
+        big_id2 = "e" * 16
+        with open(os.path.join(outbox_big, f"{big_id2}.req"), "w", encoding="utf-8") as f:
+            f.write("{" + '"a":"' + "z" * 100 + '"}')
+        ev_big2 = server.poll_once("leg-2", ws_big, now=200.0)
+        self.assertEqual(ev_big2[0]["status"], "rate_limited")
+
+        # Oldest mtime is served before newer low-hex names (prevents lexicographic starvation).
+        ws2, outbox2, _ = self._make_ws("mtimews")
+        srv2 = climb.DropboxServer(lambda leg, rid, body: {"status": "ok"}, max_unread=1, max_reqs_per_minute=10)
+        low_path = os.path.join(outbox2, "0" * 16 + ".req")
+        high_path = os.path.join(outbox2, "f" * 16 + ".req")
+        with open(low_path, "w", encoding="utf-8") as f:
+            f.write('{"a":1}')
+        with open(high_path, "w", encoding="utf-8") as f:
+            f.write('{"a":2}')
+        os.utime(high_path, (1000, 1000))
+        os.utime(low_path, (2000, 2000))
+        ev_order = srv2.poll_once("leg-1", ws2, now=200.0)
+        self.assertEqual(ev_order[0]["req_id"], "f" * 16)
 
 
 class PortfolioAndRedactionTest(ClimbCoreBaseTest):
@@ -726,9 +815,17 @@ class PortfolioAndRedactionTest(ClimbCoreBaseTest):
         self.assertEqual(climb.assign_lane_and_tier(1, 3, wave=1, consecutive_stalls=0, lanes=[]), ("any", "bold"))
 
     def test_redact_for_referee(self):
-        raw = "spent $12.50 cost_usd=3.2 remaining_usd=8.1 budget: $50 headroom=20% THEBEES_CLIMB_WS=/tmp/x\n\x1b[31mkeep me"
+        raw = (
+            'spent $12.50 cost_usd=3.2 remaining_usd=8.1 budget: $50 headroom=20% '
+            'THEBEES_CLIMB_WS="/tmp/with space" CLIMB_STUDIO_BOX=studio2 '
+            'Bearer eyJhbGciOiJIUzI1NiJ9.abc sk-1234567890abcdef\n\x1b[31mkeep me'
+        )
         red = climb.redact_for_referee(raw, max_chars=280)
-        for forbidden in ("$12.50", "cost_usd", "remaining_usd", "budget", "headroom", "THEBEES_CLIMB_WS", "\n", "\x1b"):
+        for forbidden in (
+            "$12.50", "cost_usd", "remaining_usd", "budget", "headroom",
+            "THEBEES_CLIMB_WS", "with space", "CLIMB_STUDIO_BOX", "studio2",
+            "Bearer", "eyJhbGciOiJIUzI1NiJ9", "sk-1234567890abcdef", "\n", "\x1b",
+        ):
             self.assertNotIn(forbidden, red)
         self.assertIn("keep me", red)
         self.assertLessEqual(len(climb.redact_for_referee("a" * 500, max_chars=40)), 40)

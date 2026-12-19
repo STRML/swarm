@@ -197,15 +197,16 @@ retire() {
 }
 
 submit() {
-	local reply
+	local reply added_line
 	new_marker "$(openssl rand -hex 16)"
 	save_state
 	stage_candidate || { retire; fail "staging to $EXEC_HOST failed; nothing was queued"; }
 	reply=$(job_script | on_host "$HOST" "bash ~/bench/studio-queue.sh add $NAME -") || true
-	if [[ $reply =~ QUEUE-ADDED\ ([0-9]{1,12})-$NAME ]]; then
+	added_line=$(grep -E "^QUEUE-ADDED [0-9]{1,12}-$NAME$" <<<"$reply" | head -n 1 || true)
+	if [[ $added_line =~ ^QUEUE-ADDED\ ([0-9]{1,12})-$NAME$ ]]; then
 		JOB=${BASH_REMATCH[1]}
 		save_state
-	elif [[ $reply == *QUEUE-ADD-REFUSED* ]]; then
+	elif grep -qE '^QUEUE-ADD-REFUSED([[:space:]]|$)' <<<"$reply"; then
 		retire
 		fail "$reply"
 	else
@@ -216,7 +217,7 @@ submit() {
 cancel_job() {
 	local reply
 	reply=$(remote "$HOST" "bash ~/bench/studio-queue.sh cancel $JOB-$NAME") || true
-	if [[ $reply == *QUEUE-CANCELLED* ]]; then
+	if grep -qE '^QUEUE-CANCELLED([[:space:]]|$)' <<<"$reply"; then
 		retire
 		emit timeout "cancelled before dispatch"
 	else
@@ -226,11 +227,39 @@ cancel_job() {
 }
 
 wait_for_result() {
-	local end=$((SECONDS + DEADLINE)) waited
+	local end=$((SECONDS + DEADLINE)) waited py_check
+	py_check='import os, stat, sys
+path, marker = sys.argv[1], sys.argv[2]
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    print("PENDING"); sys.exit(0)
+except OSError as exc:
+    print("DONE"); print("ERR " + str(exc)); print("FAIL"); sys.exit(0)
+with os.fdopen(fd, "rb") as handle:
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        print("DONE"); print("ERR unsafe result file"); print("FAIL"); sys.exit(0)
+    header = b""
+    saw_bad = False
+    saw_ok = False
+    target = ("CLIMB-OK-" + marker).encode("ascii")
+    for idx, line in enumerate(handle):
+        if idx == 0:
+            header = line.rstrip(b"\r\n")[:512]
+        if b"RETURN-FAIL" in line or b"RETURN-REFUSED" in line:
+            saw_bad = True
+        if line.rstrip(b"\r\n") == target:
+            saw_ok = True
+header_text = header.decode("utf-8", "replace")
+print("DONE")
+print(header_text)
+print("OK" if header_text.startswith("PASS exit=0 ") and not saw_bad and saw_ok else "FAIL")'
 	while :; do
 		[ ! -e "$THEBEES_CANCEL_FILE" ] || cancel_job
-		REPORT=$(remote "$HOST" "f=\"\$HOME/bench/queue/done/$JOB-$NAME.result\"
-if [ -f \"\$f\" ]; then echo DONE; head -c 65536 \"\$f\"; else echo PENDING; fi") || REPORT=""
+		REPORT=$(remote "$HOST" "python3 -I - \"\$HOME/bench/queue/done/$JOB-$NAME.result\" \"$MARKER\" <<'PYEOF'
+$py_check
+PYEOF") || REPORT=""
 		[[ $REPORT != DONE* ]] || return 0
 		[ "$SECONDS" -lt "$end" ] || fail "no result for job $JOB-$NAME after ${DEADLINE}s; state kept for re-attach"
 		for ((waited = 0; waited < POLL; waited++)); do
@@ -241,11 +270,7 @@ if [ -f \"\$f\" ]; then echo DONE; head -c 65536 \"\$f\"; else echo PENDING; fi"
 }
 
 job_passed() {
-	local verdict
-	verdict=$(sed -n 2p <<<"$REPORT")
-	[[ $verdict == "PASS exit=0 "* ]] &&
-		! grep -qE 'RETURN-(FAIL|REFUSED)' <<<"$REPORT" &&
-		grep -qx "CLIMB-OK-$MARKER" <<<"$REPORT"
+	[ "$(sed -n 3p <<<"$REPORT")" = OK ]
 }
 
 valid_result() {
@@ -270,18 +295,29 @@ if type(data) is not dict or type(data.get("schema")) is not int or data["schema
 }
 
 collect() {
-	local fetched reason
+	local fetched reason py_fetch
 	if ! job_passed; then
 		reason="job $JOB-$NAME did not pass: $(sed -n 2p <<<"$REPORT")"
 		retire
 		fail "$reason"
 	fi
 	fetched=$(mktemp "$(dirname "$THEBEES_EVAL_RESULT")/.climb.XXXXXX")
-	remote "$EXEC_HOST" "f=\"\$HOME/build/$RUN/eval-result.json\"
-if [ -f \"\$f\" ] && [ ! -L \"\$f\" ]; then head -c 65537 \"\$f\"; fi" >"$fetched" ||
+	py_fetch='import os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as handle:
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit(2)
+    data = handle.read(65537)
+if len(data) > 65536:
+    sys.exit(3)
+sys.stdout.buffer.write(data)'
+	remote "$EXEC_HOST" "python3 -I - \"\$HOME/build/$RUN/eval-result.json\" <<'PYEOF'
+$py_fetch
+PYEOF" >"$fetched" ||
 		{ rm -f "$fetched"; fail "job $JOB-$NAME passed but its result could not be fetched; state kept"; }
+	valid_result "$fetched" || { rm -f "$fetched"; fail "job $JOB-$NAME wrote a missing or malformed eval result; state kept"; }
 	retire
-	valid_result "$fetched" || { rm -f "$fetched"; fail "job $JOB-$NAME wrote a missing or malformed eval result"; }
 	mv -f "$fetched" "$THEBEES_EVAL_RESULT"
 }
 
