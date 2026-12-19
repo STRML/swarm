@@ -450,12 +450,14 @@ def hardened_git(
     timeout: float = 15,
     stdin: bytes | None = None,
     git_options: tuple[str, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         [*HARDENED_GIT, *git_options, "-C", workspace, *args],
         capture_output=True,
         timeout=timeout,
         input=stdin,
+        env=env,
     )
 
 

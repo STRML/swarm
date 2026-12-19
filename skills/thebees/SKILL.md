@@ -487,3 +487,7 @@ Follow this trust ladder when attaching background docs, skills, or custom lense
 ### Cross-Engineer Coordination (`thebees queens`)
 
 When working on a shared repository, branch, or environment alongside other engineers' coordinators, load the `thebees-queens` skill (`skills/queens/SKILL.md`) and use `thebees queens` (`who`, `join`, `status`, `send`, `tail`, `watch`, `leave`). Keep local worker and verifier chatter in Redis rooms; post only coordinator summaries, resource claims, SHAs, and blockers to the Queens hub.
+
+### Autonomous Hillclimbing (`thebees climb`)
+
+For iterative single-metric optimization behind a hard correctness gate (improving `tok/s` or latency in `mlx-serve`/`sushi`/Metal/Zig/CUDA kernels, or calibrating quantization specs like `kld-calib`/`sashimi`), load the `thebees-climb` skill (`skills/climb/SKILL.md`) and use `thebees climb` (`init`, `run`, `submit`, `eval`, `status`, `stop`, `gc`). It runs Redis-free with artifact-only amnesia across legs, a FIFO eval queue, confirmation runs, jitter-anchored simplicity tie-breaks, and a fail-closed `zero_tools=True` Claude referee/stretch controller.
