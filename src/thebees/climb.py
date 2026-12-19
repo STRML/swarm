@@ -5,13 +5,10 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
-import errno
-import fcntl
 import hashlib
 import json
 import math
 import os
-import posixpath
 import re
 import secrets
 import signal
@@ -24,7 +21,7 @@ import time
 import unicodedata
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from thebees import store
+from thebees import staging, store
 
 CLIMBS_ROOT_NAME = ".climbs"
 OUTBOX_DIR_NAME = ".climb_outbox"
@@ -75,21 +72,8 @@ def _norm_segment(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
-ALWAYS_EXCLUDED = frozenset(
-    _norm_segment(name)
-    for name in (
-        ".git",
-        ".claude",
-        ".nanocode",
-        ".agents",
-        ".thebees",
-        OUTBOX_DIR_NAME,
-        INBOX_DIR_NAME,
-        "nohup.out",
-        "results.tsv",
-        "runner.exit",
-    )
-)
+ALWAYS_EXCLUDED = staging.DEFAULT_ALWAYS_EXCLUDED
+validate_keep_path = staging.validate_keep_path
 
 
 # ---- validation & paths -----------------------------------------------------
@@ -107,40 +91,15 @@ def _is_real_finite_number(value: Any) -> bool:
 
 
 def validate_climb_id(value: str) -> str:
-    if not isinstance(value, str) or not CLIMB_ID_RE.fullmatch(value):
-        raise ValueError(f"invalid climb_id: {value!r}")
-    return value
+    return staging.validate_safe_id(value, pattern=CLIMB_ID_RE, label="climb_id")
 
 
 def validate_lane_token(value: str) -> str:
-    if not isinstance(value, str) or not LANE_TOKEN_RE.fullmatch(value):
-        raise ValueError(f"invalid lane token: {value!r}")
-    return value
+    return staging.validate_safe_id(value, pattern=LANE_TOKEN_RE, label="lane token")
 
 
 def validate_req_id(value: str) -> str:
-    if not isinstance(value, str) or not REQ_ID_RE.fullmatch(value):
-        raise ValueError(f"invalid req_id: {value!r}")
-    return value
-
-
-def validate_keep_path(raw: str, *, excluded: frozenset[str] = ALWAYS_EXCLUDED) -> str:
-    if not isinstance(raw, str) or not raw:
-        raise ValueError("keep path must be a non-empty string")
-    if "\x00" in raw or "\\" in raw or _has_control_chars(raw):
-        raise ValueError(f"keep path contains disallowed characters: {raw!r}")
-    if raw.startswith("/") or posixpath.isabs(raw):
-        raise ValueError(f"keep path must be relative: {raw!r}")
-    if any(part == ".." for part in raw.split("/")):
-        raise ValueError(f"keep path must not contain '..': {raw!r}")
-    norm = posixpath.normpath(raw)
-    if norm in ("", ".", "..") or norm.startswith("/") or norm.startswith("../"):
-        raise ValueError(f"keep path escapes root: {raw!r}")
-    excluded_norm = {_norm_segment(item) for item in excluded}
-    top = norm.split("/", 1)[0]
-    if _norm_segment(top) in excluded_norm:
-        raise ValueError(f"keep path is excluded: {raw!r}")
-    return norm
+    return staging.validate_safe_id(value, pattern=REQ_ID_RE, label="req_id")
 
 
 def climb_dir(climb_id: str, state_root: str | None = None) -> str:
@@ -151,65 +110,6 @@ def climb_dir(climb_id: str, state_root: str | None = None) -> str:
 
 # ---- safe filesystem primitives ---------------------------------------------
 
-class _OversizeError(ValueError):
-    """Raised when a regular file exceeds its byte limit."""
-
-
-def _open_dir_nofollow(root_fd: int, rel_parts: Sequence[str]) -> int:
-    dir_fd = os.dup(root_fd)
-    try:
-        for part in rel_parts:
-            if not part or part in (".", "..") or "/" in part or "\x00" in part:
-                raise ValueError(f"invalid directory segment: {part!r}")
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            os.close(dir_fd)
-            dir_fd = child
-        return dir_fd
-    except Exception:
-        os.close(dir_fd)
-        raise
-
-
-def _open_regular_nofollow(dir_fd: int, name: str, *, max_bytes: int) -> tuple[int, os.stat_result]:
-    if not name or name in (".", "..") or "/" in name or "\x00" in name:
-        raise ValueError(f"invalid filename: {name!r}")
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"not a regular file: {name!r}")
-        if info.st_nlink != 1:
-            raise ValueError(f"file must have exactly one hard link: {name!r}")
-        if info.st_size > max_bytes:
-            raise _OversizeError(f"file exceeds {max_bytes} bytes: {name!r}")
-        return fd, info
-    except Exception:
-        os.close(fd)
-        raise
-
-
-def _read_fd_bounded(fd: int, expected_size: int, max_bytes: int) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    with os.fdopen(fd, "rb", closefd=False) as handle:
-        while chunk := handle.read(min(COPY_CHUNK_BYTES, max_bytes - total + 1)):
-            total += len(chunk)
-            if total > max_bytes:
-                raise _OversizeError(f"file exceeds {max_bytes} bytes while reading")
-            chunks.append(chunk)
-    if total != expected_size:
-        raise ValueError("file changed while reading")
-    return b"".join(chunks)
-
-
-def _read_regular_nofollow(dir_fd: int, name: str, *, max_bytes: int) -> bytes:
-    fd, info = _open_regular_nofollow(dir_fd, name, max_bytes=max_bytes)
-    try:
-        return _read_fd_bounded(fd, info.st_size, max_bytes)
-    finally:
-        os.close(fd)
-
-
 def _read_regular_path_nofollow(path: str, *, max_bytes: int) -> bytes:
     if not path or "\x00" in path:
         raise ValueError(f"invalid file path: {path!r}")
@@ -219,7 +119,7 @@ def _read_regular_path_nofollow(path: str, *, max_bytes: int) -> bytes:
     # O_NOFOLLOW rejects a symlinked leaf parent while permitting OS prefixes like /var on macOS.
     dir_fd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        return _read_regular_nofollow(dir_fd, name, max_bytes=max_bytes)
+        return staging.read_regular_nofollow(dir_fd, name, max_bytes=max_bytes)
     finally:
         os.close(dir_fd)
 
@@ -232,41 +132,6 @@ def _write_all(fd: int, data: bytes) -> None:
         if n <= 0:
             raise OSError("short write")
         written += n
-
-
-def _write_exclusive_nofollow(dir_fd: int, name: str, data: bytes, mode: int = 0o600) -> None:
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
-    try:
-        os.fchmod(fd, mode)
-        _write_all(fd, data)
-    finally:
-        os.close(fd)
-
-
-@contextlib.contextmanager
-def _flock_dir_bounded(dir_path: str, *, timeout_s: float = 10.0):
-    fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    acquired = False
-    try:
-        deadline = time.monotonic() + max(0.0, timeout_s)
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"timed out acquiring directory lock on {dir_path}") from exc
-                time.sleep(min(0.01, remaining))
-        yield fd
-    finally:
-        if acquired:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 # ---- strict JSON ------------------------------------------------------------
@@ -679,9 +544,9 @@ def hash_candidate_files(
     try:
         for rel in norm_paths:
             parts = rel.split("/")
-            dir_fd = _open_dir_nofollow(root_fd, parts[:-1])
+            dir_fd = staging.open_dir_nofollow(root_fd, parts[:-1])
             try:
-                fd, info = _open_regular_nofollow(dir_fd, parts[-1], max_bytes=max_file_bytes)
+                fd, info = staging.open_regular_nofollow(dir_fd, parts[-1], max_bytes=max_file_bytes, label=rel)
                 try:
                     rel_b = rel.encode("utf-8")
                     digest.update(len(rel_b).to_bytes(8, "big"))
@@ -692,7 +557,7 @@ def hash_candidate_files(
                         while chunk := handle.read(COPY_CHUNK_BYTES):
                             total += len(chunk)
                             if total > max_file_bytes:
-                                raise _OversizeError(f"keep file exceeds {max_file_bytes} bytes: {rel!r}")
+                                raise staging.OversizeError(f"keep file exceeds {max_file_bytes} bytes: {rel!r}")
                             digest.update(chunk)
                     if total != info.st_size:
                         raise ValueError(f"keep file changed while hashing: {rel!r}")
@@ -805,17 +670,13 @@ class EvalCache:
 
     def _read_raw_locked(self, dir_fd: int, name: str) -> bytes | None:
         try:
-            fd, info = _open_regular_nofollow(dir_fd, name, max_bytes=MAX_HASH_FILE_BYTES)
+            return staging.read_regular_nofollow(dir_fd, name, max_bytes=MAX_HASH_FILE_BYTES)
         except FileNotFoundError:
             return None
-        try:
-            return _read_fd_bounded(fd, info.st_size, MAX_HASH_FILE_BYTES)
-        finally:
-            os.close(fd)
 
     def _quarantine_bytes(self, dir_fd: int, name: str, raw: bytes) -> None:
         qname = f"{name}.quarantine.{time.time_ns()}.{secrets.token_hex(4)}"
-        _write_exclusive_nofollow(dir_fd, qname, raw, 0o600)
+        staging.write_exclusive_nofollow(dir_fd, qname, raw, 0o600)
         self._warn(f"quarantined truncated cache tail to {qname} ({len(raw)} bytes)")
 
     def _parse_entries(self, raw: bytes) -> tuple[dict[str, EvalResult], int]:
@@ -850,7 +711,7 @@ class EvalCache:
 
     def get(self, key: str) -> EvalResult | None:
         parent, name = self._parent_and_name()
-        with _flock_dir_bounded(parent, timeout_s=self.lock_timeout_s) as dir_fd:
+        with staging.flock_dir_bounded(parent, timeout_s=self.lock_timeout_s) as dir_fd:
             raw = self._read_raw_locked(dir_fd, name)
             if not raw:
                 return None
@@ -866,7 +727,7 @@ class EvalCache:
             "result": _serialize_eval_result(result),
         }
         line = (json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-        with _flock_dir_bounded(parent, timeout_s=self.lock_timeout_s) as dir_fd:
+        with staging.flock_dir_bounded(parent, timeout_s=self.lock_timeout_s) as dir_fd:
             existing = self._read_raw_locked(dir_fd, name)
             if existing:
                 _, good_end = self._parse_entries(existing)
@@ -944,9 +805,17 @@ def _run_backend_argv(
     cancel_file: str,
     backend_state_path: str,
     validate_state: bool = False,
+    include_subprocess_env: bool = False,
 ) -> tuple[EvalResult, dict[str, Any] | None]:
-    env = allowlisted_eval_env(
-        extra={
+    extra: dict[str, str] = {}
+    if include_subprocess_env:
+        if "SSH_AUTH_SOCK" in os.environ:
+            extra["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
+        for key, value in os.environ.items():
+            if key.startswith("CLIMB_STUDIO_"):
+                extra[key] = value
+    extra.update(
+        {
             "THEBEES_CANDIDATE_DIR": ticket.candidate_dir,
             "THEBEES_BASE_REF": plan.base_ref,
             "THEBEES_EVAL_RESULT": result_path,
@@ -955,6 +824,7 @@ def _run_backend_argv(
             "THEBEES_CANCEL_FILE": cancel_file,
         }
     )
+    env = allowlisted_eval_env(extra=extra)
     try:
         proc = subprocess.Popen(
             list(argv),
@@ -1062,6 +932,7 @@ class SubprocessBackend:
             cancel_file=cancel_file,
             backend_state_path=backend_state_path,
             validate_state=True,
+            include_subprocess_env=True,
         )
         if backend_state is not None:
             self.last_backend_state[ticket.ticket_id] = backend_state
@@ -1081,6 +952,7 @@ class EvalQueue:
         cache: EvalCache | None = None,
         *,
         work_dir: str,
+        backend_state_dir: str | None = None,
         clock: Callable[[], float] = time.time,
         retry_after_s: float = 5.0,
     ):
@@ -1089,7 +961,13 @@ class EvalQueue:
         self.backend = backend
         self.cache = cache
         self.work_dir = os.path.abspath(work_dir)
+        self.backend_state_dir = (
+            os.path.abspath(backend_state_dir)
+            if backend_state_dir is not None
+            else os.path.join(self.work_dir, "backend_state")
+        )
         os.makedirs(self.work_dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.backend_state_dir, mode=0o700, exist_ok=True)
         self.clock = clock
         self.retry_after_s = retry_after_s
         self._cond = threading.Condition()
@@ -1098,6 +976,7 @@ class EvalQueue:
         self._waiters: dict[str, threading.Event] = {}
         self._outcomes: dict[str, dict[str, Any]] = {}
         self._active_ticket: EvalTicket | None = None
+        self._active_cancel_files: set[str] = set()
         self._stop = False
         self._thread: threading.Thread | None = None
 
@@ -1129,8 +1008,18 @@ class EvalQueue:
                     "ticket_id": self._pending_by_leg[ticket.leg_id],
                     "retry_after_s": self.retry_after_s,
                 }
+            if (
+                ticket.ticket_id in self._pending_by_leg.values()
+                or (self._active_ticket is not None and self._active_ticket.ticket_id == ticket.ticket_id)
+            ):
+                return {
+                    "status": "ticket_busy",
+                    "ticket_id": ticket.ticket_id,
+                    "retry_after_s": self.retry_after_s,
+                }
             if len(self._pending_by_leg) >= self.plan.max_queued:
                 return {"status": "queue_full", "retry_after_s": self.retry_after_s}
+            self._outcomes.pop(ticket.ticket_id, None)
             self._pending.append(ticket)
             self._pending_by_leg[ticket.leg_id] = ticket.ticket_id
             self._waiters[ticket.ticket_id] = threading.Event()
@@ -1191,13 +1080,48 @@ class EvalQueue:
                 event.set()
         return outcome
 
+    def cancel_active(self) -> list[str]:
+        with self._cond:
+            paths = list(self._active_cancel_files)
+        touched: list[str] = []
+        for path in paths:
+            parent, name = os.path.split(path)
+            with contextlib.suppress(OSError):
+                dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+                    os.close(fd)
+                    touched.append(path)
+                finally:
+                    os.close(dir_fd)
+        return touched
+
+    def snapshot_state(self) -> ClimbState:
+        with self._cond:
+            return dataclasses.replace(
+                self.state,
+                evals_timestamps=list(self.state.evals_timestamps),
+                slot_lanes=dict(self.state.slot_lanes),
+                eval_backend_state=dict(self.state.eval_backend_state),
+            )
+
     def _run_backend_once(self, ticket: EvalTicket, run_idx: int) -> EvalResult:
-        run_dir = os.path.join(self.work_dir, f"{ticket.ticket_id}-r{run_idx}-{secrets.token_hex(4)}")
+        tid = staging.validate_safe_id(ticket.ticket_id, pattern=CLIMB_ID_RE, label="ticket_id")
+        if not _is_real_int(run_idx) or run_idx < 0:
+            raise ValueError(f"run_idx must be >= 0: {run_idx!r}")
+        os.makedirs(self.backend_state_dir, mode=0o700, exist_ok=True)
+        run_dir = os.path.join(self.work_dir, f"{tid}-r{run_idx}-{secrets.token_hex(4)}")
         os.makedirs(run_dir, mode=0o700, exist_ok=False)
         result_path = os.path.join(run_dir, "result.json")
         cancel_file = os.path.join(run_dir, "cancel")
-        backend_state_path = os.path.join(run_dir, "backend_state.json")
-        return self.backend.run(ticket, self.plan, result_path, cancel_file, backend_state_path)
+        backend_state_path = os.path.join(self.backend_state_dir, f"{tid}-r{run_idx}.json")
+        with self._cond:
+            self._active_cancel_files.add(cancel_file)
+        try:
+            return self.backend.run(ticket, self.plan, result_path, cancel_file, backend_state_path)
+        finally:
+            with self._cond:
+                self._active_cancel_files.discard(cancel_file)
 
     def _record_gpu_eval(self, now: float) -> None:
         with self._cond:
@@ -1447,7 +1371,7 @@ def submit_via_dropbox(
     try:
         tmp_name = f"{req_id}.tmp"
         req_name = f"{req_id}.req"
-        _write_exclusive_nofollow(outbox_fd, tmp_name, data, 0o600)
+        staging.write_exclusive_nofollow(outbox_fd, tmp_name, data, 0o600)
         try:
             os.replace(tmp_name, req_name, src_dir_fd=outbox_fd, dst_dir_fd=outbox_fd)
         except Exception:
@@ -1467,7 +1391,7 @@ def submit_via_dropbox(
         inbox_fd = os.open(inbox_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             try:
-                raw = _read_regular_nofollow(inbox_fd, reply_name, max_bytes=MAX_DROPBOX_BYTES)
+                raw = staging.read_regular_nofollow(inbox_fd, reply_name, max_bytes=MAX_DROPBOX_BYTES)
             except FileNotFoundError:
                 raw = None
             else:
@@ -1513,7 +1437,7 @@ class DropboxServer:
                 separators=(",", ":"),
             ).encode("utf-8")
         try:
-            _write_exclusive_nofollow(inbox_fd, f"{req_id}.json", encoded, 0o600)
+            staging.write_exclusive_nofollow(inbox_fd, f"{req_id}.json", encoded, 0o600)
         except FileExistsError:
             return "reply_exists"
         return "replied"
@@ -1542,8 +1466,8 @@ class DropboxServer:
                 events: list[dict[str, Any]] = []
                 for name, req_id in matched[: self.max_unread]:
                     try:
-                        raw = _read_regular_nofollow(outbox_fd, name, max_bytes=self.max_req_bytes)
-                    except _OversizeError as exc:
+                        raw = staging.read_regular_nofollow(outbox_fd, name, max_bytes=self.max_req_bytes)
+                    except staging.OversizeError as exc:
                         with contextlib.suppress(OSError):
                             os.unlink(name, dir_fd=outbox_fd)
                         reply = {"status": "error", "error": store.terminal_line(exc)}

@@ -21,7 +21,8 @@ Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/
 | CLI verbs and flags | `src/thebees/cli.py::build_parser`, `DISPATCH`, `main` | `cli.md` |
 | Spawn, restart, locks | `src/thebees/spawn.py::run_spawn`, `run_restart`, `pick_and_join` | `routing.md` |
 | Posts and room lifecycle | `src/thebees/store.py::deliverable`, `collect_verdicts`, `roll_room`, `archive_room` | `store.md` |
-| One-shot raw run & PR gate | `src/thebees/run_cmd.py::cmd_run`, `src/thebees/review_gate.py::mark_from_verdicts`, `write_marker` | `cli.md` |
+| One-shot raw run & PR gate | `src/thebees/run_cmd.py::cmd_run`, `invoke_oneshot`, `src/thebees/review_gate.py::mark_from_verdicts`, `write_marker` | `cli.md` |
+| Isolated hillclimb & staging | `src/thebees/climb_cmd.py::dispatch`, `ClimbController`, `src/thebees/climb.py::Plan`, `EvalQueue`, `EvalCache`, `DropboxServer`, `src/thebees/staging.py` | `cli.md` |
 | Live worker transcripts | `src/thebees/transcript.py::TranscriptTailer`, `format_event`, `board.py::log_view` | `worker.md` |
 | Worker loop and failover | `src/thebees/worker.py::Worker.loop`, `launcher`, `attempt_failover` | `worker.md` |
 | Fatal seats and cooldowns | `src/thebees/blocks.py::classify`, `record`, `find` | `worker.md` |
@@ -65,3 +66,4 @@ CLI ──► store ──► Redis streams, cursors, members, locks, archives
 - **Worker identity:** `cli.py::_worker_scope_error` scopes writes to `THEBEES_AGENT` and its room.
 - Config evidence only triggers aliases. Installed only by `init` and a successful `selfupdate`. Marked shims repair atomically and target the running CLI.
 - **Private fields:** `store.py::PRIVATE_FIELDS` strips internal metadata from rosters and board views.
+- **Climb isolation:** `climb_cmd.py` locks `<state_root>/.climbs/<id>/` via `staging.flock_dir_bounded`, isolates `EvalCache` in `cache/`, persists deterministic `backend_state/<ticket_id>-r<run_idx>.json`, forwards `SSH_AUTH_SOCK`/`CLIMB_STUDIO_*` only to `SubprocessBackend`, and fails closed if Claude is unavailable for `zero_tools=True` referee/stretch.

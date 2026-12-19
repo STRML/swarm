@@ -37,6 +37,10 @@ _FLOCK_POLL_S = 0.05
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
+class OversizeError(ValueError):
+    """Raised when a regular file exceeds its byte limit."""
+
+
 def _norm_key(value: str) -> str:
     return unicodedata.normalize("NFC", value).casefold()
 
@@ -107,16 +111,21 @@ def open_dir_nofollow(root_fd: int, rel_parts: Sequence[str]) -> int:
         raise
 
 
-def _open_regular_nofollow(dir_fd: int, name: str, *, max_bytes: int, label: str) -> tuple[int, os.stat_result]:
+def open_regular_nofollow(dir_fd: int, name: str, *, max_bytes: int, label: str | None = None) -> tuple[int, os.stat_result]:
+    """Open a single-link regular file beneath `dir_fd` without following symlinks or blocking on FIFOs."""
+    _check_component(name, label="filename")
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {max_bytes!r}")
+    display = name if label is None else label
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"expected a regular file: {label!r}")
+            raise ValueError(f"expected a regular file: {display!r}")
         if info.st_nlink != 1:
-            raise ValueError(f"file must have exactly one hard link: {label!r}")
+            raise ValueError(f"file must have exactly one hard link: {display!r}")
         if info.st_size > max_bytes:
-            raise ValueError(f"file exceeds {max_bytes} bytes: {label!r}")
+            raise OversizeError(f"file exceeds {max_bytes} bytes: {display!r}")
         return fd, info
     except BaseException:
         os.close(fd)
@@ -125,17 +134,14 @@ def _open_regular_nofollow(dir_fd: int, name: str, *, max_bytes: int, label: str
 
 def read_regular_nofollow(dir_fd: int, name: str, *, max_bytes: int) -> bytes:
     """Read a single-link regular file beneath `dir_fd` without following symlinks or blocking on FIFOs."""
-    _check_component(name, label="filename")
-    if max_bytes < 0:
-        raise ValueError(f"max_bytes must be >= 0, got {max_bytes!r}")
-    fd, info = _open_regular_nofollow(dir_fd, name, max_bytes=max_bytes, label=name)
+    fd, info = open_regular_nofollow(dir_fd, name, max_bytes=max_bytes, label=name)
     with os.fdopen(fd, "rb") as stream:
         chunks: list[bytes] = []
         total = 0
         while chunk := stream.read(_READ_CHUNK_BYTES):
             total += len(chunk)
             if total > max_bytes:
-                raise ValueError(f"file exceeded {max_bytes} bytes while reading: {name!r}")
+                raise OversizeError(f"file exceeded {max_bytes} bytes while reading: {name!r}")
             chunks.append(chunk)
         if total != info.st_size:
             raise ValueError(f"file changed while reading: {name!r}")
@@ -207,7 +213,7 @@ def stage_regular_file(src_root_fd: int, rel_path: str, dst_path: str, *, max_by
 
     src_dir_fd = open_dir_nofollow(src_root_fd, parts[:-1])
     try:
-        src_fd, info = _open_regular_nofollow(src_dir_fd, parts[-1], max_bytes=max_bytes, label=rel_path)
+        src_fd, info = open_regular_nofollow(src_dir_fd, parts[-1], max_bytes=max_bytes, label=rel_path)
     finally:
         os.close(src_dir_fd)
 
