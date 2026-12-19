@@ -658,13 +658,18 @@ class Worker:
             pipe.hincrby(key, "turns", 1)
         cost = usage["cost"]
         estimated = usage.get("cost_estimated", False)
+        unknown_tokens = int(usage.get("cost_unknown_tokens") or 0)
         if cost is None and not usage.get("priced"):
             cost = self.estimated_cost(usage) or None
             estimated = bool(cost)
+            if cost is None and not (getattr(self, "seat", None) or {}).get("local"):
+                unknown_tokens += int(usage.get("in") or 0) + int(usage.get("out") or 0)
         if estimated:
             pipe.hset(key, "cost_estimated", "1")
         if cost is not None:
             pipe.hincrbyfloat(key, "cost_usd", cost)
+        if unknown_tokens > 0:
+            pipe.hincrby(key, "cost_unknown_tokens", unknown_tokens)
         pipe.execute()
 
     def estimated_cost(self, usage, model=None):
@@ -796,6 +801,37 @@ class Worker:
         uncounted = {key: call for key, call in calls.items() if key not in counted}
         return uncounted, (counted | set(uncounted) if uncounted else None)
 
+    def baseline_compactions(self):
+        """Record pre-existing omp journal entries at worker start when no counted set exists yet.
+
+        Uses `hsetnx` so restarts keep their existing set, rejoins/upgrades never replay old compactions,
+        and a compaction during a brand-new member's very first turn is counted rather than baselined."""
+        if (getattr(self, "seat", None) or {}).get("kind") != "omp":
+            return
+        try:
+            calls = omp_compaction_calls(self.path(f"{self.key}.omp"))
+        except OSError as exc:
+            print(f"thebees worker: {self.agent}: cannot read omp compaction usage: {exc}", file=sys.stderr)
+            return
+        try:
+            self.follow_move()
+            self.r.hsetnx(
+                store.k_member(self.room, self.agent),
+                store.OMP_COMPACTIONS_COUNTED,
+                json.dumps(sorted(calls)),
+            )
+        except store.redis_errors("RedisError") as exc:
+            print(f"thebees worker: {self.agent}: cannot initialize counted compactions: {exc}", file=sys.stderr)
+
+    def flush_compactions(self):
+        """Count any uncounted omp compaction calls before retiring; failures must not block exit."""
+        if (getattr(self, "seat", None) or {}).get("kind") != "omp":
+            return
+        try:
+            self.record_compactions()
+        except Exception as exc:  # noqa: BLE001
+            print(f"thebees worker: {self.agent}: could not record compaction usage on retire: {exc}", file=sys.stderr)
+
     def record_compactions(self):
         """Count journaled compaction calls now, outside a turn: a stop during `/compact` may retire the worker."""
         compactions, counted = self.uncounted_compactions()
@@ -806,10 +842,12 @@ class Worker:
     def priced_total(self, parts):
         """One usage record for several model calls, each priced by its own model before they are summed.
 
-        A part whose cost stays unknown (an unlisted model) adds tokens and no cost; the total is marked
-        estimated, which the board shows as approximate, and priced, so record_usage never prices those tokens
-        as the worker's model."""
+        A part whose cost stays unknown (an unlisted non-local model) adds tokens and no cost, and records
+        those tokens in `cost_unknown_tokens` so the board marks the cost as partial rather than merely
+        approximate; `priced=True` keeps record_usage from pricing them as the worker's model."""
         costs, estimated = [], any(part.get("cost_estimated") for part in parts)
+        unknown_tokens = sum(int(part.get("cost_unknown_tokens") or 0) for part in parts)
+        is_local = bool((getattr(self, "seat", None) or {}).get("local"))
         for part in parts:
             cost = part["cost"]
             if cost is None:
@@ -817,10 +855,12 @@ class Worker:
                 estimated = True  # priced from a list, or not at all: either way the total is approximate
             if cost is not None:
                 costs.append(cost)
+            elif not is_local:
+                unknown_tokens += int(part.get("in") or 0) + int(part.get("out") or 0)
         return {
             **parts[0], "in": sum(p["in"] for p in parts), "cached": sum(p["cached"] for p in parts),
             "out": sum(p["out"] for p in parts), "cost": sum(costs) if costs else None,
-            "cost_estimated": estimated, "priced": True,
+            "cost_estimated": estimated, "cost_unknown_tokens": unknown_tokens, "priced": True,
         }
 
     def notes_nudge(self):
@@ -1493,6 +1533,7 @@ class Worker:
             )
             self._ensure_cache_locks(writable, cfg)
             self.record_spawn_flags()
+            self.baseline_compactions()
             if exit_code := self.refuse_if_not_local():
                 return exit_code
             self.signal_handoff_ready()
@@ -1620,6 +1661,7 @@ class Worker:
             if waiting_blocked or self.r.hget(store.k_member(self.room, self.agent), "state") == "blocked":
                 self.blocked_stop()
         with contextlib.suppress(*store.redis_errors("RedisError")):
+            self.flush_compactions()
             self.set_state("retired", doing=self.stop_reason())
         return 0
 
@@ -1907,6 +1949,7 @@ class Worker:
         self.block_retry_at = 0
 
     def retire(self, finished):
+        self.flush_compactions()
         first_line = (finished["body"].strip().splitlines() or [""])[0][:200]
         self.set_state("retired", doing=first_line)
         return 0

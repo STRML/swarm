@@ -697,8 +697,9 @@ class SeatOutputTest(unittest.TestCase):
             estimated_cost=lambda usage, model=None: 0.5 if model == "m-compact" else None,
             record_usage=record_usage,
         )
-        for name in ("uncounted_compactions", "record_compactions", "priced_total",
-                     "record_turn", "keep_cut_off_turn", "compact_idle_session"):
+        for name in ("uncounted_compactions", "record_compactions", "baseline_compactions",
+                     "flush_compactions", "priced_total", "record_turn", "keep_cut_off_turn",
+                     "compact_idle_session"):
             setattr(w, name, functools.partial(getattr(worker.Worker, name), w))
         os.makedirs(os.path.join(tmp, "k.omp"))
         return w
@@ -737,8 +738,10 @@ class SeatOutputTest(unittest.TestCase):
         self.assertEqual((first["in"], first["cached"], first["out"]), (1000 + 30465 + 2314 + 500, 5000, 200 + 2382 + 70))
         self.assertEqual(first["cost"], 1.25)
         self.assertTrue(first["cost_estimated"])
+        self.assertEqual(first["cost_unknown_tokens"], 500)
         self.assertTrue(first["priced"], "record_usage must not price the unlisted call's tokens as the worker's model")
         self.assertEqual((second["in"], second["cost"]), (1000, 0.25), "counted calls are never counted again")
+        self.assertEqual(second.get("cost_unknown_tokens", 0), 0)
 
     def test_a_failed_usage_write_leaves_compaction_calls_for_the_next_turn(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -776,6 +779,32 @@ class SeatOutputTest(unittest.TestCase):
         self.assertEqual((stop["in"], stop["out"], stop["cost"]), (30465, 2382, 0.5))
         self.assertFalse(stop_counts_turn)
         self.assertEqual(turn["in"], 1000)
+
+    def test_baseline_compactions_counts_first_turn_without_replaying_pre_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            del w.member[store.OMP_COMPACTIONS_COUNTED]
+            w.r.hsetnx = lambda _key, field, value: (
+                0 if field in w.member else (w.member.__setitem__(field, value) or 1)
+            )
+            self.journal(tmp, "a.jsonl", self.COMPACTION[0])
+            w.baseline_compactions()
+            self.journal(tmp, "a.jsonl", self.COMPACTION[1])
+            w.record_turn(self.TURN, "sid-1")
+        self.assertEqual([usage["in"] for usage, _ in recorded], [1000 + 2314])
+
+    def test_retire_flushes_uncounted_compactions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            states = []
+            w.set_state = lambda state, doing="": states.append((state, doing))
+            self.journal(tmp, "a.jsonl", self.COMPACTION[0])
+            rc = worker.Worker.retire(w, {"body": "shutting down"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(states, [("retired", "shutting down")])
+        self.assertEqual([(u["in"], c) for u, c in recorded], [(30465, False)])
 
     def test_a_member_without_a_counted_set_takes_the_journal_as_its_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:

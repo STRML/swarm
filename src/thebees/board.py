@@ -537,14 +537,14 @@ def short_count(value):
             return f"{scaled:.0f}{unit}" if scaled >= 100 else f"{scaled:.1f}".removesuffix(".0") + unit
 
 
-def usage_text(tokens, cost, cached=0, estimated=False):
+def usage_text(tokens, cost, cached=0, estimated=False, partial=False):
     parts = []
     if tokens:
         parts.append(f"{short_count(tokens)} tok")
     if cached:
         parts.append(f"+{short_count(cached)} cached")
     if cost:
-        parts.append(f"{'~' if estimated else ''}${cost:.2f}")
+        parts.append(f"{'~' if estimated else ''}${cost:.2f}{'+' if partial else ''}")
     return " · ".join(parts)
 
 
@@ -1158,6 +1158,9 @@ class BoardState:
     def estimated(self, name):
         return bool(self.info(name).get("cost_estimated"))
 
+    def partial(self, name):
+        return to_number(self.info(name).get("cost_unknown_tokens")) > 0
+
     def total_usage(self):
         usages = [self.member_usage(n) for n in self.roster()]
         return tuple(sum(u[i] for u in usages) for i in range(3))
@@ -1646,7 +1649,11 @@ def header_text(state):
     elif state.stalled:
         text.append("stalled", style=f"bold {hive.BLOCKED_HEX}").append(" · ", style=sep_style)
     text.append(plural(len(state.roster()), "member"), style=sep_style)
-    usage = usage_text(*state.total_usage(), estimated=any(map(state.estimated, state.roster())))
+    usage = usage_text(
+        *state.total_usage(),
+        estimated=any(map(state.estimated, state.roster())),
+        partial=any(map(state.partial, state.roster())),
+    )
     if usage:
         text.append(" · " + usage, style=sep_style)
     if state.archived:
@@ -1738,7 +1745,11 @@ def mission_banner(state, now=None):
     dur = mission_duration(state.posts)
     if dur:
         plain_parts.append((f" · {dur}", DIM))
-    usage = usage_text(*state.total_usage(), estimated=any(map(state.estimated, state.roster())))
+    usage = usage_text(
+        *state.total_usage(),
+        estimated=any(map(state.estimated, state.roster())),
+        partial=any(map(state.partial, state.roster())),
+    )
     if usage:
         plain_parts.append((f" · {usage}", GOLD))
     text = Text()
@@ -1901,7 +1912,7 @@ def graph_view(state, width, height, now):
     for name in state.roster():
         sent = post_counts.get(name, 0)
         tokens, cost, _ = state.member_usage(name)
-        usage = usage_text(tokens, cost, estimated=state.estimated(name))
+        usage = usage_text(tokens, cost, estimated=state.estimated(name), partial=state.partial(name))
         share = state.member_budget_share(name)
         row = Text("  ")
         row.append(f"{ellipsize(name, name_w):<{name_w}}  ", style=Style(color=state.color(name), bold=True))
@@ -1968,7 +1979,7 @@ def name_line(state, name, colw, show_glyph=True, slot=None):
     ultra = _is_ultra(state)
     color = DIM if state.status(name) == "gone" else state.color(name)
     tokens, cost, _ = state.member_usage(name)
-    right = usage_text(tokens, cost, estimated=state.estimated(name))
+    right = usage_text(tokens, cost, estimated=state.estimated(name), partial=state.partial(name))
     if state.is_coordinator(name):
         crown = " ♛🔥" if ultra else " ♛"
     elif ultra and state.is_working(name):
@@ -2184,9 +2195,13 @@ def usage_detail(info):
         parts.append(f"cached {short_count(to_number(info.get('tokens_cached')))}")
     if info.get("turns") is not None:
         parts.append(plural(to_number(info.get("turns")), "turn"))
+    unknown = to_number(info.get("cost_unknown_tokens"))
     if info.get("cost_usd") is not None:
         about = "~" if info.get("cost_estimated") else ""
-        parts.append(f"{about}${to_number(info.get('cost_usd'), float):.2f}")
+        plus = f"+ ({short_count(unknown)} unpriced)" if unknown else ""
+        parts.append(f"{about}${to_number(info.get('cost_usd'), float):.2f}{plus}")
+    elif unknown:
+        parts.append(f"unpriced ({short_count(unknown)} tok)")
     return " · ".join(parts)
 
 
