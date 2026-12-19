@@ -1436,6 +1436,7 @@ def submit_via_dropbox(
     inbox_path = os.path.join(ws, INBOX_DIR_NAME)
     reply_name = f"{req_id}.json"
     deadline = time.monotonic() + max(0.0, timeout_s)
+    hardlink_retries = 0
     while True:
         inbox_fd = os.open(inbox_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -1443,6 +1444,13 @@ def submit_via_dropbox(
                 raw = staging.read_regular_nofollow(inbox_fd, reply_name, max_bytes=MAX_DROPBOX_BYTES)
             except FileNotFoundError:
                 raw = None
+            except ValueError as exc:
+                # Transient st_nlink == 2 window between os.link and os.unlink in DropboxServer._write_reply.
+                if "hard link" in str(exc) and hardlink_retries < 5:
+                    hardlink_retries += 1
+                    raw = None
+                else:
+                    raise
             else:
                 with contextlib.suppress(OSError):
                     os.unlink(reply_name, dir_fd=inbox_fd)
@@ -1485,10 +1493,17 @@ class DropboxServer:
                 {"status": "error", "error": "reply exceeds size cap"},
                 separators=(",", ":"),
             ).encode("utf-8")
+        tmp_name = f".{req_id}.{secrets.token_hex(4)}.tmp"
+        reply_name = f"{req_id}.json"
+        staging.write_exclusive_nofollow(inbox_fd, tmp_name, encoded, 0o600)
         try:
-            staging.write_exclusive_nofollow(inbox_fd, f"{req_id}.json", encoded, 0o600)
+            # os.link publishes complete bytes atomically while failing with FileExistsError on symlinks/collisions.
+            os.link(tmp_name, reply_name, src_dir_fd=inbox_fd, dst_dir_fd=inbox_fd, follow_symlinks=False)
         except FileExistsError:
             return "reply_exists"
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=inbox_fd)
         return "replied"
 
     def _rate_allowed(self, leg_id: str, now: float) -> bool:

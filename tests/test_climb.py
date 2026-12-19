@@ -1135,13 +1135,24 @@ class ClimbRegressionTest(ClimbBaseTest):
         self.assertEqual(rc_d, 0, err_d)
         ctrl_d = climb_cmd.ClimbController("drain-exit", cfg=_fake_cfg())
 
+        sub_box: dict = {}
+
         def fake_nonwait_submit(prompt, role, workspace, **kwargs):
             if kwargs.get("zero_tools"):
                 return _oneshot_result('{"target": 4.0, "direction": "below"}')
             _write_schedule(workspace, 4.0, 10)
-            with mock.patch.dict(os.environ, {"THEBEES_CLIMB_WS": workspace}):
-                _capture_dispatch(["submit", "--timeout", "5"])
-            kwargs["on_poll"](kwargs["stream_log_path"], 0, 0.1)
+
+            def _submit():
+                with mock.patch.dict(os.environ, {"THEBEES_CLIMB_WS": workspace}):
+                    sub_box["rc"], sub_box["out"], sub_box["err"] = _capture_dispatch(["submit", "--timeout", "5"])
+
+            sub_t = threading.Thread(target=_submit, daemon=True)
+            sub_t.start()
+            deadline = time.monotonic() + 5.0
+            while sub_t.is_alive() and time.monotonic() < deadline:
+                kwargs["on_poll"](kwargs["stream_log_path"], 0, 0.1)
+                time.sleep(0.02)
+            sub_t.join(timeout=2.0)
             return _oneshot_result("done", seat_name="codex", harness="codex")
 
         with (
@@ -1149,6 +1160,8 @@ class ClimbRegressionTest(ClimbBaseTest):
             mock.patch.object(run_cmd, "invoke_oneshot", side_effect=fake_nonwait_submit),
         ):
             summary_d = ctrl_d.run()
+        self.assertEqual(sub_box.get("rc"), 0, sub_box.get("err"))
+        self.assertEqual(json.loads(sub_box["out"])["status"], "queued")
         self.assertTrue(ctrl_d.queue.is_idle())
         self.assertEqual(summary_d["incumbent_score"], 4.0)
         with open(os.path.join(ctrl_d.cdir, "best", "schedule.py"), encoding="utf-8") as handle:
