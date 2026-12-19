@@ -2,11 +2,12 @@
 name: thebees-climb
 description: >-
   Run autonomous, Redis-free, amnesia-isolated metric hillclimbing with `thebees climb`.
-  Use whenever optimizing an objective score behind a hard correctness gate — such as improving
-  tok/s or latency in `mlx-serve`, `sushi`, Metal/Zig/CUDA kernels, or calibrating quantization
-  specs (`kld-calib`, `sashimi`, `spec.json`) — across parallel isolated legs with confirmation
-  runs, jitter-anchored simplicity tie-breaks, content-hash eval caching, and a zero-tool Claude
-  referee/stretch controller.
+  Use whenever optimizing an objective score behind a hard correctness gate — improving tok/s
+  or latency in `mlx-serve`, `sushi`, Metal/Zig/CUDA kernels, calibrating quantization specs
+  (`kld-calib`, `sashimi`, `spec.json`), or climbing compiler/SQL/bundle/memory size,
+  hyperparameters, prompts/evals, or test-suite speed — across parallel isolated legs with
+  confirmation runs, jitter-anchored simplicity tie-breaks, content-hash eval caching, and a
+  zero-tool Claude referee/stretch controller.
 ---
 
 # Hillclimbing (`thebees climb`)
@@ -25,6 +26,17 @@ State lives under `<state_root>/.climbs/<id>/` (`plan.json`, `state.json`, `best
   decides every candidate, and you want fresh workers exploring in parallel without anchoring on past prose.
 - Use **`thebees`** (Redis room + worktrees + cold diff panel) for multi-track feature work, architecture changes, bug
   fixes, or PR reviews.
+
+### Other strong fits
+
+| Target | Mode & `--keep` | Score / gate pattern |
+|---|---|---|
+| Compilers, parsers, serializers, SQL | `--mode git`, hot module(s) | `--min` latency/allocs or `--max` throughput behind differential/property tests; `complexity` strips bloat within `--jitter-floor` |
+| Binary size, JS bundle, RSS / VRAM | `--mode git`, source/build files | `--min` stripped bytes or peak memory with full test suite + `--heldout` green |
+| Hyperparameters, solver & server flags | `--mode spec`, `config.json` / `flags.json` | `--min`/`--max` on benchmark or backtest; `--heldout` guards overfitting |
+| Prompts, skills & evals | `--mode spec`, `prompt.md` / `SKILL.md` | `--max` eval score with `--confirm-runs 3 --confirm-agg median` to absorb sampling noise |
+| Test-suite speed / LOC reduction | `--mode git`, target subsystem/tests | `--min` wall-clock or LOC with 100% pass rate (and mutation/coverage gate) |
+| Remote / slow hardware queues | `git` or `spec` + `--backend-cmd` | `--fingerprint-cmd` invalidates cache on driver/hardware changes; `THEBEES_BACKEND_STATE` re-attaches cleanly |
 
 ## Command surface
 
