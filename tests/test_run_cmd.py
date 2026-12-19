@@ -307,10 +307,14 @@ class RunCmdTests(unittest.TestCase):
 
     def test_invalid_timeout_and_binary_prompt_file(self):
         cfg = _sample_cfg()
-        for bad in ("nan", "-1", "0", "inf"):
+        for bad in ("nan", "-1", "0", "inf", "1e300", str(int(run_cmd.MAX_TIMEOUT_S) + 1)):
             args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "--timeout", bad, "hi")
             with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
                 self.assertEqual(run_cmd.cmd_run(args), 2)
+        with self.assertRaises(ValueError):
+            run_cmd.invoke_oneshot("hi", "worker", self.tmp.name, harness="cmd", timeout_s=1e300, cfg=cfg)
+        with self.assertRaises(ValueError):
+            run_cmd.invoke_oneshot("hi", "worker", self.tmp.name, harness="cmd", hard_timeout_s=1e300, cfg=cfg)
 
         bin_path = os.path.join(self.tmp.name, "prompt.bin")
         with open(bin_path, "wb") as handle:
@@ -318,6 +322,19 @@ class RunCmdTests(unittest.TestCase):
         args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "--prompt-file", bin_path)
         with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
             self.assertEqual(run_cmd.cmd_run(args), 2)
+
+    def test_drain_after_kill_closes_pipes_on_timeout(self):
+        proc = mock.Mock()
+        proc.stdin = mock.Mock()
+        proc.stdout = mock.Mock()
+        proc.stderr = mock.Mock()
+        proc.communicate.side_effect = subprocess.TimeoutExpired(cmd="x", timeout=1.0, output=b"out", stderr=b"err")
+        out, err = run_cmd._drain_after_kill(proc, drain_timeout=0.05)
+        self.assertEqual((out, err), ("out", "err"))
+        proc.stdin.close.assert_called_once()
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
+        proc.wait.assert_called_once()
 
     def test_child_env_strips_redis_url_room_url_and_base(self):
         raw = {

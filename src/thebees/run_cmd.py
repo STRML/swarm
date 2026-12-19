@@ -26,6 +26,7 @@ from thebees import config as thebees_config
 
 READONLY_KINDS = ("claude", "codex", "agy")
 DEFAULT_MAX_LOG_BYTES = 64 * 1024 * 1024
+MAX_TIMEOUT_S = 86_400.0
 _MAX_STDERR_BYTES = 4 * 1024 * 1024
 _POLL_INTERVAL_S = 0.25
 _STRIPPED_CHILD_ENV = (
@@ -738,6 +739,11 @@ def _record_block_if_fatal(cfg, seat_name: str, seat: dict, model: str, code: in
     return failure.code
 
 
+def _validate_timeout(value: float, name: str) -> None:
+    if not math.isfinite(value) or value <= 0 or value > MAX_TIMEOUT_S:
+        raise ValueError(f"{name} must be a finite number in (0, {MAX_TIMEOUT_S:g}], got {value!r}")
+
+
 def invoke_oneshot(
     prompt: str,
     role: str,
@@ -765,10 +771,9 @@ def invoke_oneshot(
     base: str | None = None,
 ) -> OneShotResult:
     """Invoke a configured seat once without Redis and return structured output."""
-    if not math.isfinite(timeout_s) or timeout_s <= 0:
-        raise ValueError(f"timeout_s must be a finite number > 0, got {timeout_s!r}")
-    if hard_timeout_s is not None and (not math.isfinite(hard_timeout_s) or hard_timeout_s <= 0):
-        raise ValueError(f"hard_timeout_s must be a finite number > 0, got {hard_timeout_s!r}")
+    _validate_timeout(timeout_s, "timeout_s")
+    if hard_timeout_s is not None:
+        _validate_timeout(hard_timeout_s, "hard_timeout_s")
     if max_log_bytes < 0:
         raise ValueError(f"max_log_bytes must be >= 0, got {max_log_bytes!r}")
 
@@ -876,8 +881,10 @@ def cmd_run(args) -> int:
     if (refused := spawn.refuse_if_worker("run")) is not None:
         return refused
 
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
-        sys.stderr.write(f"thebees run: --timeout must be a finite number > 0, got {args.timeout!r}\n")
+    try:
+        _validate_timeout(args.timeout, "--timeout")
+    except ValueError as exc:
+        sys.stderr.write(f"thebees run: {exc}\n")
         return 2
 
     cfg = thebees_config.load()
