@@ -299,22 +299,31 @@ def _purge_private_dir(path):
 
 
 def _purge_expired_quarantine(quarantine_root, now=None):
-    """Remove quarantined backup directories older than `QUARANTINE_TTL_SECS` and drop the root when empty."""
+    """Remove quarantined backup directories older than `QUARANTINE_TTL_SECS` and drop the root when empty.
+
+    Returns True when at least one entry or the root directory was removed.
+    """
     if not os.path.isdir(quarantine_root) or os.path.islink(quarantine_root):
-        return
+        return False
     current = time.time() if now is None else now
     try:
         entries = list(os.listdir(quarantine_root))
     except OSError:
-        return
+        return False
+    changed = False
     for name in entries:
         stamp_str, sep, _ = name.partition("-")
         if not sep or not stamp_str.isdigit():
             continue
         if current - int(stamp_str) >= QUARANTINE_TTL_SECS:
             _purge_private_dir(os.path.join(quarantine_root, name))
-    with contextlib.suppress(OSError):
+            changed = True
+    try:
         os.rmdir(quarantine_root)
+        changed = True
+    except OSError:
+        pass
+    return changed
 
 
 def _quarantine_backup_dir(backup_dir, parent_dir, nonce):
