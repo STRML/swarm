@@ -57,10 +57,10 @@ REQ_FILENAME_RE = re.compile(r"^([0-9a-f]{16,32})\.req$")
 STUDIO_JOB_ID_RE = re.compile(r"^[0-9]{1,12}$")
 
 _REDACT_PATTERNS = (
-    re.compile(r"(?i)\b(?:THEBEES_CLIMB_[A-Za-z0-9_]*|CLIMB_STUDIO_[A-Za-z0-9_]*)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)"),
-    re.compile(r"\b(?:THEBEES_CLIMB_[A-Za-z0-9_]*|CLIMB_STUDIO_[A-Za-z0-9_]*)\b"),
+    re.compile(r"(?i)\b(?:THEBEES_CLIMB_[A-Za-z0-9_]*|CLIMB_STUDIO_[A-Za-z0-9_]*)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\n,;]+)"),
+    re.compile(r"(?i)\b(?:THEBEES_CLIMB_[A-Za-z0-9_]*|CLIMB_STUDIO_[A-Za-z0-9_]*)\b"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)"),
+    re.compile(r"(?i)[\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret)[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\$\s*\d+(?:[.,]\d+)?(?:\s*[kKmMbB])?"),
     re.compile(r"(?i)\b(?:cost_usd|remaining_usd|budget|headroom)\b(?:[\"']?\s*[:=]\s*[^\s,;)\]}]+)?"),
@@ -766,6 +766,7 @@ def _run_backend_argv(
     validate_state: bool = False,
     include_subprocess_env: bool = False,
     active_pids: set[int] | None = None,
+    cancelled_pids: set[int] | None = None,
     pids_lock: threading.Lock | None = None,
 ) -> EvalResult:
     extra: dict[str, str] = {}
@@ -810,6 +811,7 @@ def _run_backend_argv(
     ]
     for reader in readers:
         reader.start()
+    was_cancelled = False
     try:
         rc = proc.wait(timeout=plan.eval_timeout_secs)
     except subprocess.TimeoutExpired:
@@ -824,9 +826,14 @@ def _run_backend_argv(
         if active_pids is not None and pids_lock is not None:
             with pids_lock:
                 active_pids.discard(proc.pid)
+                if cancelled_pids is not None and proc.pid in cancelled_pids:
+                    cancelled_pids.discard(proc.pid)
+                    was_cancelled = True
 
     for reader in readers:
         reader.join(DRAIN_SECONDS)
+    if was_cancelled:
+        return _make_eval_result("timeout", detail_raw="eval cancelled by operator")
     stderr_tail = err_buf.decode("utf-8", errors="replace").strip()
 
     if validate_state and os.path.lexists(backend_state_path):
@@ -857,10 +864,12 @@ class LocalBackend:
     def __init__(self) -> None:
         self._pids_lock = threading.Lock()
         self._active_pids: set[int] = set()
+        self._cancelled_pids: set[int] = set()
 
     def cancel_active(self) -> None:
         with self._pids_lock:
             pids = list(self._active_pids)
+            self._cancelled_pids.update(pids)
         for pid in pids:
             _kill_group(pid)
 
@@ -883,6 +892,7 @@ class LocalBackend:
             backend_state_path=backend_state_path,
             validate_state=False,
             active_pids=self._active_pids,
+            cancelled_pids=self._cancelled_pids,
             pids_lock=self._pids_lock,
         )
 
@@ -962,6 +972,22 @@ class EvalQueue:
             self._stop = False
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
+
+    def is_idle(self) -> bool:
+        with self._cond:
+            return not self._pending and self._active_ticket is None
+
+    def drain_idle(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        with self._cond:
+            while self._pending or self._active_ticket is not None:
+                if self._thread is None or not self._thread.is_alive():
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=min(remaining, 0.1))
+            return True
 
     def stop(self, timeout_s: float = 10.0) -> None:
         with self._cond:
@@ -1059,6 +1085,7 @@ class EvalQueue:
             event = self._waiters.get(ticket.ticket_id)
             if event is not None:
                 event.set()
+            self._cond.notify_all()
         return outcome
 
     def cancel_active(self) -> list[str]:
@@ -1289,6 +1316,14 @@ class EvalQueue:
         )
 
     def _execute_ticket(self, ticket: EvalTicket) -> dict[str, Any]:
+        with self._cond:
+            prev_promo = (
+                self.state.incumbent_score,
+                self.state.incumbent_complexity,
+                self.state.incumbent_sha256,
+                self.state.incumbent_leg,
+                self.state.peak_raw_score,
+            )
         try:
             outcome = self._process_ticket(ticket)
         except Exception as exc:
@@ -1306,6 +1341,14 @@ class EvalQueue:
             try:
                 self._on_ticket_outcome(ticket, outcome)
             except Exception as exc:
+                with self._cond:
+                    (
+                        self.state.incumbent_score,
+                        self.state.incumbent_complexity,
+                        self.state.incumbent_sha256,
+                        self.state.incumbent_leg,
+                        self.state.peak_raw_score,
+                    ) = prev_promo
                 detail = store.terminal_line(f"outcome_callback: {type(exc).__name__}: {exc}")[:512]
                 tripped, circuit_reason = self._record_infra_error(detail)
                 outcome = self._outcome(
@@ -1484,9 +1527,7 @@ class DropboxServer:
                         with contextlib.suppress(FileNotFoundError, OSError):
                             os.unlink(name, dir_fd=outbox_fd)
                         if not self._rate_allowed(leg_id, ts):
-                            reply = {"status": "rate_limited", "retry_after_s": 60.0}
-                            reply_state = self._write_reply(inbox_fd, req_id, reply)
-                            events.append({"req_id": req_id, "status": "rate_limited", "reply_state": reply_state})
+                            events.append({"req_id": req_id, "status": "rate_limited", "reply_state": "skipped_rate_limited"})
                             continue
                         reply = {"status": "error", "error": store.terminal_line(exc)}
                         reply_state = self._write_reply(inbox_fd, req_id, reply)

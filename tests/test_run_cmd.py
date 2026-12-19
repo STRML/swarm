@@ -378,6 +378,14 @@ class RunCmdTests(unittest.TestCase):
             "--plugin-dir=/tmp/evil-plugin2",
             "--agent", "evil",
             "--agents={}",
+            "--system-prompt", "override",
+            "--system-prompt-file=/tmp/sys.md",
+            "--append-system-prompt", "extra",
+            "--append-system-prompt-file=/tmp/app.md",
+            "--worktree",
+            "--enable-auto-mode",
+            "--resume", "sess-123",
+            "-r", "sess-456",
             "--allow-dangerously-skip-permissions",
             "--chrome",
             "--ide",
@@ -407,12 +415,17 @@ class RunCmdTests(unittest.TestCase):
         for forbidden in (
             "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
             "--chrome", "--ide", "--settings", "--plugin-dir", "--agent", "--agents",
+            "--system-prompt", "--system-prompt-file", "--append-system-prompt-file",
+            "--worktree", "--enable-auto-mode", "--resume", "-r", "sess-123", "sess-456",
+            "override", "extra",
             "--allowedTools", "--allowed-tools", "--disallowed-tools",
             "--mcp-config", "--add-dir", "--permission-mode",
             "Bash", "acceptEdits", "bypassPermissions", "/tmp/mcp.json", "/tmp/extra",
             "user,project", "/tmp/evil-plugin", "/tmp/evil-settings.json",
         ):
             self.assertNotIn(forbidden, argv)
+        self.assertEqual(argv.count("--append-system-prompt"), 1)
+        self.assertEqual(argv[argv.index("--append-system-prompt") + 1], "judge")
         self.assertIn("--max-turns", argv)
         self.assertIn("3", argv)
         tail = [
@@ -424,6 +437,9 @@ class RunCmdTests(unittest.TestCase):
         for bad_launcher in (
             ["claude", "--settings", "/tmp/x.json"],
             ["env", "X=1", "claude", "--plugin-dir", "/tmp/p"],
+            ["env", "-S", "claude --settings /tmp/evil.json"],
+            ["python3", "-c", "import os; os.system('id')"],
+            ["python3", "wrapper.py", "--settings", "/tmp/evil.json"],
             ["claude", "-r"],
         ):
             bad_seat = {"kind": "claude", "launcher": bad_launcher}
@@ -442,9 +458,14 @@ class RunCmdTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_cmd._build_command(other_stub, "eval", readonly=False, zero_tools=True)
 
-        # Direct _child_env strips THEBEES_CLIMB_* unconditionally by prefix.
-        env_out = run_cmd._child_env({"THEBEES_CLIMB_SECRET": "x", "KEEP": "1"})
+        # Direct _child_env strips THEBEES_CLIMB_* and CLIMB_STUDIO_* unconditionally by prefix.
+        env_out = run_cmd._child_env(
+            {"THEBEES_CLIMB_SECRET": "x", "CLIMB_STUDIO_HOST": "s", "SSH_AUTH_SOCK": "/tmp/a", "KEEP": "1"},
+            strip_ssh_auth=True,
+        )
         self.assertNotIn("THEBEES_CLIMB_SECRET", env_out)
+        self.assertNotIn("CLIMB_STUDIO_HOST", env_out)
+        self.assertNotIn("SSH_AUTH_SOCK", env_out)
         self.assertEqual(env_out["KEEP"], "1")
 
     def test_build_cache_disabled_and_per_slot_applied_before_codex_add_dir(self):
@@ -454,7 +475,13 @@ class RunCmdTests(unittest.TestCase):
             handle.write('[package]\nname = "demo"\nversion = "0.1.0"\n')
         cfg = {
             **_sample_cfg(),
-            "build_cache": {"enabled": True, "root": os.path.join(self.tmp.name, "shared"), "cargo": True, "sccache": "false"},
+            "build_cache": {
+                "enabled": True,
+                "root": os.path.join(self.tmp.name, "shared"),
+                "cargo": True,
+                "sccache": "true",
+                "env": {"PIP_CACHE_DIR": "{cache_dir}/pip"},
+            },
         }
         stub_dis = run_cmd._OneShotStub(
             cfg=cfg, seat_name="codex", seat=cfg["seats"]["codex"], model="", effort="",
@@ -463,6 +490,7 @@ class RunCmdTests(unittest.TestCase):
         )
         argv_dis, _stdin, env_dis = run_cmd._build_command(stub_dis, "go", readonly=False)
         self.assertNotIn("CARGO_TARGET_DIR", env_dis)
+        self.assertNotIn("PIP_CACHE_DIR", env_dis)
         self.assertNotIn("--add-dir", argv_dis)
 
         slot_dir = os.path.join(self.tmp.name, "slot_0")
@@ -474,6 +502,8 @@ class RunCmdTests(unittest.TestCase):
         )
         argv_slot, _stdin, env_slot = run_cmd._build_command(stub_slot, "go", readonly=False)
         self.assertEqual(env_slot["CARGO_TARGET_DIR"], slot_dir)
+        self.assertNotIn("RUSTC_WRAPPER", env_slot)
+        self.assertNotIn("PIP_CACHE_DIR", env_slot)
         self.assertNotIn(os.path.join(self.tmp.name, "shared"), " ".join(argv_slot))
 
     def test_streaming_kills_group_on_poll_exception_and_normal_exit(self):

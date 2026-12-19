@@ -36,13 +36,15 @@ _STRIPPED_CHILD_ENV = (
     "THEBEES_URL",
     "THEBEES_BASE",
 )
-_STRIPPED_CHILD_ENV_PREFIXES = ("THEBEES_CLIMB_",)
+_STRIPPED_CHILD_ENV_PREFIXES = ("THEBEES_CLIMB_", "CLIMB_STUDIO_")
 _ZERO_TOOLS_DISALLOWED = "Bash,Read,Edit,Write,WebFetch,WebSearch,NotebookEdit,Task,Agent"
 _ZERO_TOOLS_STRIP_BOOL = frozenset({
     "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions",
     "--chrome",
     "--ide",
+    "--worktree",
+    "--enable-auto-mode",
 })
 _ZERO_TOOLS_STRIP_VALS = frozenset({
     "--tools",
@@ -58,6 +60,12 @@ _ZERO_TOOLS_STRIP_VALS = frozenset({
     "--mcp-config",
     "--add-dir",
     "--permission-mode",
+    "--system-prompt",
+    "--system-prompt-file",
+    "--append-system-prompt",
+    "--append-system-prompt-file",
+    "--resume",
+    "-r",
 })
 _ZERO_TOOLS_STRIP_EQ = tuple(f"{name}=" for name in (_ZERO_TOOLS_STRIP_BOOL | _ZERO_TOOLS_STRIP_VALS))
 POLL_KEEP = "keep"
@@ -179,7 +187,7 @@ def _strip_zero_tools_claude_flags(flags: Sequence[str]) -> list[str]:
 
 
 def _check_zero_tools_launcher(launch: Sequence[str], seat_name: str) -> None:
-    """Reject flags inside `seat['launcher']` beyond env wrapper tokens (or test python runners)."""
+    """Reject flags inside `seat['launcher']` beyond bare `env -i/-u KEY=VAL` wrappers."""
     i = 0
     if i < len(launch) and os.path.basename(launch[i]) == "env":
         i += 1
@@ -191,11 +199,13 @@ def _check_zero_tools_launcher(launch: Sequence[str], seat_name: str) -> None:
             if tok == "-i" or ("=" in tok and not tok.startswith("-")):
                 i += 1
                 continue
+            if tok.startswith("-"):
+                raise ValueError(f"zero_tools=True forbids env flag on seat {seat_name!r}: {tok!r}")
             break
     if i >= len(launch):
         raise ValueError(f"zero_tools=True launcher has no command on seat {seat_name!r}")
-    if os.path.basename(launch[i]).startswith("python"):
-        return
+    if launch[i].startswith("-"):
+        raise ValueError(f"zero_tools=True forbids launcher flag command on seat {seat_name!r}: {launch[i]!r}")
     for tok in launch[i + 1:]:
         if tok.startswith("-"):
             raise ValueError(f"zero_tools=True forbids launcher flags on seat {seat_name!r}: {tok!r}")
@@ -275,6 +285,7 @@ def _child_env(
     *,
     env_drop: Sequence[str] = (),
     env_extra: dict[str, str] | None = None,
+    strip_ssh_auth: bool = False,
 ) -> dict:
     # Keep THEBEES_AGENT/SWARM_AGENT set so one-shot children cannot invoke coordinator-only verbs
     # (spawn, stop, done, panel, gc, run) or stamp merge-gate markers; strip room/URL/base/climb bindings.
@@ -282,6 +293,8 @@ def _child_env(
     for key in list(out):
         if key.startswith(_STRIPPED_CHILD_ENV_PREFIXES):
             out.pop(key, None)
+    if strip_ssh_auth:
+        out.pop("SSH_AUTH_SOCK", None)
     for key in env_drop:
         out.pop(key, None)
     if env_extra:
@@ -794,7 +807,7 @@ def invoke_oneshot(
             readonly,
             zero_tools=zero_tools,
         )
-        env = _child_env(raw_env, env_drop=env_drop, env_extra=env_extra)
+        env = _child_env(raw_env, env_drop=env_drop, env_extra=env_extra, strip_ssh_auth=zero_tools)
 
         started = time.monotonic()
         use_streaming = (

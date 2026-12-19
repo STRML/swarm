@@ -272,18 +272,54 @@ def _read_expected_worktree_gitdir(workspace: str) -> str:
     return os.path.abspath(target)
 
 
-def _verify_worktree_gitdir(workspace: str, expected_gitdir: str) -> None:
+def _clean_git_env() -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("GIT_CONFIG", "GIT_ATTR"))
+    }
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    return env
+
+
+def _verify_worktree_gitdir(
+    workspace: str,
+    expected_gitdir: str,
+    *,
+    expected_base_sha: str | None = None,
+) -> None:
     actual = _read_expected_worktree_gitdir(workspace)
     if actual != os.path.abspath(expected_gitdir):
         raise ValueError("worktree .git pointer was modified")
+    git_env = _clean_git_env()
+    git_opts = ("--git-dir", expected_gitdir, "--work-tree", workspace, "-c", "core.attributesFile=/dev/null")
     cfg_res = panel.hardened_git(
         workspace,
-        ["config", "--local", "--name-regex", r"^filter\."],
+        ["config", "--includes", "--name-only", "--get-regexp", r"^filter\."],
         timeout=10,
-        git_options=("--git-dir", expected_gitdir, "--work-tree", workspace, "-c", "core.attributesFile=/dev/null"),
+        git_options=git_opts,
+        env=git_env,
     )
     if cfg_res.returncode == 0 and cfg_res.stdout.strip():
         raise ValueError("worktree git config contains forbidden filter.* entry")
+    if cfg_res.returncode not in (0, 1):
+        detail = store.terminal_line(cfg_res.stderr.decode("utf-8", errors="replace").strip())[:200]
+        raise ValueError(f"git config filter check failed (rc={cfg_res.returncode}): {detail}")
+    if expected_base_sha is not None:
+        head_res = panel.hardened_git(
+            workspace,
+            ["rev-parse", "--verify", "HEAD"],
+            timeout=10,
+            git_options=git_opts,
+            env=git_env,
+        )
+        if head_res.returncode != 0:
+            raise ValueError("failed to verify worktree HEAD")
+        actual_head = head_res.stdout.decode("utf-8", errors="replace").strip()
+        if actual_head != expected_base_sha:
+            raise ValueError(f"worktree HEAD moved from {expected_base_sha} to {actual_head}")
 
 
 def check_git_keep_only(
@@ -291,11 +327,13 @@ def check_git_keep_only(
     keep: Sequence[str],
     *,
     expected_gitdir: str | None = None,
+    expected_base_sha: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return `(changed_paths, violations)` from hardened git status (ignoring dropbox IPC dirs)."""
+    git_env = _clean_git_env()
     git_opts: tuple[str, ...] = ("-c", "core.attributesFile=/dev/null")
     if expected_gitdir is not None:
-        _verify_worktree_gitdir(workspace, expected_gitdir)
+        _verify_worktree_gitdir(workspace, expected_gitdir, expected_base_sha=expected_base_sha)
         git_opts = (
             "--git-dir", expected_gitdir,
             "--work-tree", workspace,
@@ -306,6 +344,7 @@ def check_git_keep_only(
         ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
         timeout=15,
         git_options=git_opts,
+        env=git_env,
     )
     if res.returncode != 0:
         detail = store.terminal_line(res.stderr.decode("utf-8", errors="replace").strip())[:240]
@@ -486,6 +525,7 @@ class _LegRuntime:
     leg_ws: str
     log_path: str
     gitdir: str | None = None
+    base_sha: str | None = None
     log_offset: int = 0
     log_buf: bytes = b""
     peak_context: int = 0
@@ -494,6 +534,7 @@ class _LegRuntime:
     submissions: int = 0
     last_referee_submissions: int = 0
     queue_wait_s: float = 0.0
+    referee_time_s: float = 0.0
     wait_started_at: float | None = None
     last_referee_active_s: float = 0.0
     active_wait_ticket_id: str | None = None
@@ -601,10 +642,11 @@ class ClimbController:
             return False, "claude_unavailable_for_zero_tools", None
         return True, "ok", claude_seat
 
-    def _stage_leg_workspace(self, leg_id: str) -> tuple[str, str | None]:
+    def _stage_leg_workspace(self, leg_id: str) -> tuple[str, str | None, str | None]:
         staging_root = _ensure_dir_nofollow(self.cdir, "staging", 0o700)
         leg_ws = os.path.join(staging_root, leg_id)
         gitdir: str | None = None
+        base_sha: str | None = None
         if self.plan.mode == "git":
             if not self.source_workspace or not os.path.isdir(self.source_workspace):
                 raise RuntimeError("source_workspace missing for git mode")
@@ -612,6 +654,7 @@ class ClimbController:
                 self.source_workspace,
                 ["worktree", "add", "--detach", leg_ws, self.plan.base_ref],
                 timeout=60,
+                env=_clean_git_env(),
             )
             if res.returncode != 0:
                 detail = store.terminal_line(res.stderr.decode("utf-8", errors="replace").strip())[:240]
@@ -621,6 +664,16 @@ class ClimbController:
         try:
             if self.plan.mode == "git":
                 gitdir = _read_expected_worktree_gitdir(leg_ws)
+                head_res = panel.hardened_git(
+                    leg_ws,
+                    ["rev-parse", "--verify", "HEAD"],
+                    timeout=10,
+                    git_options=("--git-dir", gitdir, "--work-tree", leg_ws, "-c", "core.attributesFile=/dev/null"),
+                    env=_clean_git_env(),
+                )
+                if head_res.returncode != 0:
+                    raise RuntimeError("failed to resolve worktree HEAD SHA")
+                base_sha = head_res.stdout.decode("utf-8", errors="replace").strip()
             best_dir = os.path.join(self.cdir, "best")
             _stage_keep_files(best_dir, leg_ws, self.plan.keep)
             _ensure_dir_nofollow(leg_ws, climb.OUTBOX_DIR_NAME, 0o700)
@@ -628,7 +681,7 @@ class ClimbController:
         except BaseException:
             self._cleanup_leg_workspace(leg_ws)
             raise
-        return leg_ws, gitdir
+        return leg_ws, gitdir, base_sha
 
     def _cleanup_leg_workspace(self, leg_ws: str) -> None:
         staging_root = os.path.join(self.cdir, "staging")
@@ -665,7 +718,9 @@ class ClimbController:
             if self.plan.mode == "git":
                 if leg.gitdir is None:
                     raise ValueError("missing expected worktree gitdir")
-                _, violations = check_git_keep_only(leg.leg_ws, self.plan.keep, expected_gitdir=leg.gitdir)
+                _, violations = check_git_keep_only(
+                    leg.leg_ws, self.plan.keep, expected_gitdir=leg.gitdir, expected_base_sha=leg.base_sha,
+                )
             else:
                 violations = check_spec_keep_only(leg.leg_ws, self.plan.keep)
         except (OSError, ValueError) as exc:
@@ -701,11 +756,24 @@ class ClimbController:
         )
         with self._state_lock:
             self._ticket_meta[ticket_id] = (leg, snap_dir, want_wait)
+        with leg.lock:
+            prev_active_wait = leg.active_wait_ticket_id
+            prev_wait_started = leg.wait_started_at
+            leg.pending_tickets[ticket_id] = (snap_dir, time.monotonic(), want_wait)
+            if want_wait:
+                leg.active_wait_ticket_id = ticket_id
+                if leg.wait_started_at is None:
+                    leg.wait_started_at = time.monotonic()
         reply = self.queue.enqueue(ticket)
         status = reply.get("status")
         if status != "queued":
             with self._state_lock:
                 self._ticket_meta.pop(ticket_id, None)
+            with leg.lock:
+                leg.pending_tickets.pop(ticket_id, None)
+                if want_wait and leg.active_wait_ticket_id == ticket_id:
+                    leg.active_wait_ticket_id = prev_active_wait
+                    leg.wait_started_at = prev_wait_started
             _remove_tree_safe(snap_dir, snap_root)
             if status == "ticket_busy":
                 return {
@@ -717,12 +785,15 @@ class ClimbController:
 
         with leg.lock:
             leg.submissions += 1
-            leg.pending_tickets[ticket_id] = (snap_dir, time.monotonic(), want_wait)
-            if want_wait:
-                leg.active_wait_ticket_id = ticket_id
-                if leg.wait_started_at is None:
-                    leg.wait_started_at = time.monotonic()
         return {"status": "queued", "ticket_id": ticket_id, "position": reply.get("position", 1)}
+
+    def _clear_leg_wait(self, leg: _LegRuntime, tid: str, want_wait: bool) -> None:
+        leg.pending_tickets.pop(tid, None)
+        if want_wait and leg.active_wait_ticket_id == tid:
+            if leg.wait_started_at is not None:
+                leg.queue_wait_s += max(0.0, time.monotonic() - leg.wait_started_at)
+                leg.wait_started_at = None
+            leg.active_wait_ticket_id = None
 
     def _on_ticket_outcome(self, ticket: climb.EvalTicket, outcome: dict[str, Any]) -> None:
         tid = ticket.ticket_id
@@ -756,8 +827,14 @@ class ClimbController:
                         **serialized,
                     },
                 )
+        except Exception as exc:
+            self._halt(f"outcome_failed: {store.terminal_line(exc)[:160]}")
+            raise
         finally:
             _remove_tree_safe(snap_dir, snap_root)
+            with leg.lock:
+                self._clear_leg_wait(leg, tid, want_wait)
+                leg.completed_outcomes[tid] = serialized
         self._snapshot_and_save()
 
         res_obj = outcome.get("result")
@@ -767,27 +844,19 @@ class ClimbController:
             f"promoted={promoted} reason={outcome.get('reason', '')}"
         )
         with leg.lock:
-            leg.pending_tickets.pop(tid, None)
-            leg.completed_outcomes[tid] = serialized
             leg.eval_summaries.append(summary)
             if promoted:
                 leg.promoted_any = True
-            if want_wait and leg.active_wait_ticket_id == tid:
-                if leg.wait_started_at is not None:
-                    leg.queue_wait_s += max(0.0, time.monotonic() - leg.wait_started_at)
-                    leg.wait_started_at = None
-                leg.active_wait_ticket_id = None
         if outcome.get("status") == "circuit_open" or outcome.get("circuit_open"):
             self._halt("circuit_open")
 
     def _drain_finished_tickets(self, leg: _LegRuntime, *, wait_s: float = 0.0) -> None:
         with leg.lock:
-            pending_tids = list(leg.pending_tickets.keys())
-        for tid in pending_tids:
+            pending_items = list(leg.pending_tickets.items())
+        for tid, (_snap_dir, _started, want_wait) in pending_items:
             outcome = self.queue.wait(tid, timeout_s=wait_s)
             if outcome.get("status") == "pending":
                 continue
-            # Ensure cancelled-before-dispatch tickets also clean up metadata and snap_dir.
             with self._state_lock:
                 still_tracked = tid in self._ticket_meta
             if still_tracked:
@@ -802,6 +871,9 @@ class ClimbController:
                     ),
                     outcome,
                 )
+            else:
+                with leg.lock:
+                    self._clear_leg_wait(leg, tid, want_wait)
             if outcome.get("status") == "circuit_open" or outcome.get("circuit_open"):
                 self._halt("circuit_open")
 
@@ -970,7 +1042,7 @@ class ClimbController:
         with leg.lock:
             active_wait = leg.active_wait_ticket_id is not None
             current_wait_s = (time.monotonic() - leg.wait_started_at) if leg.wait_started_at is not None else 0.0
-            active_s = max(0.0, elapsed_s - leg.queue_wait_s - current_wait_s)
+            active_s = max(0.0, elapsed_s - leg.queue_wait_s - current_wait_s - leg.referee_time_s)
             ctx_threshold = self.plan.context_delta_tokens + leg.stall_steps * self.plan.stall_headroom_step
             ctx_hit = leg.peak_context > 0 and (leg.peak_context - leg.last_referee_context) >= ctx_threshold
             sub_hit = (leg.submissions - leg.last_referee_submissions) >= self.plan.leg_max_submissions
@@ -980,7 +1052,15 @@ class ClimbController:
             leg.last_referee_context = leg.peak_context
             leg.last_referee_submissions = leg.submissions
             leg.last_referee_active_s = active_s
-        verdict = self._run_referee(leg)
+        ref_started = time.monotonic()
+        try:
+            verdict = self._run_referee(leg)
+        except Exception as exc:
+            self._halt(f"referee_failed: {store.terminal_line(exc)[:160]}")
+            return True
+        finally:
+            with leg.lock:
+                leg.referee_time_s += max(0.0, time.monotonic() - ref_started)
         if verdict is True:
             return True
         return run_cmd.POLL_KEEP if quiet_hit else False
@@ -995,104 +1075,112 @@ class ClimbController:
     def _run_slot(self, slot_idx: int) -> None:
         generation = 0
         while not self._stop_event.is_set():
-            ok, reason, claude_seat = self._check_budget_and_claude()
-            if not ok:
-                self._halt(reason)
-                return
-            assert claude_seat is not None
-            with self._state_lock:
-                if self._legs_launched >= self.plan.max_legs:
-                    return
-                leg_num = self._legs_launched
-                self._legs_launched += 1
-                wave = leg_num // self.workers
-                stalls = self.state.consecutive_stalls
-                has_incumbent = self.state.incumbent_score is not None
-            generation += 1
-            lane, tier = climb.assign_lane_and_tier(slot_idx, self.workers, wave, stalls, self.plan.lanes)
-            leg_id = f"leg-{leg_num:03d}-s{slot_idx}-{secrets.token_hex(3)}"
-            with self._state_lock:
-                self.state.slot_lanes[str(slot_idx)] = lane
-
-            stretch_line = ""
-            if has_incumbent:
-                stretch_line = self._generate_stretch_line(lane, tier, claude_seat)
-                if self._stop_event.is_set():
-                    return
-
             try:
-                leg_ws, gitdir = self._stage_leg_workspace(leg_id)
-            except (OSError, RuntimeError, ValueError) as exc:
-                self._halt(f"stage_failed: {store.terminal_line(exc)[:160]}")
-                return
-
-            log_dir = _ensure_dir_nofollow(self.cdir, "logs", 0o700)
-            leg = _LegRuntime(
-                leg_id=leg_id,
-                slot_idx=slot_idx,
-                generation=generation,
-                wave=wave,
-                lane=lane,
-                tier=tier,
-                leg_ws=leg_ws,
-                log_path=os.path.join(log_dir, f"{leg_id}.jsonl"),
-                gitdir=gitdir,
-            )
-            self._active_legs[leg_id] = leg
-            prompt = _render_worker_prompt(self.plan, lane, stretch_line)
-            no_cache, cargo_dir, cache_env = self._build_cache_env(slot_idx)
-            env_extra = {"THEBEES_CLIMB_WS": leg_ws, **cache_env}
-            with self._state_lock:
-                blocked = set(self._blocked_seats)
-            worker_harness = _pick_worker_seat(self.cfg, _safe_headroom_scores(self.cfg), blocked) if blocked else None
-            leg_halted_on_block = False
-            try:
-                res = run_cmd.invoke_oneshot(
-                    prompt,
-                    "worker",
-                    leg_ws,
-                    harness=worker_harness,
-                    no_build_cache=no_cache,
-                    cargo_target_dir=cargo_dir,
-                    record_blocks=False,
-                    env_drop=self._dropped_host_env,
-                    env_extra=env_extra,
-                    timeout_s=self.plan.leg_quiet_timeout_secs,
-                    hard_timeout_s=self.plan.leg_hard_timeout_secs,
-                    stream_log_path=leg.log_path,
-                    on_poll=lambda lp, bw, el, _leg=leg: self._on_poll_leg(_leg, lp, bw, el),
-                    extend_timeout_fn=lambda _leg=leg: _leg.active_wait_ticket_id is not None,
-                    cfg=self.cfg,
-                )
-                if res.block_kind in _NON_COORDINATOR_BLOCK_KINDS:
-                    with self._state_lock:
-                        self._blocked_seats.add(res.seat_name)
-                        _append_history(
-                            self.cdir,
-                            {
-                                "ts": time.time(),
-                                "event": "slot_blocked",
-                                "leg_id": leg_id,
-                                "slot": slot_idx,
-                                "seat": res.seat_name,
-                                "block_kind": res.block_kind,
-                            },
-                        )
-                    leg_halted_on_block = True
-            finally:
-                self.queue.cancel_leg_unstarted(leg_id, generation)
-                drain_wait = 5.0 if self._interrupted else min(self.plan.eval_timeout_secs + 5.0, 60.0)
-                self._drain_finished_tickets(leg, wait_s=drain_wait)
-                self._active_legs.pop(leg_id, None)
-                self._cleanup_leg_workspace(leg_ws)
+                ok, reason, claude_seat = self._check_budget_and_claude()
+                if not ok:
+                    self._halt(reason)
+                    return
+                assert claude_seat is not None
                 with self._state_lock:
-                    self.state.legs_completed += 1
-                    if leg.promoted_any:
-                        self.state.consecutive_stalls = 0
-                    else:
-                        self.state.consecutive_stalls += 1
-                self._snapshot_and_save()
-            if leg_halted_on_block:
+                    if self._legs_launched >= self.plan.max_legs:
+                        return
+                    leg_num = self._legs_launched
+                    self._legs_launched += 1
+                    wave = leg_num // self.workers
+                    stalls = self.state.consecutive_stalls
+                    has_incumbent = self.state.incumbent_score is not None
+                generation += 1
+                lane, tier = climb.assign_lane_and_tier(slot_idx, self.workers, wave, stalls, self.plan.lanes)
+                leg_id = f"leg-{leg_num:03d}-s{slot_idx}-{secrets.token_hex(3)}"
+                with self._state_lock:
+                    self.state.slot_lanes[str(slot_idx)] = lane
+
+                stretch_line = ""
+                if has_incumbent:
+                    stretch_line = self._generate_stretch_line(lane, tier, claude_seat)
+                    if self._stop_event.is_set():
+                        return
+
+                leg_ws, gitdir, base_sha = self._stage_leg_workspace(leg_id)
+
+                log_dir = _ensure_dir_nofollow(self.cdir, "logs", 0o700)
+                leg = _LegRuntime(
+                    leg_id=leg_id,
+                    slot_idx=slot_idx,
+                    generation=generation,
+                    wave=wave,
+                    lane=lane,
+                    tier=tier,
+                    leg_ws=leg_ws,
+                    log_path=os.path.join(log_dir, f"{leg_id}.jsonl"),
+                    gitdir=gitdir,
+                    base_sha=base_sha,
+                )
+                self._active_legs[leg_id] = leg
+                prompt = _render_worker_prompt(self.plan, lane, stretch_line)
+                no_cache, cargo_dir, cache_env = self._build_cache_env(slot_idx)
+                env_extra = {"THEBEES_CLIMB_WS": leg_ws, **cache_env}
+                with self._state_lock:
+                    blocked = set(self._blocked_seats)
+                worker_harness: str | None = None
+                if blocked:
+                    worker_harness = _pick_worker_seat(self.cfg, _safe_headroom_scores(self.cfg), blocked)
+                    if worker_harness is None:
+                        self._active_legs.pop(leg_id, None)
+                        self._cleanup_leg_workspace(leg_ws)
+                        self._halt("all_worker_seats_blocked")
+                        return
+                leg_halted_on_block = False
+                try:
+                    res = run_cmd.invoke_oneshot(
+                        prompt,
+                        "worker",
+                        leg_ws,
+                        harness=worker_harness,
+                        no_build_cache=no_cache,
+                        cargo_target_dir=cargo_dir,
+                        record_blocks=False,
+                        env_drop=self._dropped_host_env,
+                        env_extra=env_extra,
+                        timeout_s=self.plan.leg_quiet_timeout_secs,
+                        hard_timeout_s=self.plan.leg_hard_timeout_secs,
+                        stream_log_path=leg.log_path,
+                        on_poll=lambda lp, bw, el, _leg=leg: self._on_poll_leg(_leg, lp, bw, el),
+                        extend_timeout_fn=lambda _leg=leg: _leg.active_wait_ticket_id is not None,
+                        cfg=self.cfg,
+                    )
+                    if res.block_kind in _NON_COORDINATOR_BLOCK_KINDS:
+                        with self._state_lock:
+                            self._blocked_seats.add(res.seat_name)
+                            _append_history(
+                                self.cdir,
+                                {
+                                    "ts": time.time(),
+                                    "event": "slot_blocked",
+                                    "leg_id": leg_id,
+                                    "slot": slot_idx,
+                                    "seat": res.seat_name,
+                                    "block_kind": res.block_kind,
+                                },
+                            )
+                        leg_halted_on_block = True
+                finally:
+                    self.queue.cancel_leg_unstarted(leg_id, generation)
+                    drain_wait = 5.0 if self._interrupted else min(self.plan.eval_timeout_secs + 5.0, 60.0)
+                    self._drain_finished_tickets(leg, wait_s=drain_wait)
+                    self._active_legs.pop(leg_id, None)
+                    self._cleanup_leg_workspace(leg_ws)
+                    with self._state_lock:
+                        self.state.legs_completed += 1
+                        if leg.promoted_any:
+                            self.state.consecutive_stalls = 0
+                        else:
+                            self.state.consecutive_stalls += 1
+                    self._snapshot_and_save()
+                if leg_halted_on_block:
+                    return
+            except Exception as exc:
+                self._halt(f"slot_failed: {store.terminal_line(exc)[:160]}")
                 return
 
     def _run_heldout_once(self) -> dict[str, Any] | None:
@@ -1142,13 +1230,19 @@ class ClimbController:
                     for t in threads:
                         t.join(timeout=0.05)
             finally:
+                idle_ok = True
+                if not self._interrupted:
+                    idle_bound = self.plan.eval_timeout_secs * (1 + self.plan.confirm_runs)
+                    idle_ok = self.queue.drain_idle(timeout_s=idle_bound)
+                if not idle_ok or self._interrupted:
+                    self.queue.cancel_active()
                 self.queue.stop(timeout_s=10.0)
                 if is_main:
                     for sig, handler in prev_handlers.items():
                         signal.signal(sig, handler)
                 with contextlib.suppress(OSError):
                     os.unlink(self.stop_path)
-            if not self._interrupted:
+            if not self._interrupted and self.queue.is_idle():
                 self._run_heldout_once()
             self._snapshot_and_save()
             return self._summary()

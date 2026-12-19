@@ -158,8 +158,11 @@ save_state() {
 load_state() {
 	local fields marker
 	[ -s "$STATE" ] || return 0
-	fields=$(python3 -I -c 'import json, os, re, sys
+	fields=$(python3 -I -c 'import json, os, re, stat, sys
 with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit(1)
     data = json.loads(handle.read(4096))
 marker, job = data["marker"], data["studio_job_id"] or "-"
 if data["name"] != sys.argv[2] or not re.fullmatch("[0-9a-f]{32}", marker) or not re.fullmatch("-|[0-9]{1,12}", job):
@@ -174,7 +177,7 @@ print(marker, job)' "$STATE" "$NAME") || fail "backend state is unreadable or be
 recover_job_id() {
 	local found
 	found=$(remote "$HOST" "for f in \"\$HOME\"/bench/queue/{pending,running,done}/*-$NAME.job; do
-	if [ -f \"\$f\" ] && grep -qF CLIMB-OK-$MARKER \"\$f\"; then b=\${f##*/}; echo \"FOUND \${b%%-*}\"; exit 0; fi
+	if [ -f \"\$f\" ] && [ ! -L \"\$f\" ] && grep -qF CLIMB-OK-$MARKER \"\$f\"; then b=\${f##*/}; echo \"FOUND \${b%%-*}\"; exit 0; fi
 done
 echo NONE") || fail "cannot reach $HOST to look for an earlier $NAME job; state kept"
 	if [[ $found =~ ^FOUND\ ([0-9]{1,12})$ ]]; then
@@ -230,6 +233,7 @@ wait_for_result() {
 	local end=$((SECONDS + DEADLINE)) waited py_check
 	py_check='import os, stat, sys
 path, marker = sys.argv[1], sys.argv[2]
+MAX_BYTES = 4 * 1024 * 1024
 try:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 except FileNotFoundError:
@@ -240,18 +244,41 @@ with os.fdopen(fd, "rb") as handle:
     info = os.fstat(handle.fileno())
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         print("DONE"); print("ERR unsafe result file"); print("FAIL"); sys.exit(0)
-    header = b""
+    header = None
     saw_bad = False
     saw_ok = False
+    total = 0
+    tail = b""
     target = ("CLIMB-OK-" + marker).encode("ascii")
-    for idx, line in enumerate(handle):
-        if idx == 0:
-            header = line.rstrip(b"\r\n")[:512]
-        if b"RETURN-FAIL" in line or b"RETURN-REFUSED" in line:
+    while True:
+        chunk = handle.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_BYTES:
+            print("DONE"); print("ERR result file exceeds byte cap"); print("FAIL"); sys.exit(0)
+        buf = tail + chunk
+        lines = buf.split(b"\n")
+        tail = lines.pop()
+        if len(tail) > 4096:
+            tail = tail[-4096:]
+        for line in lines:
+            clean = line.rstrip(b"\r")
+            if header is None:
+                header = clean[:512]
+            if b"RETURN-FAIL" in clean or b"RETURN-REFUSED" in clean:
+                saw_bad = True
+            if clean == target:
+                saw_ok = True
+    if tail:
+        clean = tail.rstrip(b"\r")
+        if header is None:
+            header = clean[:512]
+        if b"RETURN-FAIL" in clean or b"RETURN-REFUSED" in clean:
             saw_bad = True
-        if line.rstrip(b"\r\n") == target:
+        if clean == target:
             saw_ok = True
-header_text = header.decode("utf-8", "replace")
+header_text = (header or b"").decode("utf-8", "replace")
 print("DONE")
 print(header_text)
 print("OK" if header_text.startswith("PASS exit=0 ") and not saw_bad and saw_ok else "FAIL")'

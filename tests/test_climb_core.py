@@ -777,12 +777,14 @@ class DropboxIPCTest(ClimbCoreBaseTest):
         self.assertEqual(by_id[big_id]["status"], "rejected")
         self.assertFalse(os.path.exists(os.path.join(outbox_big, f"{big_id}.req")))
 
-        # Rate limit applies to OversizeError replies too.
+        # Rate limit skips writing a reply file for OversizeError too.
         big_id2 = "e" * 16
         with open(os.path.join(outbox_big, f"{big_id2}.req"), "w", encoding="utf-8") as f:
             f.write("{" + '"a":"' + "z" * 100 + '"}')
         ev_big2 = server.poll_once("leg-2", ws_big, now=200.0)
         self.assertEqual(ev_big2[0]["status"], "rate_limited")
+        self.assertEqual(ev_big2[0]["reply_state"], "skipped_rate_limited")
+        self.assertFalse(os.path.exists(os.path.join(ws_big, climb.INBOX_DIR_NAME, f"{big_id2}.json")))
 
         # Oldest mtime is served before newer low-hex names (prevents lexicographic starvation).
         ws2, outbox2, _ = self._make_ws("mtimews")
@@ -817,13 +819,15 @@ class PortfolioAndRedactionTest(ClimbCoreBaseTest):
     def test_redact_for_referee(self):
         raw = (
             'spent $12.50 cost_usd=3.2 remaining_usd=8.1 budget: $50 headroom=20% '
-            'THEBEES_CLIMB_WS="/tmp/with space" CLIMB_STUDIO_BOX=studio2 '
+            'THEBEES_CLIMB_WS="/tmp/with space" thebees_climb_token=part1 part2 '
+            'CLIMB_STUDIO_BOX=studio2 {"api_key": "my_real_secret_token_999", "secret": "hunter2_super_secret"} '
             'Bearer eyJhbGciOiJIUzI1NiJ9.abc sk-1234567890abcdef\n\x1b[31mkeep me'
         )
         red = climb.redact_for_referee(raw, max_chars=280)
         for forbidden in (
             "$12.50", "cost_usd", "remaining_usd", "budget", "headroom",
-            "THEBEES_CLIMB_WS", "with space", "CLIMB_STUDIO_BOX", "studio2",
+            "THEBEES_CLIMB_WS", "with space", "thebees_climb_token", "part1", "part2",
+            "CLIMB_STUDIO_BOX", "studio2", "my_real_secret_token_999", "hunter2_super_secret",
             "Bearer", "eyJhbGciOiJIUzI1NiJ9", "sk-1234567890abcdef", "\n", "\x1b",
         ):
             self.assertNotIn(forbidden, red)
