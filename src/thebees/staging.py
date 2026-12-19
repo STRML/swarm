@@ -47,6 +47,10 @@ class OversizeError(ValueError):
     """Raised when a regular file exceeds its byte limit."""
 
 
+class HardLinkError(ValueError):
+    """Raised when a regular file has more than one hard link."""
+
+
 def _norm_key(value: str) -> str:
     return unicodedata.normalize("NFC", value).casefold()
 
@@ -205,7 +209,7 @@ def open_regular_nofollow(dir_fd: int, name: str, *, max_bytes: int, label: str 
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"expected a regular file: {display!r}")
         if info.st_nlink != 1:
-            raise ValueError(f"file must have exactly one hard link: {display!r}")
+            raise HardLinkError(f"file must have exactly one hard link: {display!r}")
         if info.st_size > max_bytes:
             raise OversizeError(f"file exceeds {max_bytes} bytes: {display!r}")
         return fd, info
