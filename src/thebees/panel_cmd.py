@@ -275,6 +275,10 @@ def _release_git_lock(path):
         os.unlink(path)
 
 
+QUARANTINE_DIRNAME = ".pruning-quarantine"
+QUARANTINE_TTL_SECS = 3600
+
+
 def _purge_private_dir(path):
     """Remove an already-detached private backup directory without touching live paths."""
     if not path or not os.path.lexists(path):
@@ -292,6 +296,53 @@ def _purge_private_dir(path):
                     os.rmdir(sub)
     with contextlib.suppress(OSError):
         os.rmdir(path)
+
+
+def _purge_expired_quarantine(quarantine_root, now=None):
+    """Remove quarantined backup directories older than `QUARANTINE_TTL_SECS` and drop the root when empty."""
+    if not os.path.isdir(quarantine_root) or os.path.islink(quarantine_root):
+        return
+    current = time.time() if now is None else now
+    try:
+        entries = list(os.listdir(quarantine_root))
+    except OSError:
+        return
+    for name in entries:
+        stamp_str, sep, _ = name.partition("-")
+        if not sep or not stamp_str.isdigit():
+            continue
+        if current - int(stamp_str) >= QUARANTINE_TTL_SECS:
+            _purge_private_dir(os.path.join(quarantine_root, name))
+    with contextlib.suppress(OSError):
+        os.rmdir(quarantine_root)
+
+
+def _quarantine_backup_dir(backup_dir, parent_dir, nonce):
+    """Move `backup_dir` into a delayed quarantine folder instead of unlinking inodes immediately.
+
+    Avoids destroying bytes written by an external process holding an open writable fd to a tracked
+    file between the final `lstat` check and purge. Falls back to immediate purge only if the move fails.
+    """
+    if not backup_dir or not os.path.lexists(backup_dir):
+        return None
+    qroot = os.path.join(parent_dir, QUARANTINE_DIRNAME)
+    try:
+        if os.path.islink(qroot):
+            _purge_private_dir(backup_dir)
+            return None
+        os.makedirs(qroot, mode=0o700, exist_ok=True)
+        st = os.lstat(qroot)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            _purge_private_dir(backup_dir)
+            return None
+        _purge_expired_quarantine(qroot)
+        os.makedirs(qroot, mode=0o700, exist_ok=True)
+        dest = os.path.join(qroot, f"{int(time.time())}-{nonce}")
+        os.rename(backup_dir, dest)
+        return dest
+    except OSError:
+        _purge_private_dir(backup_dir)
+        return None
 
 
 def _remove_clean_worktree(repo_root, wt_path, expected_sha):
@@ -335,19 +386,32 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
             dot_dst = os.path.join(staging, ".git")
             with contextlib.suppress(OSError):
                 os.link(moved_dot_git, dot_dst)
-        for _, orig_path, bak_path, _, _, _ in reversed(moved_files):
+        keep_backup = False
+        for _, orig_path, bak_path, _, _, sig in reversed(moved_files):
             os.makedirs(os.path.dirname(orig_path), exist_ok=True)
+            linked = False
             try:
                 os.link(bak_path, orig_path)
+                linked = True
             except FileExistsError:
                 pass
             except OSError:
-                pass
+                keep_backup = True
+            if not linked:
+                try:
+                    cur = os.lstat(bak_path)
+                    if (cur.st_ino, cur.st_mtime_ns, cur.st_size, cur.st_mode) != sig:
+                        keep_backup = True
+                except OSError:
+                    pass
         _release_git_lock(index_lock)
         _release_git_lock(head_lock)
         index_lock = head_lock = None
         _git(repo_root, "worktree", "move", staging, wt_path)
-        _purge_private_dir(backup_dir)
+        if keep_backup:
+            _quarantine_backup_dir(backup_dir, parent_dir, nonce)
+        else:
+            _purge_private_dir(backup_dir)
 
     if (
         not gitdir
@@ -489,7 +553,7 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
         restore()
         return False, str(exc)
     head_lock = index_lock = None
-    _purge_private_dir(backup_dir)
+    _quarantine_backup_dir(backup_dir, parent_dir, nonce)
     return True, ""
 
 

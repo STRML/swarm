@@ -1517,6 +1517,32 @@ class PanelRetargetTests(PanelCase):
         self.assertIn(wt_crlf, out["pruned"])
         self.assertFalse(os.path.lexists(wt_crlf))
 
+        # 9. Clean removal quarantines backup inodes instead of immediate unlink; TTL expiry purges them.
+        self.idle("v-executor")
+        head_q = chaos_change(self.repo, "q-quarantine")
+        wt_q = self.wt(head_q)
+        code, _, _, err = self.reverify(head_q)
+        self.assertEqual(code, 0, err)
+        tracked_q = os.path.join(wt_q, "src", "app.py")
+        with open(tracked_q, "r+b") as open_fd:
+            removed, reason = panel_cmd._remove_clean_worktree(self.repo, wt_q, head_q)
+            self.assertTrue(removed, reason)
+            open_fd.seek(0, os.SEEK_END)
+            open_fd.write(b"# late-fd-write\n")
+            open_fd.flush()
+        qroot = os.path.join(os.path.dirname(wt_q), panel_cmd.QUARANTINE_DIRNAME)
+        self.assertTrue(os.path.isdir(qroot))
+        found_late = False
+        for root_dir, _, files in os.walk(qroot):
+            for name in files:
+                fpath = os.path.join(root_dir, name)
+                with open(fpath, "rb") as handle:
+                    if b"# late-fd-write\n" in handle.read():
+                        found_late = True
+        self.assertTrue(found_late, "late open-fd write must survive in quarantine")
+        panel_cmd._purge_expired_quarantine(qroot, now=time.time() + panel_cmd.QUARANTINE_TTL_SECS + 10)
+        self.assertFalse(os.path.lexists(qroot))
+
 
 class PanelCleanTests(PanelCase):
     def clean(self, *extra):
