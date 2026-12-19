@@ -726,7 +726,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.assertFalse(os.path.exists(primary))
         self.assertEqual(self.read(legacy), "mine: true\n")
         self.assert_linked(".claude")
-        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked"])
+        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked", "linked"])
 
     def skill_link(self, harness, name, home=None):
         return os.path.join(home or self.home, harness, "skills", name)
@@ -741,7 +741,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         report = self.report("--link-skills")
         self.assert_linked(".claude")
         self.assertFalse(os.path.exists(os.path.join(self.home, ".gemini")))
-        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked"])
+        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked", "linked"])
 
     def test_link_skills_covers_each_harness_present_and_is_repeatable(self):
         os.makedirs(os.path.join(self.home, ".gemini"))
@@ -757,7 +757,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.write(keep, "hand written\n")
         report = self.report("--link-skills", "--force")
         self.assertEqual(self.read(keep), "hand written\n")
-        self.assertEqual([s["status"] for s in report["skills"]], ["skipped: not a symlink", "linked", "linked", "linked"])
+        self.assertEqual([s["status"] for s in report["skills"]], ["skipped: not a symlink", "linked", "linked", "linked", "linked"])
 
     def test_link_skills_replaces_a_foreign_symlink_only_with_force(self):
         other = os.path.join(self.tmp, "other-skill")
