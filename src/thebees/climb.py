@@ -256,6 +256,12 @@ class Plan:
             if not _is_real_finite_number(val) or val <= 0:
                 raise ValueError(f"{name} must be finite and > 0: {val!r}")
             setattr(self, name, float(val))
+        from thebees.run_cmd import MAX_TIMEOUT_S
+
+        for name in ("leg_quiet_timeout_secs", "leg_hard_timeout_secs"):
+            val = getattr(self, name)
+            if val > MAX_TIMEOUT_S:
+                raise ValueError(f"{name} must be <= {MAX_TIMEOUT_S:g}: {val!r}")
         if self.build_cache not in VALID_BUILD_CACHES:
             raise ValueError(f"invalid build_cache: {self.build_cache!r}")
         return self

@@ -167,6 +167,8 @@ class ValidationAndPathsTest(ClimbCoreBaseTest):
             {**base, "jitter_floor": math.nan},
             {**base, "max_wall_minutes": math.inf},
             {**base, "max_wall_minutes": 0},
+            {**base, "leg_quiet_timeout_secs": 86401},
+            {**base, "leg_hard_timeout_secs": 100000},
             {**base, "max_gpu_evals": True},
             {**base, "max_gpu_evals": -1},
             {**base, "max_queued": 0},
