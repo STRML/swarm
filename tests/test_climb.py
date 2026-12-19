@@ -1047,9 +1047,60 @@ class ClimbRegressionTest(ClimbBaseTest):
             self.assertTrue(ctrl2._stop_event.is_set())
             self.assertIsNone(leg.active_wait_ticket_id)
             self.assertEqual(leg.pending_tickets, {})
+            self.assertEqual(leg.completed_outcomes[rep["ticket_id"]]["status"], "infra_error")
         finally:
             ctrl2.queue.stop()
             ctrl2._cleanup_leg_workspace(leg_ws)
+
+        # Broken include.path makes git config return rc not in (0, 1) -> fail closed.
+        repo_rc = os.path.join(self.tmp.name, "repo_cfg_rc")
+        _init_git_repo(repo_rc)
+        rc_i, _, err_i = _capture_dispatch([
+            "init", "--id", "cfg-rc", "--goal", "g", "--keep", "schedule.py",
+            "--eval-json", json.dumps([sys.executable, EVAL_TOY]), "--min", "--workspace", repo_rc,
+        ])
+        self.assertEqual(rc_i, 0, err_i)
+        ctrl_rc = climb_cmd.ClimbController("cfg-rc", cfg=_fake_cfg())
+        leg_rc, gd_rc, sha_rc = ctrl_rc._stage_leg_workspace("leg-rc")
+        self.addCleanup(lambda: ctrl_rc._cleanup_leg_workspace(leg_rc))
+        cfg_path = os.path.join(repo_rc, ".git", "config")
+        with open(cfg_path, "a", encoding="utf-8") as handle:
+            handle.write("\n[broken syntax\n")
+        with self.assertRaisesRegex(ValueError, "filter check failed"):
+            climb_cmd.check_git_keep_only(leg_rc, ["schedule.py"], expected_gitdir=gd_rc, expected_base_sha=sha_rc)
+
+        # submit_via_dropbox retries transient HardLinkError (os.link/unlink window) and raises after 5.
+        ws_hl = os.path.join(self.tmp.name, "ws_hl")
+        os.makedirs(os.path.join(ws_hl, climb.OUTBOX_DIR_NAME), mode=0o700)
+        os.makedirs(os.path.join(ws_hl, climb.INBOX_DIR_NAME), mode=0o700)
+        orig_read = staging.read_regular_nofollow
+        calls = [0]
+
+        def flaky_read(dir_fd, name, *, max_bytes):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise staging.HardLinkError("transient nlink=2")
+            return orig_read(dir_fd, name, max_bytes=max_bytes)
+
+        srv_hl = climb.DropboxServer(lambda _l, _r, _p: {"status": "ok"})
+
+        def pump_hl():
+            for _ in range(50):
+                if srv_hl.poll_once("leg-hl", ws_hl):
+                    return
+                time.sleep(0.01)
+
+        t_hl = threading.Thread(target=pump_hl, daemon=True)
+        t_hl.start()
+        with mock.patch.object(staging, "read_regular_nofollow", side_effect=flaky_read):
+            hl_reply = climb.submit_via_dropbox({"x": 1}, leg_ws=ws_hl, wait=True, poll_interval_s=0.01, timeout_s=2.0)
+        t_hl.join(timeout=2.0)
+        self.assertEqual(hl_reply, {"status": "ok"})
+        self.assertGreaterEqual(calls[0], 2)
+
+        with mock.patch.object(staging, "read_regular_nofollow", side_effect=staging.HardLinkError("persistent")):
+            with self.assertRaises(staging.HardLinkError):
+                climb.submit_via_dropbox({"x": 2}, leg_ws=ws_hl, wait=True, poll_interval_s=0.001, timeout_s=2.0)
 
     def test_streaming_controller_quiet_hit_keep_integration(self):
         spec_dir = os.path.join(self.tmp.name, "spec_stream")

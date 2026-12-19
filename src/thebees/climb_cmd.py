@@ -687,12 +687,14 @@ class ClimbController:
         staging_root = os.path.join(self.cdir, "staging")
         if self.plan.mode == "git" and self.source_workspace and os.path.isdir(self.source_workspace):
             if os.path.isdir(leg_ws) and not os.path.islink(leg_ws):
+                git_env = _clean_git_env()
                 panel.hardened_git(
                     self.source_workspace,
                     ["worktree", "remove", "--force", leg_ws],
                     timeout=30,
+                    env=git_env,
                 )
-                panel.hardened_git(self.source_workspace, ["worktree", "prune"], timeout=15)
+                panel.hardened_git(self.source_workspace, ["worktree", "prune"], timeout=15, env=git_env)
         _remove_tree_safe(leg_ws, staging_root)
 
     def _handle_dropbox_request(self, leg_id: str, _req_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -772,8 +774,12 @@ class ClimbController:
             with leg.lock:
                 leg.pending_tickets.pop(ticket_id, None)
                 if want_wait and leg.active_wait_ticket_id == ticket_id:
-                    leg.active_wait_ticket_id = prev_active_wait
-                    leg.wait_started_at = prev_wait_started
+                    if prev_active_wait is None or prev_active_wait in leg.pending_tickets:
+                        leg.active_wait_ticket_id = prev_active_wait
+                        leg.wait_started_at = prev_wait_started
+                    else:
+                        leg.active_wait_ticket_id = None
+                        leg.wait_started_at = None
             _remove_tree_safe(snap_dir, snap_root)
             if status == "ticket_busy":
                 return {
@@ -805,6 +811,7 @@ class ClimbController:
         snap_root = os.path.join(self.cdir, "eval_runs")
         serialized = _serialize_outcome(outcome)
         promoted = bool(outcome.get("promoted"))
+        outcome_failed = False
         try:
             with self._state_lock:
                 if promoted and ticket.candidate_sha256 == self.queue.state.incumbent_sha256:
@@ -828,13 +835,17 @@ class ClimbController:
                     },
                 )
         except Exception as exc:
+            outcome_failed = True
             self._halt(f"outcome_failed: {store.terminal_line(exc)[:160]}")
             raise
         finally:
             _remove_tree_safe(snap_dir, snap_root)
             with leg.lock:
                 self._clear_leg_wait(leg, tid, want_wait)
-                leg.completed_outcomes[tid] = serialized
+                if outcome_failed:
+                    leg.completed_outcomes[tid] = {"status": "infra_error", "ticket_id": tid, "reason": "outcome_failed"}
+                else:
+                    leg.completed_outcomes[tid] = serialized
         self._snapshot_and_save()
 
         res_obj = outcome.get("result")
@@ -1646,8 +1657,9 @@ def _gc_one_climb(cdir: str, cid: str, *, dry_run: bool) -> dict[str, Any]:
                         removed.append(f"{sub}/{name}")
                         continue
                     if sub == "staging" and source_ws and os.path.isdir(source_ws) and os.path.lexists(os.path.join(entry, ".git")):
-                        panel.hardened_git(source_ws, ["worktree", "remove", "--force", entry], timeout=30)
-                        panel.hardened_git(source_ws, ["worktree", "prune"], timeout=15)
+                        git_env = _clean_git_env()
+                        panel.hardened_git(source_ws, ["worktree", "remove", "--force", entry], timeout=30, env=git_env)
+                        panel.hardened_git(source_ws, ["worktree", "prune"], timeout=15, env=git_env)
                     _remove_tree_safe(entry, sub_dir)
                     removed.append(f"{sub}/{name}")
     except TimeoutError:
