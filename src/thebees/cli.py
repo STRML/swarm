@@ -1785,7 +1785,7 @@ split_tee_command = split_tail_command
 def _uses_room(args):
     if args.cmd in (
         "doctor", "gc", "init", "selfupdate", "self-update", "rates", "ratings",
-        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate", "queens", "run",
+        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate", "queens", "run", "climb",
     ):
         return False
     if args.cmd == "panel" and getattr(args, "panel_action", None) == "check":
@@ -1809,7 +1809,11 @@ def _worker_scope_error(args):
 
 
 def main(argv=None):
-    argv, tail = split_tail_command(list(sys.argv[1:] if argv is None else argv))
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "climb":
+        from thebees import climb_cmd
+        return climb_cmd.dispatch(raw_argv[1:])
+    argv, tail = split_tail_command(raw_argv)
     args = build_parser().parse_args(argv)
     args.tail = tail
     if args.cmd == "headroom" and args.action == "tee":
