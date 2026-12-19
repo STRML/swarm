@@ -732,7 +732,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         return os.path.join(home or self.home, harness, "skills", name)
 
     def assert_linked(self, harness, home=None):
-        for name, source in (("thebees", "thebees"), ("thebees-rooms", "rooms"), ("thebees-headroom", "headroom"), ("thebees-queens", "queens")):
+        for name, source in (("thebees", "thebees"), ("thebees-rooms", "rooms"), ("thebees-headroom", "headroom"), ("thebees-queens", "queens"), ("thebees-climb", "climb")):
             link = self.skill_link(harness, name, home)
             self.assertTrue(os.path.islink(link), link)
             self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(ROOT, "skills", source)))
